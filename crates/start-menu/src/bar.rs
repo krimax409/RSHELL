@@ -289,6 +289,9 @@ pub fn start(shell: &Entity<Shell>, cx: &mut App) {
         let catalog = cx.observe(&shell, |b: &mut Bars, _, cx| {
             b.icons.retain(|_, v| v.is_some());
             b.resolve_icons(cx);
+            // Catalog icons are resolved synchronously; repaint with them now rather than
+            // on the next Hyprland event or clock tick.
+            cx.notify();
         });
         Bars {
             clock: Clock::now(config.seconds),
@@ -492,10 +495,13 @@ fn follow_tray(bars: &Entity<Bars>, cx: &mut App) {
                     cx.notify();
                 }
                 TrayEvent::Menu { key, root } => {
-                    let Some((want, parent, anchor)) = b.tray_menu.take() else { return };
-                    if want != key {
+                    // Leave a newer request alone: replies can arrive out of order, and the
+                    // stale one must not consume the pending (key, anchor) of the newer one.
+                    let Some((want, _, _)) = b.tray_menu.as_ref() else { return };
+                    if want != &key {
                         return;
                     }
+                    let Some((_, parent, anchor)) = b.tray_menu.take() else { return };
                     let Some(tx) = b.tray_tx.clone() else { return };
                     let entries = tray_entries(&key, &root.children, &tx);
                     if entries.is_empty() {

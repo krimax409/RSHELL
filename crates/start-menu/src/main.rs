@@ -30,10 +30,19 @@ use futures::StreamExt as _;
 use gpui::AppContext as _;
 use ipc::Command;
 
+/// The command word among the arguments. `--no-bar` is a modifier, but `--help` is a
+/// command of its own and must not be filtered out with the modifiers.
+fn command_arg(args: &[String]) -> String {
+    args.iter()
+        .find(|arg| *arg == "--help" || !arg.starts_with("--"))
+        .cloned()
+        .unwrap_or_else(|| "toggle".into())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let no_bar = args.iter().any(|a| a == "--no-bar") || std::env::var_os("START_MENU_NO_BAR").is_some();
-    let arg = args.iter().find(|a| !a.starts_with("--")).cloned().unwrap_or_else(|| "toggle".into());
+    let arg = command_arg(&args);
     // Debug-only, read-only tray inspection; must run before any daemon/IPC logic.
     if arg == "tray-dump" {
         tray_dump();
@@ -243,5 +252,23 @@ fn print_menu_nodes(nodes: &[tray::MenuNode], depth: usize) {
             node.id, node.label, node.enabled, node.visible, node.separator
         );
         print_menu_nodes(&node.children, depth + 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::command_arg;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|arg| (*arg).to_string()).collect()
+    }
+
+    #[test]
+    fn help_is_not_swallowed_by_the_modifier_filter() {
+        assert_eq!(command_arg(&args(&["--help"])), "--help");
+        assert_eq!(command_arg(&args(&["-h"])), "-h");
+        assert_eq!(command_arg(&args(&["daemon", "--no-bar"])), "daemon");
+        assert_eq!(command_arg(&args(&["--no-bar", "show"])), "show");
+        assert_eq!(command_arg(&args(&["--no-bar"])), "toggle");
     }
 }
