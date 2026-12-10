@@ -47,13 +47,15 @@ pub enum Entry {
         action: Action,
         /// Opens a nested popup instead of running `action`.
         submenu: Option<Rc<dyn Fn() -> Menu>>,
+        /// Run on a right click, after the menu closes.
+        secondary: Option<Action>,
     },
     Separator,
 }
 
 impl Entry {
     pub fn item(label: impl Into<String>, action: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        Entry::Item { label: label.into(), enabled: true, check: None, glyph: Glyph::None, action: Rc::new(action), submenu: None }
+        Entry::Item { label: label.into(), enabled: true, check: None, glyph: Glyph::None, action: Rc::new(action), submenu: None, secondary: None }
     }
 
     pub fn with_glyph(mut self, g: Glyph) -> Self {
@@ -66,6 +68,13 @@ impl Entry {
     pub fn with_check(mut self, on: Option<bool>) -> Self {
         if let Entry::Item { check, .. } = &mut self {
             *check = on;
+        }
+        self
+    }
+
+    pub fn with_secondary(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        if let Entry::Item { secondary, .. } = &mut self {
+            *secondary = Some(Rc::new(f));
         }
         self
     }
@@ -231,6 +240,12 @@ impl MenuView {
         action(window, cx);
     }
 
+    fn activate_secondary(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Entry::Item { enabled: true, secondary: Some(action), .. }) = self.menu.entries.get(index).cloned() else { return };
+        window.remove_window();
+        action(window, cx);
+    }
+
     fn step(&mut self, dir: isize) {
         let n = self.menu.entries.len() as isize;
         if n == 0 {
@@ -348,7 +363,8 @@ impl Render for MenuView {
                                 cx.notify();
                             }
                         }))
-                        .on_click(cx.listener(move |view, _, window, cx| view.activate(i, window, cx)));
+                        .on_click(cx.listener(move |view, _, window, cx| view.activate(i, window, cx)))
+                        .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |view, _, window, cx| view.activate_secondary(i, window, cx)));
                     list = list.child(row);
                 }
             }

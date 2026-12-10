@@ -20,7 +20,7 @@ GPUI Fast с двумя частями:
 | Сборка, dev-shell, Rust 1.100 | `flake.nix`, `rust-toolchain.toml` |
 | Подключение к системе | `~/src/nixos-config-pc` (см. «Как изменения попадают в систему») |
 | Конфиг пользователя | `~/.config/rshell/start-menu.json`: `{"user_name": "Krimax", "opacity": 0.70, "scale": 1.08}` |
-| Конфиг бара | `~/.config/rshell/bar.json`: `{"autohide": false, "opacity": 0.78, "seconds": false}`; `start-menu reload` перечитывает |
+| Конфиг бара | `~/.config/rshell/bar.json`: `{"autohide": false, "opacity": 0.78, "seconds": false, "tray_hidden": ["Throne", …]}`; `start-menu reload` перечитывает |
 | Закрепления, папки, история | `~/.local/state/rshell/start-menu.json` (`version: 3`, `pinned`, `recent`) |
 | Сокет демона | `$XDG_RUNTIME_DIR/rshell-start-menu-$WAYLAND_DISPLAY.sock` |
 
@@ -174,6 +174,14 @@ GPUI Fast с двумя частями:
   `TrayService` живёт и без бара). Passive-элементы скрыты. ЛКМ — `Activate` (или меню при
   `ItemIsMenu`/ошибке), ПКМ — меню DBusMenu, СКМ — `SecondaryActivate`, колесо — `Scroll`.
   `start-menu tray-dump` печатает элементы и их меню, ничего не нажимая.
+  - **Скрытые иконки.** `tray_hidden` в `bar.json` — список `tray_id` (SNI `Id`, иначе
+    заголовок): он переживает перезапуск приложения, а ключ шины — нет. Новые иконки
+    видны; прячет пользователь пунктом «Move to hidden icons» в конце меню иконки (ПКМ
+    теперь открывает меню и у элементов без DBusMenu: там только этот пункт). Скрытые
+    живут в ящике за шевроном `^` (`tray_drawer`, обычный `popup::Menu`): ЛКМ по строке —
+    как клик по иконке, ПКМ (`Entry::with_secondary`) — меню элемента с «Show on the
+    bar» на месте шеврона. Нет скрытых — нет шеврона. Повторный клик по шеврону ящик
+    закрывает: корневой capture-обработчик запоминает `drawer_open` до `close_all`.
 - **Noctalia** по-прежнему рисует центр управления, календарь, уведомления. Бар зовёт их
   через `noctalia msg panel-toggle control-center <home|calendar|notifications>`, DND —
   `notification-dnd-toggle` (ПКМ по колокольчику). Счётчика непрочитанных в IPC нет:

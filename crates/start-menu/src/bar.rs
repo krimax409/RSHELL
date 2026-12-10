@@ -68,11 +68,14 @@ pub struct BarConfig {
     pub opacity: f32,
     /// Show seconds on the clock (one redraw a second instead of a minute).
     pub seconds: bool,
+    /// Tray items moved to the overflow drawer, by `tray_id`. Kept by id, so they stay
+    /// hidden across app restarts and reboots.
+    pub tray_hidden: Vec<String>,
 }
 
 impl Default for BarConfig {
     fn default() -> Self {
-        Self { autohide: false, opacity: DEFAULT_OPACITY, seconds: false }
+        Self { autohide: false, opacity: DEFAULT_OPACITY, seconds: false, tray_hidden: Vec::new() }
     }
 }
 
@@ -90,6 +93,10 @@ impl BarConfig {
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or(serde_json::Value::Null);
+        Self::from_value(&value)
+    }
+
+    fn from_value(value: &serde_json::Value) -> Self {
         let d = Self::default();
         Self {
             autohide: value.get("autohide").and_then(|v| v.as_bool()).unwrap_or(d.autohide),
@@ -99,22 +106,27 @@ impl BarConfig {
                 .map(|o| (o as f32).clamp(0.4, 1.0))
                 .unwrap_or(d.opacity),
             seconds: value.get("seconds").and_then(|v| v.as_bool()).unwrap_or(d.seconds),
+            tray_hidden: value
+                .get("tray_hidden")
+                .and_then(|v| v.as_array())
+                .map(|ids| ids.iter().filter_map(|id| id.as_str().map(str::to_string)).collect())
+                .unwrap_or(d.tray_hidden),
         }
     }
 
     fn save_autohide(autohide: bool) {
-        Self::save_key("autohide", autohide);
+        Self::save_key("autohide", serde_json::Value::Bool(autohide));
     }
 
     /// Writes one key back, keeping the others in the file.
-    fn save_key(key: &str, on: bool) {
+    fn save_key(key: &str, new: serde_json::Value) {
         let path = config_path();
         let mut value: serde_json::Value = std::fs::read_to_string(&path)
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .filter(|v: &serde_json::Value| v.is_object())
             .unwrap_or_else(|| serde_json::json!({}));
-        value[key] = serde_json::Value::Bool(on);
+        value[key] = new;
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -248,6 +260,8 @@ pub struct Bars {
     tray_tx: Option<futures::channel::mpsc::UnboundedSender<TrayCmd>>,
     /// The tray menu asked for, with where to open it.
     tray_menu: Option<(String, gpui::AnyWindowHandle, Bounds<Pixels>)>,
+    /// The overflow drawer of hidden tray icons is open.
+    drawer_open: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -324,6 +338,7 @@ pub fn start(shell: &Entity<Shell>, cx: &mut App) {
             tray: Vec::new(),
             tray_tx: None,
             tray_menu: None,
+            drawer_open: false,
             _subscriptions: vec![displays, catalog],
         }
     });
@@ -534,7 +549,19 @@ fn follow_tray(bars: &Entity<Bars>, cx: &mut App) {
                     }
                     let Some((_, parent, anchor)) = b.tray_menu.take() else { return };
                     let Some(tx) = b.tray_tx.clone() else { return };
-                    let entries = tray_entries(&key, &root.children, &tx);
+                    let mut entries = tray_entries(&key, &root.children, &tx);
+                    // Ours, after the app's own entries: hide the icon or bring it back.
+                    if let Some(item) = b.tray.iter().find(|i| i.key == key) {
+                        let (id, hidden, model) = (tray_id(item), b.is_tray_hidden(item), cx.entity());
+                        let (label, glyph) = if hidden { ("Show on the bar", assets::PIN) } else { ("Move to hidden icons", assets::UNPIN) };
+                        if !entries.is_empty() {
+                            entries.push(Entry::Separator);
+                        }
+                        entries.push(
+                            Entry::item(label, move |_, cx| model.update(cx, |b, cx| b.set_tray_hidden(&id, !hidden, cx)))
+                                .with_glyph(Glyph::Svg(glyph)),
+                        );
+                    }
                     if entries.is_empty() {
                         return;
                     }
@@ -579,8 +606,26 @@ fn same_raster(a: &TrayIcon, b: &TrayIcon) -> bool {
     }
 }
 
+/// What `tray_hidden` remembers an item by: its SNI `Id`, stable across restarts (the bus
+/// name is not), else its title.
+fn tray_id(item: &TrayItem) -> String {
+    if item.id.trim().is_empty() { item.title.clone() } else { item.id.clone() }
+}
+
+/// The window and a point anchor under the pointer, for a popup above it.
+fn pointer_anchor(window: &Window) -> (gpui::AnyWindowHandle, Bounds<Pixels>) {
+    let x = window.mouse_position().x;
+    (window.window_handle(), Bounds { origin: point(x, px(0.)), size: Size::new(px(1.), px(1.)) })
+}
+
 fn tray_name(item: &TrayItem) -> String {
-    [&item.title, &item.id].into_iter().find(|s| !s.trim().is_empty()).cloned().unwrap_or_else(|| "App".into())
+    if !item.title.trim().is_empty() {
+        return item.title.clone();
+    }
+    // Electron leaves the title empty and names the item "<App>_status_icon_<n>".
+    let id = item.id.trim();
+    let id = id.rsplit_once("_status_icon_").filter(|(_, n)| n.chars().all(|c| c.is_ascii_digit())).map_or(id, |(app, _)| app);
+    if id.is_empty() { "App".into() } else { id.to_string() }
 }
 
 /// Opens a bar on every output that has none and closes bars of removed outputs.
@@ -664,6 +709,44 @@ impl Bars {
             tick_clock(cx.weak_entity(), self.clock_gen, cx);
         }
         cx.notify();
+    }
+
+    /// Moves a tray icon into the overflow drawer or back onto the bar, and saves it.
+    fn set_tray_hidden(&mut self, id: &str, hidden: bool, cx: &mut Context<Self>) {
+        let mut config = self.config.clone();
+        config.tray_hidden.retain(|h| h != id);
+        if hidden {
+            config.tray_hidden.push(id.to_string());
+        }
+        BarConfig::save_key("tray_hidden", serde_json::json!(config.tray_hidden));
+        self.set_config(config, cx);
+    }
+
+    fn is_tray_hidden(&self, item: &TrayItem) -> bool {
+        self.config.tray_hidden.contains(&tray_id(item))
+    }
+
+    fn send_tray(&self, cmd: TrayCmd) {
+        if let Some(tx) = &self.tray_tx {
+            let _ = tx.unbounded_send(cmd);
+        }
+    }
+
+    /// Asks an item for its menu; it opens at `anchor` in `parent` when the reply comes.
+    fn request_tray_menu(&mut self, key: &str, parent: gpui::AnyWindowHandle, anchor: Bounds<Pixels>) {
+        self.tray_menu = Some((key.to_string(), parent, anchor));
+        self.send_tray(TrayCmd::OpenMenu { key: key.to_string() });
+    }
+
+    /// A left click: `Activate`, or the menu for an `ItemIsMenu` item. The backend answers
+    /// a failed `Activate` with the menu, so its place is set up front.
+    fn tray_click(&mut self, key: &str, is_menu: bool, parent: gpui::AnyWindowHandle, anchor: Bounds<Pixels>) {
+        if is_menu {
+            self.request_tray_menu(key, parent, anchor);
+        } else {
+            self.send_tray(TrayCmd::Activate { key: key.to_string(), x: 0, y: 0 });
+            self.tray_menu = Some((key.to_string(), parent, anchor));
+        }
     }
 
     pub fn toggle_autohide(&mut self, cx: &mut Context<Self>) {
@@ -815,6 +898,8 @@ pub struct BarView {
     tip_gen: u64,
     /// When the last tooltip went away: the next one within `TIP_WARM` shows at once.
     tip_closed: Option<Instant>,
+    /// The overflow drawer was open when the current press began.
+    drawer_was_open: bool,
 }
 
 fn motion_off(cx: &App) -> bool {
@@ -845,6 +930,7 @@ impl BarView {
             tip: None,
             tip_gen: 0,
             tip_closed: None,
+            drawer_was_open: false,
         }
     }
 
@@ -1213,7 +1299,41 @@ impl BarView {
     fn tray(&self, cx: &mut Context<Self>) -> AnyElement {
         let model = self.model.read(cx);
         let mut row = div().flex().flex_none().items_center();
-        for (i, item) in model.tray.iter().enumerate().filter(|(_, it)| it.status != tray::Status::Passive) {
+        let shown = |it: &TrayItem| it.status != tray::Status::Passive;
+        let hidden: Vec<&TrayItem> = model.tray.iter().filter(|it| shown(it) && model.is_tray_hidden(it)).collect();
+        if !hidden.is_empty() {
+            let attention = hidden.iter().any(|it| it.status == tray::Status::NeedsAttention);
+            let tag = format!("TRAY · {:02}", hidden.len());
+            row = row.child(
+                div()
+                    .id("tray-hidden")
+                    .relative()
+                    .flex_none()
+                    .w(px(24.))
+                    .h(px(BAR_H))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(theme::hover()))
+                    .active(|s| s.bg(theme::press()))
+                    .child(svg().path(assets::CHEVRON_UP).size(px(12.)).text_color(theme::ink2()))
+                    .children(attention.then(|| div().absolute().bottom(px(6.)).left(px(10.)).size(px(4.)).bg(theme::accent())))
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        // A click on the chevron while the drawer is open only closes it
+                        // (the bar's capture handler already did).
+                        if !std::mem::take(&mut view.drawer_was_open) {
+                            view.tray_drawer(window, cx);
+                        }
+                    }))
+                    .on_hover(cx.listener(move |view, hovered: &bool, window, cx| {
+                        view.close_tip(cx);
+                        if *hovered {
+                            view.open_tip_later("Hidden icons".into(), tag.clone(), window, cx);
+                        }
+                    })),
+            );
+        }
+        for (i, item) in model.tray.iter().enumerate().filter(|(_, it)| shown(it) && !model.is_tray_hidden(it)) {
             let icon: AnyElement = match tray_image(&item.icon, TRAY_ICON) {
                 Some(src) => img(src).size(px(TRAY_ICON)).flex_none().into_any_element(),
                 None => theme::tracked(&monogram(&tray_name(item)), 8., 0.4, FontWeight::SEMIBOLD, theme::ink2()).into_any_element(),
@@ -1221,7 +1341,6 @@ impl BarView {
             let attention = item.status == tray::Status::NeedsAttention;
             let (k1, k2, k3, k4, k5) = (item.key.clone(), item.key.clone(), item.key.clone(), item.key.clone(), item.key.clone());
             let is_menu = item.item_is_menu;
-            let has_menu = item.has_menu;
             let cell = div()
                 .id(("tray", i))
                 .relative()
@@ -1236,18 +1355,14 @@ impl BarView {
                 .child(icon)
                 .children(attention.then(|| div().absolute().bottom(px(6.)).left(px(12.)).size(px(4.)).bg(theme::accent())))
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if is_menu {
-                        view.tray_menu(&k1, window, cx);
-                    } else {
-                        view.tray_cmd(TrayCmd::Activate { key: k1.clone(), x: 0, y: 0 }, cx);
-                        view.tray_menu_on_fail(&k1, window, cx);
-                    }
+                    view.close_tip(cx);
+                    let (parent, anchor) = pointer_anchor(window);
+                    view.model.update(cx, |b, _| b.tray_click(&k1, is_menu, parent, anchor));
                 }))
                 .on_mouse_down(MouseButton::Right, cx.listener(move |view, _, window, cx| {
+                    // Even an item without a menu gets one: ours, to hide the icon.
                     cx.stop_propagation();
-                    if has_menu {
-                        view.tray_menu(&k2, window, cx);
-                    }
+                    view.tray_menu(&k2, window, cx);
                 }))
                 .on_mouse_down(MouseButton::Middle, cx.listener(move |view, _, _, cx| {
                     view.tray_cmd(TrayCmd::SecondaryActivate { key: k3.clone(), x: 0, y: 0 }, cx);
@@ -1286,19 +1401,45 @@ impl BarView {
     /// Asks the item for its menu; it opens above the pointer when the reply comes.
     fn tray_menu(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.close_tip(cx);
-        let x = window.mouse_position().x;
-        let anchor = Bounds { origin: point(x, px(0.)), size: Size::new(px(1.), px(1.)) };
-        let parent = window.window_handle();
-        self.model.update(cx, |b, _| b.tray_menu = Some((key.to_string(), parent, anchor)));
-        self.tray_cmd(TrayCmd::OpenMenu { key: key.to_string() }, cx);
+        let (parent, anchor) = pointer_anchor(window);
+        self.model.update(cx, |b, _| b.request_tray_menu(key, parent, anchor));
     }
 
-    /// The backend answers a failed Activate with a menu; be ready to place it.
-    fn tray_menu_on_fail(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let x = window.mouse_position().x;
-        let anchor = Bounds { origin: point(x, px(0.)), size: Size::new(px(1.), px(1.)) };
-        let parent = window.window_handle();
-        self.model.update(cx, |b, _| b.tray_menu = Some((key.to_string(), parent, anchor)));
+    /// The overflow drawer: hidden tray icons as menu rows above the chevron. A row's
+    /// left click acts like a click on the icon; its right click opens the item's menu
+    /// (with "Show on the bar") in the drawer's place.
+    fn tray_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_tip(cx);
+        let (parent, anchor) = pointer_anchor(window);
+        let model = self.model.clone();
+        let b = model.read(cx);
+        let entries: Vec<Entry> = b
+            .tray
+            .iter()
+            .filter(|it| it.status != tray::Status::Passive && b.is_tray_hidden(it))
+            .map(|it| {
+                let glyph = tray_image(&it.icon, popup::GLYPH).map(Glyph::Image).unwrap_or(Glyph::None);
+                let (k1, k2, m1, m2, is_menu) = (it.key.clone(), it.key.clone(), model.downgrade(), model.downgrade(), it.item_is_menu);
+                Entry::item(tray_name(it), move |_, cx| {
+                    let _ = m1.update(cx, |b, _| b.tray_click(&k1, is_menu, parent, anchor));
+                })
+                .with_glyph(glyph)
+                .with_secondary(move |_, cx| {
+                    let _ = m2.update(cx, |b, _| b.request_tray_menu(&k2, parent, anchor));
+                })
+            })
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        let menu = popup::Menu { title: "Hidden icons".into(), tag: format!("{:02}", entries.len()), entries };
+        let base = hold(&model);
+        let weak = model.downgrade();
+        let hold: popup::Hold = std::rc::Rc::new(move |on, cx| {
+            let _ = weak.update(cx, |b, _| b.drawer_open = on);
+            base(on, cx);
+        });
+        popup::open_menu(parent, anchor, menu, hold, cx);
     }
 
     fn icon_button(id: &'static str, glyph: &'static str, color: gpui::Hsla) -> gpui::Stateful<gpui::Div> {
@@ -1461,7 +1602,10 @@ impl Render for BarView {
 
         div()
             .id("bar")
-            .capture_any_mouse_down(|_, _, cx| popup::close_all(cx))
+            .capture_any_mouse_down(cx.listener(|view, _, _, cx| {
+                view.drawer_was_open = view.model.read(cx).drawer_open;
+                popup::close_all(cx);
+            }))
             .size_full()
             .relative()
             .overflow_hidden()
@@ -1489,7 +1633,7 @@ impl BarView {
                 m2.update(cx, |b, cx| {
                     let mut c = b.config.clone();
                     c.seconds = !c.seconds;
-                    BarConfig::save_key("seconds", c.seconds);
+                    BarConfig::save_key("seconds", serde_json::Value::Bool(c.seconds));
                     b.set_config(c, cx);
                 })
             })
@@ -1566,5 +1710,52 @@ impl BarView {
         let title = if client.title.trim().is_empty() { model.name(class).to_string() } else { client.title.clone() };
         let tag = format!("{} · WS {:02}", truncate(model.name(class), 20), client.workspace.id);
         self.open_tip_later(title, tag, window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_hidden_tray_ids() {
+        let c = BarConfig::from_value(&serde_json::json!({"autohide": true, "tray_hidden": ["Throne", 7, "steam"]}));
+        assert!(c.autohide);
+        assert_eq!(c.tray_hidden, ["Throne", "steam"]);
+        assert!(BarConfig::from_value(&serde_json::Value::Null).tray_hidden.is_empty());
+    }
+
+    #[test]
+    fn tray_id_falls_back_to_title() {
+        let mut item = TrayItem {
+            key: ":1.5/StatusNotifierItem".into(),
+            id: "KeePassXC".into(),
+            title: "KeePassXC - db".into(),
+            tooltip: String::new(),
+            status: tray::Status::Active,
+            icon: TrayIcon::None,
+            has_menu: true,
+            item_is_menu: false,
+        };
+        assert_eq!(tray_id(&item), "KeePassXC");
+        item.id = " ".into();
+        assert_eq!(tray_id(&item), "KeePassXC - db");
+    }
+
+    #[test]
+    fn tray_name_drops_electron_suffix() {
+        let item = TrayItem {
+            key: "org.freedesktop.StatusNotifierItem-1-1/StatusNotifierItem".into(),
+            id: "Bitwarden_status_icon_1".into(),
+            title: String::new(),
+            tooltip: String::new(),
+            status: tray::Status::Active,
+            icon: TrayIcon::None,
+            has_menu: true,
+            item_is_menu: false,
+        };
+        assert_eq!(tray_name(&item), "Bitwarden");
+        let odd = TrayItem { id: "x_status_icon_beta".into(), ..item };
+        assert_eq!(tray_name(&odd), "x_status_icon_beta");
     }
 }
