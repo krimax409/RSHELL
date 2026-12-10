@@ -5,10 +5,10 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, Bounds, BoxShadow, ClickEvent, Context, Entity,
+    AnyElement, App, Bounds, BoxShadow, ClickEvent, Context, Entity,
     FocusHandle, Hsla, ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
     ScrollHandle, SharedString, Size, Window, WindowBackgroundAppearance,
     WindowBounds, WindowHandle, WindowKind, WindowOptions, anchored, deferred, div, ease_out_quint,
@@ -25,6 +25,10 @@ const PANEL_W: f32 = 640.;
 const PANEL_H: f32 = 720.;
 const GAP_ABOVE_BAR: f32 = 12.;
 const OPEN_ANIMATION: Duration = Duration::from_millis(240);
+/// Kept short: the surface still holds the keyboard until it is removed.
+const CLOSE_ANIMATION: Duration = Duration::from_millis(120);
+/// How far the panel sits below its place when hidden.
+const SLIDE: f32 = 18.;
 const GRID_COLS: usize = 6;
 const PIN_ROWS: usize = 2;
 const TILE_H: f32 = 84.;
@@ -184,17 +188,20 @@ pub fn reload_catalog(shell: &Entity<Shell>, then_show: bool, cx: &mut App) {
     .detach();
 }
 
-fn is_open(shell: &Entity<Shell>, cx: &mut App) -> bool {
-    let Some(handle) = shell.read(cx).menu else { return false };
-    let alive = handle.update(cx, |menu, _, _| !menu.closing).unwrap_or(false);
-    if !alive {
-        shell.update(cx, |s, _| s.menu = None);
+/// The menu window, if any, and whether it is playing its close animation.
+fn current(shell: &Entity<Shell>, cx: &mut App) -> Option<(WindowHandle<Menu>, bool)> {
+    let handle = shell.read(cx).menu?;
+    match handle.update(cx, |menu, _, _| menu.closing) {
+        Ok(closing) => Some((handle, closing)),
+        Err(_) => {
+            shell.update(cx, |s, _| s.menu = None);
+            None
+        }
     }
-    alive
 }
 
 pub fn toggle(shell: &Entity<Shell>, cx: &mut App) {
-    if is_open(shell, cx) {
+    if matches!(current(shell, cx), Some((_, false))) {
         hide(shell, cx);
     } else {
         show(shell, cx);
@@ -202,13 +209,23 @@ pub fn toggle(shell: &Entity<Shell>, cx: &mut App) {
 }
 
 pub fn hide(shell: &Entity<Shell>, cx: &mut App) {
-    if let Some(handle) = shell.update(cx, |s, _| s.menu.take()) {
+    if let Some((handle, false)) = current(shell, cx) {
         let _ = handle.update(cx, |menu, window, cx| menu.close(window, cx));
     }
 }
 
 pub fn show(shell: &Entity<Shell>, cx: &mut App) {
-    if is_open(shell, cx) || shell.read(cx).opening {
+    match current(shell, cx) {
+        Some((_, false)) => return,
+        // Shown again while closing: turn the same panel around from where it is.
+        Some((handle, true)) => {
+            shell.update(cx, |s, _| s.reload_config());
+            let _ = handle.update(cx, |menu, window, cx| menu.reopen(window, cx));
+            return;
+        }
+        None => {}
+    }
+    if shell.read(cx).opening {
         return;
     }
     shell.update(cx, |s, _| {
@@ -377,6 +394,35 @@ impl PowerAction {
     }
 }
 
+/// The panel's visibility, 0 hidden to 1 shown, easing from `from` to `to`. Retargeting
+/// starts from the current value, so closing mid-open (or reopening mid-close) never jumps.
+struct Fade {
+    from: f32,
+    to: f32,
+    /// Set on the first frame drawn, so the window's creation time is not part of it.
+    start: Option<Instant>,
+    duration: Duration,
+}
+
+impl Fade {
+    fn value(&self, now: Instant) -> f32 {
+        let Some(start) = self.start else { return self.from };
+        if self.duration.is_zero() {
+            return self.to;
+        }
+        let t = (now.saturating_duration_since(start).as_secs_f32() / self.duration.as_secs_f32()).min(1.);
+        self.from + (self.to - self.from) * ease_out_quint()(t)
+    }
+
+    fn running(&self, now: Instant) -> bool {
+        self.start.is_none_or(|start| now < start + self.duration)
+    }
+}
+
+fn motion_off(cx: &App) -> bool {
+    cx.reduce_motion() || std::env::var_os("START_MENU_NO_ANIM").is_some()
+}
+
 pub struct Menu {
     shell: Entity<Shell>,
     focus: FocusHandle,
@@ -393,6 +439,9 @@ pub struct Menu {
     context_menu: Option<(usize, Point<Pixels>)>,
     was_active: bool,
     closing: bool,
+    fade: Fade,
+    /// Bumped on every close and reopen, so a stale close timer does nothing.
+    fade_gen: u64,
 }
 
 impl Menu {
@@ -438,6 +487,13 @@ impl Menu {
             pins_expanded: false,
             was_active: false,
             closing: false,
+            fade: Fade {
+                from: 0.,
+                to: 1.,
+                start: None,
+                duration: if motion_off(cx) { Duration::ZERO } else { OPEN_ANIMATION },
+            },
+            fade_gen: 0,
         }
     }
 
@@ -445,14 +501,64 @@ impl Menu {
         self.shell.read(cx).catalog.clone()
     }
 
+    /// Eases the panel toward `to`. The duration is scaled by the distance left, so a
+    /// reversal mid-way takes only as long as the way back.
+    fn fade_to(&mut self, to: f32, full: Duration, cx: &mut Context<Self>) -> Duration {
+        let now = Instant::now();
+        let from = self.fade.value(now);
+        let duration = if motion_off(cx) { Duration::ZERO } else { full.mul_f32((to - from).abs()) };
+        self.fade = Fade { from, to, start: Some(now), duration };
+        self.fade_gen += 1;
+        cx.notify();
+        duration
+    }
+
+    /// Fades the panel out, then destroys the surface. Pointer input passes through at
+    /// once; the keyboard stays with the surface until it is gone (the layer-shell
+    /// interactivity cannot be changed from GPUI), and keys are ignored meanwhile.
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.closing {
             return;
         }
         self.closing = true;
+        window.set_input_region(Some(&[]));
+        let duration = self.fade_to(0., CLOSE_ANIMATION, cx);
+        let generation = self.fade_gen;
+        cx.spawn_in(window, async move |this, cx| {
+            if !duration.is_zero() {
+                cx.background_executor().timer(duration).await;
+            }
+            let _ = this.update_in(cx, |menu, window, cx| {
+                if menu.closing && menu.fade_gen == generation {
+                    menu.remove(window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let me = window.window_handle().downcast::<Menu>();
         window.remove_window();
         let shell = self.shell.clone();
-        cx.defer(move |cx| shell.update(cx, |s, _| s.menu = None));
+        cx.defer(move |cx| {
+            shell.update(cx, |s, _| {
+                if s.menu == me {
+                    s.menu = None;
+                }
+            })
+        });
+    }
+
+    /// Cancels a close in progress: the panel comes back from wherever it faded to.
+    fn reopen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.closing {
+            return;
+        }
+        self.closing = false;
+        window.set_input_region(None);
+        window.focus(&self.focus, cx);
+        self.fade_to(1., OPEN_ANIMATION, cx);
     }
 
     fn refresh_results(&mut self, cx: &App) {
@@ -634,6 +740,9 @@ impl Menu {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
         let ks = &ev.keystroke;
         let m = ks.modifiers;
         match ks.key.as_str() {
@@ -1218,7 +1327,13 @@ impl Menu {
             .into_any_element()
     }
 
-    fn render_context_menu(&mut self, index: usize, position: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_context_menu(
+        &mut self,
+        index: usize,
+        position: Point<Pixels>,
+        shown: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let catalog = self.catalog(cx);
         let pinned = catalog
             .apps
@@ -1226,7 +1341,7 @@ impl Menu {
             .is_some_and(|a| self.shell.read(cx).state.is_pinned(&a.id));
         deferred(
             anchored().position(position).snap_to_window().child(
-                div().w(px(260.)).child(
+                div().w(px(260.)).opacity(shown).child(
                     Self::flyout()
                         .on_mouse_down_out(cx.listener(|menu, _, _, cx| {
                             menu.context_menu = None;
@@ -1253,7 +1368,14 @@ impl Menu {
 }
 
 impl Render for Menu {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Instant::now();
+        self.fade.start.get_or_insert(now);
+        let shown = self.fade.value(now);
+        if self.fade.running(now) {
+            window.request_animation_frame();
+        }
+
         let body: AnyElement = if !self.query.is_empty() {
             self.render_search(cx).into_any_element()
         } else {
@@ -1262,7 +1384,7 @@ impl Render for Menu {
         let power = self.power_open.then(|| self.render_power_flyout(cx));
         let context = self
             .context_menu
-            .map(|(index, position)| self.render_context_menu(index, position, cx));
+            .map(|(index, position)| self.render_context_menu(index, position, shown, cx));
 
         let panel = div()
             .relative()
@@ -1297,17 +1419,10 @@ impl Render for Menu {
             .child(body)
             .child(self.render_footer(cx))
             .children(power)
-            // Windows 11 "slide up and fade in": 18 px over 240 ms, decelerating.
-            .with_animation(
-                if std::env::var_os("START_MENU_NO_ANIM").is_some() { "open-static" } else { "open" },
-                Animation::new(OPEN_ANIMATION).with_easing(ease_out_quint()),
-                |panel, t| {
-                    if std::env::var_os("START_MENU_NO_ANIM").is_some() {
-                        return panel;
-                    }
-                    panel.opacity(t).top(px((1. - t) * 18.))
-                },
-            );
+            // Windows 11 "slide up and fade in" (240 ms); closing runs the same path back
+            // down in 120 ms. Both decelerate, so the close is mostly gone in ~40 ms.
+            .opacity(shown)
+            .top(px((1. - shown) * SLIDE));
 
         div()
             .id("root")
