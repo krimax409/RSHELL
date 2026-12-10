@@ -159,6 +159,11 @@ impl Shell {
         UI_SCALE.store(scale.to_bits(), Ordering::Relaxed);
     }
 
+    /// The installed apps; the bar matches window classes against them.
+    pub fn catalog(&self) -> Arc<Catalog> {
+        self.catalog.clone()
+    }
+
     pub fn new() -> Self {
         Self {
             catalog: Arc::new(Catalog::empty()),
@@ -270,6 +275,7 @@ pub fn show(shell: &Entity<Shell>, cx: &mut App) {
         s.opening = true;
         s.reload_config();
     });
+    crate::bar::menu_state_changed(true, cx);
     // A full-screen transparent overlay (minus the bar's exclusive zone) with exclusive
     // keyboard focus: a click outside the panel closes the menu, and with Hyprland's
     // follow_mouse the pointer passing over a window cannot steal focus and close it.
@@ -287,6 +293,8 @@ pub fn show(shell: &Entity<Shell>, cx: &mut App) {
             layer: Layer::Overlay,
             anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
             keyboard_interactivity: KeyboardInteractivity::Exclusive,
+            // An auto-hiding bar reserves no space: keep it uncovered and clickable.
+            margin: Some((px(0.), px(0.), px(crate::bar::menu_margin()), px(0.))),
             ..Default::default()
         }),
         focus: true,
@@ -301,7 +309,11 @@ pub fn show(shell: &Entity<Shell>, cx: &mut App) {
     let shell = shell.clone();
     cx.spawn(async move |cx| {
         let result = task.await;
+        let failed = result.is_err();
         cx.update(|cx| {
+            if failed {
+                crate::bar::menu_state_changed(false, cx);
+            }
             shell.update(cx, |s, _| {
                 s.opening = false;
                 match result {
@@ -660,6 +672,7 @@ impl Menu {
         }
         self.closing = true;
         window.set_input_region(Some(&[]));
+        crate::bar::menu_state_changed(false, cx);
         let duration = self.fade_to(0., CLOSE_ANIMATION, cx);
         let generation = self.fade_gen;
         cx.spawn_in(window, async move |this, cx| {
@@ -695,6 +708,7 @@ impl Menu {
         }
         self.closing = false;
         window.set_input_region(None);
+        crate::bar::menu_state_changed(true, cx);
         window.focus(&self.focus, cx);
         self.fade_to(1., OPEN_ANIMATION, cx);
     }

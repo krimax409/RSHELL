@@ -20,6 +20,8 @@ pub struct AppEntry {
     pub exec: Vec<String>,
     pub terminal: bool,
     pub working_dir: Option<String>,
+    /// `StartupWMClass`, matched against window classes on the taskbar.
+    pub wm_class: Option<String>,
 }
 
 fn data_dirs() -> Vec<PathBuf> {
@@ -220,6 +222,7 @@ fn parse_entry(
         exec,
         terminal: is_true("Terminal"),
         working_dir: get("Path").filter(|s| !s.is_empty()),
+        wm_class: get("StartupWMClass").filter(|s| !s.is_empty()),
     })
 }
 

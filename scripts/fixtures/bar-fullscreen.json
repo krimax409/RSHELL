@@ -1,0 +1,173 @@
+{
+ "monitors": [
+  {
+   "id": 0,
+   "name": "HEADLESS-1",
+   "x": 0,
+   "y": 0,
+   "width": 2560,
+   "height": 1440,
+   "scale": 1,
+   "focused": true,
+   "activeWorkspace": {
+    "id": 1,
+    "name": "1"
+   },
+   "specialWorkspace": {
+    "id": 0,
+    "name": ""
+   }
+  }
+ ],
+ "workspaces": [
+  {
+   "id": 1,
+   "name": "1",
+   "monitor": "HEADLESS-1",
+   "windows": 5
+  },
+  {
+   "id": 2,
+   "name": "2",
+   "monitor": "HEADLESS-1",
+   "windows": 1
+  },
+  {
+   "id": 4,
+   "name": "4",
+   "monitor": "HEADLESS-1",
+   "windows": 1
+  }
+ ],
+ "clients": [
+  {
+   "address": "0xa1",
+   "mapped": true,
+   "hidden": false,
+   "class": "kitty",
+   "initialClass": "kitty",
+   "title": "btop",
+   "workspace": {
+    "id": 1,
+    "name": "1"
+   },
+   "monitor": 0,
+   "fullscreen": 2,
+   "pid": 1
+  },
+  {
+   "address": "0xa2",
+   "mapped": true,
+   "hidden": false,
+   "class": "google-chrome",
+   "initialClass": "google-chrome",
+   "title": "RhinE — An Audio Archive · GitHub - Google Chrome",
+   "workspace": {
+    "id": 1,
+    "name": "1"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xa3",
+   "mapped": true,
+   "hidden": false,
+   "class": "org.telegram.desktop",
+   "initialClass": "org.telegram.desktop",
+   "title": "Telegram",
+   "workspace": {
+    "id": 1,
+    "name": "1"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xa4",
+   "mapped": true,
+   "hidden": false,
+   "class": "spotify",
+   "initialClass": "spotify",
+   "title": "Spotify Premium",
+   "workspace": {
+    "id": 1,
+    "name": "1"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xa5",
+   "mapped": true,
+   "hidden": false,
+   "class": "com.discord.libdiscord",
+   "initialClass": "com.discord.libdiscord",
+   "title": "#текст | ПЕПСИ - Discord",
+   "workspace": {
+    "id": 1,
+    "name": "1"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xa6",
+   "mapped": true,
+   "hidden": false,
+   "class": "EasyCLIProxyAPI",
+   "initialClass": "EasyCLIProxyAPI",
+   "title": "EasyCLIProxyAPI",
+   "workspace": {
+    "id": 1,
+    "name": "1"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xb1",
+   "mapped": true,
+   "hidden": false,
+   "class": "firefox",
+   "initialClass": "firefox",
+   "title": "Mozilla Firefox",
+   "workspace": {
+    "id": 2,
+    "name": "2"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xb2",
+   "mapped": true,
+   "hidden": false,
+   "class": "org.gnome.Nautilus",
+   "initialClass": "org.gnome.Nautilus",
+   "title": "Files",
+   "workspace": {
+    "id": 4,
+    "name": "4"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  }
+ ],
+ "activewindow": "0xa1",
+ "keymap": "Russian",
+ "layouts": [
+  "us",
+  "ru"
+ ],
+ "urgent": [
+  "0xa3"
+ ]
+}

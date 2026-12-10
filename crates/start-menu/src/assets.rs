@@ -28,8 +28,44 @@ pub const PIN: &str = "icons/pin.svg";
 pub const UNPIN: &str = "icons/unpin.svg";
 pub const APP: &str = "icons/app.svg";
 
+/// Bar glyphs: square caps and mitred joins, matching the bar's hard-edged look.
+macro_rules! glyph {
+    ($body:literal) => {
+        concat!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">"##,
+            $body,
+            "</svg>"
+        )
+    };
+}
+
+pub const BAR_START: &str = "icons/bar-start.svg";
+pub const BAR_BELL: &str = "icons/bar-bell.svg";
+pub const BAR_BELL_OFF: &str = "icons/bar-bell-off.svg";
+pub const BAR_PANEL: &str = "icons/bar-panel.svg";
+pub const BAR_CLOSE: &str = "icons/bar-close.svg";
+pub const BAR_CHECK: &str = "icons/bar-check.svg";
+pub const BAR_ARROW: &str = "icons/bar-arrow.svg";
+pub const BAR_BACK: &str = "icons/bar-back.svg";
+pub const BAR_LAUNCH: &str = "icons/bar-launch.svg";
+
 fn svg(path: &str) -> Option<&'static str> {
     Some(match path {
+        // Four squares with a hairline gap, filled.
+        BAR_START => concat!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#000">"##,
+            r#"<rect x="3" y="3" width="8.25" height="8.25"/><rect x="12.75" y="3" width="8.25" height="8.25"/>"#,
+            r#"<rect x="3" y="12.75" width="8.25" height="8.25"/><rect x="12.75" y="12.75" width="8.25" height="8.25"/>"#,
+            "</svg>"
+        ),
+        BAR_BELL => glyph!(r#"<path d="M6 16.5V10a6 6 0 0 1 12 0v6.5l1.5 1.5h-15Z"/><path d="M10 21h4"/>"#),
+        BAR_BELL_OFF => glyph!(r#"<path d="M8.2 5.6A6 6 0 0 1 18 10v5"/><path d="M6 10v6.5L4.5 18h12"/><path d="M10 21h4"/><path d="M3.5 3.5l17 17"/>"#),
+        BAR_PANEL => glyph!(r#"<path d="M4 7h9"/><path d="M17 7h3"/><path d="M15 5v4"/><path d="M4 17h3"/><path d="M11 17h9"/><path d="M9 15v4"/>"#),
+        BAR_CLOSE => glyph!(r#"<path d="M6 6l12 12"/><path d="M18 6 6 18"/>"#),
+        BAR_CHECK => glyph!(r#"<path d="m5 12.5 4.5 4.5L19 7.5"/>"#),
+        BAR_ARROW => glyph!(r#"<path d="M7 17 17 7"/><path d="M9 7h8v8"/>"#),
+        BAR_BACK => glyph!(r#"<path d="M19 12H5"/><path d="m11 6-6 6 6 6"/>"#),
+        BAR_LAUNCH => glyph!(r#"<path d="M12 5v14"/><path d="M5 12h14"/>"#),
         SEARCH => icon!(r#"<circle cx="10.5" cy="10.5" r="6.25"/><path d="M15.2 15.2 20 20"/>"#),
         POWER => icon!(r#"<path d="M12 3.5v7.5"/><path d="M7.05 6.4a7.5 7.5 0 1 0 9.9 0"/>"#),
         CHEVRON_RIGHT => icon!(r#"<path d="m9.5 6 6 6-6 6"/>"#),

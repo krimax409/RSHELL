@@ -12,6 +12,8 @@ pub enum Command {
     Show,
     Hide,
     Quit,
+    /// Re-read the bar config.
+    Reload,
 }
 
 impl Command {
@@ -21,6 +23,7 @@ impl Command {
             "show" => Some(Self::Show),
             "hide" => Some(Self::Hide),
             "quit" => Some(Self::Quit),
+            "reload" => Some(Self::Reload),
             _ => None,
         }
     }
@@ -31,6 +34,7 @@ impl Command {
             Self::Show => "show",
             Self::Hide => "hide",
             Self::Quit => "quit",
+            Self::Reload => "reload",
         }
     }
 }

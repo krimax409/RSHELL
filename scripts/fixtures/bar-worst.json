@@ -1,0 +1,560 @@
+{
+ "monitors": [
+  {
+   "id": 0,
+   "name": "HEADLESS-1",
+   "x": 0,
+   "y": 0,
+   "width": 2560,
+   "height": 1440,
+   "scale": 1,
+   "focused": true,
+   "activeWorkspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "specialWorkspace": {
+    "id": 0,
+    "name": ""
+   }
+  }
+ ],
+ "workspaces": [
+  {
+   "id": 1,
+   "name": "1",
+   "monitor": "HEADLESS-1",
+   "windows": 1
+  },
+  {
+   "id": 2,
+   "name": "2",
+   "monitor": "HEADLESS-1",
+   "windows": 1
+  },
+  {
+   "id": 3,
+   "name": "3",
+   "monitor": "HEADLESS-1",
+   "windows": 1
+  },
+  {
+   "id": 4,
+   "name": "4",
+   "monitor": "HEADLESS-1",
+   "windows": 1
+  },
+  {
+   "id": 5,
+   "name": "5",
+   "monitor": "HEADLESS-1",
+   "windows": 1
+  },
+  {
+   "id": 6,
+   "name": "6",
+   "monitor": "HEADLESS-1",
+   "windows": 1
+  },
+  {
+   "id": 7,
+   "name": "7",
+   "monitor": "HEADLESS-1",
+   "windows": 1
+  },
+  {
+   "id": 8,
+   "name": "8",
+   "monitor": "HEADLESS-1",
+   "windows": 1
+  },
+  {
+   "id": 9,
+   "name": "9",
+   "monitor": "HEADLESS-1",
+   "windows": 1
+  },
+  {
+   "id": 10,
+   "name": "10",
+   "monitor": "HEADLESS-1",
+   "windows": 1
+  },
+  {
+   "id": 11,
+   "name": "11",
+   "monitor": "HEADLESS-1",
+   "windows": 1
+  },
+  {
+   "id": 99,
+   "name": "99",
+   "monitor": "HEADLESS-1",
+   "windows": 1
+  }
+ ],
+ "clients": [
+  {
+   "address": "0xc00",
+   "mapped": true,
+   "hidden": false,
+   "class": "",
+   "initialClass": "",
+   "title": "Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается ",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc01",
+   "mapped": true,
+   "hidden": false,
+   "class": "a",
+   "initialClass": "a",
+   "title": "t",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc02",
+   "mapped": true,
+   "hidden": false,
+   "class": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "initialClass": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "title": "t",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc03",
+   "mapped": true,
+   "hidden": false,
+   "class": "日本語アプリ",
+   "initialClass": "日本語アプリ",
+   "title": "Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается ",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc04",
+   "mapped": true,
+   "hidden": false,
+   "class": "🎮game",
+   "initialClass": "🎮game",
+   "title": "t",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc05",
+   "mapped": true,
+   "hidden": false,
+   "class": "org.example.VeryLongApplicationIdentifierName",
+   "initialClass": "org.example.VeryLongApplicationIdentifierName",
+   "title": "t",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc06",
+   "mapped": true,
+   "hidden": false,
+   "class": "kitty",
+   "initialClass": "kitty",
+   "title": "Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается ",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc07",
+   "mapped": true,
+   "hidden": false,
+   "class": "google-chrome",
+   "initialClass": "google-chrome",
+   "title": "t",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc08",
+   "mapped": true,
+   "hidden": false,
+   "class": "",
+   "initialClass": "",
+   "title": "t",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc09",
+   "mapped": true,
+   "hidden": false,
+   "class": "a",
+   "initialClass": "a",
+   "title": "Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается ",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc0a",
+   "mapped": true,
+   "hidden": false,
+   "class": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "initialClass": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "title": "t",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc0b",
+   "mapped": true,
+   "hidden": false,
+   "class": "日本語アプリ",
+   "initialClass": "日本語アプリ",
+   "title": "t",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc0c",
+   "mapped": true,
+   "hidden": false,
+   "class": "🎮game",
+   "initialClass": "🎮game",
+   "title": "Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается ",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc0d",
+   "mapped": true,
+   "hidden": false,
+   "class": "org.example.VeryLongApplicationIdentifierName",
+   "initialClass": "org.example.VeryLongApplicationIdentifierName",
+   "title": "t",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc0e",
+   "mapped": true,
+   "hidden": false,
+   "class": "kitty",
+   "initialClass": "kitty",
+   "title": "t",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc0f",
+   "mapped": true,
+   "hidden": false,
+   "class": "google-chrome",
+   "initialClass": "google-chrome",
+   "title": "Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается ",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc10",
+   "mapped": true,
+   "hidden": false,
+   "class": "",
+   "initialClass": "",
+   "title": "t",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc11",
+   "mapped": true,
+   "hidden": false,
+   "class": "a",
+   "initialClass": "a",
+   "title": "t",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc12",
+   "mapped": true,
+   "hidden": false,
+   "class": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "initialClass": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "title": "Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается ",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc13",
+   "mapped": true,
+   "hidden": false,
+   "class": "日本語アプリ",
+   "initialClass": "日本語アプリ",
+   "title": "t",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc14",
+   "mapped": true,
+   "hidden": false,
+   "class": "🎮game",
+   "initialClass": "🎮game",
+   "title": "t",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc15",
+   "mapped": true,
+   "hidden": false,
+   "class": "org.example.VeryLongApplicationIdentifierName",
+   "initialClass": "org.example.VeryLongApplicationIdentifierName",
+   "title": "Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается ",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc16",
+   "mapped": true,
+   "hidden": false,
+   "class": "kitty",
+   "initialClass": "kitty",
+   "title": "t",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc17",
+   "mapped": true,
+   "hidden": false,
+   "class": "google-chrome",
+   "initialClass": "google-chrome",
+   "title": "t",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc18",
+   "mapped": true,
+   "hidden": false,
+   "class": "",
+   "initialClass": "",
+   "title": "Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается ",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc19",
+   "mapped": true,
+   "hidden": false,
+   "class": "a",
+   "initialClass": "a",
+   "title": "t",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc1a",
+   "mapped": true,
+   "hidden": false,
+   "class": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "initialClass": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "title": "t",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc1b",
+   "mapped": true,
+   "hidden": false,
+   "class": "日本語アプリ",
+   "initialClass": "日本語アプリ",
+   "title": "Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается Очень длинный заголовок окна, который не помещается ",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc1c",
+   "mapped": true,
+   "hidden": false,
+   "class": "🎮game",
+   "initialClass": "🎮game",
+   "title": "t",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  },
+  {
+   "address": "0xc1d",
+   "mapped": true,
+   "hidden": false,
+   "class": "org.example.VeryLongApplicationIdentifierName",
+   "initialClass": "org.example.VeryLongApplicationIdentifierName",
+   "title": "t",
+   "workspace": {
+    "id": 99,
+    "name": "99"
+   },
+   "monitor": 0,
+   "fullscreen": 0,
+   "pid": 1
+  }
+ ],
+ "activewindow": "0xc02",
+ "keymap": "Ukrainian",
+ "layouts": [
+  "us",
+  "ru",
+  "ua",
+  "de"
+ ],
+ "urgent": [
+  "0xc05",
+  "0xc06"
+ ]
+}

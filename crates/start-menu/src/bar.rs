@@ -1,0 +1,1510 @@
+//! The taskbar: one layer-shell surface per output, along the bottom edge.
+//!
+//! `Bars` (one entity for the daemon) owns everything the bars show: the Hyprland
+//! snapshot, the clock, notification state and the config. Each output gets a `BarView`
+//! that renders it and runs its own auto-hide.
+//!
+//! Auto-hide: the surface keeps its 40 px but reserves no space, and while hidden its
+//! input region is only the bottom `HOT_EDGE` px, so clicks pass through to windows.
+//! Pushing the pointer into the edge slides the bar up over the windows; it slides back
+//! once the pointer leaves and nothing holds it (the Start menu, a popup). While the
+//! output shows a real fullscreen window (a game, a video), the hot edge is switched off.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use futures::StreamExt as _;
+use gpui::{
+    AnyElement, App, AppContext as _, Bounds, Context, DisplayId, Entity, FontWeight, Global,
+    ImageSource, MouseButton, Pixels, MouseDownEvent, Render, ScrollEvent, SharedString, Size,
+    Subscription, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
+    WindowOptions, div, ease_out_quint, img, layer_shell::*, point, prelude::*, px, svg,
+};
+
+use crate::assets;
+use crate::popup::{self, Entry, Glyph};
+use crate::tray::{self, TrayCmd, TrayEvent, TrayIcon, TrayItem};
+use crate::hypr::{self, Snapshot};
+use crate::theme::{self, MONO};
+use crate::ui::{self, Shell};
+
+pub const BAR_H: f32 = 40.;
+/// The strip at the very bottom that wakes a hidden bar.
+const HOT_EDGE: f32 = 2.;
+/// The pointer has to rest on the edge this long: brushing past it while aiming at a
+/// window's bottom row does not pop the bar.
+const REVEAL_DWELL: Duration = Duration::from_millis(80);
+/// How long the bar stays after the pointer leaves it.
+const HIDE_DELAY: Duration = Duration::from_millis(450);
+/// Slide in: a drawer, decelerating.
+const SHOW_ANIMATION: Duration = Duration::from_millis(200);
+/// Slide out, faster than in: the user is already looking elsewhere.
+const HIDE_ANIMATION: Duration = Duration::from_millis(150);
+const TIP_DELAY: Duration = Duration::from_millis(500);
+const TIP_WARM: Duration = Duration::from_millis(800);
+const DEFAULT_OPACITY: f32 = 0.78;
+const SIDE_PAD: f32 = 28.;
+const TASK_W: f32 = 44.;
+const ICON: f32 = 22.;
+
+/// Space the Start menu overlay leaves free at the bottom, as `f32` bits. With a fixed bar
+/// the exclusive zone already does it; an auto-hiding bar reserves nothing, so the menu
+/// takes a bottom margin instead and the bar under it stays clickable.
+static MENU_MARGIN: AtomicU32 = AtomicU32::new(0);
+
+pub fn menu_margin() -> f32 {
+    f32::from_bits(MENU_MARGIN.load(Ordering::Relaxed))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarConfig {
+    pub autohide: bool,
+    /// Ground alpha, 0.4..1.
+    pub opacity: f32,
+    /// Show seconds on the clock (one redraw a second instead of a minute).
+    pub seconds: bool,
+}
+
+impl Default for BarConfig {
+    fn default() -> Self {
+        Self { autohide: false, opacity: DEFAULT_OPACITY, seconds: false }
+    }
+}
+
+fn config_path() -> PathBuf {
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"));
+    config_home.join("rshell/bar.json")
+}
+
+impl BarConfig {
+    /// `$XDG_CONFIG_HOME/rshell/bar.json`, e.g. `{"autohide": true, "opacity": 0.8}`.
+    pub fn load() -> Self {
+        let value: serde_json::Value = std::fs::read_to_string(config_path())
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(serde_json::Value::Null);
+        let d = Self::default();
+        Self {
+            autohide: value.get("autohide").and_then(|v| v.as_bool()).unwrap_or(d.autohide),
+            opacity: value
+                .get("opacity")
+                .and_then(|v| v.as_f64())
+                .map(|o| (o as f32).clamp(0.4, 1.0))
+                .unwrap_or(d.opacity),
+            seconds: value.get("seconds").and_then(|v| v.as_bool()).unwrap_or(d.seconds),
+        }
+    }
+
+    fn save_autohide(autohide: bool) {
+        Self::save_key("autohide", autohide);
+    }
+
+    /// Writes one key back, keeping the others in the file.
+    fn save_key(key: &str, on: bool) {
+        let path = config_path();
+        let mut value: serde_json::Value = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .filter(|v: &serde_json::Value| v.is_object())
+            .unwrap_or_else(|| serde_json::json!({}));
+        value[key] = serde_json::Value::Bool(on);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(&value) {
+            let _ = std::fs::write(&path, text + "\n");
+        }
+    }
+}
+
+/// Local wall-clock time, via libc (std has no time zones).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Clock {
+    pub time: String,
+    pub date: String,
+    pub long_date: String,
+}
+
+impl Clock {
+    pub fn now(seconds: bool) -> Self {
+        // SAFETY: `time` and `localtime_r` only write into the buffers passed in.
+        let tm = unsafe {
+            let t = libc::time(std::ptr::null_mut());
+            let mut tm: libc::tm = std::mem::zeroed();
+            libc::localtime_r(&t, &mut tm);
+            tm
+        };
+        const DAYS: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+        const MONTHS: [&str; 12] = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
+        let day = DAYS[tm.tm_wday.clamp(0, 6) as usize];
+        let month = MONTHS[tm.tm_mon.clamp(0, 11) as usize];
+        let time = if seconds {
+            format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+        } else {
+            format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+        };
+        Self {
+            time,
+            date: format!("{day} · {:02} {month}", tm.tm_mday),
+            long_date: format!("{day} · {:02} {month} {}", tm.tm_mday, tm.tm_year + 1900),
+        }
+    }
+
+    /// Time to the next change of the displayed value.
+    fn until_next(seconds: bool) -> Duration {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let period = if seconds { 1000 } else { 60_000 };
+        let ms = now.as_millis() as u64 % period;
+        Duration::from_millis(period - ms + 15)
+    }
+}
+
+/// Runs `noctalia msg …` without waiting for it.
+fn noctalia(args: &[&str]) {
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("noctalia")
+            .arg("msg")
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    });
+}
+
+fn noctalia_dnd() -> Option<bool> {
+    let out = std::process::Command::new("noctalia")
+        .args(["msg", "notification-dnd-status"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_lowercase();
+    match text.as_str() {
+        "on" | "true" | "enabled" => Some(true),
+        "off" | "false" | "disabled" => Some(false),
+        _ => None,
+    }
+}
+
+/// What a click on a task resolves to: the app's catalog entry, if any.
+fn app_for_class(catalog: &ui::Catalog, class: &str) -> Option<usize> {
+    if class.is_empty() {
+        return None;
+    }
+    let lower = class.to_lowercase();
+    if let Some(&i) = catalog.by_id.get(class).or_else(|| catalog.by_id.get(&lower)) {
+        return Some(i);
+    }
+    let apps = &catalog.apps;
+    apps.iter()
+        .position(|a| a.wm_class.as_deref().is_some_and(|w| w.eq_ignore_ascii_case(class)))
+        .or_else(|| {
+            apps.iter().position(|a| {
+                let id = a.id.to_lowercase();
+                id.ends_with(&format!(".{lower}")) || lower.ends_with(&format!(".{id}"))
+            })
+        })
+        .or_else(|| {
+            apps.iter().position(|a| {
+                a.exec.first().and_then(|e| std::path::Path::new(e).file_name()).is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(class))
+            })
+        })
+        .or_else(|| apps.iter().position(|a| a.name.eq_ignore_ascii_case(class)))
+}
+
+/// The daemon-wide bar state.
+pub struct Bars {
+    shell: Entity<Shell>,
+    pub config: BarConfig,
+    pub snap: Arc<Snapshot>,
+    pub clock: Clock,
+    /// Windows that asked for attention and have not been focused since.
+    urgent: HashSet<String>,
+    dnd: bool,
+    /// A notification toast appeared since the notification panel was last opened.
+    unread: bool,
+    /// Icon file per window class; `None` once looked up and not found.
+    icons: HashMap<String, Option<PathBuf>>,
+    /// The catalog's app name per window class, for monograms and the status line.
+    names: HashMap<String, String>,
+    icons_pending: HashSet<String>,
+    windows: Vec<(DisplayId, WindowHandle<BarView>)>,
+    menu_open: bool,
+    /// Open popup menus; the bar stays up while any is open.
+    holds: usize,
+    tray: Vec<(TrayItem, Option<ImageSource>)>,
+    tray_tx: Option<futures::channel::mpsc::UnboundedSender<TrayCmd>>,
+    /// The tray menu asked for, with where to open it.
+    tray_menu: Option<(String, gpui::AnyWindowHandle, Bounds<Pixels>)>,
+    _subscriptions: Vec<Subscription>,
+}
+
+struct BarsGlobal(Entity<Bars>);
+impl Global for BarsGlobal {}
+
+fn global_bars(cx: &App) -> Option<Entity<Bars>> {
+    cx.try_global::<BarsGlobal>().map(|g| g.0.clone())
+}
+
+/// Called by the Start menu when it opens or starts closing.
+pub fn menu_state_changed(open: bool, cx: &mut App) {
+    if let Some(bars) = global_bars(cx) {
+        bars.update(cx, |b, cx| {
+            if b.menu_open != open {
+                b.menu_open = open;
+                cx.notify();
+            }
+        });
+    }
+}
+
+/// Re-reads bar.json (the `reload` command).
+pub fn reload_config(cx: &mut App) {
+    if let Some(bars) = global_bars(cx) {
+        bars.update(cx, |b, cx| b.set_config(BarConfig::load(), cx));
+    }
+}
+
+/// Starts the bars on every output and everything that feeds them.
+pub fn start(shell: &Entity<Shell>, cx: &mut App) {
+    theme::load_fonts(cx);
+    let config = BarConfig::load();
+    MENU_MARGIN.store((if config.autohide { BAR_H } else { 0. }).to_bits(), Ordering::Relaxed);
+    let shell = shell.clone();
+    let bars = cx.new(|cx| {
+        let displays = cx.observe_displays(|_, cx| {
+            if let Some(bars) = global_bars(cx) {
+                sync_windows(&bars, cx);
+            }
+        });
+        // The catalog arrives after start and is refreshed in the background: retry
+        // classes that had no icon.
+        let catalog = cx.observe(&shell, |b: &mut Bars, _, cx| {
+            b.icons.retain(|_, v| v.is_some());
+            b.resolve_icons(cx);
+        });
+        Bars {
+            clock: Clock::now(config.seconds),
+            shell: shell.clone(),
+            config,
+            snap: Arc::new(Snapshot::default()),
+            urgent: HashSet::new(),
+            dnd: false,
+            unread: false,
+            icons: HashMap::new(),
+            names: HashMap::new(),
+            icons_pending: HashSet::new(),
+            windows: Vec::new(),
+            menu_open: false,
+            holds: 0,
+            tray: Vec::new(),
+            tray_tx: None,
+            tray_menu: None,
+            _subscriptions: vec![displays, catalog],
+        }
+    });
+    cx.set_global(BarsGlobal(bars.clone()));
+    sync_windows(&bars, cx);
+    follow_hyprland(&bars, cx);
+    follow_tray(&bars, cx);
+    tick_clock(&bars, cx);
+    refresh_dnd(&bars, cx);
+}
+
+fn tick_clock(bars: &Entity<Bars>, cx: &mut App) {
+    let bars = bars.downgrade();
+    cx.spawn(async move |cx| {
+        loop {
+            let Some(seconds) = bars.read_with(cx, |b, _| b.config.seconds).ok() else { return };
+            cx.background_executor().timer(Clock::until_next(seconds)).await;
+            let alive = bars.update(cx, |b, cx| {
+                let clock = Clock::now(b.config.seconds);
+                if clock != b.clock {
+                    b.clock = clock;
+                    cx.notify();
+                }
+            });
+            if alive.is_err() {
+                return;
+            }
+        }
+    })
+    .detach();
+}
+
+fn refresh_dnd(bars: &Entity<Bars>, cx: &mut App) {
+    let bars = bars.downgrade();
+    let task = cx.background_spawn(async move { noctalia_dnd() });
+    cx.spawn(async move |cx| {
+        if let Some(dnd) = task.await {
+            let _ = bars.update(cx, |b, cx| {
+                if b.dnd != dnd {
+                    b.dnd = dnd;
+                    cx.notify();
+                }
+            });
+        }
+    })
+    .detach();
+}
+
+/// Takes snapshots after bursts of Hyprland events.
+fn follow_hyprland(bars: &Entity<Bars>, cx: &mut App) {
+    let (tx, mut rx) = futures::channel::mpsc::unbounded();
+    hypr::watch(tx);
+    let weak = bars.downgrade();
+    cx.spawn(async move |cx| {
+        let mut first = true;
+        loop {
+            let mut layers = false;
+            let mut toast = false;
+            if !first {
+                let Some(event) = rx.next().await else { return };
+                // Coalesce the burst that one action produces (focus + workspace + …).
+                cx.background_executor().timer(Duration::from_millis(25)).await;
+                let mut events = vec![event];
+                while let Ok(e) = rx.try_recv() {
+                    events.push(e);
+                }
+                let mut urgent = Vec::new();
+                for e in events {
+                    match e {
+                        hypr::Event::Urgent(addr) => urgent.push(addr),
+                        hypr::Event::Layer { namespace, open } => {
+                            layers |= namespace.starts_with("noctalia");
+                            toast |= open && namespace == "noctalia-notification";
+                        }
+                        hypr::Event::Layout(_) | hypr::Event::Changed => {}
+                    }
+                }
+                if !urgent.is_empty() || toast {
+                    let _ = weak.update(cx, |b, cx| {
+                        b.urgent.extend(urgent);
+                        b.unread |= toast && !b.dnd;
+                        cx.notify();
+                    });
+                }
+            }
+            first = false;
+            let snap = cx.background_spawn(async { Snapshot::take() }).await;
+            let alive = weak.update(cx, |b, cx| {
+                if layers && let Some(bars) = global_bars(cx) {
+                    refresh_dnd(&bars, cx);
+                }
+                if b.snap.active_window != snap.active_window {
+                    // A click into a window: menus go, like anywhere else.
+                    popup::close_all(cx);
+                }
+                if *b.snap != snap {
+                    b.urgent.retain(|a| a != &snap.active_window && snap.clients.iter().any(|c| &c.address == a));
+                    b.snap = Arc::new(snap);
+                    b.resolve_icons(cx);
+                    cx.notify();
+                }
+            });
+            if alive.is_err() {
+                return;
+            }
+        }
+    })
+    .detach();
+}
+
+/// A tray icon as something `img` can draw.
+fn tray_image(icon: &TrayIcon) -> Option<ImageSource> {
+    match icon {
+        TrayIcon::None => None,
+        TrayIcon::Path(path) => Some(ImageSource::from(path.clone())),
+        TrayIcon::Pixmap { width, height, bgra } => {
+            let buffer = image::RgbaImage::from_raw(*width, *height, bgra.as_ref().clone())?;
+            let frame = image::Frame::new(buffer);
+            Some(ImageSource::Render(Arc::new(gpui::RenderImage::new(vec![frame]))))
+        }
+    }
+}
+
+/// Builds a popup menu from a DBusMenu level; submenus open as nested popups.
+fn tray_entries(key: &str, nodes: &[tray::MenuNode], tx: &futures::channel::mpsc::UnboundedSender<TrayCmd>) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    for node in nodes.iter().filter(|n| n.visible) {
+        if node.separator {
+            if !matches!(entries.last(), None | Some(Entry::Separator)) {
+                entries.push(Entry::Separator);
+            }
+            continue;
+        }
+        let (k, id, t) = (key.to_string(), node.id, tx.clone());
+        let mut entry = Entry::item(node.label.clone(), move |_, _| {
+            let _ = t.unbounded_send(TrayCmd::MenuClicked { key: k.clone(), id });
+        })
+        .enabled(node.enabled)
+        .with_check(node.toggle.map(|(_, on)| on));
+        if let Some(img) = tray_image(&node.icon) {
+            entry = entry.with_glyph(Glyph::Image(img));
+        }
+        if !node.children.is_empty() {
+            let (k, children, t, title) = (key.to_string(), node.children.clone(), tx.clone(), node.label.clone());
+            if let Entry::Item { submenu, .. } = &mut entry {
+                *submenu = Some(std::rc::Rc::new(move || popup::Menu {
+                    title: truncate(&title, 18),
+                    tag: format!("{:02}", children.iter().filter(|c| c.visible && !c.separator).count()),
+                    entries: tray_entries(&k, &children, &t),
+                }));
+            }
+        }
+        entries.push(entry);
+    }
+    while matches!(entries.last(), Some(Entry::Separator)) {
+        entries.pop();
+    }
+    entries
+}
+
+/// Runs the StatusNotifierItem host and keeps the tray list current.
+fn follow_tray(bars: &Entity<Bars>, cx: &mut App) {
+    let (tx, mut rx) = futures::channel::mpsc::unbounded();
+    let cmd = tray::spawn(tx);
+    bars.update(cx, |b, _| b.tray_tx = Some(cmd));
+    let weak = bars.downgrade();
+    cx.spawn(async move |cx| {
+        while let Some(event) = rx.next().await {
+            let alive = weak.update(cx, |b, cx| match event {
+                TrayEvent::Items(items) => {
+                    b.tray = items
+                        .into_iter()
+                        .map(|item| {
+                            // Keep decoded pixmaps for unchanged icons.
+                            let old = b.tray.iter().find(|(o, _)| o.key == item.key && same_icon(&o.icon, &item.icon));
+                            let img = match old {
+                                Some((_, img)) => img.clone(),
+                                None => tray_image(&item.icon),
+                            };
+                            (item, img)
+                        })
+                        .collect();
+                    cx.notify();
+                }
+                TrayEvent::Menu { key, root } => {
+                    let Some((want, parent, anchor)) = b.tray_menu.take() else { return };
+                    if want != key {
+                        return;
+                    }
+                    let Some(tx) = b.tray_tx.clone() else { return };
+                    let entries = tray_entries(&key, &root.children, &tx);
+                    if entries.is_empty() {
+                        return;
+                    }
+                    let title = b.tray.iter().find(|(i, _)| i.key == key).map(|(i, _)| tray_name(i)).unwrap_or_default();
+                    let menu = popup::Menu { title: "Tray".into(), tag: truncate(&title, 18), entries };
+                    let model = cx.entity();
+                    cx.defer(move |cx| {
+                        let keep_up = hold(&model);
+                        let closed: popup::Hold = std::rc::Rc::new(move |on, cx| {
+                            keep_up(on, cx);
+                            if !on {
+                                let _ = tx.unbounded_send(TrayCmd::MenuClosed { key: key.clone() });
+                            }
+                        });
+                        popup::open_menu(parent, anchor, menu, closed, cx)
+                    });
+                }
+            });
+            if alive.is_err() {
+                return;
+            }
+        }
+    })
+    .detach();
+}
+
+fn same_icon(a: &TrayIcon, b: &TrayIcon) -> bool {
+    match (a, b) {
+        (TrayIcon::None, TrayIcon::None) => true,
+        (TrayIcon::Path(x), TrayIcon::Path(y)) => x == y,
+        (TrayIcon::Pixmap { bgra: x, .. }, TrayIcon::Pixmap { bgra: y, .. }) => Arc::ptr_eq(x, y) || x == y,
+        _ => false,
+    }
+}
+
+fn tray_name(item: &TrayItem) -> String {
+    [&item.title, &item.id].into_iter().find(|s| !s.trim().is_empty()).cloned().unwrap_or_else(|| "App".into())
+}
+
+/// Opens a bar on every output that has none and closes bars of removed outputs.
+fn sync_windows(bars: &Entity<Bars>, cx: &mut App) {
+    let displays = cx.displays();
+    let ids: Vec<DisplayId> = displays.iter().map(|d| d.id()).collect();
+    let stale: Vec<WindowHandle<BarView>> = bars.update(cx, |b, _| {
+        let (keep, stale): (Vec<_>, Vec<_>) = b.windows.drain(..).partition(|(id, _)| ids.contains(id));
+        b.windows = keep;
+        stale.into_iter().map(|(_, w)| w).collect()
+    });
+    for w in stale {
+        let _ = w.update(cx, |_, window, _| window.remove_window());
+    }
+    let open: Vec<DisplayId> = bars.read(cx).windows.iter().map(|(id, _)| *id).collect();
+    let autohide = bars.read(cx).config.autohide;
+    for display in displays {
+        let id = display.id();
+        if open.contains(&id) {
+            continue;
+        }
+        let origin = display.bounds().origin;
+        let options = WindowOptions {
+            titlebar: None,
+            // Width 0 with left and right anchors: the compositor makes it output-wide.
+            window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(0.), px(0.)), size: Size::new(px(0.), px(BAR_H)) })),
+            app_id: Some("rshell-bar".into()),
+            window_background: WindowBackgroundAppearance::Transparent,
+            kind: WindowKind::LayerShell(LayerShellOptions {
+                namespace: "rshell-bar".into(),
+                layer: Layer::Top,
+                anchor: Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+                exclusive_zone: Some(px(if autohide { 0. } else { BAR_H })),
+                keyboard_interactivity: KeyboardInteractivity::None,
+                ..Default::default()
+            }),
+            display_id: Some(id),
+            focus: false,
+            show: true,
+            is_resizable: false,
+            ..Default::default()
+        };
+        let model = bars.clone();
+        let task = cx.open_window(options, move |window, cx| {
+            cx.new(|cx| BarView::new(model, (f32::from(origin.x), f32::from(origin.y)), window, cx))
+        });
+        let bars = bars.clone();
+        cx.spawn(async move |cx| match task.await {
+            Ok(handle) => {
+                bars.update(cx, |b, _| b.windows.push((id, handle)));
+            }
+            Err(err) => eprintln!("start-menu: cannot open the bar: {err:#}"),
+        })
+        .detach();
+    }
+}
+
+/// Keeps the bars up while a popup menu is open.
+fn hold(model: &Entity<Bars>) -> popup::Hold {
+    let model = model.downgrade();
+    std::rc::Rc::new(move |on: bool, cx: &mut App| {
+        let _ = model.update(cx, |b, cx| {
+            b.holds = if on { b.holds + 1 } else { b.holds.saturating_sub(1) };
+            cx.notify();
+        });
+    })
+}
+
+impl Bars {
+    fn set_config(&mut self, config: BarConfig, cx: &mut Context<Self>) {
+        if config == self.config {
+            return;
+        }
+        MENU_MARGIN.store((if config.autohide { BAR_H } else { 0. }).to_bits(), Ordering::Relaxed);
+        self.clock = Clock::now(config.seconds);
+        self.config = config;
+        cx.notify();
+    }
+
+    pub fn toggle_autohide(&mut self, cx: &mut Context<Self>) {
+        let mut config = self.config.clone();
+        config.autohide = !config.autohide;
+        BarConfig::save_autohide(config.autohide);
+        self.set_config(config, cx);
+    }
+
+    /// The app's display name for a window class: the catalog name, else the class.
+    fn name<'a>(&'a self, class: &'a str) -> &'a str {
+        self.names.get(class).map(String::as_str).unwrap_or_else(|| class.rsplit('.').next().unwrap_or(class))
+    }
+
+    fn icon(&self, class: &str) -> Option<&PathBuf> {
+        self.icons.get(class).and_then(|p| p.as_ref())
+    }
+
+    /// Finds icons for new window classes: the catalog first, then the icon theme by
+    /// class name on a background thread.
+    fn resolve_icons(&mut self, cx: &mut Context<Self>) {
+        let catalog = self.shell.read(cx).catalog();
+        let mut missing = Vec::new();
+        for client in &self.snap.clients {
+            let class = if client.class.is_empty() { &client.initial_class } else { &client.class };
+            if self.icons.contains_key(class) || self.icons_pending.contains(class) {
+                continue;
+            }
+            let app = app_for_class(&catalog, class);
+            if let Some(i) = app {
+                self.names.insert(class.clone(), catalog.apps[i].name.clone());
+            }
+            let found = app.and_then(|i| catalog.apps[i].icon_path.clone());
+            if found.is_some() || catalog.apps.is_empty() {
+                if found.is_some() {
+                    self.icons.insert(class.clone(), found);
+                }
+            } else {
+                self.icons_pending.insert(class.clone());
+                missing.push(class.clone());
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+        let task = cx.background_spawn(async move {
+            let mut names: Vec<String> = Vec::new();
+            for class in &missing {
+                names.push(class.clone());
+                names.push(class.to_lowercase());
+                if let Some(last) = class.rsplit('.').next() {
+                    names.push(last.to_lowercase());
+                }
+            }
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let found = crate::icons::resolve(&refs);
+            missing
+                .into_iter()
+                .map(|class| {
+                    let path = found
+                        .get(&class)
+                        .or_else(|| found.get(&class.to_lowercase()))
+                        .or_else(|| class.rsplit('.').next().and_then(|l| found.get(&l.to_lowercase())))
+                        .cloned();
+                    (class, path)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let results = task.await;
+            let _ = this.update(cx, |b, cx| {
+                for (class, path) in results {
+                    b.icons_pending.remove(&class);
+                    b.icons.insert(class, path);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn launch_class(&self, class: &str, cx: &App) {
+        let catalog = self.shell.read(cx).catalog();
+        if let Some(i) = app_for_class(&catalog, class) {
+            crate::apps::launch(&catalog.apps[i]);
+        }
+    }
+}
+
+/// Eases a 0..1 value toward a target, retargeting from wherever it is.
+struct Slide {
+    from: f32,
+    to: f32,
+    start: Instant,
+    duration: Duration,
+}
+
+impl Slide {
+    fn at(v: f32) -> Self {
+        Self { from: v, to: v, start: Instant::now(), duration: Duration::ZERO }
+    }
+
+    fn value(&self, now: Instant) -> f32 {
+        if self.duration.is_zero() {
+            return self.to;
+        }
+        let t = (now.saturating_duration_since(self.start).as_secs_f32() / self.duration.as_secs_f32()).min(1.);
+        self.from + (self.to - self.from) * ease_out_quint()(t)
+    }
+
+    fn running(&self, now: Instant) -> bool {
+        now < self.start + self.duration
+    }
+
+    fn retarget(&mut self, to: f32, full: Duration, instant: bool) {
+        if to == self.to {
+            return;
+        }
+        let now = Instant::now();
+        let from = self.value(now);
+        // A reversal mid-way only takes as long as the way back.
+        let duration = if instant { Duration::ZERO } else { full.mul_f32((to - from).abs()) };
+        *self = Self { from, to, start: now, duration };
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Input {
+    Full,
+    Edge,
+    None,
+}
+
+pub struct BarView {
+    model: Entity<Bars>,
+    /// The output's top-left in the global layout, to find the Hyprland monitor.
+    origin: (f32, f32),
+    shown: Slide,
+    hovered: bool,
+    /// Bumped on every hover change, so stale dwell and hide timers do nothing.
+    hover_gen: u64,
+    /// The pointer dwelt on the hot edge long enough.
+    armed: bool,
+    /// The input region last set, with the surface size it was computed for.
+    input: Option<(Input, Size<Pixels>)>,
+    /// Exclusive zone currently set, to follow config changes.
+    zone: Option<bool>,
+    tip: Option<gpui::WindowHandle<popup::Tip>>,
+    tip_gen: u64,
+    /// When the last tooltip went away: the next one within `TIP_WARM` shows at once.
+    tip_closed: Option<Instant>,
+}
+
+fn motion_off(cx: &App) -> bool {
+    cx.reduce_motion() || std::env::var_os("START_MENU_NO_ANIM").is_some()
+}
+
+impl BarView {
+    fn new(model: Entity<Bars>, origin: (f32, f32), _window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.observe(&model, |_, _, cx| cx.notify()).detach();
+        let autohide = model.read(cx).config.autohide;
+        Self {
+            model,
+            origin,
+            shown: Slide::at(if autohide { 0. } else { 1. }),
+            hovered: false,
+            hover_gen: 0,
+            armed: false,
+            input: None,
+            zone: None,
+            tip: None,
+            tip_gen: 0,
+            tip_closed: None,
+        }
+    }
+
+    fn monitor<'a>(&self, snap: &'a Snapshot) -> Option<&'a hypr::Monitor> {
+        snap.monitors
+            .iter()
+            .find(|m| (m.x as f32 - self.origin.0).abs() < 1. && (m.y as f32 - self.origin.1).abs() < 1.)
+            .or_else(|| (snap.monitors.len() == 1).then(|| &snap.monitors[0]))
+    }
+
+    fn on_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        if hovered == self.hovered {
+            return;
+        }
+        self.hovered = hovered;
+        self.hover_gen += 1;
+        let generation = self.hover_gen;
+        let delay = if hovered { REVEAL_DWELL } else { HIDE_DELAY };
+        if !hovered {
+            // Leaving cancels a pending reveal at once; hiding waits for HIDE_DELAY.
+            if self.shown.to == 0. {
+                self.armed = false;
+            }
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.hover_gen == generation {
+                    view.armed = view.hovered;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Updates the slide target and the input region for the current state.
+    fn settle(&mut self, fullscreen: bool, held: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let config = &self.model.read(cx).config;
+        let autohide = config.autohide;
+        if self.zone != Some(autohide) {
+            window.set_exclusive_zone(px(if autohide { 0. } else { BAR_H }));
+            self.zone = Some(autohide);
+        }
+        let want = if !autohide {
+            1.
+        } else if fullscreen {
+            0.
+        } else if self.armed || held {
+            1.
+        } else {
+            0.
+        };
+        if std::env::var_os("START_MENU_DEBUG").is_some() && want != self.shown.to {
+            eprintln!("bar: shown -> {want} (autohide {autohide}, fullscreen {fullscreen}, armed {}, hovered {}, held {held})", self.armed, self.hovered);
+        }
+        let instant = motion_off(cx) || fullscreen;
+        let full = if want > 0.5 { SHOW_ANIMATION } else { HIDE_ANIMATION };
+        self.shown.retarget(want, full, instant);
+
+        let input = if fullscreen && autohide {
+            Input::None
+        } else if want > 0.5 || !autohide {
+            Input::Full
+        } else {
+            Input::Edge
+        };
+        let size = window.viewport_size();
+        if self.input != Some((input, size)) {
+            match input {
+                Input::Full => window.set_input_region(None),
+                Input::None => window.set_input_region(Some(&[])),
+                Input::Edge => window.set_input_region(Some(&[Bounds {
+                    origin: point(px(0.), size.height - px(HOT_EDGE)),
+                    size: Size::new(size.width, px(HOT_EDGE)),
+                }])),
+            }
+            self.input = Some((input, size));
+        }
+    }
+
+    // ---------- pieces ----------
+
+    fn workspaces(&self, snap: &Snapshot, monitor: Option<&hypr::Monitor>, cx: &mut Context<Self>) -> AnyElement {
+        let active = monitor.map(|m| m.active_workspace.id).unwrap_or(0);
+        let mut ids: Vec<i64> = snap
+            .workspaces
+            .iter()
+            .filter(|w| monitor.is_none_or(|m| w.monitor == m.name))
+            .map(|w| w.id)
+            .collect();
+        if active > 0 && !ids.contains(&active) {
+            ids.push(active);
+        }
+        ids.sort_unstable();
+        let mut row = div().flex().flex_none().items_center().gap(px(2.));
+        for id in ids {
+            let is_active = id == active;
+            let tab = div()
+                .id(SharedString::from(format!("ws-{id}")))
+                .relative()
+                .h(px(22.))
+                .px(px(7.))
+                .flex()
+                .items_center()
+                .child(theme::tracked(&format!("{id:02}"), 11., 1., FontWeight::MEDIUM, if is_active { theme::on_paper() } else { theme::ink2() }))
+                .on_click(move |_, _, _| hypr::focus_workspace(id));
+            row = row.child(if is_active {
+                tab.bg(theme::paper()).child(theme::marker(5.))
+            } else {
+                tab.hover(|s| s.bg(theme::hover())).active(|s| s.bg(theme::press()))
+            });
+        }
+        let _ = cx;
+        row.id("workspaces")
+            .on_scroll(|ev: &ScrollEvent, _, _| {
+                let dy = f32::from(ev.delta.pixel_delta(px(16.)).y);
+                if dy.abs() > 0.5 {
+                    hypr::focus_workspace_relative(if dy < 0. { 1 } else { -1 });
+                }
+            })
+            .into_any_element()
+    }
+
+    fn status(&self, snap: &Snapshot, monitor: Option<&hypr::Monitor>, cx: &App) -> AnyElement {
+        let model = self.model.read(cx);
+        let active = snap
+            .clients
+            .iter()
+            .find(|c| c.address == snap.active_window && monitor.is_none_or(|m| c.monitor == m.id));
+        let (class, title) = match active {
+            Some(c) => {
+                let class = if c.class.is_empty() { &c.initial_class } else { &c.class };
+                (model.name(class).to_string(), c.title.clone())
+            }
+            None => ("DESKTOP".into(), monitor.map(|m| m.name.clone()).unwrap_or_default()),
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .min_w_0()
+            .overflow_hidden()
+            .child(div().flex_none().w(px(10.)).h(px(2.)).bg(theme::ink2()))
+            .child(theme::tracked(&truncate(&class, 18), 10., 1.4, FontWeight::SEMIBOLD, theme::ink()))
+            .child(div().flex_none().text_size(px(10.)).text_color(theme::ink3()).child("·"))
+            .child(
+                div()
+                    .min_w_0()
+                    .max_w(px(460.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(11.))
+                    .text_color(theme::ink2())
+                    .child(title),
+            )
+            .into_any_element()
+    }
+
+    fn start_button(&self, menu_open: bool, cx: &mut Context<Self>) -> AnyElement {
+        let shell = self.model.read(cx).shell.clone();
+        div()
+            .id("start")
+            .relative()
+            .flex_none()
+            .w(px(40.))
+            .h(px(28.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme::paper())
+            .hover(|s| s.bg(theme::paper_hover()))
+            .child(svg().path(assets::BAR_START).size(px(14.)).text_color(theme::on_paper()))
+            .children(menu_open.then(|| theme::marker(6.)))
+            .on_click(move |_, _, cx| ui::toggle(&shell, cx))
+            .into_any_element()
+    }
+
+    fn tasks(&self, snap: &Snapshot, monitor: Option<&hypr::Monitor>, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let model = self.model.read(cx);
+        let mut row = div().flex().flex_none().items_center();
+        // Like Windows: the windows of the workspace shown on this output.
+        let shown = monitor.map(|m| m.active_workspace.id);
+        let clients = snap
+            .clients
+            .iter()
+            .filter(|c| monitor.is_none_or(|m| c.monitor == m.id) && shown.is_none_or(|w| c.workspace.id == w));
+        let clients: Vec<&hypr::Client> = clients.collect();
+        // The middle may take what the sides leave (about 650 px each); the rest of the
+        // windows go behind a "+N" cell.
+        let fit = (((width - 1300.) / TASK_W).floor().max(4.)) as usize;
+        let (visible, hidden) = if clients.len() > fit { clients.split_at(fit - 1) } else { (&clients[..], &[][..]) };
+        let hidden: Vec<String> = hidden.iter().map(|c| c.address.clone()).collect();
+        for (i, client) in visible.iter().enumerate() {
+            let class = if client.class.is_empty() { client.initial_class.clone() } else { client.class.clone() };
+            let active = client.address == snap.active_window;
+            let urgent = model.urgent.contains(&client.address);
+            let icon: AnyElement = match model.icon(&class) {
+                Some(path) => img(ImageSource::from(path.clone())).size(px(ICON)).flex_none().into_any_element(),
+                None => div()
+                    .size(px(ICON))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_1()
+                    .border_color(theme::rule_strong())
+                    .child(theme::tracked(&monogram(model.name(&class)), 9., 0.5, FontWeight::SEMIBOLD, theme::ink2()))
+                    .into_any_element(),
+            };
+            let indicator = if urgent || active {
+                div().w(px(14.)).h(px(2.)).bg(theme::accent())
+            } else {
+                div().w(px(4.)).h(px(2.)).bg(theme::ink3())
+            };
+            let address = client.address.clone();
+            let close_address = client.address.clone();
+            let launch_model = self.model.clone();
+            let launch_class = class.clone();
+            let mut cell = div()
+                .id(("task", i))
+                .relative()
+                .flex_none()
+                .w(px(TASK_W))
+                .h(px(BAR_H))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon)
+                .child(div().absolute().bottom(px(3.)).left_0().right_0().flex().justify_center().child(indicator))
+                .on_click(move |_, _, _| hypr::focus_window(&address))
+                .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
+                    launch_model.read(cx).launch_class(&launch_class, cx);
+                })
+                .on_mouse_down(MouseButton::Right, cx.listener(move |view, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    view.task_menu(&close_address, ev, window, cx);
+                }))
+                .on_hover(cx.listener({
+                    let address = client.address.clone();
+                    move |view, hovered: &bool, window, cx| view.task_hover(&address, *hovered, window, cx)
+                }));
+            if urgent {
+                cell = cell.bg(gpui::Hsla { a: 0.12, ..theme::accent() });
+            }
+            if active {
+                cell = cell.bg(theme::hover()).children(theme::brackets(theme::ink(), 5., 4.));
+            } else {
+                let group = SharedString::from(format!("task-{i}"));
+                cell = cell
+                    .group(group.clone())
+                    .hover(|s| s.bg(theme::hover()))
+                    .active(|s| s.bg(theme::press()))
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .invisible()
+                            .group_hover(group, |s| s.visible())
+                            .children(theme::brackets(theme::ink3(), 5., 4.)),
+                    );
+            }
+            row = row.child(cell);
+        }
+        if !hidden.is_empty() {
+            let urgent = hidden.iter().any(|a| model.urgent.contains(a));
+            let count = hidden.len();
+            row = row.child(
+                div()
+                    .id("more")
+                    .relative()
+                    .flex_none()
+                    .w(px(TASK_W))
+                    .h(px(BAR_H))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(theme::hover()))
+                    .active(|s| s.bg(theme::press()))
+                    .child(theme::tracked(&format!("+{count}"), 11., 0.6, FontWeight::SEMIBOLD, if urgent { theme::accent() } else { theme::ink2() }))
+                    .on_click(cx.listener(move |view, _, window, cx| view.more_menu(&hidden, window, cx))),
+            );
+        }
+        row.into_any_element()
+    }
+
+    /// The windows that did not fit, as a menu.
+    fn more_menu(&mut self, addresses: &[String], window: &mut Window, cx: &mut Context<Self>) {
+        self.close_tip(cx);
+        let model = self.model.read(cx);
+        let entries = addresses
+            .iter()
+            .filter_map(|a| model.snap.clients.iter().find(|c| &c.address == a))
+            .map(|c| {
+                let class = if c.class.is_empty() { c.initial_class.clone() } else { c.class.clone() };
+                let title = if c.title.trim().is_empty() { model.name(&class).to_string() } else { c.title.clone() };
+                let glyph = model.icon(&class).map(|p| Glyph::Image(ImageSource::from(p.clone()))).unwrap_or(Glyph::None);
+                let address = c.address.clone();
+                Entry::item(truncate(&title, 48), move |_, _| hypr::focus_window(&address)).with_glyph(glyph)
+            })
+            .collect();
+        let menu = popup::Menu { title: "Windows".into(), tag: format!("{:02}", addresses.len()), entries };
+        let x = window.mouse_position().x;
+        let anchor = Bounds { origin: point(x, px(0.)), size: Size::new(px(1.), px(1.)) };
+        popup::open_menu(window.window_handle(), anchor, menu, hold(&self.model), cx);
+    }
+
+    fn task_menu(&mut self, address: &str, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_tip(cx);
+        let model = self.model.read(cx);
+        let Some(client) = model.snap.clients.iter().find(|c| c.address == address) else { return };
+        let class = if client.class.is_empty() { client.initial_class.clone() } else { client.class.clone() };
+        let name = model.name(&class).to_string();
+        let catalog = model.shell.read(cx).catalog();
+        let app = app_for_class(&catalog, &class).map(|i| catalog.apps[i].clone());
+        let (focus, close) = (address.to_string(), address.to_string());
+        let mut entries = vec![Entry::item("Focus", move |_, _| hypr::focus_window(&focus))];
+        if let Some(app) = app {
+            let glyph = app.icon_path.clone().map(|p| Glyph::Image(ImageSource::from(p))).unwrap_or(Glyph::Svg(assets::BAR_LAUNCH));
+            entries.push(Entry::item(format!("New window · {}", app.name), move |_, _| crate::apps::launch(&app)).with_glyph(glyph));
+        }
+        entries.push(Entry::Separator);
+        entries.push(Entry::item("Close window", move |_, _| hypr::close_window(&close)).with_glyph(Glyph::Svg(assets::BAR_CLOSE)));
+        let menu = popup::Menu { title: "Window".into(), tag: truncate(&name, 16), entries };
+        let anchor = Bounds { origin: point(ev.position.x, px(0.)), size: Size::new(px(1.), px(1.)) };
+        popup::open_menu(window.window_handle(), anchor, menu, hold(&self.model), cx);
+    }
+
+    fn layouts(&self, snap: &Snapshot) -> AnyElement {
+        let current = hypr::keymap_label(&snap.keymap);
+        let mut codes: Vec<String> = snap.layouts.iter().map(|c| hypr::layout_code_label(c)).collect();
+        if codes.is_empty() && !current.is_empty() {
+            codes.push(current.clone());
+        }
+        let mut row = div()
+            .id("layouts")
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(22.))
+            .border_1()
+            .border_color(theme::rule())
+            .hover(|s| s.border_color(theme::rule_strong()))
+            .on_click(|_, _, _| hypr::next_layout());
+        for code in codes {
+            let on = code == current;
+            let square = if on {
+                div().size(px(5.)).bg(theme::accent())
+            } else {
+                div().size(px(5.)).border_1().border_color(theme::ink3())
+            };
+            let cell = div()
+                .h_full()
+                .px(px(6.))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .child(square)
+                .child(theme::tracked(&code, 10., 1., FontWeight::SEMIBOLD, if on { theme::on_paper() } else { theme::ink3() }));
+            row = row.child(if on { cell.bg(theme::paper()) } else { cell });
+        }
+        row.into_any_element()
+    }
+
+    fn tray(&self, cx: &mut Context<Self>) -> AnyElement {
+        let model = self.model.read(cx);
+        let mut row = div().flex().flex_none().items_center();
+        for (i, (item, picture)) in model.tray.iter().enumerate().filter(|(_, (it, _))| it.status != tray::Status::Passive) {
+            let icon: AnyElement = match picture {
+                Some(src) => img(src.clone()).size(px(16.)).flex_none().into_any_element(),
+                None => theme::tracked(&monogram(&tray_name(item)), 8., 0.4, FontWeight::SEMIBOLD, theme::ink2()).into_any_element(),
+            };
+            let attention = item.status == tray::Status::NeedsAttention;
+            let (k1, k2, k3, k4, k5) = (item.key.clone(), item.key.clone(), item.key.clone(), item.key.clone(), item.key.clone());
+            let is_menu = item.item_is_menu;
+            let has_menu = item.has_menu;
+            let cell = div()
+                .id(("tray", i))
+                .relative()
+                .flex_none()
+                .w(px(28.))
+                .h(px(BAR_H))
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(theme::hover()))
+                .active(|s| s.bg(theme::press()))
+                .child(icon)
+                .children(attention.then(|| div().absolute().bottom(px(6.)).left(px(12.)).size(px(4.)).bg(theme::accent())))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if is_menu {
+                        view.tray_menu(&k1, window, cx);
+                    } else {
+                        view.tray_cmd(TrayCmd::Activate { key: k1.clone(), x: 0, y: 0 }, cx);
+                        view.tray_menu_on_fail(&k1, window, cx);
+                    }
+                }))
+                .on_mouse_down(MouseButton::Right, cx.listener(move |view, _, window, cx| {
+                    cx.stop_propagation();
+                    if has_menu {
+                        view.tray_menu(&k2, window, cx);
+                    }
+                }))
+                .on_mouse_down(MouseButton::Middle, cx.listener(move |view, _, _, cx| {
+                    view.tray_cmd(TrayCmd::SecondaryActivate { key: k3.clone(), x: 0, y: 0 }, cx);
+                }))
+                .on_scroll(cx.listener(move |view, ev: &ScrollEvent, _, cx| {
+                    let d = ev.delta.pixel_delta(px(16.));
+                    let (dx, dy) = (f32::from(d.x), f32::from(d.y));
+                    if dy.abs() >= 1. {
+                        view.tray_cmd(TrayCmd::Scroll { key: k4.clone(), delta: -dy.round() as i32, horizontal: false }, cx);
+                    } else if dx.abs() >= 1. {
+                        view.tray_cmd(TrayCmd::Scroll { key: k4.clone(), delta: -dx.round() as i32, horizontal: true }, cx);
+                    }
+                }))
+                .on_hover(cx.listener(move |view, hovered: &bool, window, cx| {
+                    view.close_tip(cx);
+                    if !*hovered {
+                        return;
+                    }
+                    let model = view.model.read(cx);
+                    let Some((item, _)) = model.tray.iter().find(|(i, _)| i.key == k5) else { return };
+                    let title = if item.tooltip.trim().is_empty() { tray_name(item) } else { item.tooltip.clone() };
+                    let tag = format!("TRAY · {}", truncate(&tray_name(item), 18));
+                    view.open_tip_later(title, tag, window, cx);
+                }));
+            row = row.child(cell);
+        }
+        row.into_any_element()
+    }
+
+    fn tray_cmd(&self, cmd: TrayCmd, cx: &App) {
+        if let Some(tx) = &self.model.read(cx).tray_tx {
+            let _ = tx.unbounded_send(cmd);
+        }
+    }
+
+    /// Asks the item for its menu; it opens above the pointer when the reply comes.
+    fn tray_menu(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_tip(cx);
+        let x = window.mouse_position().x;
+        let anchor = Bounds { origin: point(x, px(0.)), size: Size::new(px(1.), px(1.)) };
+        let parent = window.window_handle();
+        self.model.update(cx, |b, _| b.tray_menu = Some((key.to_string(), parent, anchor)));
+        self.tray_cmd(TrayCmd::OpenMenu { key: key.to_string() }, cx);
+    }
+
+    /// The backend answers a failed Activate with a menu; be ready to place it.
+    fn tray_menu_on_fail(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let x = window.mouse_position().x;
+        let anchor = Bounds { origin: point(x, px(0.)), size: Size::new(px(1.), px(1.)) };
+        let parent = window.window_handle();
+        self.model.update(cx, |b, _| b.tray_menu = Some((key.to_string(), parent, anchor)));
+    }
+
+    fn icon_button(id: &'static str, glyph: &'static str, color: gpui::Hsla) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .relative()
+            .flex_none()
+            .w(px(34.))
+            .h(px(BAR_H))
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(|s| s.bg(theme::hover()))
+            .active(|s| s.bg(theme::press()))
+            .child(svg().path(glyph).size(px(16.)).text_color(color))
+    }
+
+    fn bell(&self, cx: &mut Context<Self>) -> AnyElement {
+        let model = self.model.read(cx);
+        let (glyph, color) = if model.dnd { (assets::BAR_BELL_OFF, theme::ink3()) } else { (assets::BAR_BELL, theme::ink2()) };
+        let unread = model.unread && !model.dnd;
+        let open = self.model.clone();
+        let toggle = self.model.clone();
+        Self::icon_button("bell", glyph, color)
+            .children(unread.then(|| div().absolute().top(px(11.)).right(px(9.)).size(px(5.)).bg(theme::accent())))
+            .on_click(move |_, _, cx| {
+                noctalia(&["panel-toggle", "control-center", "notifications"]);
+                open.update(cx, |b, cx| {
+                    b.unread = false;
+                    cx.notify();
+                });
+            })
+            .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                cx.stop_propagation();
+                noctalia(&["notification-dnd-toggle"]);
+                toggle.update(cx, |b, cx| {
+                    b.dnd = !b.dnd;
+                    cx.notify();
+                });
+            })
+            .into_any_element()
+    }
+
+    fn clock(&self, clock: &Clock) -> AnyElement {
+        div()
+            .id("clock")
+            .flex_none()
+            .h(px(BAR_H))
+            .px(px(10.))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .items_end()
+            .gap(px(2.))
+            .hover(|s| s.bg(theme::hover()))
+            .active(|s| s.bg(theme::press()))
+            .child(div().text_size(px(13.)).line_height(px(14.)).font_weight(FontWeight::MEDIUM).text_color(theme::ink()).child(clock.time.clone()))
+            .child(theme::tracked(&clock.date, 8.5, 1.2, FontWeight::MEDIUM, theme::ink2()))
+            .on_click(|_, _, _| noctalia(&["panel-toggle", "control-center", "calendar"]))
+            .into_any_element()
+    }
+}
+
+/// Two letters for an app without an icon: "Sunbird" → "SU", "org.foo.Bar" → "BA".
+fn monogram(name: &str) -> String {
+    let m: String = name.chars().filter(|c| c.is_alphanumeric()).take(2).collect();
+    if m.is_empty() { "··".into() } else { m }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn vrule() -> gpui::Div {
+    div().flex_none().w(px(1.)).h(px(16.)).bg(theme::rule())
+}
+
+impl Render for BarView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let model = self.model.read(cx);
+        let snap = model.snap.clone();
+        let clock = model.clock.clone();
+        let opacity = model.config.opacity;
+        let menu_open = model.menu_open;
+        let held = menu_open || model.holds > 0;
+        let monitor = self.monitor(&snap).cloned();
+        let fullscreen = monitor.as_ref().is_some_and(|m| snap.fullscreen_on(m));
+        self.settle(fullscreen, held, window, cx);
+
+        let now = Instant::now();
+        let shown = self.shown.value(now);
+        if self.shown.running(now) {
+            window.request_animation_frame();
+        }
+        let width = window.viewport_size().width;
+        let monitor = monitor.as_ref();
+
+        let left = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .pl(px(SIDE_PAD))
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .overflow_hidden()
+            .child(self.workspaces(&snap, monitor, cx))
+            .child(vrule())
+            .child(self.status(&snap, monitor, cx));
+        let center = div()
+            .flex_none()
+            .h_full()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(self.start_button(menu_open, cx))
+            .child(self.tasks(&snap, monitor, f32::from(width), cx));
+        let right = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .pr(px(SIDE_PAD - 10.))
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(4.))
+            .child(self.tray(cx))
+            .child(div().w(px(6.)))
+            .child(self.layouts(&snap))
+            .child(div().w(px(6.)))
+            .child(self.bell(cx))
+            .child(self.clock(&clock))
+            .child(Self::icon_button("panel", assets::BAR_PANEL, theme::ink2()).on_click(|_, _, _| {
+                noctalia(&["panel-toggle", "control-center", "home"]);
+            }));
+
+        let panel = div()
+            .absolute()
+            .left_0()
+            .w(width)
+            .h(px(BAR_H))
+            .top(px((1. - shown) * BAR_H))
+            .bg(theme::ground(opacity))
+            .border_t_1()
+            .border_color(theme::rule())
+            .flex()
+            .items_center()
+            .child(left)
+            .child(center)
+            .child(right)
+            .child(theme::crosshair(px(10.), px(BAR_H / 2.), theme::ink3()))
+            .child(theme::crosshair(width - px(10.), px(BAR_H / 2.), theme::ink3()))
+            .on_mouse_down(MouseButton::Right, cx.listener(|view, ev: &MouseDownEvent, window, cx| view.bar_menu(ev, window, cx)));
+
+        div()
+            .id("bar")
+            .capture_any_mouse_down(|_, _, cx| popup::close_all(cx))
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .font_family(MONO)
+            .text_color(theme::ink())
+            // GPUI starts with the pointer at (0, 0), inside the bar, and reports a hover
+            // before any pointer ever entered; only real motion counts as arriving.
+            .on_mouse_move(cx.listener(|view, _, _, cx| view.on_hover(true, cx)))
+            .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                if !*hovered {
+                    view.on_hover(false, cx);
+                }
+            }))
+            .child(panel)
+    }
+}
+
+impl BarView {
+    fn bar_menu(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let config = self.model.read(cx).config.clone();
+        let (m1, m2) = (self.model.clone(), self.model.clone());
+        let entries = vec![
+            Entry::item("Auto-hide the taskbar", move |_, cx| m1.update(cx, |b, cx| b.toggle_autohide(cx))).with_check(Some(config.autohide)),
+            Entry::item("Seconds on the clock", move |_, cx| {
+                m2.update(cx, |b, cx| {
+                    let mut c = b.config.clone();
+                    c.seconds = !c.seconds;
+                    BarConfig::save_key("seconds", c.seconds);
+                    b.set_config(c, cx);
+                })
+            })
+            .with_check(Some(config.seconds)),
+            Entry::Separator,
+            Entry::item("Control center", |_, _| noctalia(&["panel-toggle", "control-center", "home"])).with_glyph(Glyph::Svg(assets::BAR_PANEL)),
+            Entry::item("Notifications", |_, _| noctalia(&["panel-toggle", "control-center", "notifications"])).with_glyph(Glyph::Svg(assets::BAR_BELL)),
+        ];
+        let menu = popup::Menu { title: "Taskbar".into(), tag: "RSHELL".into(), entries };
+        let anchor = Bounds { origin: point(ev.position.x, px(0.)), size: Size::new(px(1.), px(1.)) };
+        popup::open_menu(window.window_handle(), anchor, menu, hold(&self.model), cx);
+    }
+
+    /// Opens a tooltip above the pointer: after `TIP_DELAY` the first time, at once while
+    /// moving from one item to the next.
+    fn open_tip_later(&mut self, title: String, tag: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.read(cx).holds > 0 {
+            return;
+        }
+        let warm = self.tip_closed.is_some_and(|t| t.elapsed() < TIP_WARM);
+        let delay = if warm { Duration::ZERO } else { TIP_DELAY };
+        let x = window.mouse_position().x;
+        let anchor = Bounds { origin: point(x, px((1. - self.shown.value(Instant::now())) * BAR_H)), size: Size::new(px(1.), px(1.)) };
+        let parent = window.window_handle();
+        let generation = self.tip_gen;
+        cx.spawn(async move |this, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
+            let Some(task) = this
+                .update(cx, |view, cx| (view.tip_gen == generation).then(|| popup::open_tip(parent, anchor, title, tag, cx)))
+                .ok()
+                .flatten()
+            else {
+                return;
+            };
+            if let Ok(handle) = task.await {
+                let stale = this
+                    .update(cx, |view, _| {
+                        if view.tip_gen == generation {
+                            view.tip = Some(handle);
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .unwrap_or(true);
+                if stale {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn close_tip(&mut self, cx: &mut Context<Self>) {
+        self.tip_gen += 1;
+        if let Some(tip) = self.tip.take() {
+            let _ = tip.update(cx, |_, window, _| window.remove_window());
+            self.tip_closed = Some(Instant::now());
+        }
+    }
+
+    /// Window titles on hover: after a short wait the first time, at once while moving
+    /// along the taskbar.
+    fn task_hover(&mut self, address: &str, hovered: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_tip(cx);
+        if !hovered || self.model.read(cx).holds > 0 {
+            return;
+        }
+        let model = self.model.read(cx);
+        let Some(client) = model.snap.clients.iter().find(|c| c.address == address) else { return };
+        let class = if client.class.is_empty() { &client.initial_class } else { &client.class };
+        let title = if client.title.trim().is_empty() { model.name(class).to_string() } else { client.title.clone() };
+        let tag = format!("{} · WS {:02}", truncate(model.name(class), 20), client.workspace.id);
+        self.open_tip_later(title, tag, window, cx);
+    }
+}

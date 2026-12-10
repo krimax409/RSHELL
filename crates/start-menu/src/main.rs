@@ -1,18 +1,25 @@
-//! `start-menu`: a Windows 11 style Start menu for Hyprland on GPUI Fast.
+//! `start-menu`: the RSHELL daemon for Hyprland on GPUI Fast — a Windows 11 style Start
+//! menu and the taskbar along the bottom of every output.
 //!
 //! The first invocation stays resident as a daemon (so opening is instant); later
 //! invocations forward their command over a Unix socket:
 //!
-//!   start-menu            toggle (starts the daemon and opens the menu if none runs)
+//!   start-menu            toggle the menu (starts the daemon if none runs)
 //!   start-menu show|hide|toggle|quit
-//!   start-menu daemon     start resident without opening the menu
+//!   start-menu reload     re-read the bar config (~/.config/rshell/bar.json)
+//!   start-menu daemon     start resident without opening the menu; `--no-bar` leaves
+//!                         the taskbar out
 
 mod apps;
 mod assets;
+mod bar;
+mod hypr;
 mod icons;
+mod popup;
 mod ipc;
 mod search;
 mod state;
+mod theme;
 mod ui;
 
 use futures::StreamExt as _;
@@ -20,11 +27,13 @@ use gpui::AppContext as _;
 use ipc::Command;
 
 fn main() {
-    let arg = std::env::args().nth(1).unwrap_or_else(|| "toggle".into());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let no_bar = args.iter().any(|a| a == "--no-bar") || std::env::var_os("START_MENU_NO_BAR").is_some();
+    let arg = args.iter().find(|a| !a.starts_with("--")).cloned().unwrap_or_else(|| "toggle".into());
     let command = match arg.as_str() {
         "daemon" => None,
         "-h" | "--help" | "help" => {
-            println!("usage: start-menu [toggle|show|hide|quit|daemon]");
+            println!("usage: start-menu [toggle|show|hide|quit|reload|daemon [--no-bar]]");
             return;
         }
         other => match Command::parse(other) {
@@ -38,7 +47,7 @@ fn main() {
 
     match command {
         Some(cmd) if ipc::send(cmd) => return,
-        Some(Command::Hide | Command::Quit) => return,
+        Some(Command::Hide | Command::Quit | Command::Reload) => return,
         // `daemon` replaces a running daemon (e.g. after an upgrade): ask it to quit and
         // wait until its socket is gone, so the two never share it.
         None if ipc::alive() => {
@@ -67,6 +76,9 @@ fn main() {
         .run(move |cx| {
             let shell = cx.new(|_| ui::Shell::new());
             ui::reload_catalog(&shell, show_now, cx);
+            if !no_bar {
+                bar::start(&shell, cx);
+            }
             cx.spawn(async move |cx| {
                 while let Some(cmd) = rx.next().await {
                     let quit = cx.update(|cx| match cmd {
@@ -80,6 +92,10 @@ fn main() {
                         }
                         Command::Hide => {
                             ui::hide(&shell, cx);
+                            false
+                        }
+                        Command::Reload => {
+                            bar::reload_config(cx);
                             false
                         }
                         Command::Quit => true,
