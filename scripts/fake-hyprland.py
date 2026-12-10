@@ -114,6 +114,8 @@ def serve_events():
             time.sleep(1)
             for addr in state.get("urgent", []):
                 emit(f"urgent>>{addr[2:]}")
+            if state.get("notification", False):
+                emit("openlayer>>noctalia-notification")
 
         threading.Thread(target=later, daemon=True).start()
 

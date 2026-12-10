@@ -51,6 +51,7 @@ const SIDE_PAD: f32 = 28.;
 const TASK_W: f32 = 44.;
 const ICON: f32 = 22.;
 const TRAY_ICON: f32 = 16.;
+const TRAY_CELL: f32 = 28.;
 
 /// Space the Start menu overlay leaves free at the bottom, as `f32` bits. With a fixed bar
 /// the exclusive zone already does it; an auto-hiding bar reserves nothing, so the menu
@@ -1309,7 +1310,7 @@ impl BarView {
                 .id("tray-hidden")
                 .relative()
                 .flex_none()
-                .w(px(24.))
+                .w(px(TRAY_CELL))
                 .h(px(BAR_H))
                 .flex()
                 .items_center()
@@ -1317,7 +1318,7 @@ impl BarView {
                 .hover(|s| s.bg(theme::hover()))
                 .active(|s| s.bg(theme::press()))
                 .child(svg().path(assets::CHEVRON_UP).size(px(12.)).text_color(theme::ink2()))
-                .children(attention.then(|| div().absolute().bottom(px(6.)).left(px(10.)).size(px(4.)).bg(theme::accent())))
+                .children(attention.then(|| div().absolute().bottom(px(6.)).left(px((TRAY_CELL - 4.) / 2.)).size(px(4.)).bg(theme::accent())))
                 .on_click(cx.listener(|view, _, window, cx| {
                     // A click on the chevron while the drawer is open only closes it
                     // (the bar's capture handler already did).
@@ -1344,7 +1345,7 @@ impl BarView {
                 .id(("tray", i))
                 .relative()
                 .flex_none()
-                .w(px(28.))
+                .w(px(TRAY_CELL))
                 .h(px(BAR_H))
                 .flex()
                 .items_center()

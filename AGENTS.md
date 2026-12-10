@@ -163,11 +163,19 @@ GPUI Fast с двумя частями:
   открыто одно меню (`popup::close_all` перед открытием), любой клик по бару и смена
   активного окна закрывают меню. Подменю — вложенные попапы. Размер попапа считается
   заранее (моноширинный шрифт, `CHAR_W`).
-- **Выравнивание** — навык `gridlines` (`~/.agents/skills/gridlines`). Его `probe.js`
-  меряет DOM, а у GPUI DOM нет. Поэтому вместо него `scripts/gridlines-capture.sh OUTDIR`
-  снимает бар, ящик, меню и «Пуск» в headless, а `scripts/gridlines.py IMG --crop
-  popup --mode list` (или `--mode bar`) печатает линии, промахи и рисует оверлей
-  (`--out`). Найденные линии — в DESIGN.md, раздел «Линии».
+- **Выравнивание** — навык `gridlines` (`~/.agents/skills/gridlines`). У GPUI нет DOM:
+  вместо `probe.js` измеряем видимые пиксели. Цели — в DESIGN.md, раздел «Линии».
+  ```sh
+  nix develop -c cargo build --bin start-menu --example vpointer --example gridlines_tray
+  scripts/gridlines-capture.sh .gridlines/check
+  scripts/gridlines-report.sh .gridlines/check
+  python3 -B scripts/test_gridlines.py
+  ```
+  Съёмка использует отдельный headless и частную D-Bus-шину с тестовым треем;
+  реальные приложения и настройки не меняются. Вывод: `report.txt` и подписанные
+  кадры в `view/`; 1 означает промах, 2 — ошибку измерения. Для другого GPUI UI
+  можно напрямую вызвать `scripts/gridlines.py bar|list|stable … --out FILE.png`
+  (см. `--help`); профиль RSHELL в скрипте отчёта рассчитан на его фикстуры.
 - **Иконки — только через `raster::file`/`raster::pixmap`, не `img(path)`.** GPUI
   масштабирует текстуру на GPU билинейно и без mip-уровней, а SVG рендерит в двойном
   собственном размере. Пиксмап 512 px, PNG 1024 px или SVG 128 px, ужатые так до 16 px,
@@ -268,8 +276,8 @@ $S shot a out.png "900,1200 900x240"; $S log a
   устройство на одну команду: клиент не успевает привязать `wl_pointer`, и события
   теряются. `vpointer` держит одно устройство и читает команды из FIFO. Запускайте его до
   демона.
-- Демон в headless подключается к **настоящей** сессионной шине: трей покажет настоящие
-  элементы. Открывать их меню можно (это только `AboutToShow`/`GetLayout`), нажимать пункты
+- При обычном запуске через `bar-headless.sh` демон подключается к **настоящей**
+  сессионной шине (в прогоне Gridlines шина своя): трей покажет настоящие элементы. Открывать их меню можно (это только `AboutToShow`/`GetLayout`), нажимать пункты
   и ЛКМ по иконкам — нельзя: это действия в настоящих приложениях.
 
 В подменённый `XDG_CONFIG_HOME` положите ссылку на `~/.config/fontconfig`, иначе шрифт
