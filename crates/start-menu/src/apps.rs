@@ -22,16 +22,6 @@ pub struct AppEntry {
     pub working_dir: Option<String>,
 }
 
-impl AppEntry {
-    /// A short secondary line, like Windows' "App" caption.
-    pub fn subtitle(&self) -> &str {
-        self.generic_name
-            .as_deref()
-            .or(self.comment.as_deref())
-            .unwrap_or("Приложение")
-    }
-}
-
 fn data_dirs() -> Vec<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let mut dirs = vec![

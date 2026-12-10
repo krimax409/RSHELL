@@ -28,8 +28,6 @@ const OPEN_ANIMATION: Duration = Duration::from_millis(240);
 const GRID_COLS: usize = 6;
 const PIN_ROWS: usize = 2;
 const TILE_H: f32 = 84.;
-const REC_COLS: usize = 2;
-const REC_MAX: usize = 4;
 const ROW_H: f32 = 40.;
 const SEARCH_MAX: usize = 40;
 const DEFAULT_OPACITY: f32 = 0.78;
@@ -299,7 +297,6 @@ impl Render for Caret {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
     Pinned,
-    Recommended,
     All,
 }
 
@@ -312,8 +309,6 @@ enum HomeRow {
     Hint(&'static str),
     /// Up to `GRID_COLS` app tiles (pinned apps or the "All" grid).
     Tiles(Vec<usize>),
-    /// Up to `REC_COLS` recommended apps.
-    Rec(Vec<usize>),
 }
 
 impl HomeRow {
@@ -321,7 +316,6 @@ impl HomeRow {
     fn items(&self) -> Option<(&[usize], usize)> {
         match self {
             HomeRow::Tiles(apps) => Some((apps, GRID_COLS)),
-            HomeRow::Rec(apps) => Some((apps, REC_COLS)),
             _ => None,
         }
     }
@@ -486,35 +480,16 @@ impl Menu {
             .collect()
     }
 
-    fn recommended(&self, cx: &App) -> Vec<usize> {
-        let shell = self.shell.read(cx);
-        shell
-            .state
-            .recent
-            .iter()
-            .filter_map(|id| shell.catalog.by_id.get(id).copied())
-            .take(REC_MAX)
-            .collect()
-    }
-
-    /// The home page as one continuous list: pinned, recommended, then every app.
+    /// The home page as one continuous list: pinned, then every app.
     fn home_rows(&self, cx: &App) -> Vec<HomeRow> {
         let catalog = self.catalog(cx);
         let pinned = self.pinned(cx);
-        let recommended = self.recommended(cx);
         let mut rows = vec![HomeRow::Gap(18.), HomeRow::Header(Section::Pinned)];
         if pinned.is_empty() {
             rows.push(HomeRow::Hint("Щёлкните приложение правой кнопкой мыши, чтобы закрепить его здесь."));
         } else {
             let shown = if self.pins_expanded { pinned.len() } else { pinned.len().min(GRID_COLS * PIN_ROWS) };
             rows.extend(pinned[..shown].chunks(GRID_COLS).map(|c| HomeRow::Tiles(c.to_vec())));
-        }
-        rows.push(HomeRow::Gap(14.));
-        rows.push(HomeRow::Header(Section::Recommended));
-        if recommended.is_empty() {
-            rows.push(HomeRow::Hint("Здесь появятся приложения, которые вы недавно открывали."));
-        } else {
-            rows.extend(recommended.chunks(REC_COLS).map(|c| HomeRow::Rec(c.to_vec())));
         }
         rows.push(HomeRow::Gap(14.));
         rows.push(HomeRow::Header(Section::All));
@@ -862,44 +837,7 @@ impl Menu {
             .into_any_element()
     }
 
-    fn rec_item(&self, r: usize, c: usize, i: usize, app: &AppEntry, cx: &mut Context<Self>) -> AnyElement {
-        let selected = self.home_sel == Some((r, c));
-        div()
-            .id(("rec", r * REC_COLS + c))
-            .w(relative(1. / REC_COLS as f32))
-            .h(px(56.))
-            .flex_none()
-            .px(px(14.))
-            .flex()
-            .items_center()
-            .gap(px(14.))
-            .rounded(px(4.))
-            .border_2()
-            .border_color(Self::focus_ring(selected))
-            .when(selected, |d| d.bg(hover_bg()))
-            .hover(|s| s.bg(hover_bg()))
-            .active(|s| s.bg(press_bg()))
-            .on_click(Self::launch_listener(i, cx))
-            .on_mouse_down(MouseButton::Right, Self::context_listener(i, cx))
-            .child(Self::app_icon(app, 32.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .child(div().text_size(px(12.)).text_color(text1()).truncate().child(app.name.clone()))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(text3())
-                            .truncate()
-                            .child(app.subtitle().to_string()),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    /// One scroll surface, like the 2025 Windows 11 Start: pinned, recommended, all apps.
+    /// One scroll surface, like the 2025 Windows 11 Start: pinned, then all apps.
     fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let catalog = self.catalog(cx);
         let rows = self.home_rows(cx);
@@ -937,7 +875,6 @@ impl Menu {
                                 )
                             }),
                         ),
-                        Section::Recommended => ("Рекомендуем", None),
                         Section::All => ("Все", None),
                     };
                     let count = (*section == Section::All)
@@ -968,16 +905,6 @@ impl Menu {
                         apps.iter()
                             .enumerate()
                             .map(|(c, &i)| self.tile(r, c, i, &catalog.apps[i], cx)),
-                    )
-                    .into_any_element(),
-                HomeRow::Rec(apps) => div()
-                    .mx(px(32.))
-                    .flex()
-                    .flex_none()
-                    .children(
-                        apps.iter()
-                            .enumerate()
-                            .map(|(c, &i)| self.rec_item(r, c, i, &catalog.apps[i], cx)),
                     )
                     .into_any_element(),
             };
