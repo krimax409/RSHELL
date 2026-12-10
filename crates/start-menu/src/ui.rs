@@ -25,14 +25,19 @@ use crate::state::{DropAt, Dragged, Pin, State};
 const PANEL_W: f32 = 640.;
 const PANEL_H: f32 = 720.;
 const GAP_ABOVE_BAR: f32 = 12.;
-const OPEN_ANIMATION: Duration = Duration::from_millis(240);
+/// Opened by Super+D dozens of times a day, so it stays under 200 ms.
+const OPEN_ANIMATION: Duration = Duration::from_millis(180);
 /// Kept short: the surface still holds the keyboard until it is removed.
 const CLOSE_ANIMATION: Duration = Duration::from_millis(120);
 /// How far the panel sits below its place when hidden.
 const SLIDE: f32 = 18.;
 const GRID_COLS: usize = 6;
 const PIN_ROWS: usize = 2;
-const TILE_H: f32 = 84.;
+/// A 2 px focus border on each side, then a 32 px icon and two 15 px label lines:
+/// 2 + 12 + 32 + 6 + 30 + 2 = 84, plus 4 px of air.
+const TILE_H: f32 = 88.;
+const TILE_PAD_TOP: f32 = 12.;
+const TILE_GAP: f32 = 6.;
 /// A tile's width: the panel minus the 32 px side margins, over six columns.
 const TILE_W: f32 = (PANEL_W - 64.) / GRID_COLS as f32;
 const FOLDER_COLS: usize = 4;
@@ -46,7 +51,8 @@ const ROW_H: f32 = 40.;
 const SEARCH_MAX: usize = 40;
 const DEFAULT_OPACITY: f32 = 0.78;
 
-/// UI zoom from the config (`"scale"`, 0.75–1.5, default 1), as `f32` bits. Applied on top
+/// UI zoom from the config (`"scale"`, 0.75–1.25, default 1; at 1.25 the 720 px panel
+/// still fits a 1080p output), as `f32` bits. Applied on top
 /// of the output scale, so the panel can be a bit larger on one monitor without changing
 /// the monitor's scale for every other window.
 static UI_SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0
@@ -148,7 +154,7 @@ impl Shell {
         let scale = config
             .get("scale")
             .and_then(|v| v.as_f64())
-            .map(|s| (s as f32).clamp(0.75, 1.5))
+            .map(|s| (s as f32).clamp(0.75, 1.25))
             .unwrap_or(1.0);
         UI_SCALE.store(scale.to_bits(), Ordering::Relaxed);
     }
@@ -437,8 +443,8 @@ impl Render for DragPreview {
             .flex()
             .flex_col()
             .items_center()
-            .pt(sp(14.))
-            .gap(sp(8.))
+            .pt(sp(TILE_PAD_TOP))
+            .gap(sp(TILE_GAP))
             .rounded(sp(4.))
             .bg(rgba(0xffffff1f))
             .border_1()
@@ -447,7 +453,7 @@ impl Render for DragPreview {
             .font_family("Noto Sans")
             .text_color(text1())
             .child(glyph)
-            .child(div().w_full().px(sp(6.)).text_size(sp(12.)).text_center().truncate().child(label))
+            .child(Menu::tile_label(label))
     }
 }
 
@@ -1263,7 +1269,7 @@ impl Menu {
         icon_first: bool,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> AnyElement {
-        let icon_el = svg().path(icon).size(sp(12.)).text_color(text2());
+        let icon_el = svg().path(icon).size(sp(12.)).flex_none().text_color(text2());
         let mut el = div()
             .id(id)
             .h(sp(24.))
@@ -1291,7 +1297,21 @@ impl Menu {
         if selected { rgba(0xffffffe0).into() } else { gpui::transparent_black() }
     }
 
-    /// The common look of a grid tile: glyph over a one-line label.
+    /// A tile's name: up to two lines, like Windows 11, so "Discord Canary" or
+    /// "Brave Web Browser" stay readable. 15 px lines keep two of them inside `TILE_H`.
+    fn tile_label(label: SharedString) -> gpui::Div {
+        div()
+            .w_full()
+            .px(sp(6.))
+            .text_size(sp(12.))
+            .line_height(sp(15.))
+            .text_center()
+            .line_clamp(2)
+            .text_ellipsis()
+            .child(label)
+    }
+
+    /// The common look of a grid tile: glyph over a label of up to two lines.
     fn tile_frame(id: impl Into<gpui::ElementId>, selected: bool, glyph: AnyElement, label: SharedString) -> gpui::Stateful<gpui::Div> {
         div()
             .id(id)
@@ -1302,25 +1322,17 @@ impl Menu {
             .flex()
             .flex_col()
             .items_center()
-            .pt(sp(14.))
-            .gap(sp(8.))
+            .pt(sp(TILE_PAD_TOP))
+            .gap(sp(TILE_GAP))
             .rounded(sp(4.))
             .border_2()
             .border_color(Self::focus_ring(selected))
             .when(selected, |d| d.bg(hover_bg()))
             .hover(|s| s.bg(hover_bg()))
-            .active(|s| s.bg(press_bg()).opacity(0.85))
+            // Only the fill changes on press: fading the whole tile made the icon look disabled.
+            .active(|s| s.bg(press_bg()))
             .child(glyph)
-            .child(
-                div()
-                    .w_full()
-                    .px(sp(6.))
-                    .text_size(sp(12.))
-                    .text_center()
-                    .text_color(text1())
-                    .truncate()
-                    .child(label),
-            )
+            .child(Self::tile_label(label).text_color(text1()))
     }
 
     /// Up to four app icons in a rounded square, like a Windows 11 Start folder. 32 px,
@@ -1653,7 +1665,7 @@ impl Menu {
                 .text_size(sp(13.))
                 .hover(|s| s.bg(hover_bg()))
                 .active(|s| s.bg(press_bg()))
-                .child(svg().path(icon).size(sp(16.)).text_color(accent()))
+                .child(svg().path(icon).size(sp(16.)).flex_none().text_color(accent()))
                 .child(label)
         };
         let preview = div()
@@ -1817,8 +1829,9 @@ impl Menu {
             .rounded(sp(4.))
             .hover(|s| s.bg(hover_bg()))
             .active(|s| s.bg(press_bg()))
-            .child(svg().path(icon).size(sp(16.)).text_color(text1()))
-            .child(label)
+            // flex_none: a long label ("Открепить от начального экрана") squeezed the glyph to a dot.
+            .child(svg().path(icon).size(sp(16.)).flex_none().text_color(text1()))
+            .child(div().whitespace_nowrap().child(label))
     }
 
     /// The open folder over the panel: a name you can click to edit, and its apps.
@@ -1997,7 +2010,7 @@ impl Menu {
             .is_some_and(|a| self.shell.read(cx).state.is_pinned(&a.id));
         deferred(
             anchored().position(position).snap_to_window().child(
-                div().w(sp(260.)).opacity(shown).child(
+                div().min_w(sp(260.)).opacity(shown).child(
                     Self::flyout()
                         .on_mouse_down_out(cx.listener(|menu, _, _, cx| {
                             menu.context_menu = None;
@@ -2088,7 +2101,7 @@ impl Render for Menu {
             .child(self.render_footer(cx))
             .children(folder)
             .children(power)
-            // Windows 11 "slide up and fade in" (240 ms); closing runs the same path back
+            // Windows 11 "slide up and fade in" (180 ms); closing runs the same path back
             // down in 120 ms. Both decelerate, so the close is mostly gone in ~40 ms.
             .opacity(shown)
             .top(sp((1. - shown) * SLIDE));
