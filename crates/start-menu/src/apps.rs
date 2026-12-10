@@ -1,0 +1,440 @@
+//! Installed applications: XDG `.desktop` entries, their icons, and launching.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Debug, Default)]
+pub struct AppEntry {
+    /// Desktop file ID without the `.desktop` suffix, e.g. `org.telegram.desktop`.
+    pub id: String,
+    pub name: String,
+    pub generic_name: Option<String>,
+    pub comment: Option<String>,
+    pub keywords: Vec<String>,
+    pub categories: Vec<String>,
+    pub icon: Option<String>,
+    /// Resolved icon file (PNG or SVG), filled in by [`resolve_icons`].
+    pub icon_path: Option<PathBuf>,
+    pub exec: Vec<String>,
+    pub terminal: bool,
+    pub working_dir: Option<String>,
+}
+
+impl AppEntry {
+    /// A short secondary line, like Windows' "App" caption.
+    pub fn subtitle(&self) -> &str {
+        self.generic_name
+            .as_deref()
+            .or(self.comment.as_deref())
+            .unwrap_or("Приложение")
+    }
+}
+
+fn data_dirs() -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let mut dirs = vec![
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/share")),
+    ];
+    let system = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    dirs.extend(system.split(':').filter(|s| !s.is_empty()).map(PathBuf::from));
+    let mut seen = HashSet::new();
+    dirs.retain(|d| seen.insert(d.clone()));
+    dirs
+}
+
+/// Locale suffixes to try for localized keys, most specific first (`ru_RU`, `ru`).
+fn locale_keys() -> Vec<String> {
+    let raw = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .find(|v| !v.is_empty())
+        .unwrap_or_default();
+    let base = raw.split(['.', '@']).next().unwrap_or("");
+    let mut keys = Vec::new();
+    if !base.is_empty() && base != "C" && base != "POSIX" {
+        keys.push(base.to_string());
+        if let Some((lang, _)) = base.split_once('_') {
+            keys.push(lang.to_string());
+        }
+    }
+    keys
+}
+
+/// Scans every `applications/` directory. Earlier data dirs win, as the XDG spec requires.
+pub fn load_apps() -> Vec<AppEntry> {
+    let locales = locale_keys();
+    let desktops: Vec<String> = std::env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .split(':')
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+
+    let mut seen = HashSet::new();
+    let mut apps = Vec::new();
+    for dir in data_dirs() {
+        let root = dir.join("applications");
+        let mut files = Vec::new();
+        collect_desktop_files(&root, &mut files);
+        files.sort();
+        for file in files {
+            let Ok(rel) = file.strip_prefix(&root) else { continue };
+            let id = rel
+                .to_string_lossy()
+                .trim_end_matches(".desktop")
+                .replace('/', "-");
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&file) else { continue };
+            if let Some(app) = parse_entry(&id, &file, &text, &locales, &desktops, &path_dirs) {
+                apps.push(app);
+            }
+        }
+    }
+    apps.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    apps
+}
+
+fn collect_desktop_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(read) = std::fs::read_dir(dir) else { return };
+    for entry in read.flatten() {
+        let path = entry.path();
+        // Follow symlinks: Nix profiles are symlink farms.
+        if path.is_dir() {
+            collect_desktop_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "desktop") {
+            out.push(path);
+        }
+    }
+}
+
+fn unescape_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('s') => out.push(' '),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+fn split_list(value: &str) -> Vec<String> {
+    value
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+fn parse_entry(
+    id: &str,
+    file: &Path,
+    text: &str,
+    locales: &[String],
+    desktops: &[String],
+    path_dirs: &[PathBuf],
+) -> Option<AppEntry> {
+    let mut in_main = false;
+    let mut fields: HashMap<&str, &str> = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_main = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_main {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            fields.entry(k.trim()).or_insert(v.trim());
+        }
+    }
+
+    let get = |key: &str| fields.get(key).map(|v| unescape_value(v));
+    let localized = |key: &str| {
+        locales
+            .iter()
+            .find_map(|l| fields.get(format!("{key}[{l}]").as_str()).map(|v| unescape_value(v)))
+            .or_else(|| get(key))
+            .filter(|v| !v.is_empty())
+    };
+    let is_true = |key: &str| fields.get(key).is_some_and(|v| *v == "true");
+
+    if fields.get("Type").copied() != Some("Application") || is_true("NoDisplay") || is_true("Hidden") {
+        return None;
+    }
+    if let Some(only) = fields.get("OnlyShowIn") {
+        let list = split_list(only);
+        if !list.iter().any(|d| desktops.contains(&d.to_ascii_lowercase())) {
+            return None;
+        }
+    }
+    if let Some(not) = fields.get("NotShowIn")
+        && split_list(not).iter().any(|d| desktops.contains(&d.to_ascii_lowercase())) {
+            return None;
+        }
+    if let Some(try_exec) = get("TryExec")
+        && !program_exists(&try_exec, path_dirs) {
+            return None;
+        }
+
+    let name = localized("Name")?;
+    let icon = get("Icon").filter(|s| !s.is_empty());
+    let exec = parse_exec(&get("Exec")?, &name, icon.as_deref(), file);
+    if exec.is_empty() {
+        return None;
+    }
+    Some(AppEntry {
+        id: id.to_string(),
+        name,
+        generic_name: localized("GenericName"),
+        comment: localized("Comment"),
+        keywords: localized("Keywords").map(|v| split_list(&v)).unwrap_or_default(),
+        categories: get("Categories").map(|v| split_list(&v)).unwrap_or_default(),
+        icon,
+        icon_path: None,
+        exec,
+        terminal: is_true("Terminal"),
+        working_dir: get("Path").filter(|s| !s.is_empty()),
+    })
+}
+
+fn program_exists(program: &str, path_dirs: &[PathBuf]) -> bool {
+    let p = Path::new(program);
+    if p.is_absolute() {
+        return p.exists();
+    }
+    path_dirs.iter().any(|d| d.join(program).exists())
+}
+
+/// Splits an `Exec` value into argv and expands field codes (Desktop Entry spec, "The Exec key").
+/// The menu passes no files or URLs, so `%f %F %u %U` and deprecated codes are dropped.
+pub fn parse_exec(exec: &str, name: &str, icon: Option<&str>, file: &Path) -> Vec<String> {
+    // Tokenize: double quotes group, and inside them \" \` \$ \\ are escapes.
+    let mut tokens: Vec<(String, bool)> = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quoted = false;
+    let mut chars = exec.chars().peekable();
+    while let Some(c) = chars.next() {
+        if quoted {
+            match c {
+                '"' => quoted = false,
+                '\\' => match chars.peek() {
+                    Some('"' | '`' | '$' | '\\') => cur.push(chars.next().unwrap()),
+                    _ => cur.push('\\'),
+                },
+                _ => cur.push(c),
+            }
+        } else if c == '"' {
+            quoted = true;
+            in_token = true;
+        } else if c.is_whitespace() {
+            if in_token {
+                tokens.push((std::mem::take(&mut cur), true));
+                in_token = false;
+            }
+        } else {
+            cur.push(c);
+            in_token = true;
+        }
+    }
+    if in_token {
+        tokens.push((cur, true));
+    }
+
+    let mut argv = Vec::new();
+    for (token, _) in tokens {
+        match token.as_str() {
+            "%f" | "%F" | "%u" | "%U" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m" => continue,
+            "%i" => {
+                if let Some(icon) = icon {
+                    argv.push("--icon".into());
+                    argv.push(icon.into());
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let mut out = String::new();
+        let mut it = token.chars();
+        while let Some(c) = it.next() {
+            if c != '%' {
+                out.push(c);
+                continue;
+            }
+            match it.next() {
+                Some('%') => out.push('%'),
+                Some('c') => out.push_str(name),
+                Some('k') => out.push_str(&file.to_string_lossy()),
+                Some(_) | None => {}
+            }
+        }
+        if !out.is_empty() {
+            argv.push(out);
+        }
+    }
+    argv
+}
+
+/// Resolves icon names to files through the icon theme; falls back to the desktop ID.
+pub fn resolve_icons(apps: &mut [AppEntry]) {
+    let mut names: Vec<&str> = Vec::new();
+    for app in apps.iter() {
+        names.extend(app.icon.as_deref());
+        names.push(&app.id);
+    }
+    let found = crate::icons::resolve(&names);
+    for app in apps.iter_mut() {
+        app.icon_path = app
+            .icon
+            .as_deref()
+            .and_then(|i| found.get(i))
+            .or_else(|| found.get(&app.id))
+            .cloned();
+    }
+}
+
+/// Systemd unit names allow `[A-Za-z0-9:_.]`; everything else becomes `\xNN`.
+fn escape_unit_part(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'.') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("\\x{b:02x}"));
+        }
+    }
+    if let Some(rest) = out.strip_prefix('.') {
+        out = format!("\\x2e{rest}");
+    }
+    out
+}
+
+/// Starts `argv` in its own transient systemd scope (`app-<id>-<rand>.scope`), so the app
+/// outlives the menu and per-app drop-ins apply. Falls back to a plain spawn.
+pub fn spawn_scoped(id: &str, argv: &[String], working_dir: Option<&str>) {
+    if argv.is_empty() {
+        return;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let unit = format!("app-{}-{:x}.scope", escape_unit_part(id), nanos & 0xffff_ffff);
+    let mut cmd = Command::new("systemd-run");
+    cmd.args([
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        "--slice=app-graphical.slice",
+    ])
+    .arg(format!("--unit={unit}"))
+    .arg("--")
+    .args(argv);
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+    cmd.current_dir(working_dir.unwrap_or(&home))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let child = cmd.spawn().or_else(|_| {
+        Command::new(&argv[0])
+            .args(&argv[1..])
+            .current_dir(working_dir.unwrap_or(&home))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+    });
+    match child {
+        // Reap it when it exits so a long-running menu daemon collects no zombies.
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(err) => eprintln!("start-menu: failed to launch {id}: {err}"),
+    }
+}
+
+pub fn launch(app: &AppEntry) {
+    let mut argv = Vec::new();
+    if app.terminal {
+        argv.extend(["kitty".to_string(), "-e".to_string()]);
+    }
+    argv.extend(app.exec.iter().cloned());
+    spawn_scoped(&app.id, &argv, app.working_dir.as_deref());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exec_field_codes_and_quotes() {
+        let f = Path::new("/x/a.desktop");
+        assert_eq!(parse_exec("firefox %u", "Firefox", None, f), ["firefox"]);
+        assert_eq!(
+            parse_exec(r#""/opt/My App/bin" --name "%c" %F"#, "Foo", None, f),
+            ["/opt/My App/bin", "--name", "Foo"]
+        );
+        assert_eq!(parse_exec("app %i", "A", Some("ico"), f), ["app", "--icon", "ico"]);
+        assert_eq!(parse_exec("printf 100%%", "A", None, f), ["printf", "100%"]);
+    }
+
+    #[test]
+    fn unit_escaping() {
+        assert_eq!(escape_unit_part("org.telegram.desktop"), "org.telegram.desktop");
+        assert_eq!(escape_unit_part("dev-zed"), "dev\\x2dzed");
+    }
+}
+
+#[cfg(test)]
+mod timing {
+    #[test]
+    #[ignore]
+    fn catalog_timing() {
+        let t = std::time::Instant::now();
+        let mut apps = super::load_apps();
+        let t1 = t.elapsed();
+        super::resolve_icons(&mut apps);
+        let t2 = t.elapsed();
+        let missing: Vec<_> = apps.iter().filter(|a| a.icon_path.is_none()).map(|a| (a.id.clone(), a.icon.clone())).collect();
+        eprintln!("apps={} parse={t1:?} icons={:?} missing={missing:?}", apps.len(), t2 - t1);
+    }
+}

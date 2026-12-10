@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = ["crates/start-menu"]
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+# GPUI Fast, pinned exactly: the fork is pre-1.0 and changes API between releases.
+# The package keys make the crates import as `gpui` and `gpui_platform`.
+gpui = { package = "gpui-fast", version = "=0.1.22", default-features = false, features = ["font-kit", "wayland"] }
+gpui_platform = { package = "gpui-fast-platform", version = "=0.1.22", default-features = false, features = ["font-kit", "wayland"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = true
+panic = "abort"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2

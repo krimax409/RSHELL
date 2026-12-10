@@ -1,0 +1,79 @@
+{
+  description = "RSHELL: lightweight Rust desktop shell pieces (GPUI Fast) for Hyprland";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # GPUI Fast 0.1.22 needs Rust 1.100 (stabilized `DropGuard`); nixpkgs ships 1.99.
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
+
+  outputs =
+    { nixpkgs, rust-overlay, ... }:
+    let
+      system = "x86_64-linux";
+      pkgs = import nixpkgs {
+        inherit system;
+        overlays = [ rust-overlay.overlays.default ];
+      };
+      toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+
+      # Libraries GPUI loads at run time (dlopen): the Vulkan loader for wgpu,
+      # the Wayland client and xkbcommon for input, fontconfig for fonts.
+      runtimeLibs = with pkgs; [
+        vulkan-loader
+        wayland
+        libxkbcommon
+        fontconfig
+        freetype
+        libGL
+      ];
+      rustPlatform = pkgs.makeRustPlatform {
+        cargo = toolchain;
+        rustc = toolchain;
+      };
+
+      start-menu = rustPlatform.buildRustPackage {
+        pname = "start-menu";
+        version = "0.1.0";
+        src = pkgs.lib.cleanSource ./.;
+        cargoLock.lockFile = ./Cargo.lock;
+        cargoBuildFlags = [ "-p" "start-menu" ];
+        doCheck = false;
+        nativeBuildInputs = [
+          pkgs.pkg-config
+          pkgs.makeWrapper
+        ];
+        buildInputs = runtimeLibs ++ [ pkgs.libxcb ];
+        # GPUI dlopens these, so they must be on the library path at run time.
+        postFixup = ''
+          wrapProgram $out/bin/start-menu \
+            --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath runtimeLibs}
+        '';
+        meta.mainProgram = "start-menu";
+      };
+    in
+    {
+      packages.${system}.default = start-menu;
+
+      devShells.${system}.default = pkgs.mkShell {
+        nativeBuildInputs = [
+          toolchain
+          pkgs.pkg-config
+          pkgs.clang
+          pkgs.mold
+        ];
+        buildInputs =
+          runtimeLibs
+          ++ (with pkgs; [
+            openssl
+            zstd
+            libxcb
+          ]);
+        LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath runtimeLibs;
+        RUST_BACKTRACE = "1";
+      };
+    };
+}
