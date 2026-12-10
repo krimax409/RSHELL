@@ -26,6 +26,10 @@ const PAD: f32 = 4.;
 const CHAR_W: f32 = 7.3;
 /// Side of a menu item's icon.
 pub const GLYPH: f32 = 14.;
+/// Text line of a menu, from the frame: the list inset (`PAD - 1`), a row's 1 px frame and
+/// its 8 px padding. The header's title and tag sit on it too (and on the same line from
+/// the right), so the strip lines up with the row numbers and the trailing checks.
+const TEXT_X: f32 = PAD - 1. + 1. + 8.;
 
 pub type Action = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -280,7 +284,7 @@ impl MenuView {
 fn header(title: &str, tag: &str) -> gpui::Div {
     div()
         .h(px(HEADER_H))
-        .px(px(10.))
+        .px(px(TEXT_X))
         .flex()
         .flex_none()
         .items_center()

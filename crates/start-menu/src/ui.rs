@@ -1261,7 +1261,11 @@ impl Menu {
             .mx(sp(32.))
             .mt(sp(28.))
             .h(sp(36.))
-            .px(sp(14.))
+            // The field's box shares the tile grid's 32 px line; its magnifier sits on the
+            // 52 px text line of the section titles and the footer (ink to ink: the glyph
+            // has 2 px more side bearing than the titles' letters).
+            .pl(sp(17.))
+            .pr(sp(14.))
             .flex()
             .flex_none()
             .items_center()
