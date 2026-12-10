@@ -136,6 +136,10 @@ pub struct Client {
     pub fullscreen: u8,
     #[serde(default)]
     pub pid: i64,
+    /// Top-left corner in the global layout. Under the scrolling layout columns go left
+    /// to right in x even when scrolled off screen, so this is the order Hyprland uses.
+    #[serde(default)]
+    pub at: [i32; 2],
 }
 
 impl Client {
@@ -228,6 +232,9 @@ impl Snapshot {
         let mut clients: Vec<Client> = json("j/clients").unwrap_or_default();
         // Special workspaces (scratchpads) have negative ids and stay off the taskbar.
         clients.retain(|c| c.mapped && !c.hidden && c.workspace.id > 0);
+        // j/clients comes in creation order; the taskbar follows the layout instead:
+        // columns left to right, windows in a column top to bottom (stable for ties).
+        clients.sort_by_key(|c| (c.workspace.id, c.at[0], c.at[1]));
         let mut workspaces: Vec<Workspace> = json("j/workspaces").unwrap_or_default();
         workspaces.retain(|w| w.id > 0);
         workspaces.sort_by_key(|w| w.id);
