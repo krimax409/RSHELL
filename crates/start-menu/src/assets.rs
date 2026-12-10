@@ -17,6 +17,8 @@ pub const SEARCH: &str = "icons/search.svg";
 pub const POWER: &str = "icons/power.svg";
 pub const CHEVRON_RIGHT: &str = "icons/chevron-right.svg";
 pub const CHEVRON_LEFT: &str = "icons/chevron-left.svg";
+pub const CHEVRON_UP: &str = "icons/chevron-up.svg";
+pub const CHEVRON_DOWN: &str = "icons/chevron-down.svg";
 pub const LOCK: &str = "icons/lock.svg";
 pub const SLEEP: &str = "icons/sleep.svg";
 pub const SIGN_OUT: &str = "icons/sign-out.svg";
@@ -32,6 +34,8 @@ fn svg(path: &str) -> Option<&'static str> {
         POWER => icon!(r#"<path d="M12 3.5v7.5"/><path d="M7.05 6.4a7.5 7.5 0 1 0 9.9 0"/>"#),
         CHEVRON_RIGHT => icon!(r#"<path d="m9.5 6 6 6-6 6"/>"#),
         CHEVRON_LEFT => icon!(r#"<path d="m14.5 6-6 6 6 6"/>"#),
+        CHEVRON_UP => icon!(r#"<path d="m6 14.5 6-6 6 6"/>"#),
+        CHEVRON_DOWN => icon!(r#"<path d="m6 9.5 6 6 6-6"/>"#),
         LOCK => icon!(r#"<rect x="5.5" y="10.5" width="13" height="9.5" rx="2"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/>"#),
         SLEEP => icon!(r#"<path d="M19.5 14.2A7.8 7.8 0 1 1 9.8 4.5a6.2 6.2 0 0 0 9.7 9.7Z"/>"#),
         SIGN_OUT => icon!(r#"<path d="M10 4.5H6.5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2H10"/><path d="M14.5 8 19 12l-4.5 4"/><path d="M19 12H9.5"/>"#),

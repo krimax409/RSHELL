@@ -39,10 +39,16 @@ fn main() {
     match command {
         Some(cmd) if ipc::send(cmd) => return,
         Some(Command::Hide | Command::Quit) => return,
-        // A second daemon would steal the socket and orphan the first one.
+        // `daemon` replaces a running daemon (e.g. after an upgrade): ask it to quit and
+        // wait until its socket is gone, so the two never share it.
         None if ipc::alive() => {
-            eprintln!("start-menu: a daemon is already running");
-            return;
+            ipc::send(Command::Quit);
+            for _ in 0..100 {
+                if !ipc::alive() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
         }
         _ => {}
     }

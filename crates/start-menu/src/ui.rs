@@ -10,9 +10,9 @@ use std::time::Duration;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, Bounds, BoxShadow, ClickEvent, Context, Entity,
     FocusHandle, Hsla, ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
-    ScrollStrategy, SharedString, Size, UniformListScrollHandle, Window, WindowBackgroundAppearance,
+    ScrollHandle, SharedString, Size, Window, WindowBackgroundAppearance,
     WindowBounds, WindowHandle, WindowKind, WindowOptions, anchored, deferred, div, ease_out_quint,
-    img, layer_shell::*, point, prelude::*, px, relative, rgb, rgba, svg, uniform_list,
+    img, layer_shell::*, point, prelude::*, px, relative, rgb, rgba, svg,
 };
 
 use crate::apps::{self, AppEntry};
@@ -26,19 +26,23 @@ const PANEL_H: f32 = 720.;
 const GAP_ABOVE_BAR: f32 = 12.;
 const OPEN_ANIMATION: Duration = Duration::from_millis(240);
 const GRID_COLS: usize = 6;
-const GRID_ROWS: usize = 3;
+const PIN_ROWS: usize = 2;
 const TILE_H: f32 = 84.;
 const REC_COLS: usize = 2;
-const REC_MAX: usize = 6;
+const REC_MAX: usize = 4;
 const ROW_H: f32 = 40.;
 const SEARCH_MAX: usize = 40;
+const DEFAULT_OPACITY: f32 = 0.78;
 
 // Windows 11 dark palette.
-fn panel_bg() -> Hsla {
-    rgba(0x202020ff).into()
+/// The acrylic tint: Windows 11's #202020 at the configured opacity. Hyprland blurs
+/// what is behind it (layer rule for namespace `rshell-start-menu`).
+fn panel_bg(opacity: f32) -> Hsla {
+    gpui::Rgba { r: 0x20 as f32 / 255., g: 0x20 as f32 / 255., b: 0x20 as f32 / 255., a: opacity }.into()
 }
+/// A darker band over the tint, so the footer reads as a separate surface.
 fn footer_bg() -> Hsla {
-    rgba(0x1b1b1bf5).into()
+    rgba(0x00000033).into()
 }
 fn stroke() -> Hsla {
     rgba(0xffffff14).into()
@@ -92,36 +96,55 @@ pub struct Shell {
     catalog: Arc<Catalog>,
     state: State,
     user: SharedString,
+    /// Panel tint opacity, 0..1.
+    opacity: f32,
     menu: Option<WindowHandle<Menu>>,
     opening: bool,
 }
 
 impl Shell {
+    /// Re-read on every open, so edits apply without restarting the daemon.
+    fn reload_config(&mut self) {
+        let config = config_file();
+        self.user = config
+            .get("user_name")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(system_user_name)
+            .into();
+        self.opacity = config
+            .get("opacity")
+            .and_then(|v| v.as_f64())
+            .map(|o| (o as f32).clamp(0.55, 1.0))
+            .unwrap_or(DEFAULT_OPACITY);
+    }
+
     pub fn new() -> Self {
         Self {
             catalog: Arc::new(Catalog::empty()),
             state: State::load(),
-            user: user_name().into(),
+            user: SharedString::default(),
+            opacity: DEFAULT_OPACITY,
             menu: None,
             opening: false,
         }
     }
 }
 
-/// `$XDG_CONFIG_HOME/rshell/start-menu.json` may set `{"user_name": "..."}`;
-/// otherwise the GECOS full name, otherwise `$USER`.
-fn user_name() -> String {
+/// `$XDG_CONFIG_HOME/rshell/start-menu.json`, e.g. `{"user_name": "Krimax", "opacity": 0.75}`.
+fn config_file() -> serde_json::Value {
     let config_home = std::env::var_os("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"));
-    let configured = std::fs::read_to_string(config_home.join("rshell/start-menu.json"))
+    std::fs::read_to_string(config_home.join("rshell/start-menu.json"))
         .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|v| v.get("user_name")?.as_str().map(String::from))
-        .filter(|n| !n.trim().is_empty());
-    if let Some(name) = configured {
-        return name;
-    }
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(serde_json::Value::Null)
+}
+
+/// The GECOS full name from /etc/passwd, otherwise `$USER`.
+fn system_user_name() -> String {
     let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
     // Prefer the GECOS full name from /etc/passwd.
     std::fs::read_to_string("/etc/passwd")
@@ -190,7 +213,10 @@ pub fn show(shell: &Entity<Shell>, cx: &mut App) {
     if is_open(shell, cx) || shell.read(cx).opening {
         return;
     }
-    shell.update(cx, |s, _| s.opening = true);
+    shell.update(cx, |s, _| {
+        s.opening = true;
+        s.reload_config();
+    });
     // A full-screen transparent overlay (minus the bar's exclusive zone) with exclusive
     // keyboard focus: a click outside the panel closes the menu, and with Hyprland's
     // follow_mouse the pointer passing over a window cannot steal focus and close it.
@@ -271,15 +297,45 @@ impl Render for Caret {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Page {
-    Home,
-    AllApps,
+enum Section {
+    Pinned,
+    Recommended,
+    All,
 }
 
-#[derive(Clone, Copy)]
-enum AllRow {
-    Letter(char),
-    App(usize),
+/// One row of the scrolling home page. Rows are the direct children of the scroll
+/// container, so a row index is also the `ScrollHandle` item index.
+#[derive(Clone)]
+enum HomeRow {
+    Gap(f32),
+    Header(Section),
+    Hint(&'static str),
+    /// Up to `GRID_COLS` app tiles (pinned apps or the "All" grid).
+    Tiles(Vec<usize>),
+    /// Up to `REC_COLS` recommended apps.
+    Rec(Vec<usize>),
+}
+
+impl HomeRow {
+    /// The apps in a selectable row and how many columns the row is laid out in.
+    fn items(&self) -> Option<(&[usize], usize)> {
+        match self {
+            HomeRow::Tiles(apps) => Some((apps, GRID_COLS)),
+            HomeRow::Rec(apps) => Some((apps, REC_COLS)),
+            _ => None,
+        }
+    }
+}
+
+fn next_item_row(rows: &[HomeRow], from: isize, step: isize) -> Option<usize> {
+    let mut i = from;
+    while i >= 0 && (i as usize) < rows.len() {
+        if rows[i as usize].items().is_some() {
+            return Some(i as usize);
+        }
+        i += step;
+    }
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -333,12 +389,12 @@ pub struct Menu {
     caret: Entity<Caret>,
     query: String,
     results: Vec<usize>,
-    page: Page,
-    /// Keyboard selection in the current page; shown only after arrow keys were used.
+    /// Selected search result.
     sel: usize,
-    keyboard_nav: bool,
-    all_rows: Vec<AllRow>,
-    all_scroll: UniformListScrollHandle,
+    /// Keyboard selection on the home page as (row, column); `None` until an arrow key.
+    home_sel: Option<(usize, usize)>,
+    scroll: ScrollHandle,
+    pins_expanded: bool,
     power_open: bool,
     context_menu: Option<(usize, Point<Pixels>)>,
     was_active: bool,
@@ -382,11 +438,10 @@ impl Menu {
             caret: cx.new(Caret::new),
             query: String::new(),
             results: Vec::new(),
-            page: Page::Home,
             sel: 0,
-            keyboard_nav: false,
-            all_rows: Vec::new(),
-            all_scroll: UniformListScrollHandle::new(),
+            home_sel: None,
+            scroll: ScrollHandle::new(),
+            pins_expanded: false,
             was_active: false,
             closing: false,
         }
@@ -410,9 +465,6 @@ impl Menu {
         let catalog = self.catalog(cx);
         self.results = search::search(&catalog.rows, &self.query);
         self.results.truncate(SEARCH_MAX);
-        if self.page == Page::AllApps {
-            self.build_all_rows(&catalog);
-        }
     }
 
     fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
@@ -422,49 +474,6 @@ impl Menu {
         self.context_menu = None;
         self.refresh_results(cx);
         cx.notify();
-    }
-
-    fn build_all_rows(&mut self, catalog: &Catalog) {
-        self.all_rows.clear();
-        let mut letter = None;
-        for (i, app) in catalog.apps.iter().enumerate() {
-            let first = app
-                .name
-                .chars()
-                .next()
-                .map(|c| if c.is_alphabetic() { c.to_uppercase().next().unwrap_or(c) } else { '#' })
-                .unwrap_or('#');
-            if letter != Some(first) {
-                letter = Some(first);
-                self.all_rows.push(AllRow::Letter(first));
-            }
-            self.all_rows.push(AllRow::App(i));
-        }
-    }
-
-    fn set_page(&mut self, page: Page, cx: &mut Context<Self>) {
-        self.page = page;
-        self.sel = 0;
-        self.power_open = false;
-        if page == Page::AllApps {
-            let catalog = self.catalog(cx);
-            self.build_all_rows(&catalog);
-            self.sel = self.first_app_row(0, 1).unwrap_or(0);
-            self.all_scroll.scroll_to_item(0, ScrollStrategy::Top);
-        }
-        cx.notify();
-    }
-
-    /// Next row index that holds an app, scanning from `from` in direction `step`.
-    fn first_app_row(&self, from: usize, step: isize) -> Option<usize> {
-        let mut i = from as isize;
-        while i >= 0 && (i as usize) < self.all_rows.len() {
-            if matches!(self.all_rows[i as usize], AllRow::App(_)) {
-                return Some(i as usize);
-            }
-            i += step;
-        }
-        None
     }
 
     fn pinned(&self, cx: &App) -> Vec<usize> {
@@ -486,6 +495,37 @@ impl Menu {
             .filter_map(|id| shell.catalog.by_id.get(id).copied())
             .take(REC_MAX)
             .collect()
+    }
+
+    /// The home page as one continuous list: pinned, recommended, then every app.
+    fn home_rows(&self, cx: &App) -> Vec<HomeRow> {
+        let catalog = self.catalog(cx);
+        let pinned = self.pinned(cx);
+        let recommended = self.recommended(cx);
+        let mut rows = vec![HomeRow::Gap(18.), HomeRow::Header(Section::Pinned)];
+        if pinned.is_empty() {
+            rows.push(HomeRow::Hint("Щёлкните приложение правой кнопкой мыши, чтобы закрепить его здесь."));
+        } else {
+            let shown = if self.pins_expanded { pinned.len() } else { pinned.len().min(GRID_COLS * PIN_ROWS) };
+            rows.extend(pinned[..shown].chunks(GRID_COLS).map(|c| HomeRow::Tiles(c.to_vec())));
+        }
+        rows.push(HomeRow::Gap(14.));
+        rows.push(HomeRow::Header(Section::Recommended));
+        if recommended.is_empty() {
+            rows.push(HomeRow::Hint("Здесь появятся приложения, которые вы недавно открывали."));
+        } else {
+            rows.extend(recommended.chunks(REC_COLS).map(|c| HomeRow::Rec(c.to_vec())));
+        }
+        rows.push(HomeRow::Gap(14.));
+        rows.push(HomeRow::Header(Section::All));
+        let all: Vec<usize> = (0..catalog.apps.len()).collect();
+        rows.extend(all.chunks(GRID_COLS).map(|c| HomeRow::Tiles(c.to_vec())));
+        rows.push(HomeRow::Gap(16.));
+        rows
+    }
+
+    fn all_header_row(rows: &[HomeRow]) -> Option<usize> {
+        rows.iter().position(|r| matches!(r, HomeRow::Header(Section::All)))
     }
 
     fn launch(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -510,6 +550,7 @@ impl Menu {
             cx.notify();
         });
         self.context_menu = None;
+        self.home_sel = None;
         cx.notify();
     }
 
@@ -523,20 +564,9 @@ impl Menu {
         if !self.query.is_empty() {
             return self.results.get(self.sel).copied();
         }
-        match self.page {
-            Page::AllApps => match self.all_rows.get(self.sel) {
-                Some(AllRow::App(i)) => Some(*i),
-                _ => None,
-            },
-            Page::Home => {
-                if !self.keyboard_nav {
-                    return None;
-                }
-                let pinned = self.pinned(cx);
-                let rec = self.recommended(cx);
-                pinned.iter().chain(rec.iter()).nth(self.sel).copied()
-            }
-        }
+        let (r, c) = self.home_sel?;
+        let rows = self.home_rows(cx);
+        rows.get(r)?.items()?.0.get(c).copied()
     }
 
     fn move_selection(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -548,57 +578,84 @@ impl Menu {
             self.sel = match key {
                 "up" => self.sel.saturating_sub(1),
                 "down" => (self.sel + 1).min(n - 1),
+                "pageup" => self.sel.saturating_sub(8),
+                "pagedown" => (self.sel + 8).min(n - 1),
                 _ => self.sel,
             };
             return;
         }
-        match self.page {
-            Page::AllApps => {
-                let next = match key {
-                    "up" => self.sel.checked_sub(1).and_then(|i| self.first_app_row(i, -1)),
-                    "down" => self.first_app_row(self.sel + 1, 1),
-                    "pageup" => self.first_app_row(self.sel.saturating_sub(10), 1),
-                    "pagedown" => self
-                        .first_app_row((self.sel + 10).min(self.all_rows.len().saturating_sub(1)), -1),
-                    _ => None,
-                };
-                self.keyboard_nav = true;
-                if let Some(i) = next {
-                    self.sel = i;
-                    self.all_scroll.scroll_to_item(i, ScrollStrategy::Center);
+
+        let rows = self.home_rows(cx);
+        let current = self
+            .home_sel
+            .filter(|(r, c)| rows.get(*r).and_then(HomeRow::items).is_some_and(|(items, _)| *c < items.len()));
+        let Some((r, c)) = current else {
+            self.home_sel = next_item_row(&rows, 0, 1).map(|r| (r, 0));
+            self.scroll.set_offset(point(px(0.), px(0.)));
+            return;
+        };
+        let (items, cols) = rows[r].items().unwrap();
+        let vertical = |row: usize, step: isize, times: usize| {
+            let mut target = row;
+            for _ in 0..times {
+                match next_item_row(&rows, target as isize + step, step) {
+                    Some(t) => target = t,
+                    None => break,
                 }
             }
-            Page::Home => {
-                let n_pin = self.pinned(cx).len().min(GRID_COLS * GRID_ROWS);
-                let n_rec = self.recommended(cx).len();
-                let total = n_pin + n_rec;
-                if total == 0 {
-                    return;
-                }
-                if !self.keyboard_nav {
-                    self.keyboard_nav = true;
-                    self.sel = 0;
-                    return;
-                }
-                let s = self.sel;
-                let in_pins = s < n_pin;
-                self.sel = match key {
-                    "left" => s.saturating_sub(1),
-                    "right" => (s + 1).min(total - 1),
-                    "down" if in_pins && s + GRID_COLS < n_pin => s + GRID_COLS,
-                    "down" if in_pins && n_rec > 0 => n_pin + ((s % GRID_COLS) * REC_COLS / GRID_COLS).min(n_rec - 1),
-                    "down" if !in_pins && s + REC_COLS < total => s + REC_COLS,
-                    "up" if !in_pins && s >= n_pin + REC_COLS => s - REC_COLS,
-                    "up" if !in_pins && n_pin > 0 => {
-                        let col = (s - n_pin) % REC_COLS * GRID_COLS / REC_COLS;
-                        let last_row = (n_pin - 1) / GRID_COLS * GRID_COLS;
-                        (last_row + col).min(n_pin - 1)
-                    }
-                    "up" if in_pins && s >= GRID_COLS => s - GRID_COLS,
-                    _ => s,
+            target
+        };
+        let (nr, nc) = match key {
+            "left" if c > 0 => (r, c - 1),
+            "left" => match next_item_row(&rows, r as isize - 1, -1) {
+                Some(p) => (p, rows[p].items().unwrap().0.len() - 1),
+                None => (r, c),
+            },
+            "right" if c + 1 < items.len() => (r, c + 1),
+            "right" => match next_item_row(&rows, r as isize + 1, 1) {
+                Some(n) => (n, 0),
+                None => (r, c),
+            },
+            "up" | "down" | "pageup" | "pagedown" => {
+                let (step, times) = match key {
+                    "up" => (-1, 1),
+                    "down" => (1, 1),
+                    "pageup" => (-1, 5),
+                    _ => (1, 5),
                 };
+                let t = vertical(r, step, times);
+                // Keep the horizontal position when moving between 6- and 2-column rows.
+                let (titems, tcols) = rows[t].items().unwrap();
+                let frac = (c as f32 + 0.5) / cols as f32;
+                (t, ((frac * tcols as f32) as usize).min(titems.len() - 1))
             }
+            _ => (r, c),
+        };
+        self.home_sel = Some((nr, nc));
+        // Show the section header too when entering a section's first row.
+        let first_in_section = nr > 0 && matches!(rows[nr - 1], HomeRow::Header(_));
+        if first_in_section && next_item_row(&rows, 0, 1) == Some(nr) {
+            self.scroll.set_offset(point(px(0.), px(0.)));
+        } else {
+            self.scroll.scroll_to_item(if first_in_section && key == "up" { nr - 1 } else { nr });
         }
+    }
+
+    /// Tab: jump to "All", and back to the top.
+    fn jump_to_all(&mut self, cx: &mut Context<Self>) {
+        let rows = self.home_rows(cx);
+        let Some(all) = Self::all_header_row(&rows) else { return };
+        let at_all = self
+            .scroll
+            .bounds_for_item(all)
+            .is_some_and(|b| (b.top() - self.scroll.bounds().top()).abs() < px(2.));
+        if at_all {
+            self.scroll.set_offset(point(px(0.), px(0.)));
+        } else {
+            self.scroll.scroll_to_top_of_item(all);
+        }
+        self.home_sel = None;
+        cx.notify();
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -609,8 +666,6 @@ impl Menu {
                 if self.context_menu.take().is_some() || std::mem::take(&mut self.power_open) {
                 } else if !self.query.is_empty() {
                     self.set_query(String::new(), cx);
-                } else if self.page == Page::AllApps {
-                    self.set_page(Page::Home, cx);
                 } else {
                     self.close(window, cx);
                     return;
@@ -634,10 +689,15 @@ impl Menu {
             "up" | "down" | "left" | "right" | "pageup" | "pagedown" => {
                 self.move_selection(&ks.key, cx);
             }
-            "tab" if self.query.is_empty() => {
-                let next = if self.page == Page::Home { Page::AllApps } else { Page::Home };
-                self.set_page(next, cx);
+            "home" if self.query.is_empty() => {
+                self.scroll.set_offset(point(px(0.), px(0.)));
+                self.home_sel = None;
             }
+            "end" if self.query.is_empty() => {
+                self.scroll.scroll_to_bottom();
+                self.home_sel = None;
+            }
+            "tab" if self.query.is_empty() => self.jump_to_all(cx),
             _ => {
                 if m.control || m.alt || m.platform || m.function {
                     return;
@@ -724,28 +784,13 @@ impl Menu {
             .items_center()
             .gap(px(10.))
             .rounded_full()
-            .bg(rgba(0x1c1c1cff))
+            .bg(rgba(0x0000003a))
             .border_1()
             .border_color(rgba(0xffffff1a))
             .text_size(px(14.))
             .child(svg().path(assets::SEARCH).size(px(16.)).flex_none().text_color(text2()))
             .child(text)
             .into_any_element()
-    }
-
-    fn section_header(
-        title: &'static str,
-        button: Option<(&'static str, bool, AnyElement)>,
-    ) -> impl IntoElement {
-        div()
-            .px(px(52.))
-            .h(px(32.))
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_between()
-            .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).child(title))
-            .children(button.map(|(_, _, el)| el))
     }
 
     fn pill_button(
@@ -783,220 +828,171 @@ impl Menu {
         if selected { rgba(0xffffffe0).into() } else { gpui::transparent_black() }
     }
 
-    fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let catalog = self.catalog(cx);
-        let pinned = self.pinned(cx);
-        let recommended = self.recommended(cx);
-        let sel = if self.keyboard_nav { Some(self.sel) } else { None };
-        let n_pin_visible = pinned.len().min(GRID_COLS * GRID_ROWS);
-
-        let all_apps = Self::pill_button(
-            "all-apps",
-            "Все приложения",
-            assets::CHEVRON_RIGHT,
-            false,
-            cx.listener(|menu, _, _, cx| menu.set_page(Page::AllApps, cx)),
-        );
-
-        let mut tiles: Vec<_> = pinned.iter().enumerate().map(|(pos, &i)| {
-            let app = &catalog.apps[i];
-            let selected = sel == Some(pos) && pos < n_pin_visible;
-            div()
-                .id(("pin", i))
-                .w(relative(1. / GRID_COLS as f32))
-                .flex_none()
-                .h(px(TILE_H))
-                .flex()
-                .flex_col()
-                .items_center()
-                .pt(px(14.))
-                .gap(px(8.))
-                .rounded(px(4.))
-                .border_2()
-                .border_color(Self::focus_ring(selected))
-                .when(selected, |d| d.bg(hover_bg()))
-                .hover(|s| s.bg(hover_bg()))
-                .active(|s| s.bg(press_bg()).opacity(0.85))
-                .on_click(Self::launch_listener(i, cx))
-                .on_mouse_down(MouseButton::Right, Self::context_listener(i, cx))
-                .child(Self::app_icon(app, 32.))
-                .child(
-                    div()
-                        .w_full()
-                        .px(px(6.))
-                        .text_size(px(12.))
-                        .text_center()
-                        .text_color(text1())
-                        .truncate()
-                        .child(app.name.clone()),
-                )
-        }).collect();
-        // Explicit rows: six 1/6-wide tiles can round past the row width and wrap early.
-        let mut rows = Vec::new();
-        while !tiles.is_empty() {
-            let rest = tiles.split_off(tiles.len().min(GRID_COLS));
-            let row: Vec<_> = std::mem::replace(&mut tiles, rest);
-            rows.push(div().flex().w_full().children(row));
-        }
-
-        let grid = div()
-            .id("pinned-grid")
-            .mx(px(32.))
-            .h(px(TILE_H * GRID_ROWS as f32))
-            .flex_none()
-            .overflow_y_scroll()
-            .child(div().flex().flex_col().children(rows));
-
-        let rec_items = recommended.iter().enumerate().map(|(pos, &i)| {
-            let app = &catalog.apps[i];
-            let selected = sel == Some(n_pin_visible + pos);
-            div()
-                .id(("rec", i))
-                .w(relative(1. / REC_COLS as f32))
-                .h(px(56.))
-                .px(px(14.))
-                .flex()
-                .items_center()
-                .gap(px(14.))
-                .rounded(px(4.))
-                .border_2()
-                .border_color(Self::focus_ring(selected))
-                .when(selected, |d| d.bg(hover_bg()))
-                .hover(|s| s.bg(hover_bg()))
-                .active(|s| s.bg(press_bg()))
-                .on_click(Self::launch_listener(i, cx))
-                .on_mouse_down(MouseButton::Right, Self::context_listener(i, cx))
-                .child(Self::app_icon(app, 32.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .min_w_0()
-                        .child(div().text_size(px(12.)).text_color(text1()).truncate().child(app.name.clone()))
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(text3())
-                                .truncate()
-                                .child(app.subtitle().to_string()),
-                        ),
-                )
-        });
-
-        let empty_rec = recommended.is_empty().then(|| {
-            div()
-                .px(px(52.))
-                .pt(px(8.))
-                .text_size(px(12.))
-                .text_color(text3())
-                .child("Здесь появятся приложения, которые вы недавно открывали.")
-        });
-
+    fn tile(&self, r: usize, c: usize, i: usize, app: &AppEntry, cx: &mut Context<Self>) -> AnyElement {
+        let selected = self.home_sel == Some((r, c));
         div()
+            .id(("tile", r * GRID_COLS + c))
+            .w(relative(1. / GRID_COLS as f32))
+            .h(px(TILE_H))
+            .flex_none()
             .flex()
             .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(div().h(px(24.)))
-            .child(Self::section_header("Закреплённые", Some(("all", true, all_apps))))
-            .child(div().h(px(6.)))
-            .when(pinned.is_empty(), |d| {
-                d.child(
-                    div()
-                        .px(px(52.))
-                        .h(px(TILE_H * GRID_ROWS as f32))
-                        .text_size(px(12.))
-                        .text_color(text3())
-                        .child("Щёлкните приложение правой кнопкой, чтобы закрепить его здесь."),
-                )
-            })
-            .when(!pinned.is_empty(), |d| d.child(grid))
-            .child(div().h(px(18.)))
-            .child(Self::section_header("Рекомендуем", None))
-            .child(div().h(px(6.)))
-            .child(div().mx(px(32.)).flex().flex_wrap().children(rec_items))
-            .children(empty_rec)
+            .items_center()
+            .pt(px(14.))
+            .gap(px(8.))
+            .rounded(px(4.))
+            .border_2()
+            .border_color(Self::focus_ring(selected))
+            .when(selected, |d| d.bg(hover_bg()))
+            .hover(|s| s.bg(hover_bg()))
+            .active(|s| s.bg(press_bg()).opacity(0.85))
+            .on_click(Self::launch_listener(i, cx))
+            .on_mouse_down(MouseButton::Right, Self::context_listener(i, cx))
+            .child(Self::app_icon(app, 32.))
+            .child(
+                div()
+                    .w_full()
+                    .px(px(6.))
+                    .text_size(px(12.))
+                    .text_center()
+                    .text_color(text1())
+                    .truncate()
+                    .child(app.name.clone()),
+            )
             .into_any_element()
     }
 
-    fn render_all_apps(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let back = Self::pill_button(
-            "back",
-            "Назад",
-            assets::CHEVRON_LEFT,
-            true,
-            cx.listener(|menu, _, _, cx| menu.set_page(Page::Home, cx)),
-        );
-        let catalog = self.catalog(cx);
-        let rows = self.all_rows.clone();
-        let sel = self.sel;
-        let keyboard = self.keyboard_nav;
-        let view = cx.entity();
-        let list = uniform_list("all-apps-list", rows.len(), move |range, _window, _cx| {
-            range
-                .map(|ix| match rows[ix] {
-                    AllRow::Letter(c) => div()
-                        .id(ix)
-                        .h(px(ROW_H))
-                        .px(px(14.))
-                        .flex()
-                        .items_end()
-                        .pb(px(8.))
-                        .text_size(px(13.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(text2())
-                        .child(c.to_string())
-                        .into_any_element(),
-                    AllRow::App(i) => {
-                        let app = &catalog.apps[i];
-                        let selected = keyboard && sel == ix;
-                        let launch = view.clone();
-                        let context = view.clone();
+    fn rec_item(&self, r: usize, c: usize, i: usize, app: &AppEntry, cx: &mut Context<Self>) -> AnyElement {
+        let selected = self.home_sel == Some((r, c));
+        div()
+            .id(("rec", r * REC_COLS + c))
+            .w(relative(1. / REC_COLS as f32))
+            .h(px(56.))
+            .flex_none()
+            .px(px(14.))
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .rounded(px(4.))
+            .border_2()
+            .border_color(Self::focus_ring(selected))
+            .when(selected, |d| d.bg(hover_bg()))
+            .hover(|s| s.bg(hover_bg()))
+            .active(|s| s.bg(press_bg()))
+            .on_click(Self::launch_listener(i, cx))
+            .on_mouse_down(MouseButton::Right, Self::context_listener(i, cx))
+            .child(Self::app_icon(app, 32.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .child(div().text_size(px(12.)).text_color(text1()).truncate().child(app.name.clone()))
+                    .child(
                         div()
-                            .id(ix)
-                            .h(px(ROW_H))
-                            .px(px(14.))
-                            .flex()
-                            .items_center()
-                            .gap(px(14.))
-                            .rounded(px(4.))
-                            .border_2()
-                            .border_color(Menu::focus_ring(selected))
-                            .when(selected, |d| d.bg(hover_bg()))
-                            .hover(|s| s.bg(hover_bg()))
-                            .active(|s| s.bg(press_bg()))
-                            .on_click(move |_, window, cx| {
-                                launch.update(cx, |menu, cx| menu.launch(i, window, cx))
-                            })
-                            .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
-                                let pos = ev.position;
-                                context.update(cx, |menu, cx| {
-                                    menu.power_open = false;
-                                    menu.context_menu = Some((i, pos));
-                                    cx.notify();
-                                });
-                                cx.stop_propagation();
-                            })
-                            .child(Self::app_icon(app, 24.))
-                            .child(div().text_size(px(13.)).text_color(text1()).truncate().child(app.name.clone()))
-                            .into_any_element()
-                    }
-                })
-                .collect::<Vec<_>>()
-        })
-        .track_scroll(&self.all_scroll)
-        .flex_1()
-        .min_h_0();
+                            .text_size(px(11.))
+                            .text_color(text3())
+                            .truncate()
+                            .child(app.subtitle().to_string()),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// One scroll surface, like the 2025 Windows 11 Start: pinned, recommended, all apps.
+    fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let catalog = self.catalog(cx);
+        let rows = self.home_rows(cx);
+        let n_pinned = self.pinned(cx).len();
+        let n_apps = catalog.apps.len();
+
+        let mut children: Vec<AnyElement> = Vec::with_capacity(rows.len());
+        for (r, row) in rows.iter().enumerate() {
+            let el = match row {
+                HomeRow::Gap(h) => div().h(px(*h)).flex_none().into_any_element(),
+                HomeRow::Hint(text) => div()
+                    .px(px(52.))
+                    .py(px(10.))
+                    .flex_none()
+                    .text_size(px(12.))
+                    .text_color(text3())
+                    .child(*text)
+                    .into_any_element(),
+                HomeRow::Header(section) => {
+                    let (title, button): (&'static str, Option<AnyElement>) = match section {
+                        Section::Pinned => (
+                            "Закреплённые",
+                            (n_pinned > GRID_COLS * PIN_ROWS).then(|| {
+                                let expanded = self.pins_expanded;
+                                Self::pill_button(
+                                    "pins-more",
+                                    if expanded { "Свернуть" } else { "Показать все" },
+                                    if expanded { assets::CHEVRON_UP } else { assets::CHEVRON_DOWN },
+                                    false,
+                                    cx.listener(|menu, _, _, cx| {
+                                        menu.pins_expanded = !menu.pins_expanded;
+                                        menu.home_sel = None;
+                                        cx.notify();
+                                    }),
+                                )
+                            }),
+                        ),
+                        Section::Recommended => ("Рекомендуем", None),
+                        Section::All => ("Все", None),
+                    };
+                    let count = (*section == Section::All)
+                        .then(|| div().text_size(px(12.)).text_color(text3()).child(format!("{n_apps}")));
+                    div()
+                        .px(px(52.))
+                        .h(px(32.))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .gap(px(8.))
+                                .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+                                .children(count),
+                        )
+                        .children(button)
+                        .into_any_element()
+                }
+                HomeRow::Tiles(apps) => div()
+                    .mx(px(32.))
+                    .flex()
+                    .flex_none()
+                    .children(
+                        apps.iter()
+                            .enumerate()
+                            .map(|(c, &i)| self.tile(r, c, i, &catalog.apps[i], cx)),
+                    )
+                    .into_any_element(),
+                HomeRow::Rec(apps) => div()
+                    .mx(px(32.))
+                    .flex()
+                    .flex_none()
+                    .children(
+                        apps.iter()
+                            .enumerate()
+                            .map(|(c, &i)| self.rec_item(r, c, i, &catalog.apps[i], cx)),
+                    )
+                    .into_any_element(),
+            };
+            children.push(el);
+        }
 
         div()
-            .flex()
-            .flex_col()
+            .id("home-scroll")
             .flex_1()
             .min_h_0()
-            .child(div().h(px(24.)))
-            .child(Self::section_header("Все приложения", Some(("back", true, back))))
-            .child(div().h(px(6.)))
-            .child(div().flex().flex_col().flex_1().min_h_0().px(px(38.)).pb(px(8.)).child(list))
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .children(children)
             .into_any_element()
     }
 
@@ -1333,8 +1329,6 @@ impl Render for Menu {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body: AnyElement = if !self.query.is_empty() {
             self.render_search(cx).into_any_element()
-        } else if self.page == Page::AllApps {
-            self.render_all_apps(cx).into_any_element()
         } else {
             self.render_home(cx).into_any_element()
         };
@@ -1350,7 +1344,7 @@ impl Render for Menu {
             .flex()
             .flex_col()
             .rounded(px(8.))
-            .bg(panel_bg())
+            .bg(panel_bg(self.shell.read(cx).opacity))
             .border_1()
             .border_color(stroke())
             .shadow(vec![
@@ -1394,8 +1388,8 @@ impl Render for Menu {
             .key_context("StartMenu")
             .on_key_down(cx.listener(Self::on_key))
             .on_mouse_move(cx.listener(|menu, _, _, cx| {
-                if menu.keyboard_nav && menu.query.is_empty() && menu.page == Page::Home {
-                    menu.keyboard_nav = false;
+                if menu.home_sel.is_some() && menu.query.is_empty() {
+                    menu.home_sel = None;
                     cx.notify();
                 }
             }))
