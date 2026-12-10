@@ -10,6 +10,7 @@
 //! command channel; snapshots and menu trees come back as [`TrayEvent`]s. See `main.rs`
 //! (`tray-dump`) for a read-only debugging client.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -1296,10 +1297,43 @@ fn find_in_theme_path(directory: &str, name: &str) -> Option<PathBuf> {
     walk(root, 0, &wanted)
 }
 
+type IconKey = (String, Option<String>);
+
+thread_local! {
+    /// Item signals (a `NewToolTip` every few seconds here) re-read the whole item, and each
+    /// read used to walk the icon theme and `IconThemePath` again. One entry per distinct
+    /// `(icon name, IconThemePath)` for the lifetime of the tray worker thread.
+    static ICON_CACHE: RefCell<HashMap<IconKey, Option<PathBuf>>> = RefCell::new(HashMap::new());
+}
+
+/// Pure memoization step, split out so the cache logic can be tested without the filesystem.
+fn cached_icon(
+    cache: &mut HashMap<IconKey, Option<PathBuf>>,
+    name: &str,
+    theme_path: Option<&str>,
+    resolve: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let key = (name.to_string(), theme_path.map(str::to_string));
+    if let Some(path) = cache.get(&key) {
+        return path.clone();
+    }
+    let path = resolve();
+    cache.insert(key, path.clone());
+    path
+}
+
 fn resolve_icon_name(name: &str, theme_path: Option<&str>) -> Option<PathBuf> {
     if name.is_empty() {
         return None;
     }
+    ICON_CACHE.with(|cache| {
+        cached_icon(&mut cache.borrow_mut(), name, theme_path, || {
+            resolve_icon_name_uncached(name, theme_path)
+        })
+    })
+}
+
+fn resolve_icon_name_uncached(name: &str, theme_path: Option<&str>) -> Option<PathBuf> {
     let path = Path::new(name);
     if path.is_absolute() && path.is_file() {
         return Some(path.to_path_buf());
@@ -1700,6 +1734,52 @@ mod tests {
         assert!(!valid_pixmap(&(-1, 1, vec![0; 4])));
         assert!(!valid_pixmap(&(0, 1, vec![])));
         assert!(choose_pixmap(&[(2048, 1, vec![0; 2048 * 4])]).is_none());
+    }
+
+    #[test]
+    fn caches_icon_lookups() {
+        let mut cache = HashMap::new();
+        let lookups = std::cell::Cell::new(0);
+        let mut lookup = |theme_path: Option<&str>| {
+            cached_icon(&mut cache, "icon", theme_path, || {
+                lookups.set(lookups.get() + 1);
+                Some(PathBuf::from("/usr/share/icons/icon.png"))
+            })
+        };
+        assert_eq!(
+            lookup(None),
+            Some(PathBuf::from("/usr/share/icons/icon.png"))
+        );
+        assert_eq!(
+            lookup(None),
+            Some(PathBuf::from("/usr/share/icons/icon.png"))
+        );
+        assert_eq!(lookups.get(), 1);
+
+        // A different IconThemePath is a separate key, and caches its own miss/hit.
+        assert_eq!(
+            lookup(Some("/app/icons")),
+            Some(PathBuf::from("/usr/share/icons/icon.png"))
+        );
+        assert_eq!(lookups.get(), 2);
+        assert_eq!(
+            lookup(Some("/app/icons")),
+            Some(PathBuf::from("/usr/share/icons/icon.png"))
+        );
+        assert_eq!(lookups.get(), 2);
+        drop(lookup);
+
+        // A miss is cached too: absent icons are just as expensive to look up.
+        let misses = std::cell::Cell::new(0);
+        let miss = |cache: &mut HashMap<IconKey, Option<PathBuf>>| {
+            cached_icon(cache, "missing", None, || {
+                misses.set(misses.get() + 1);
+                None
+            })
+        };
+        assert_eq!(miss(&mut cache), None);
+        assert_eq!(miss(&mut cache), None);
+        assert_eq!(misses.get(), 1);
     }
 
     fn own(value: Value<'static>) -> OwnedValue {
