@@ -255,13 +255,21 @@ fn global_bars(cx: &App) -> Option<Entity<Bars>> {
 
 /// Called by the Start menu when it opens or starts closing.
 pub fn menu_state_changed(open: bool, cx: &mut App) {
-    if let Some(bars) = global_bars(cx) {
-        bars.update(cx, |b, cx| {
-            if b.menu_open != open {
-                b.menu_open = open;
-                cx.notify();
-            }
-        });
+    let Some(bars) = global_bars(cx) else { return };
+    bars.update(cx, |b, cx| {
+        if open {
+            // One menu at a time: the Start menu is opened from a key binding, not from
+            // the bar, so a bar popup would stay above it (top layer), keep grabbing
+            // clicks and hold the bar up. A tray reply in flight must not reopen one.
+            b.tray_menu = None;
+        }
+        if b.menu_open != open {
+            b.menu_open = open;
+            cx.notify();
+        }
+    });
+    if open {
+        popup::close_all(cx);
     }
 }
 
