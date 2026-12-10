@@ -1301,38 +1301,37 @@ impl BarView {
         let mut row = div().flex().flex_none().items_center();
         let shown = |it: &TrayItem| it.status != tray::Status::Passive;
         let hidden: Vec<&TrayItem> = model.tray.iter().filter(|it| shown(it) && model.is_tray_hidden(it)).collect();
-        if !hidden.is_empty() {
+        // The drawer's chevron goes right of the icons on the bar.
+        let chevron = (!hidden.is_empty()).then(|| {
             let attention = hidden.iter().any(|it| it.status == tray::Status::NeedsAttention);
             let tag = format!("TRAY · {:02}", hidden.len());
-            row = row.child(
-                div()
-                    .id("tray-hidden")
-                    .relative()
-                    .flex_none()
-                    .w(px(24.))
-                    .h(px(BAR_H))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(|s| s.bg(theme::hover()))
-                    .active(|s| s.bg(theme::press()))
-                    .child(svg().path(assets::CHEVRON_UP).size(px(12.)).text_color(theme::ink2()))
-                    .children(attention.then(|| div().absolute().bottom(px(6.)).left(px(10.)).size(px(4.)).bg(theme::accent())))
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        // A click on the chevron while the drawer is open only closes it
-                        // (the bar's capture handler already did).
-                        if !std::mem::take(&mut view.drawer_was_open) {
-                            view.tray_drawer(window, cx);
-                        }
-                    }))
-                    .on_hover(cx.listener(move |view, hovered: &bool, window, cx| {
-                        view.close_tip(cx);
-                        if *hovered {
-                            view.open_tip_later("Hidden icons".into(), tag.clone(), window, cx);
-                        }
-                    })),
-            );
-        }
+            div()
+                .id("tray-hidden")
+                .relative()
+                .flex_none()
+                .w(px(24.))
+                .h(px(BAR_H))
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(theme::hover()))
+                .active(|s| s.bg(theme::press()))
+                .child(svg().path(assets::CHEVRON_UP).size(px(12.)).text_color(theme::ink2()))
+                .children(attention.then(|| div().absolute().bottom(px(6.)).left(px(10.)).size(px(4.)).bg(theme::accent())))
+                .on_click(cx.listener(|view, _, window, cx| {
+                    // A click on the chevron while the drawer is open only closes it
+                    // (the bar's capture handler already did).
+                    if !std::mem::take(&mut view.drawer_was_open) {
+                        view.tray_drawer(window, cx);
+                    }
+                }))
+                .on_hover(cx.listener(move |view, hovered: &bool, window, cx| {
+                    view.close_tip(cx);
+                    if *hovered {
+                        view.open_tip_later("Hidden icons".into(), tag.clone(), window, cx);
+                    }
+                }))
+        });
         for (i, item) in model.tray.iter().enumerate().filter(|(_, it)| shown(it) && !model.is_tray_hidden(it)) {
             let icon: AnyElement = match tray_image(&item.icon, TRAY_ICON) {
                 Some(src) => img(src).size(px(TRAY_ICON)).flex_none().into_any_element(),
@@ -1389,7 +1388,7 @@ impl BarView {
                 }));
             row = row.child(cell);
         }
-        row.into_any_element()
+        row.children(chevron).into_any_element()
     }
 
     fn tray_cmd(&self, cmd: TrayCmd, cx: &App) {
