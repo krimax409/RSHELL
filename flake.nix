@@ -38,7 +38,16 @@
       start-menu = rustPlatform.buildRustPackage {
         pname = "start-menu";
         version = "0.1.0";
-        src = pkgs.lib.cleanSource ./.;
+        # Only what the build reads, so documentation edits keep the same store path.
+        src = pkgs.lib.fileset.toSource {
+          root = ./.;
+          fileset = pkgs.lib.fileset.unions [
+            ./Cargo.toml
+            ./Cargo.lock
+            ./rust-toolchain.toml
+            ./crates
+          ];
+        };
         cargoLock.lockFile = ./Cargo.lock;
         cargoBuildFlags = [ "-p" "start-menu" ];
         doCheck = false;
