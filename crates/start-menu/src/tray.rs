@@ -579,6 +579,9 @@ impl Backend {
                 }
             }
             (SNI_IFACE | SNI_IFACE_FALLBACK, member) if is_item_signal(member) => {
+                if is_icon_signal(member) {
+                    forget_cached_icons();
+                }
                 if let Some(sender) = header.sender() {
                     self.request_owner_reads(sender.as_str());
                 }
@@ -969,6 +972,14 @@ fn is_item_signal(member: &str) -> bool {
     )
 }
 
+/// Signals that can change what an icon name resolves to. A name may be announced before the
+/// app writes its file, and `IconThemePath` may point elsewhere afterwards, so cached misses
+/// (and stale paths) must not outlive these. `NewToolTip` and the other frequent re-read
+/// signals deliberately keep the cache: they are the reason it exists.
+fn is_icon_signal(member: &str) -> bool {
+    matches!(member, "NewIcon" | "NewAttentionIcon" | "NewIconThemePath")
+}
+
 async fn register_host(conn: &Connection, host: &str) -> zbus::Result<Vec<String>> {
     call(
         conn,
@@ -1302,8 +1313,13 @@ type IconKey = (String, Option<String>);
 thread_local! {
     /// Item signals (a `NewToolTip` every few seconds here) re-read the whole item, and each
     /// read used to walk the icon theme and `IconThemePath` again. One entry per distinct
-    /// `(icon name, IconThemePath)` for the lifetime of the tray worker thread.
+    /// `(icon name, IconThemePath)` for the lifetime of the tray worker thread, dropped on
+    /// icon changes so a miss cannot outlive the file or theme it was looking for.
     static ICON_CACHE: RefCell<HashMap<IconKey, Option<PathBuf>>> = RefCell::new(HashMap::new());
+}
+
+fn forget_cached_icons() {
+    ICON_CACHE.with(|cache| cache.borrow_mut().clear());
 }
 
 /// Pure memoization step, split out so the cache logic can be tested without the filesystem.
@@ -1780,6 +1796,44 @@ mod tests {
         assert_eq!(miss(&mut cache), None);
         assert_eq!(miss(&mut cache), None);
         assert_eq!(misses.get(), 1);
+    }
+
+    #[test]
+    fn icon_signals_forget_cached_lookups() {
+        assert!(is_icon_signal("NewIcon"));
+        assert!(is_icon_signal("NewAttentionIcon"));
+        assert!(is_icon_signal("NewIconThemePath"));
+        // The signal that re-reads an item every few seconds must keep the negative cache.
+        assert!(!is_icon_signal("NewToolTip"));
+
+        let warm = || {
+            ICON_CACHE.with(|cache| {
+                cache
+                    .borrow_mut()
+                    .insert(("missing".to_string(), None), None);
+            })
+        };
+        let (tx, _rx) = unbounded();
+        let mut backend = Backend::new(tx);
+        let signal = |member: &str| {
+            Message::signal("/StatusNotifierItem", SNI_IFACE, member)
+                .expect("static signal")
+                .build(&(":1.9",))
+                .expect("signal body")
+        };
+
+        warm();
+        backend.handle_signal(signal("NewToolTip"));
+        assert_eq!(ICON_CACHE.with(|cache| cache.borrow().len()), 1);
+
+        for member in ["NewIcon", "NewAttentionIcon", "NewIconThemePath"] {
+            warm();
+            backend.handle_signal(signal(member));
+            assert!(
+                ICON_CACHE.with(|cache| cache.borrow().is_empty()),
+                "{member} must forget cached lookups"
+            );
+        }
     }
 
     fn own(value: Value<'static>) -> OwnedValue {
