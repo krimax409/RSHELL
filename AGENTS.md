@@ -145,23 +145,25 @@ nix develop -c ./target/debug/start-menu            # ваш код; quit — з
 systemctl --user start rshell-start-menu.service      # вернуть как было
 ```
 
-**Сначала проверяйте в headless-композиторе.** Меню берёт клавиатуру эксклюзивно: открытое
-на экране пользователя, оно забирает себе то, что он печатает в этот момент. Отдельный sway
-на другом `WAYLAND_DISPLAY` не трогает ни экран, ни ввод, и у него свой сокет демона:
+**Сначала проверяйте в headless-композиторе** — навык `background-ui-checks`
+(`~/.agents/skills/background-ui-checks/scripts/bgwl`). Меню берёт клавиатуру эксклюзивно:
+открытое на экране пользователя, оно забирает себе то, что он печатает в этот момент.
+Отдельный sway на другом `WAYLAND_DISPLAY` не трогает ни экран, ни ввод, у него свой
+сокет демона, и варианты (`scale`, `opacity`, фикстуры) можно гонять параллельно:
 
 ```sh
-SWAY=$(nix build --no-link --print-out-paths nixpkgs#sway)/bin/sway
-printf 'output HEADLESS-1 resolution 2560x1440 bg #2a3b55 solid_color\n' > /tmp/h.conf
-env -u WAYLAND_DISPLAY WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=gles2 \
-  SWAYSOCK=/tmp/h.sock $SWAY -c /tmp/h.conf &     # создаст wayland-N, обычно wayland-2
-WAYLAND_DISPLAY=wayland-2 VK_DRIVER_FILES=… __EGL_VENDOR_LIBRARY_FILENAMES=… \
-  nix develop -c sh -c './target/debug/start-menu daemon & sleep 2; ./target/debug/start-menu show'
-WAYLAND_DISPLAY=wayland-2 grim -g "900,620 760x830" out.png   # бара нет, панель ниже
+B=~/.agents/skills/background-ui-checks/scripts/bgwl
+export VK_DRIVER_FILES=… __EGL_VENDOR_LIBRARY_FILENAMES=…     # как у interim-юнита
+$B up sm-a && $B run sm-a -E XDG_CONFIG_HOME=/tmp/v/a -- ./result/bin/start-menu daemon
+sleep 2; $B exec sm-a -- ./result/bin/start-menu show; sleep 0.8
+$B shot sm-a out.png "900,600 760x840"        # бара нет, панель ниже, blur нет
+$B down --all && $B status                    # перед ответом — всегда
 ```
 
-`wtype` с тем же `WAYLAND_DISPLAY` печатает только в headless-меню. Blur там нет. Набор
-худших названий (длинные, однобуквенные, CJK, эмодзи, без иконки, длинное имя папки)
-собирает `scripts/worst-case-fixture.sh`: запускайте демон с напечатанными им `XDG_*`.
+В подменённый `XDG_CONFIG_HOME` положите ссылку на `~/.config/fontconfig`, иначе шрифт
+другой. Набор худших названий (длинные, однобуквенные, CJK, эмодзи, без иконки, длинное
+имя папки) собирает `scripts/worst-case-fixture.sh`: передайте напечатанные им `XDG_*`
+через `-E`.
 
 Скриншоты и клавиши на настоящем экране:
 
