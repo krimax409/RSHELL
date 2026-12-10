@@ -53,6 +53,11 @@ pub fn send(cmd: Command) -> bool {
     }
 }
 
+/// Whether a daemon answers on the socket.
+pub fn alive() -> bool {
+    UnixStream::connect(socket_path()).is_ok()
+}
+
 /// Binds the socket (replacing a stale one) and forwards commands from a listener thread.
 pub fn listen(tx: UnboundedSender<Command>) -> std::io::Result<()> {
     let path = socket_path();

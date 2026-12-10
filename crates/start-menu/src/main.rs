@@ -39,6 +39,11 @@ fn main() {
     match command {
         Some(cmd) if ipc::send(cmd) => return,
         Some(Command::Hide | Command::Quit) => return,
+        // A second daemon would steal the socket and orphan the first one.
+        None if ipc::alive() => {
+            eprintln!("start-menu: a daemon is already running");
+            return;
+        }
         _ => {}
     }
     let show_now = matches!(command, Some(Command::Toggle | Command::Show));
