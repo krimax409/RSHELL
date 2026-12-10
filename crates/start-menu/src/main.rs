@@ -13,7 +13,13 @@ mod icons;
 mod ipc;
 mod search;
 mod state;
+// The tray worker is an API for the UI, which is wired up separately. `pub` keeps its not-yet-
+// constructed command variants free of dead-code warnings in this binary crate.
+pub mod tray;
 mod ui;
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use gpui::AppContext as _;
@@ -21,6 +27,11 @@ use ipc::Command;
 
 fn main() {
     let arg = std::env::args().nth(1).unwrap_or_else(|| "toggle".into());
+    // Debug-only, read-only tray inspection; must run before any daemon/IPC logic.
+    if arg == "tray-dump" {
+        tray_dump();
+        return;
+    }
     let command = match arg.as_str() {
         "daemon" => None,
         "-h" | "--help" | "help" => {
@@ -93,4 +104,130 @@ fn main() {
             })
             .detach();
         });
+}
+
+/// `start-menu tray-dump`: starts the tray backend, waits for the first snapshot, prints every
+/// item, then asks for each item's menu and prints the trees. Read-only: it never activates an
+/// item nor clicks a menu entry.
+fn tray_dump() {
+    let (events_tx, mut events_rx) = futures::channel::mpsc::unbounded();
+    let commands = tray::spawn(events_tx);
+
+    let items_deadline = Instant::now() + Duration::from_millis(1500);
+    let items = futures::executor::block_on(async {
+        let mut items = Vec::new();
+        while Instant::now() < items_deadline {
+            let remaining = items_deadline.saturating_duration_since(Instant::now());
+            match recv_tray_event(&mut events_rx, remaining).await {
+                Some(tray::TrayEvent::Items(snapshot)) => items = snapshot,
+                Some(tray::TrayEvent::Menu { .. }) => {}
+                None => break,
+            }
+        }
+        items
+    });
+
+    println!("tray: {} item(s)", items.len());
+    if items.is_empty() {
+        eprintln!("start-menu: no items (is org.kde.StatusNotifierWatcher running?)");
+    }
+    for item in &items {
+        println!("- key: {}", item.key);
+        println!("  id: {:?}", item.id);
+        println!("  title: {:?}", item.title);
+        println!("  tooltip: {:?}", item.tooltip);
+        println!("  status: {}", status_name(&item.status));
+        println!("  icon: {}", describe_icon(&item.icon));
+        println!("  has_menu: {}", item.has_menu);
+        println!("  item_is_menu: {}", item.item_is_menu);
+    }
+
+    for item in items.iter().filter(|item| item.has_menu) {
+        let _ = commands.unbounded_send(tray::TrayCmd::OpenMenu {
+            key: item.key.clone(),
+        });
+    }
+
+    let expected_menus = items.iter().filter(|item| item.has_menu).count();
+    let menus_deadline = Instant::now() + Duration::from_millis(2000);
+    let menus = futures::executor::block_on(async {
+        let mut menus = HashMap::new();
+        while menus.len() < expected_menus && Instant::now() < menus_deadline {
+            let remaining = menus_deadline.saturating_duration_since(Instant::now());
+            match recv_tray_event(&mut events_rx, remaining).await {
+                Some(tray::TrayEvent::Menu { key, root }) => {
+                    menus.insert(key, root);
+                }
+                Some(tray::TrayEvent::Items(_)) => {}
+                None => break,
+            }
+        }
+        menus
+    });
+
+    for item in items.iter().filter(|item| item.has_menu) {
+        match menus.get(&item.key) {
+            Some(root) => {
+                println!(
+                    "menu {}: {} top-level entr{}",
+                    item.key,
+                    root.children.len(),
+                    if root.children.len() == 1 { "y" } else { "ies" }
+                );
+                print_menu_nodes(&root.children, 1);
+            }
+            None => println!("menu {}: no reply", item.key),
+        }
+    }
+}
+
+async fn recv_tray_event(
+    events: &mut futures::channel::mpsc::UnboundedReceiver<tray::TrayEvent>,
+    timeout: Duration,
+) -> Option<tray::TrayEvent> {
+    let next = events.next();
+    let timer = async_io::Timer::after(timeout);
+    futures::pin_mut!(next, timer);
+    match futures::future::select(next, timer).await {
+        futures::future::Either::Left((event, _)) => event,
+        futures::future::Either::Right(_) => None,
+    }
+}
+
+fn status_name(status: &tray::Status) -> &'static str {
+    match status {
+        tray::Status::Passive => "Passive",
+        tray::Status::Active => "Active",
+        tray::Status::NeedsAttention => "NeedsAttention",
+    }
+}
+
+fn describe_icon(icon: &tray::TrayIcon) -> String {
+    match icon {
+        tray::TrayIcon::None => "none".to_string(),
+        tray::TrayIcon::Path(path) => format!("path {}", path.display()),
+        tray::TrayIcon::Pixmap { width, height, .. } => format!("pixmap {width}x{height}"),
+    }
+}
+
+fn print_menu_nodes(nodes: &[tray::MenuNode], depth: usize) {
+    let indent = "  ".repeat(depth);
+    for node in nodes {
+        let toggle = match node.toggle {
+            Some((kind, true)) => match kind {
+                tray::ToggleKind::Checkmark => "checkmark:on",
+                tray::ToggleKind::Radio => "radio:on",
+            },
+            Some((kind, false)) => match kind {
+                tray::ToggleKind::Checkmark => "checkmark:off",
+                tray::ToggleKind::Radio => "radio:off",
+            },
+            None => "-",
+        };
+        println!(
+            "{indent}- id={} label={:?} enabled={} visible={} toggle={toggle} separator={}",
+            node.id, node.label, node.enabled, node.visible, node.separator
+        );
+        print_menu_nodes(&node.children, depth + 1);
+    }
 }
