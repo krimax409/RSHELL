@@ -300,8 +300,9 @@ pub enum Event {
     Layer { namespace: String, open: bool },
 }
 
-/// Maps one `.socket2.sock` line to an [`Event`]. Title changes are ignored: the bar
-/// shows titles only in its status line and tooltip, refreshed by the next snapshot.
+/// Maps one `.socket2.sock` line to an [`Event`]. Title changes are included too
+/// (`windowtitlev2`): the status line and task tooltips show titles, so they follow
+/// without waiting for another event.
 pub fn parse_event(line: &str) -> Option<Event> {
     let (name, data) = line.split_once(">>")?;
     match name {

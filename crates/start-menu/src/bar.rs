@@ -236,6 +236,9 @@ pub struct Bars {
     names: HashMap<String, String>,
     icons_pending: HashSet<String>,
     windows: Vec<(DisplayId, WindowHandle<BarView>)>,
+    /// Bumped when `seconds` changes, so an old tick loop sleeping until the next minute
+    /// exits and a new one starts at once.
+    clock_gen: u64,
     menu_open: bool,
     /// Open popup menus; the bar stays up while any is open.
     holds: usize,
@@ -313,6 +316,7 @@ pub fn start(shell: &Entity<Shell>, cx: &mut App) {
             names: HashMap::new(),
             icons_pending: HashSet::new(),
             windows: Vec::new(),
+            clock_gen: 0,
             menu_open: false,
             holds: 0,
             tray: Vec::new(),
@@ -325,24 +329,31 @@ pub fn start(shell: &Entity<Shell>, cx: &mut App) {
     sync_windows(&bars, cx);
     follow_hyprland(&bars, cx);
     follow_tray(&bars, cx);
-    tick_clock(&bars, cx);
+    let generation = bars.read(cx).clock_gen;
+    tick_clock(bars.downgrade(), generation, cx);
     refresh_dnd(&bars, cx);
 }
 
-fn tick_clock(bars: &Entity<Bars>, cx: &mut App) {
-    let bars = bars.downgrade();
+fn tick_clock(bars: gpui::WeakEntity<Bars>, generation: u64, cx: &mut App) {
     cx.spawn(async move |cx| {
         loop {
-            let Some(seconds) = bars.read_with(cx, |b, _| b.config.seconds).ok() else { return };
+            let Some((seconds, current)) = bars.read_with(cx, |b, _| (b.config.seconds, b.clock_gen)).ok() else { return };
+            if current != generation {
+                return;
+            }
             cx.background_executor().timer(Clock::until_next(seconds)).await;
             let alive = bars.update(cx, |b, cx| {
+                if b.clock_gen != generation {
+                    return false;
+                }
                 let clock = Clock::now(b.config.seconds);
                 if clock != b.clock {
                     b.clock = clock;
                     cx.notify();
                 }
+                true
             });
-            if alive.is_err() {
+            if !matches!(alive, Ok(true)) {
                 return;
             }
         }
@@ -622,9 +633,15 @@ impl Bars {
         if config == self.config {
             return;
         }
+        let seconds_changed = config.seconds != self.config.seconds;
         MENU_MARGIN.store((if config.autohide { BAR_H } else { 0. }).to_bits(), Ordering::Relaxed);
         self.clock = Clock::now(config.seconds);
         self.config = config;
+        if seconds_changed {
+            // The running loop may be asleep until the next minute: restart it now.
+            self.clock_gen = self.clock_gen.wrapping_add(1);
+            tick_clock(cx.weak_entity(), self.clock_gen, cx);
+        }
         cx.notify();
     }
 
@@ -785,7 +802,15 @@ fn motion_off(cx: &App) -> bool {
 
 impl BarView {
     fn new(model: Entity<Bars>, origin: (f32, f32), _window: &mut Window, cx: &mut Context<Self>) -> Self {
-        cx.observe(&model, |_, _, cx| cx.notify()).detach();
+        cx.observe(&model, |view: &mut BarView, model: Entity<Bars>, cx| {
+            // The Start menu opens above the bar: a tooltip left over from hovering a
+            // task would stay on screen.
+            if model.read(cx).menu_open {
+                view.close_tip(cx);
+            }
+            cx.notify();
+        })
+        .detach();
         let autohide = model.read(cx).config.autohide;
         Self {
             model,
@@ -1460,7 +1485,7 @@ impl BarView {
     /// Opens a tooltip above the pointer: after `TIP_DELAY` the first time, at once while
     /// moving from one item to the next.
     fn open_tip_later(&mut self, title: String, tag: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.model.read(cx).holds > 0 {
+        if self.model.read(cx).holds > 0 || self.model.read(cx).menu_open {
             return;
         }
         let warm = self.tip_closed.is_some_and(|t| t.elapsed() < TIP_WARM);
