@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Bounds, BoxShadow, ClickEvent, Context, DragMoveEvent, Entity,
-    FocusHandle, Hsla, ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
+    FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
     ScrollHandle, SharedString, Size, Window, WindowBackgroundAppearance,
     WindowBounds, WindowHandle, WindowKind, WindowOptions, anchored, deferred, div, ease_out_quint,
     img, layer_shell::*, point, prelude::*, px, rgb, rgba, svg,
@@ -1205,7 +1205,7 @@ impl Menu {
 
     fn app_icon(app: &AppEntry, size: f32) -> AnyElement {
         match &app.icon_path {
-            Some(path) => img(ImageSource::from(path.clone()))
+            Some(path) => img(crate::raster::file(path.clone(), size * ui_scale()))
                 .size(sp(size))
                 .flex_none()
                 .into_any_element(),

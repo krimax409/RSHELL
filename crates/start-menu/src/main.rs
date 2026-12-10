@@ -17,6 +17,7 @@ mod hypr;
 mod icons;
 mod popup;
 mod ipc;
+mod raster;
 mod search;
 mod state;
 mod theme;

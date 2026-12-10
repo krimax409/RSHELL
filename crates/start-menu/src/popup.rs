@@ -24,6 +24,8 @@ const HEADER_H: f32 = 26.;
 const PAD: f32 = 4.;
 /// Geist Mono advance at 12 px, for sizing the popup before it is laid out.
 const CHAR_W: f32 = 7.3;
+/// Side of a menu item's icon.
+pub const GLYPH: f32 = 14.;
 
 pub type Action = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -307,7 +309,7 @@ impl Render for MenuView {
                     let glyph_el: gpui::AnyElement = match glyph {
                         Glyph::None => div().size(px(14.)).into_any_element(),
                         Glyph::Svg(path) => svg().path(*path).size(px(14.)).text_color(theme::ink2()).into_any_element(),
-                        Glyph::Image(src) => img(src.clone()).size(px(14.)).into_any_element(),
+                        Glyph::Image(src) => img(src.clone()).size(px(GLYPH)).into_any_element(),
                     };
                     let check_el = check.map(|on| {
                         if on {

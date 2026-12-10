@@ -4573,6 +4573,7 @@ dependencies = [
  "gpui-fast-platform",
  "image",
  "libc",
+ "resvg",
  "serde",
  "serde_json",
  "wayland-client",

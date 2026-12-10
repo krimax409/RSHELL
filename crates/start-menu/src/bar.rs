@@ -26,6 +26,7 @@ use gpui::{
 
 use crate::assets;
 use crate::popup::{self, Entry, Glyph};
+use crate::raster;
 use crate::tray::{self, TrayCmd, TrayEvent, TrayIcon, TrayItem};
 use crate::hypr::{self, Snapshot};
 use crate::theme::{self, MONO};
@@ -49,6 +50,7 @@ const DEFAULT_OPACITY: f32 = 0.78;
 const SIDE_PAD: f32 = 28.;
 const TASK_W: f32 = 44.;
 const ICON: f32 = 22.;
+const TRAY_ICON: f32 = 16.;
 
 /// Space the Start menu overlay leaves free at the bottom, as `f32` bits. With a fixed bar
 /// the exclusive zone already does it; an auto-hiding bar reserves nothing, so the menu
@@ -242,7 +244,7 @@ pub struct Bars {
     menu_open: bool,
     /// Open popup menus; the bar stays up while any is open.
     holds: usize,
-    tray: Vec<(TrayItem, Option<ImageSource>)>,
+    tray: Vec<TrayItem>,
     tray_tx: Option<futures::channel::mpsc::UnboundedSender<TrayCmd>>,
     /// The tray menu asked for, with where to open it.
     tray_menu: Option<(String, gpui::AnyWindowHandle, Bounds<Pixels>)>,
@@ -439,16 +441,21 @@ fn follow_hyprland(bars: &Entity<Bars>, cx: &mut App) {
     .detach();
 }
 
-/// A tray icon as something `img` can draw.
-fn tray_image(icon: &TrayIcon) -> Option<ImageSource> {
+/// A tray icon as something `img` can draw `logical` px square (see `raster`).
+fn tray_image(icon: &TrayIcon, logical: f32) -> Option<ImageSource> {
     match icon {
         TrayIcon::None => None,
-        TrayIcon::Path(path) => Some(ImageSource::from(path.clone())),
-        TrayIcon::Pixmap { width, height, bgra } => {
-            let buffer = image::RgbaImage::from_raw(*width, *height, bgra.as_ref().clone())?;
-            let frame = image::Frame::new(buffer);
-            Some(ImageSource::Render(Arc::new(gpui::RenderImage::new(vec![frame]))))
-        }
+        TrayIcon::Path(path) => Some(raster::file(path.clone(), logical)),
+        TrayIcon::Pixmap { width, height, bgra } => Some(raster::pixmap(*width, *height, bgra.clone(), logical)),
+    }
+}
+
+/// Drops the rasterized copies of an icon that is no longer shown.
+fn forget_icon(icon: &TrayIcon, cx: &mut App) {
+    match icon {
+        TrayIcon::None => {}
+        TrayIcon::Path(path) => raster::forget_file(path, cx),
+        TrayIcon::Pixmap { bgra, .. } => raster::forget_pixmap(bgra, cx),
     }
 }
 
@@ -468,7 +475,7 @@ fn tray_entries(key: &str, nodes: &[tray::MenuNode], tx: &futures::channel::mpsc
         })
         .enabled(node.enabled)
         .with_check(node.toggle.map(|(_, on)| on));
-        if let Some(img) = tray_image(&node.icon) {
+        if let Some(img) = tray_image(&node.icon, popup::GLYPH) {
             entry = entry.with_glyph(Glyph::Image(img));
         }
         if !node.children.is_empty() {
@@ -499,18 +506,23 @@ fn follow_tray(bars: &Entity<Bars>, cx: &mut App) {
         while let Some(event) = rx.next().await {
             let alive = weak.update(cx, |b, cx| match event {
                 TrayEvent::Items(items) => {
+                    let mut old = std::mem::take(&mut b.tray);
                     b.tray = items
                         .into_iter()
-                        .map(|item| {
-                            // Keep decoded pixmaps for unchanged icons.
-                            let old = b.tray.iter().find(|(o, _)| o.key == item.key && same_icon(&o.icon, &item.icon));
-                            let img = match old {
-                                Some((_, img)) => img.clone(),
-                                None => tray_image(&item.icon),
-                            };
-                            (item, img)
+                        .map(|mut item| {
+                            // An unchanged icon keeps its old buffer: the buffer is the key of
+                            // its rasterized copy.
+                            if let Some(i) = old.iter().position(|o| o.key == item.key && same_icon(&o.icon, &item.icon)) {
+                                item.icon = old.swap_remove(i).icon;
+                            }
+                            item
                         })
                         .collect();
+                    // A path can be shared (the same theme icon in two items); keep it while
+                    // anything still shows it.
+                    for gone in old.iter().filter(|o| !b.tray.iter().any(|n| same_raster(&n.icon, &o.icon))) {
+                        forget_icon(&gone.icon, cx);
+                    }
                     cx.notify();
                 }
                 TrayEvent::Menu { key, root } => {
@@ -526,7 +538,7 @@ fn follow_tray(bars: &Entity<Bars>, cx: &mut App) {
                     if entries.is_empty() {
                         return;
                     }
-                    let title = b.tray.iter().find(|(i, _)| i.key == key).map(|(i, _)| tray_name(i)).unwrap_or_default();
+                    let title = b.tray.iter().find(|i| i.key == key).map(tray_name).unwrap_or_default();
                     let menu = popup::Menu { title: "Tray".into(), tag: truncate(&title, 18), entries };
                     let model = cx.entity();
                     cx.defer(move |cx| {
@@ -554,6 +566,15 @@ fn same_icon(a: &TrayIcon, b: &TrayIcon) -> bool {
         (TrayIcon::None, TrayIcon::None) => true,
         (TrayIcon::Path(x), TrayIcon::Path(y)) => x == y,
         (TrayIcon::Pixmap { bgra: x, .. }, TrayIcon::Pixmap { bgra: y, .. }) => Arc::ptr_eq(x, y) || x == y,
+        _ => false,
+    }
+}
+
+/// Whether two icons share one rasterized copy: the same file or the same buffer.
+fn same_raster(a: &TrayIcon, b: &TrayIcon) -> bool {
+    match (a, b) {
+        (TrayIcon::Path(x), TrayIcon::Path(y)) => x == y,
+        (TrayIcon::Pixmap { bgra: x, .. }, TrayIcon::Pixmap { bgra: y, .. }) => Arc::ptr_eq(x, y),
         _ => false,
     }
 }
@@ -1024,7 +1045,7 @@ impl BarView {
             let active = client.address == snap.active_window;
             let urgent = model.urgent.contains(&client.address);
             let icon: AnyElement = match model.icon(&class) {
-                Some(path) => img(ImageSource::from(path.clone())).size(px(ICON)).flex_none().into_any_element(),
+                Some(path) => img(raster::file(path.clone(), ICON)).size(px(ICON)).flex_none().into_any_element(),
                 None => div()
                     .size(px(ICON))
                     .flex()
@@ -1121,7 +1142,7 @@ impl BarView {
             .map(|c| {
                 let class = if c.class.is_empty() { c.initial_class.clone() } else { c.class.clone() };
                 let title = if c.title.trim().is_empty() { model.name(&class).to_string() } else { c.title.clone() };
-                let glyph = model.icon(&class).map(|p| Glyph::Image(ImageSource::from(p.clone()))).unwrap_or(Glyph::None);
+                let glyph = model.icon(&class).map(|p| Glyph::Image(raster::file(p.clone(), popup::GLYPH))).unwrap_or(Glyph::None);
                 let address = c.address.clone();
                 Entry::item(truncate(&title, 48), move |_, _| hypr::focus_window(&address)).with_glyph(glyph)
             })
@@ -1143,7 +1164,7 @@ impl BarView {
         let (focus, close) = (address.to_string(), address.to_string());
         let mut entries = vec![Entry::item("Focus", move |_, _| hypr::focus_window(&focus))];
         if let Some(app) = app {
-            let glyph = app.icon_path.clone().map(|p| Glyph::Image(ImageSource::from(p))).unwrap_or(Glyph::Svg(assets::BAR_LAUNCH));
+            let glyph = app.icon_path.clone().map(|p| Glyph::Image(raster::file(p, popup::GLYPH))).unwrap_or(Glyph::Svg(assets::BAR_LAUNCH));
             entries.push(Entry::item(format!("New window · {}", app.name), move |_, _| crate::apps::launch(&app)).with_glyph(glyph));
         }
         entries.push(Entry::Separator);
@@ -1192,9 +1213,9 @@ impl BarView {
     fn tray(&self, cx: &mut Context<Self>) -> AnyElement {
         let model = self.model.read(cx);
         let mut row = div().flex().flex_none().items_center();
-        for (i, (item, picture)) in model.tray.iter().enumerate().filter(|(_, (it, _))| it.status != tray::Status::Passive) {
-            let icon: AnyElement = match picture {
-                Some(src) => img(src.clone()).size(px(16.)).flex_none().into_any_element(),
+        for (i, item) in model.tray.iter().enumerate().filter(|(_, it)| it.status != tray::Status::Passive) {
+            let icon: AnyElement = match tray_image(&item.icon, TRAY_ICON) {
+                Some(src) => img(src).size(px(TRAY_ICON)).flex_none().into_any_element(),
                 None => theme::tracked(&monogram(&tray_name(item)), 8., 0.4, FontWeight::SEMIBOLD, theme::ink2()).into_any_element(),
             };
             let attention = item.status == tray::Status::NeedsAttention;
@@ -1246,7 +1267,7 @@ impl BarView {
                         return;
                     }
                     let model = view.model.read(cx);
-                    let Some((item, _)) = model.tray.iter().find(|(i, _)| i.key == k5) else { return };
+                    let Some(item) = model.tray.iter().find(|i| i.key == k5) else { return };
                     let title = if item.tooltip.trim().is_empty() { tray_name(item) } else { item.tooltip.clone() };
                     let tag = format!("TRAY · {}", truncate(&tray_name(item), 18));
                     view.open_tip_later(title, tag, window, cx);
