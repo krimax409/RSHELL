@@ -326,7 +326,12 @@ systemd-run --user --unit=rshell-start-menu-interim --collect \
   - `decoration.blur` включён;
   - layer rule `rshell-start-menu-acrylic` (`blur`, `ignore_alpha = 0.5`, `no_anim`);
   - window rule `no-window-blur`: окна выглядят как раньше, размывается только меню.
-- `configs/hyprland/noctalia/config.toml` — кнопка бара; `configs/niri/common.kdl` — `Mod+D`.
+- `configs/hyprland/hyprland.lua` — layer rule `rshell-bar-acrylic` (`blur`,
+  `ignore_alpha = 0.3`, `no_anim`) для бара.
+- `configs/hyprland/noctalia/config.toml` — `[bar.main] enabled = false`: бар теперь наш.
+  Noctalia читает этот файл прямо из репозитория, поэтому правка действует сразу, без
+  `switch`. Без её бара панели Noctalia (центр управления, календарь) открываются
+  плавающими. `configs/niri/common.kdl` — `Mod+D`.
 - `modules/core/memory.nix` — `start-menu` в `--avoid` у earlyoom.
 - Старое Quickshell-меню (`configs/quickshell/win11-start-menu/`, его тесты) больше не
   подключено и оставлено для истории.
