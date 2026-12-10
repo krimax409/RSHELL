@@ -107,7 +107,8 @@ pub enum TrayCmd {
 /// watcher is missing: then send `Items(vec![])` and keep retrying the watcher every few seconds.
 pub fn spawn(events: UnboundedSender<TrayEvent>) -> UnboundedSender<TrayCmd> {
     let (tx, rx) = unbounded();
-    // A panic in the worker must not take the daemon down (release builds abort on unwind).
+    // Keeps a panic in the worker from taking the daemon down in unwind builds (debug, tests).
+    // Release builds use `panic = "abort"` (workspace profile), where nothing can catch it.
     let _ = std::thread::Builder::new()
         .name("tray".into())
         .spawn(move || {
@@ -128,6 +129,9 @@ pub fn spawn(events: UnboundedSender<TrayEvent>) -> UnboundedSender<TrayCmd> {
 const WATCHER_NAME: &str = "org.kde.StatusNotifierWatcher";
 const WATCHER_PATH: &str = "/StatusNotifierWatcher";
 const WATCHER_IFACE: &str = "org.kde.StatusNotifierWatcher";
+/// Some watcher implementations publish `StatusNotifierItemRegistered` under the
+/// freedesktop name; listening for both costs one match rule.
+const WATCHER_IFACE_FALLBACK: &str = "org.freedesktop.StatusNotifierWatcher";
 
 const SNI_IFACE: &str = "org.kde.StatusNotifierItem";
 const SNI_IFACE_FALLBACK: &str = "org.freedesktop.StatusNotifierItem";
@@ -149,6 +153,13 @@ const WATCHER_TIMEOUT: Duration = Duration::from_secs(2);
 const RETRY_DELAY: Duration = Duration::from_secs(3);
 /// Re-read an item at most once per this window, to coalesce signal bursts.
 const COALESCE: Duration = Duration::from_millis(50);
+/// A failed or timed-out read is retried after this delay (and again after each failure).
+/// Healthy items never set this, so the timer only exists while something is actually broken.
+const READ_RETRY: Duration = Duration::from_secs(10);
+/// Reject absurd IconPixmap dimensions before converting/copying them.
+const MAX_PIXMAP_SIDE: u32 = 1024;
+/// A malicious or buggy GetLayout(-1) reply must not overflow the stack.
+const MAX_MENU_DEPTH: usize = 32;
 
 // ---------------------------------------------------------------------------------------------
 // Public worker
@@ -156,11 +167,13 @@ const COALESCE: Duration = Duration::from_millis(50);
 
 type ReadFuture = LocalBoxFuture<'static, ReadOutcome>;
 type JobFuture = LocalBoxFuture<'static, ()>;
+/// All narrow match-rule subscriptions, merged into one stream.
+type SignalStream = futures::stream::SelectAll<MessageStream>;
 
 struct Backend {
     events: UnboundedSender<TrayEvent>,
     conn: Option<Connection>,
-    signals: Option<MessageStream>,
+    signals: Option<SignalStream>,
     host_name: String,
     /// Bumped on every (re)connect; stale read results are ignored.
     generation: u64,
@@ -175,6 +188,8 @@ struct Backend {
     last_read: HashMap<String, Instant>,
     /// Earliest time each key may be re-read (set while a read is in flight).
     pending: HashMap<String, Instant>,
+    /// Keys whose last read failed and are retried at the stored time.
+    retry_reads: HashMap<String, Instant>,
     retry_at: Option<Instant>,
     host_registered: bool,
     empty_announced: bool,
@@ -229,6 +244,7 @@ impl Backend {
             in_flight: HashSet::new(),
             last_read: HashMap::new(),
             pending: HashMap::new(),
+            retry_reads: HashMap::new(),
             retry_at: Some(Instant::now()),
             host_registered: false,
             empty_announced: false,
@@ -259,6 +275,7 @@ impl Backend {
         self.entries.clear();
         self.pending.clear();
         self.last_read.clear();
+        self.retry_reads.clear();
         self.emit();
     }
 
@@ -271,6 +288,7 @@ impl Backend {
         self.in_flight.clear();
         self.pending.clear();
         self.last_read.clear();
+        self.retry_reads.clear();
         self.retry_at = Some(Instant::now());
         if self.order.is_empty() {
             self.announce_empty();
@@ -290,11 +308,19 @@ impl Backend {
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        let pending = self.pending.values().copied().min();
-        match (self.retry_at, pending) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        // A re-read marker for an in-flight key is consumed by `handle_read`; scheduling a
+        // timer for it would spin while the read is still running.
+        let pending = self
+            .pending
+            .iter()
+            .filter(|(key, _)| !self.in_flight.contains(*key))
+            .map(|(_, at)| *at)
+            .min();
+        let retry = self.retry_reads.values().copied().min();
+        [self.retry_at, pending, retry]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     async fn connect(&mut self) {
@@ -393,6 +419,7 @@ impl Backend {
         self.entries.remove(key);
         self.pending.remove(key);
         self.last_read.remove(key);
+        self.retry_reads.remove(key);
     }
 
     fn add_key(&mut self, key: String) {
@@ -430,6 +457,8 @@ impl Backend {
         if due <= now && !self.in_flight.contains(key) {
             self.spawn_read(key);
         } else {
+            // While a read is in flight this is only a marker: `next_deadline` ignores it and
+            // `handle_read` starts the fresh read when the current one finishes.
             self.pending.insert(key.to_string(), due);
         }
     }
@@ -447,6 +476,7 @@ impl Backend {
         self.in_flight.insert(key.to_string());
         self.last_read.insert(key.to_string(), Instant::now());
         self.pending.remove(key);
+        self.retry_reads.remove(key);
         let key = key.to_string();
         let generation = self.generation;
         self.reads
@@ -458,7 +488,7 @@ impl Backend {
         let due: Vec<String> = self
             .pending
             .iter()
-            .filter(|(_, at)| **at <= now)
+            .filter(|(key, at)| **at <= now && !self.in_flight.contains(*key))
             .map(|(key, _)| key.clone())
             .collect();
         for key in due {
@@ -470,6 +500,22 @@ impl Backend {
         }
     }
 
+    /// Retry items whose last read failed instead of leaving them missing until a signal.
+    fn flush_retries(&mut self, now: Instant) {
+        let due: Vec<String> = self
+            .retry_reads
+            .iter()
+            .filter(|(_, at)| **at <= now)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in due {
+            self.retry_reads.remove(&key);
+            if self.order.iter().any(|known| known == &key) {
+                self.request_read(&key);
+            }
+        }
+    }
+
     fn handle_read(&mut self, outcome: ReadOutcome) {
         if outcome.generation != self.generation {
             return;
@@ -477,20 +523,36 @@ impl Backend {
         self.in_flight.remove(&outcome.key);
         match outcome.kind {
             ReadKind::Found(entry) => {
+                self.retry_reads.remove(&outcome.key);
                 if self.order.iter().any(|key| key == &outcome.key) {
                     self.entries.insert(outcome.key.clone(), *entry);
                     self.emit();
                 }
             }
             ReadKind::Gone => {
+                self.retry_reads.remove(&outcome.key);
                 if self.entries.remove(&outcome.key).is_some() {
                     self.emit();
                 }
             }
-            ReadKind::Failed => {}
+            ReadKind::Failed => {
+                if self.order.iter().any(|key| key == &outcome.key) {
+                    self.retry_reads
+                        .insert(outcome.key.clone(), Instant::now() + READ_RETRY);
+                }
+            }
         }
         if self.pending.contains_key(&outcome.key) {
             self.request_read(&outcome.key);
+        }
+    }
+
+    /// A lagged signal subscription may have missed updates: re-register with the watcher and
+    /// re-read every known item.
+    fn resync(&mut self) {
+        self.retry_at = Some(Instant::now());
+        for key in self.order.clone() {
+            self.request_read(&key);
         }
     }
 
@@ -505,12 +567,12 @@ impl Backend {
                     self.on_name_owner_changed(name, new);
                 }
             }
-            (WATCHER_IFACE, "StatusNotifierItemRegistered") => {
+            (WATCHER_IFACE | WATCHER_IFACE_FALLBACK, "StatusNotifierItemRegistered") => {
                 if let Ok(key) = msg.body().deserialize::<String>() {
                     self.add_key(key);
                 }
             }
-            (WATCHER_IFACE, "StatusNotifierItemUnregistered") => {
+            (WATCHER_IFACE | WATCHER_IFACE_FALLBACK, "StatusNotifierItemUnregistered") => {
                 if let Ok(key) = msg.body().deserialize::<String>() {
                     self.remove_key(&key);
                 }
@@ -718,6 +780,10 @@ async fn run(events: UnboundedSender<TrayEvent>, mut cmds: UnboundedReceiver<Tra
     let mut backend = Backend::new(events);
 
     loop {
+        // The UI dropped its snapshot channel: shut the worker (and its bus connection) down.
+        if backend.events.is_closed() {
+            break;
+        }
         let now = Instant::now();
         if backend.conn.is_none() {
             if backend.retry_due(now) {
@@ -729,6 +795,7 @@ async fn run(events: UnboundedSender<TrayEvent>, mut cmds: UnboundedReceiver<Tra
             backend.register().await;
         }
         backend.flush_pending(Instant::now());
+        backend.flush_retries(Instant::now());
 
         let deadline = backend.next_deadline();
         let incoming = next_incoming(
@@ -750,17 +817,19 @@ async fn run(events: UnboundedSender<TrayEvent>, mut cmds: UnboundedReceiver<Tra
                 backend.disconnect();
             }
             Incoming::Read(Some(outcome)) => backend.handle_read(outcome),
-            Incoming::Read(None) | Incoming::Job | Incoming::Skipped | Incoming::Timer => {}
+            // A lagged subscription means we may have missed item updates.
+            Incoming::Skipped => backend.resync(),
+            Incoming::Read(None) | Incoming::Job | Incoming::Timer => {}
         }
     }
 }
 
-/// Poll the command channel, the signal stream, finished reads and jobs, and the next timer.
+/// Poll the command channel, the signal streams, finished reads and jobs, and the next timer.
 /// Implemented as a `FuturesUnordered` of boxed futures instead of `futures::select!` because
 /// the crate builds without the `async-await` feature (the macro needs it).
 async fn next_incoming(
     cmds: &mut UnboundedReceiver<TrayCmd>,
-    signals: &mut Option<MessageStream>,
+    signals: &mut Option<SignalStream>,
     reads: &mut FuturesUnordered<ReadFuture>,
     jobs: &mut FuturesUnordered<JobFuture>,
     deadline: Option<Instant>,
@@ -846,14 +915,42 @@ where
     }
 }
 
-async fn signal_stream(conn: &Connection) -> zbus::Result<MessageStream> {
-    // One match rule for every signal on the bus: the stream is shared by the watcher, item
-    // and NameOwnerChanged signals, and the worker filters by interface/member. Creating a
-    // rule per interface would need two streams and would miss item-specific signals.
-    let rule = MatchRule::builder()
-        .msg_type(MessageType::Signal)
-        .build();
-    MessageStream::for_match_rule(rule, conn, Some(256)).await
+/// The exact signals the worker needs. Anything broader wakes the thread for every signal on
+/// the session bus (MPRIS updates, notifications, …), which is unacceptable for a bar daemon.
+fn signal_match_rules() -> zbus::Result<Vec<MatchRule<'static>>> {
+    let mut rules = Vec::with_capacity(7);
+    let signal = || MatchRule::builder().msg_type(MessageType::Signal);
+
+    for interface in [SNI_IFACE, SNI_IFACE_FALLBACK] {
+        rules.push(signal().interface(interface)?.build());
+    }
+    for interface in [WATCHER_IFACE, WATCHER_IFACE_FALLBACK] {
+        for member in [
+            "StatusNotifierItemRegistered",
+            "StatusNotifierItemUnregistered",
+        ] {
+            rules.push(signal().interface(interface)?.member(member)?.build());
+        }
+    }
+    // No arg0 filter: item bus names are arbitrary (unique names included), so the watcher
+    // name alone would lose item owner tracking. This still only fires on name changes.
+    rules.push(
+        signal()
+            .sender(DBUS_NAME)?
+            .interface(DBUS_NAME)?
+            .member("NameOwnerChanged")?
+            .build(),
+    );
+    Ok(rules)
+}
+
+/// One stream per narrow rule, merged. `MessageStream` cannot carry several rules at once.
+async fn signal_stream(conn: &Connection) -> zbus::Result<SignalStream> {
+    let mut streams = Vec::new();
+    for rule in signal_match_rules()? {
+        streams.push(MessageStream::for_match_rule(rule, conn, Some(128)).await?);
+    }
+    Ok(futures::stream::select_all(streams))
 }
 
 fn is_item_signal(member: &str) -> bool {
@@ -1126,12 +1223,16 @@ type PixmapData = (i32, i32, Vec<u8>);
 type ToolTipData = (String, Vec<PixmapData>, String, String);
 
 fn valid_pixmap((width, height, data): &PixmapData) -> bool {
-    *width > 0
-        && *height > 0
-        && (*width as usize)
-            .checked_mul(*height as usize)
-            .and_then(|pixels| pixels.checked_mul(4))
-            == Some(data.len())
+    let (Ok(width), Ok(height)) = (u32::try_from(*width), u32::try_from(*height)) else {
+        return false;
+    };
+    if width == 0 || height == 0 || width > MAX_PIXMAP_SIDE || height > MAX_PIXMAP_SIDE {
+        return false;
+    }
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        == Some(data.len())
 }
 
 /// The smallest pixmap at least 32 px wide, or the largest one if none is that big.
@@ -1415,7 +1516,7 @@ fn parse_layout_wire(MenuLayoutWire(_revision, node): MenuLayoutWire) -> MenuNod
 
 fn parse_layout_node(node: MenuNodeWire) -> MenuNode {
     let MenuNodeWire(id, props, children) = node;
-    parse_layout_parts(id, &props, children)
+    parse_layout_parts(id, &props, children, 0)
 }
 
 /// Each `av` entry is a variant, so it must be unwrapped before the tuple conversion.
@@ -1431,6 +1532,7 @@ fn parse_layout_parts(
     id: i32,
     props: &HashMap<String, OwnedValue>,
     children: Vec<OwnedValue>,
+    depth: usize,
 ) -> MenuNode {
     let mut node = empty_menu_root();
     node.id = id;
@@ -1463,9 +1565,12 @@ fn parse_layout_parts(
             .unwrap_or(TrayIcon::None);
     }
 
-    for child in children {
-        if let Some((id, props, children)) = parse_layout_child(child) {
-            node.children.push(parse_layout_parts(id, &props, children));
+    if depth < MAX_MENU_DEPTH {
+        for child in children {
+            if let Some((id, props, children)) = parse_layout_child(child) {
+                node.children
+                    .push(parse_layout_parts(id, &props, children, depth + 1));
+            }
         }
     }
 
@@ -1479,6 +1584,27 @@ fn parse_layout_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uses_narrow_match_rules() {
+        let rules: Vec<String> = signal_match_rules()
+            .expect("static match rules")
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        for expected in [
+            "type='signal',interface='org.kde.StatusNotifierItem'",
+            "type='signal',interface='org.freedesktop.StatusNotifierItem'",
+            "type='signal',interface='org.kde.StatusNotifierWatcher',member='StatusNotifierItemRegistered'",
+            "type='signal',interface='org.kde.StatusNotifierWatcher',member='StatusNotifierItemUnregistered'",
+            "type='signal',interface='org.freedesktop.StatusNotifierWatcher',member='StatusNotifierItemRegistered'",
+            "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'",
+        ] {
+            assert!(rules.iter().any(|rule| rule == expected), "missing rule {expected}");
+        }
+        // The old catch-all rule must not come back: it wakes the thread for every bus signal.
+        assert!(!rules.iter().any(|rule| rule == "type='signal'"));
+    }
 
     #[test]
     fn splits_service_strings() {
@@ -1562,6 +1688,20 @@ mod tests {
         assert!(choose_pixmap(&[]).is_none());
     }
 
+    #[test]
+    fn rejects_oversized_pixmaps() {
+        assert!(valid_pixmap(&(MAX_PIXMAP_SIDE as i32, 1, vec![0; 1024 * 4])));
+        assert!(!valid_pixmap(&(
+            MAX_PIXMAP_SIDE as i32 + 1,
+            1,
+            vec![0; 1025 * 4]
+        )));
+        assert!(!valid_pixmap(&(2048, 1, vec![0; 4])));
+        assert!(!valid_pixmap(&(-1, 1, vec![0; 4])));
+        assert!(!valid_pixmap(&(0, 1, vec![])));
+        assert!(choose_pixmap(&[(2048, 1, vec![0; 2048 * 4])]).is_none());
+    }
+
     fn own(value: Value<'static>) -> OwnedValue {
         OwnedValue::try_from(value).expect("owned value")
     }
@@ -1614,14 +1754,112 @@ mod tests {
         backend.handle_signal(unregistered);
         assert!(backend.order.is_empty());
 
+        // The freedesktop watcher interface name is accepted too.
+        let alt = Message::signal(
+            WATCHER_PATH,
+            WATCHER_IFACE_FALLBACK,
+            "StatusNotifierItemRegistered",
+        )
+        .unwrap()
+        .build(&(":1.10/StatusNotifierItem",))
+        .unwrap();
+        backend.handle_signal(alt);
+        assert_eq!(backend.order, vec![":1.10/StatusNotifierItem"]);
+
         // The watcher restarting drops the whole registry and schedules a retry.
         let vanished = Message::signal(DBUS_PATH, DBUS_NAME, "NameOwnerChanged")
             .unwrap()
-            .build(&(WATCHER_NAME, "", ":1.9"))
+            .build(&(WATCHER_NAME, ":1.9", ""))
             .unwrap();
         backend.handle_signal(vanished);
         assert!(backend.order.is_empty());
         assert!(backend.retry_at.is_some());
+    }
+
+    fn test_entry(key: &str) -> Entry {
+        Entry {
+            item: TrayItem {
+                key: key.to_string(),
+                id: String::new(),
+                title: String::new(),
+                tooltip: String::new(),
+                status: Status::Passive,
+                icon: TrayIcon::None,
+                has_menu: false,
+                item_is_menu: false,
+            },
+            bus: ":1.9".into(),
+            path: "/StatusNotifierItem".into(),
+            owner: ":1.9".into(),
+            menu: None,
+        }
+    }
+
+    #[test]
+    fn failed_reads_are_retried() {
+        let (tx, _rx) = unbounded();
+        let mut backend = Backend::new(tx);
+        backend.retry_at = None;
+        backend.order = vec!["k".into()];
+
+        backend.handle_read(ReadOutcome {
+            key: "k".into(),
+            generation: 0,
+            kind: ReadKind::Failed,
+        });
+        assert!(backend.retry_reads.contains_key("k"));
+        assert!(backend.next_deadline().is_some());
+
+        backend.handle_read(ReadOutcome {
+            key: "k".into(),
+            generation: 0,
+            kind: ReadKind::Found(Box::new(test_entry("k"))),
+        });
+        assert!(!backend.retry_reads.contains_key("k"));
+        assert!(backend.entries.contains_key("k"));
+    }
+
+    #[test]
+    fn an_in_flight_read_does_not_schedule_timers() {
+        let (tx, _rx) = unbounded();
+        let mut backend = Backend::new(tx);
+        backend.retry_at = None;
+        backend.order = vec!["k".into()];
+        backend.in_flight.insert("k".into());
+        backend.last_read.insert("k".into(), Instant::now());
+        // A signal arrived while the read is still running: only a marker is stored, and it
+        // must not make the loop wake every iteration.
+        backend.request_read("k");
+        assert!(backend.pending.contains_key("k"));
+        assert_eq!(backend.next_deadline(), None);
+
+        // The marker is consumed when the read finishes; the re-read is scheduled in the
+        // future instead of being due immediately.
+        backend.handle_read(ReadOutcome {
+            key: "k".into(),
+            generation: 0,
+            kind: ReadKind::Failed,
+        });
+        assert!(!backend.in_flight.contains("k"));
+        assert!(backend.next_deadline().is_some_and(|at| at > Instant::now()));
+    }
+
+    #[test]
+    fn caps_menu_depth() {
+        let empty = HashMap::<String, OwnedValue>::new();
+        let mut node = node_value(0, &empty, Vec::new());
+        for _ in 0..MAX_MENU_DEPTH + 8 {
+            node = node_value(0, &empty, vec![node]);
+        }
+        let root = parse_layout_parts(0, &empty, vec![own(Value::Value(Box::new(node)))], 0);
+
+        let mut depth = 1;
+        let mut current = &root;
+        while let Some(child) = current.children.first() {
+            depth += 1;
+            current = child;
+        }
+        assert_eq!(depth, MAX_MENU_DEPTH + 1);
     }
 
     #[test]
@@ -1650,7 +1888,7 @@ mod tests {
             variant(node_value(5, &checked, Vec::new())),
             variant(node_value(6, &hidden, Vec::new())),
         ];
-        let menu = parse_layout_parts(0, &props(&[]), children);
+        let menu = parse_layout_parts(0, &props(&[]), children, 0);
 
         assert_eq!(menu.id, 0);
         assert_eq!(menu.children.len(), 4);
