@@ -98,6 +98,8 @@ fn main() {
             if !no_bar {
                 bar::start(&shell, cx);
             }
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            shell.update(cx, |shell, cx| shell.reclaim_heap(Duration::from_secs(1), cx));
             cx.spawn(async move |cx| {
                 while let Some(cmd) = rx.next().await {
                     let quit = cx.update(|cx| match cmd {

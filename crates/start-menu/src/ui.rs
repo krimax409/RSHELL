@@ -133,9 +133,23 @@ pub struct Shell {
     opacity: f32,
     menu: Option<WindowHandle<Menu>>,
     opening: bool,
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    heap_trim: Option<gpui::Task<()>>,
 }
 
 impl Shell {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub fn reclaim_heap(&mut self, delay: Duration, cx: &App) {
+        let timer = cx.background_executor().timer(delay);
+        self.heap_trim = Some(cx.background_spawn(async move {
+            timer.await;
+            // glibc keeps free pages after rendering. Return whole pages after the
+            // compositor and GPUI have had time to release the window's allocations.
+            // SAFETY: malloc_trim is thread-safe and takes no pointers.
+            unsafe { libc::malloc_trim(0) };
+        }));
+    }
+
     /// Re-read on every open, so edits apply without restarting the daemon.
     fn reload_config(&mut self) {
         let config = config_file();
@@ -172,6 +186,8 @@ impl Shell {
             opacity: DEFAULT_OPACITY,
             menu: None,
             opening: false,
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            heap_trim: None,
         }
     }
 }
@@ -272,6 +288,8 @@ pub fn show(shell: &Entity<Shell>, cx: &mut App) {
         return;
     }
     shell.update(cx, |s, _| {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        drop(s.heap_trim.take());
         s.opening = true;
         s.reload_config();
     });
@@ -693,9 +711,11 @@ impl Menu {
         window.remove_window();
         let shell = self.shell.clone();
         cx.defer(move |cx| {
-            shell.update(cx, |s, _| {
+            shell.update(cx, |s, _cx| {
                 if s.menu == me {
                     s.menu = None;
+                    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                    s.reclaim_heap(Duration::from_millis(400), _cx);
                 }
             })
         });
