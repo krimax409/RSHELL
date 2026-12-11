@@ -27,6 +27,7 @@ use gpui::{
 };
 
 use crate::assets;
+use crate::capture::Thumbnail;
 use crate::popup::{self, Entry, Glyph};
 use crate::preview;
 use crate::raster;
@@ -53,6 +54,8 @@ const TIP_WARM: Duration = Duration::from_millis(800);
 const PREVIEW_DELAY: Duration = Duration::from_millis(400);
 /// Time to move from an icon to its card (or back) without the card closing.
 const PREVIEW_GRACE: Duration = Duration::from_millis(250);
+/// Last-seen pictures kept per bar. Each is one card-sized BGRA frame (about 290 KiB).
+const PREVIEW_CACHE_MAX: usize = 12;
 const DEFAULT_OPACITY: f32 = 0.78;
 const SIDE_PAD: f32 = 28.;
 const TASK_W: f32 = 44.;
@@ -940,6 +943,15 @@ pub struct BarView {
     /// The taskbar icon the pointer is on: GPUI can report the old cell's leave after
     /// the new cell's enter, and that stale leave must not close the new card or tip.
     hovered_task: Option<String>,
+    /// Last good picture per window. Hyprland does not paint a window that is fully
+    /// off-screen, so there is nothing fresh to copy; this keeps its last seen frame.
+    preview_cache: HashMap<String, CachedPreview>,
+}
+
+#[derive(Clone)]
+struct CachedPreview {
+    thumb: Thumbnail,
+    at: Instant,
 }
 
 fn motion_off(cx: &App) -> bool {
@@ -978,6 +990,7 @@ impl BarView {
             preview_held: false,
             preview_address: None,
             hovered_task: None,
+            preview_cache: HashMap::new(),
         }
     }
 
@@ -1812,15 +1825,20 @@ impl BarView {
         let shot = visible
             .then(|| (!stable_id.is_empty()).then(|| self.model.read(cx).capture.request(&stable_id, max)).flatten())
             .flatten();
-        // Off-screen windows still get the card: Hyprland has no picture for them, but
-        // the title, workspace, close button and the Spotify strip stay useful.
-        let note = if !visible {
+        let cached = shot.is_none().then(|| self.preview_cache.get(&stable_id).cloned()).flatten();
+        // Off-screen windows still get the card: Hyprland has no fresh picture for them,
+        // but the last seen one, the title, workspace, close button and the Spotify strip
+        // stay useful.
+        let note = if cached.is_some() {
+            "LAST SEEN"
+        } else if !visible {
             "NOT ON SCREEN"
         } else if shot.is_none() {
             "NO PREVIEW"
         } else {
             "CAPTURING"
         };
+        let cache_id = stable_id.clone();
 
         let data = preview::Data {
             address: address.to_string(),
@@ -1831,6 +1849,7 @@ impl BarView {
             monogram: monogram(&app_name),
             player,
             note: note.into(),
+            badge: cached.as_ref().map(|_| "LAST SEEN".to_string()),
         };
 
         let generation = self.preview_gen;
@@ -1934,9 +1953,14 @@ impl BarView {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
                 return;
             }
+            if let Some(cached) = cached {
+                card.update(cx, |card, cx| card.set_thumbnail(cached.thumb, scale, cx));
+                return;
+            }
             let Some(shot) = shot else { return };
             match shot.await {
                 Ok(Ok(thumb)) => {
+                    let _ = this.update(cx, |view, _| view.cache_preview(cache_id, thumb.clone()));
                     card.update(cx, |card, cx| card.set_thumbnail(thumb, scale, cx));
                 }
                 Ok(Err(error)) => {
@@ -1949,6 +1973,25 @@ impl BarView {
             }
         })
         .detach();
+    }
+
+    /// Remembers the last good picture of a window. A window that scrolls off the
+    /// output keeps this frame, so its card still shows something useful.
+    fn cache_preview(&mut self, stable_id: String, thumb: Thumbnail) {
+        if stable_id.is_empty() {
+            return;
+        }
+        if self.preview_cache.len() >= PREVIEW_CACHE_MAX && !self.preview_cache.contains_key(&stable_id) {
+            let oldest = self
+                .preview_cache
+                .iter()
+                .min_by_key(|(_, cached)| cached.at)
+                .map(|(id, _)| id.clone());
+            if let Some(id) = oldest {
+                self.preview_cache.remove(&id);
+            }
+        }
+        self.preview_cache.insert(stable_id, CachedPreview { thumb, at: Instant::now() });
     }
 
     fn card_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {

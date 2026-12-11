@@ -50,6 +50,8 @@ pub struct Data {
     pub player: bool,
     /// Text in the picture area until the capture arrives ("CAPTURING", "NO PREVIEW").
     pub note: String,
+    /// A picture from an earlier capture, not the window as it is now.
+    pub badge: Option<String>,
 }
 
 /// The card tells the bar when the pointer is over it, so the bar can keep it open, and
@@ -75,6 +77,7 @@ pub struct Preview {
     hooks: Hooks,
     shot: Option<Shot>,
     note: String,
+    badge: Option<String>,
     player: Option<player::Player>,
     state: Option<player::State>,
     player_failed: bool,
@@ -84,6 +87,7 @@ pub struct Preview {
 impl Preview {
     pub fn new(data: Data, hooks: Hooks, cx: &mut Context<Self>) -> Self {
         let note = data.note.clone();
+        let badge = data.badge.clone();
         let released = hooks.released.clone();
         // The texture belongs to this card: drop it when the popup window goes away.
         cx.on_release(move |this, cx| {
@@ -99,6 +103,7 @@ impl Preview {
             hooks,
             shot: None,
             note,
+            badge,
             player: None,
             state: None,
             player_failed: false,
@@ -205,10 +210,28 @@ impl Preview {
 
     fn picture(&self) -> AnyElement {
         match &self.shot {
-            Some(shot) => img(shot.source.clone())
-                .w(px(shot.width))
-                .h(px(shot.height))
-                .into_any_element(),
+            Some(shot) => {
+                let mut picture = div().relative().child(
+                    img(shot.source.clone())
+                        .w(px(shot.width))
+                        .h(px(shot.height)),
+                );
+                if let Some(badge) = &self.badge {
+                    picture = picture.child(
+                        div()
+                            .absolute()
+                            .left(px(8.))
+                            .bottom(px(8.))
+                            .px(px(6.))
+                            .py(px(2.))
+                            .bg(theme::ground(0.88))
+                            .border_1()
+                            .border_color(theme::rule())
+                            .child(theme::tracked(badge, 8.5, 1.2, FontWeight::MEDIUM, theme::ink2())),
+                    );
+                }
+                picture.into_any_element()
+            }
             None => {
                 let tile: AnyElement = match &self.data.icon {
                     Some(icon) => img(icon.clone()).size(px(64.)).into_any_element(),
