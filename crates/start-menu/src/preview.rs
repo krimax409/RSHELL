@@ -127,6 +127,13 @@ impl Preview {
         cx.notify();
     }
 
+    /// A fresh capture replaced the last-seen frame: the badge no longer applies.
+    pub fn clear_badge(&mut self, cx: &mut Context<Self>) {
+        if self.badge.take().is_some() {
+            cx.notify();
+        }
+    }
+
     pub fn set_note(&mut self, note: &str, cx: &mut Context<Self>) {
         self.note = note.to_string();
         cx.notify();

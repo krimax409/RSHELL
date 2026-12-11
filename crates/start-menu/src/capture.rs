@@ -11,9 +11,9 @@
 //! the BGRA pixels back through a oneshot channel. The UI keeps showing its placeholder
 //! until that arrives, and falls back to the old tooltip if the protocol is missing.
 //!
-//! Hyprland only copies a window when its box intersects the monitor it is on. A window
-//! scrolled out of the scrolling layout has no buffer to copy, so such a request times
-//! out; the bar checks geometry first and does not even ask for those.
+//! Hyprland normally copies a window only when its box intersects the monitor it is on,
+//! so a window scrolled out of the scrolling layout times out. A local compositor patch
+//! can lift that gate for the bar; until then the bar keeps the window's last seen frame.
 
 use std::collections::HashMap;
 use std::ffi::CString;

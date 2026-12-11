@@ -82,11 +82,14 @@ pub struct BarConfig {
     /// Tray items moved to the overflow drawer, by `tray_id`. Kept by id, so they stay
     /// hidden across app restarts and reboots.
     pub tray_hidden: Vec<String>,
+    /// Ask the compositor for windows scrolled off the monitor too. Needs a patched
+    /// Hyprland; without it the request just times out and the last-seen frame stays.
+    pub offscreen_preview: bool,
 }
 
 impl Default for BarConfig {
     fn default() -> Self {
-        Self { autohide: false, opacity: DEFAULT_OPACITY, seconds: false, tray_hidden: Vec::new() }
+        Self { autohide: false, opacity: DEFAULT_OPACITY, seconds: false, tray_hidden: Vec::new(), offscreen_preview: false }
     }
 }
 
@@ -122,6 +125,7 @@ impl BarConfig {
                 .and_then(|v| v.as_array())
                 .map(|ids| ids.iter().filter_map(|id| id.as_str().map(str::to_string)).collect())
                 .unwrap_or(d.tray_hidden),
+            offscreen_preview: value.get("offscreen_preview").and_then(|v| v.as_bool()).unwrap_or(d.offscreen_preview),
         }
     }
 
@@ -1566,6 +1570,11 @@ impl BarView {
     }
 }
 
+fn seen_badge(age: Duration) -> String {
+    let minutes = age.as_secs() / 60;
+    if minutes == 0 { "SEEN NOW".into() } else { format!("SEEN {minutes}M AGO") }
+}
+
 /// Two letters for an app without an icon: "Sunbird" → "SU", "org.foo.Bar" → "BA".
 fn monogram(name: &str) -> String {
     let m: String = name.chars().filter(|c| c.is_alphanumeric()).take(2).collect();
@@ -1822,19 +1831,21 @@ impl BarView {
             (preview::IMAGE_W * scale).round().max(1.) as u32,
             (preview::IMAGE_H * scale).round().max(1.) as u32,
         );
-        let shot = visible
+        // Off-screen capture needs the local Hyprland patch; without it the request
+        // times out and the cached frame below is what the card keeps showing.
+        let want_shot = visible || self.model.read(cx).config.offscreen_preview;
+        let shot = want_shot
             .then(|| (!stable_id.is_empty()).then(|| self.model.read(cx).capture.request(&stable_id, max)).flatten())
             .flatten();
-        let cached = shot.is_none().then(|| self.preview_cache.get(&stable_id).cloned()).flatten();
-        // Off-screen windows still get the card: Hyprland has no fresh picture for them,
-        // but the last seen one, the title, workspace, close button and the Spotify strip
-        // stay useful.
-        let note = if cached.is_some() {
+        let cached = self.preview_cache.get(&stable_id).cloned();
+        let cached_thumb = cached.as_ref().map(|cached| cached.thumb.clone());
+        let had_cached = cached_thumb.is_some();
+        // Off-screen windows still get the card: the last seen frame, title, workspace,
+        // close button and the Spotify strip stay useful while a fresh frame is missing.
+        let note = if had_cached {
             "LAST SEEN"
-        } else if !visible {
+        } else if !want_shot {
             "NOT ON SCREEN"
-        } else if shot.is_none() {
-            "NO PREVIEW"
         } else {
             "CAPTURING"
         };
@@ -1849,7 +1860,7 @@ impl BarView {
             monogram: monogram(&app_name),
             player,
             note: note.into(),
-            badge: cached.as_ref().map(|_| "LAST SEEN".to_string()),
+            badge: cached.as_ref().map(|cached| seen_badge(cached.at.elapsed())),
         };
 
         let generation = self.preview_gen;
@@ -1953,22 +1964,28 @@ impl BarView {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
                 return;
             }
-            if let Some(cached) = cached {
-                card.update(cx, |card, cx| card.set_thumbnail(cached.thumb, scale, cx));
-                return;
+            if let Some(thumb) = cached_thumb {
+                card.update(cx, |card, cx| card.set_thumbnail(thumb, scale, cx));
             }
             let Some(shot) = shot else { return };
             match shot.await {
                 Ok(Ok(thumb)) => {
                     let _ = this.update(cx, |view, _| view.cache_preview(cache_id, thumb.clone()));
-                    card.update(cx, |card, cx| card.set_thumbnail(thumb, scale, cx));
+                    card.update(cx, |card, cx| {
+                        card.set_thumbnail(thumb, scale, cx);
+                        card.clear_badge(cx);
+                    });
                 }
                 Ok(Err(error)) => {
                     eprintln!("preview: capture failed: {error}");
-                    card.update(cx, |card, cx| card.set_note("NO PREVIEW", cx));
+                    if !had_cached {
+                        card.update(cx, |card, cx| card.set_note("NO PREVIEW", cx));
+                    }
                 }
                 Err(_) => {
-                    card.update(cx, |card, cx| card.set_note("NO PREVIEW", cx));
+                    if !had_cached {
+                        card.update(cx, |card, cx| card.set_note("NO PREVIEW", cx));
+                    }
                 }
             }
         })
@@ -2043,6 +2060,18 @@ mod tests {
         for input in [Input::Full, Input::Edge, Input::None] {
             assert_eq!(input.region(oversized), None);
         }
+    }
+
+    #[test]
+    fn reads_offscreen_preview() {
+        assert!(BarConfig::from_value(&serde_json::json!({ "offscreen_preview": true })).offscreen_preview);
+        assert!(!BarConfig::from_value(&serde_json::Value::Null).offscreen_preview);
+    }
+
+    #[test]
+    fn formats_last_seen_age() {
+        assert_eq!(seen_badge(Duration::from_secs(30)), "SEEN NOW");
+        assert_eq!(seen_badge(Duration::from_secs(120)), "SEEN 2M AGO");
     }
 
     #[test]
