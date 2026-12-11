@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "profile": "normal",
+  "seed": 42,
+  "fixture": "bar-normal.json",
+  "catalog_size": 60,
+  "tray_items": 4,
+  "config": {"autohide": false, "opacity": 0.78, "seconds": false, "tray_hidden": ["Music", "Chat"]},
+  "events": [
+    {"after_ms": 450, "line": "windowtitlev2>>0xa2,RhinE title update"},
+    {"after_ms": 950, "line": "windowtitlev2>>0xa1,Terminal title update"}
+  ],
+  "event_burst": {"count": 18, "interval_ms": 55, "start_ms": 1200, "lines": ["windowtitlev2>>0xa2,Title {i}", "windowtitlev2>>0xa3,Chat {i}"]},
+  "actions": [
+    {"after_ms": 100, "type": "show"},
+    {"after_ms": 600, "type": "search", "text": "telegram"},
+    {"after_ms": 1150, "type": "hide"},
+    {"after_ms": 1750, "type": "focus", "x": 1237},
+    {"after_ms": 2150, "type": "workspace", "x": 72},
+    {"after_ms": 2550, "type": "layout", "x": 2310},
+    {"after_ms": 2950, "type": "tray_refresh"},
+    {"after_ms": 3400, "type": "reload"}
+  ],
+  "expect": {"active_window": "0xa2", "workspace": 2, "keymap": "English (US)"}
+}

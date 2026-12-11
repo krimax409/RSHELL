@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "profile": "heavy",
+  "seed": 42,
+  "fixture": "bar-worst.json",
+  "catalog_size": 240,
+  "tray_items": 8,
+  "config": {"autohide": true, "opacity": 0.78, "seconds": true, "tray_hidden": ["Sync", "Notes", "Music", "Chat"]},
+  "events": [
+    {"after_ms": 350, "line": "urgent>>c00"},
+    {"after_ms": 700, "line": "openlayer>>noctalia-notification"}
+  ],
+  "event_burst": {"count": 180, "interval_ms": 12, "start_ms": 900, "lines": ["windowtitlev2>>0xc00,Long title {i}", "windowtitlev2>>0xc01,Another long title {i}", "windowtitlev2>>0xc02,タイトル {i}"]},
+  "actions": [
+    {"after_ms": 100, "type": "show"},
+    {"after_ms": 650, "type": "search", "text": "telegram"},
+    {"after_ms": 1200, "type": "hide"},
+    {"after_ms": 1850, "type": "focus", "x": 753},
+    {"after_ms": 2250, "type": "workspace", "x": 43},
+    {"after_ms": 2650, "type": "layout", "x": 2310},
+    {"after_ms": 3050, "type": "tray_refresh"},
+    {"after_ms": 3500, "type": "reload"}
+  ],
+  "expect": {"active_window": "0xc01", "workspace": 1, "keymap": "German"}
+}

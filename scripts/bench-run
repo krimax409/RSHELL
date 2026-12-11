@@ -1,0 +1,726 @@
+#!/usr/bin/env python3
+"""Replay the RSHELL headless workload and benchmark the daemon process."""
+
+import argparse
+from collections import defaultdict, deque
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import random
+import re
+import shlex
+import shutil
+import signal
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+
+sys.dont_write_bytecode = True
+from gridlines import read_png
+
+ROOT = Path(__file__).resolve().parent.parent
+BAR = ROOT / "scripts/bar-headless.sh"
+BGWL = Path(os.environ.get("BGWL", Path.home() / ".agents/skills/background-ui-checks/scripts/bgwl"))
+PROFILES = ("normal", "heavy")
+METRICS = ("cpu_avg_cores", "rss_peak_kib", "pss_end_kib")
+WARNING_FLOORS = {"cpu_avg_cores": 0.05, "pss_end_kib": 1024}
+HZ = os.sysconf("SC_CLK_TCK")
+SEARCH_INK = (8, 245, 130)
+TRAY_INK = (238, 40, 250)
+ACCENT = (255, 107, 26)
+
+
+def run(*command, cwd=ROOT, env=None, timeout=5):
+    return subprocess.run(command, cwd=cwd, env=env, timeout=timeout, check=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def text(*command, **kwargs):
+    return run(*command, **kwargs).stdout.decode(errors="replace").strip()
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def file_sha(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def dump(path, value):
+    path.write_text(json.dumps(value, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def git_info(source):
+    paths = ("--", ".", ":(exclude)benchmarks/results.jsonl", ":(exclude)benchmarks/artifacts/**")
+    porcelain = run("git", "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames",
+                    *paths, cwd=source).stdout
+    diff = run("git", "diff", "--binary", "HEAD", *paths, cwd=source).stdout
+    rows = [os.fsdecode(row) for row in porcelain.split(b"\0") if row]
+    untracked = []
+    for row in rows:
+        if row.startswith("?? "):
+            path = source / row[3:]
+            digest = sha(os.fsencode(os.readlink(path))) if path.is_symlink() else file_sha(path)
+            untracked.append((row[3:], digest))
+    return {"commit": text("git", "rev-parse", "HEAD", cwd=source),
+            "branch": text("git", "branch", "--show-current", cwd=source) or None,
+            "dirty": bool(rows), "changed_files": rows,
+            "diff_sha256": sha(diff + json.dumps(untracked).encode())}
+
+
+def host_info(runtime):
+    def read(path):
+        return Path(path).read_text().strip() if Path(path).is_file() else None
+
+    cpu = Path("/proc/cpuinfo").read_text()
+    model = re.search(r"^model name\s*:\s*(.*)$", cpu, re.MULTILINE)
+    icd = Path("/run/opengl-driver/share/vulkan/icd.d/radeon_icd.x86_64.json")
+    egl = Path("/run/opengl-driver/share/glvnd/egl_vendor.d/50_mesa.json")
+    sway = runtime / "agent-bg/.tools/sway"
+    gpus = {}
+    for vendor in sorted(Path("/sys/class/drm").glob("card[0-9]*/device/vendor")):
+        gpus[vendor.parent.parent.name] = {key: read(vendor.parent / key) for key in ("vendor", "device")}
+    return {
+        "hostname": platform.node(), "kernel": platform.release(), "machine": platform.machine(),
+        "cpu_model": model[1] if model else None, "logical_cpus": os.cpu_count(),
+        "cpu_governor": read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
+        "memory": Path("/proc/meminfo").read_text().splitlines()[0], "gpu_pci_ids": gpus,
+        "vulkan_icd": {"path": str(icd.resolve()), "manifest": json.loads(icd.read_text())} if icd.is_file() else None,
+        "egl_vendor": str(egl.resolve()) if egl.is_file() else None,
+        "compositor": text(sway, "--version") if sway.is_file() else None,
+        "compositor_renderer": "gles2", "output": "2560x1440",
+        "rustc": text("rustc", "--version") if shutil.which("rustc") else None,
+        "font_config_sha256": sha(text("fc-conflist").encode()) if shutil.which("fc-conflist") else None,
+    }
+
+
+def proc_sample(pid):
+    directory = Path("/proc") / str(pid)
+    stat = (directory / "stat").read_text().rsplit(")", 1)[1].split()
+    if stat[0] == "Z":
+        raise RuntimeError(f"daemon {pid} exited")
+    rss = next(int(line.split()[1]) for line in (directory / "status").read_text().splitlines()
+               if line.startswith("VmRSS:"))
+    pss = next(int(line.split()[1]) for line in (directory / "smaps_rollup").read_text().splitlines()
+               if line.startswith("Pss:"))
+    return {"time": time.monotonic(), "ticks": int(stat[11]) + int(stat[12]),
+            "start_ticks": int(stat[19]), "rss_kib": rss, "pss_kib": pss}
+
+
+def cpu_cores(first, last):
+    return (last["ticks"] - first["ticks"]) / HZ / (last["time"] - first["time"])
+
+
+class Sampler:
+    def __init__(self, pid):
+        self.pid = pid
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.poll, daemon=True)
+        self.error = None
+        self.rows = []
+        self.marks = []
+        self.first = proc_sample(pid)
+
+    def read(self):
+        sample = proc_sample(self.pid)
+        if sample["start_ticks"] != self.first["start_ticks"]:
+            raise RuntimeError(f"daemon {self.pid} was replaced")
+        return sample
+
+    def poll(self):
+        while not self.stop.wait(0.25):
+            try:
+                self.rows.append(self.read())
+            except (OSError, RuntimeError, StopIteration) as error:
+                self.error = error
+                break
+
+    def mark(self, phase):
+        self.marks.append((phase, self.read()))
+
+    def finish(self):
+        self.stop.set()
+        self.thread.join()
+        if self.error is not None:
+            raise RuntimeError(f"daemon sampling failed: {self.error}")
+        last = self.read()
+        points = [self.first, *self.rows, last]
+        phases = defaultdict(list)
+        for (phase, start), (_, end) in zip(self.marks, self.marks[1:]):
+            phases[phase].append((start, end))
+        return {
+            "sample_count": len(points), "duration_s": round(last["time"] - self.first["time"], 3),
+            "cpu_avg_cores": round(cpu_cores(self.first, last), 4),
+            "cpu_cores_by_phase": {phase: round(
+                sum(end["ticks"] - start["ticks"] for start, end in spans) / HZ /
+                sum(end["time"] - start["time"] for start, end in spans), 4)
+                for phase, spans in phases.items()},
+            "rss_peak_kib": max(row["rss_kib"] for row in points),
+            "pss_peak_kib": max(row["pss_kib"] for row in points),
+            "pss_warm_kib": self.first["pss_kib"], "pss_end_kib": last["pss_kib"],
+            "samples": [[round(row["time"] - self.first["time"], 3), row["ticks"] - self.first["ticks"],
+                         row["rss_kib"], row["pss_kib"]] for row in points],
+            "idle_pss_kib": [point["pss_kib"] for phase, point in self.marks if phase == "end"],
+        }
+
+
+def scenario(profile):
+    path = ROOT / "benchmarks/scenarios" / f"{profile}.json"
+    spec = json.loads(path.read_text())
+    fixture_path = ROOT / "scripts/fixtures" / spec["fixture"]
+    if spec["version"] != 1 or spec["profile"] != profile:
+        raise ValueError(f"invalid scenario version or profile in {path}")
+    fixture = json.loads(fixture_path.read_text())
+    burst = spec["event_burst"]
+    events = list(spec["events"])
+    for index in range(burst["count"]):
+        line = burst["lines"][(index + spec["seed"]) % len(burst["lines"])]
+        events.append({"after_ms": burst["start_ms"] + index * burst["interval_ms"],
+                       "line": line.format(i=index)})
+    fixture["events"] = sorted(events, key=lambda event: event["after_ms"])
+    return (spec, fixture, {"path": str(path.relative_to(ROOT)), "version": spec["version"],
+                            "seed": spec["seed"], "sha256": file_sha(path),
+                            "fixture_sha256": file_sha(fixture_path),
+                            "events_per_cycle": len(events)})
+
+
+def unix_request(path, request=None, reply=False):
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(1)
+        client.connect(str(path))
+        if request is not None:
+            client.sendall(request.encode())
+        if reply:
+            with client.makefile() as stream:
+                return stream.read()
+
+
+def script(path, contents):
+    path.write_text("#!/bin/sh\nset -eu\n" + contents)
+    path.chmod(0o700)
+    return path
+
+
+def catalog(directory, spec):
+    apps = directory / "applications"
+    apps.mkdir(parents=True)
+    prng = random.Random(spec["seed"])
+    for name, color in (("app", "#63a4db"), ("telegram", "#08f582")):
+        (directory / f"{name}.svg").write_text(
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">'
+            f'<rect width="32" height="32" rx="4" fill="{color}"/></svg>')
+    for index in range(spec["catalog_size"]):
+        name = "Telegram" if index == 0 else f"Application {index:03} {prng.randrange(1000):03}"
+        icon = directory / ("telegram.svg" if index == 0 else "app.svg")
+        (apps / f"app-{index:03}.desktop").write_text(
+            f"[Desktop Entry]\nType=Application\nName={name}\nExec=true\nIcon={icon}\n")
+
+
+def describe_error(error):
+    if isinstance(error, subprocess.CalledProcessError):
+        output = (error.stderr or error.stdout or b"").decode(errors="replace").strip()
+        return f"{shlex.join(map(str, error.cmd))}: exit {error.returncode}: {output}"
+    return str(error) or type(error).__name__
+
+
+class Stand:
+    def __init__(self, args, directory, name, spec, fixture):
+        self.dir = directory
+        self.name = name
+        self.session = f"bar-{name}"
+        self.runtime = args.runtime
+        self.spec = spec
+        self.fixture = fixture
+        self.pid = None
+        self.daemon_socket = None
+        self.socket_inode = None
+        self.keyboard = None
+        self.wtype = args.wtype
+        self.hypr_socket = self.runtime / "hypr" / f"agent-fake-{self.session}" / ".socket.sock"
+        self.env = os.environ.copy()
+        self.env.update(BGWL=str(BGWL), BAR_HEADLESS_SIZE="2560x1440",
+                        BAR_HEADLESS_POINTER=str(args.pointer), BGWL_TTL=f"{int(args.duration + 90)}s",
+                        XDG_DATA_HOME=str(directory / "data"), XDG_DATA_DIRS=str(directory / "data"),
+                        PATH=f"{directory}:{self.env['PATH']}")
+        self.env["WAYLAND_DISPLAY"] = "rshell-benchmark-unused"
+        self.env.pop("DISPLAY", None)
+        self.bar_config = Path("/tmp/rshell-bar-check") / self.session / "config/rshell/bar.json"
+        self.started_at = int(time.time())
+        self.deadline = time.monotonic() + (args.duration + 45 if args.mode == "soak" else 30)
+
+    def command(self, *argv, timeout=5):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"{self.spec['profile']} exceeded its time budget")
+        return text(*argv, env=self.env, timeout=min(timeout, remaining))
+
+    def start(self, args):
+        catalog(self.dir / "data", self.spec)
+        script(self.dir / "noctalia", 'if [ "$*" = "msg notification-dnd-status" ]; then echo false; fi\n')
+        pid = self.dir / "daemon.pid"
+        address = self.dir / "dbus-address"
+        daemon = script(self.dir / "daemon", f'printf "%s\\n" "$$" > {shlex.quote(str(pid))}\n'
+                        f'exec {shlex.quote(str(args.bin))} "$@"\n')
+        tray = script(self.dir / "tray", f'printf "%s\\n" "$DBUS_SESSION_BUS_ADDRESS" > {shlex.quote(str(address))}\n'
+                      f'exec {shlex.join([str(args.tray), str(self.spec["tray_items"]), str(daemon)])} "$@"\n')
+        # Omit service activation directories so GPUI cannot start desktop portals on the mock bus.
+        bus_config = self.dir / "dbus.conf"
+        bus_config.write_text('''<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow own="*"/>
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+  </policy>
+</busconfig>
+''')
+        wrapper = script(self.dir / "start", 'unset DISPLAY START_MENU_NO_BAR START_MENU_NO_ANIM START_MENU_PREVIEW\n'
+                         f'export GRIDLINES_PRIVATE_BUS=1 XDG_CACHE_HOME={shlex.quote(str(self.dir / "cache"))}\n'
+                         f'exec dbus-run-session --config-file={shlex.quote(str(bus_config))} -- '
+                         f'{shlex.quote(str(tray))} "$@"\n')
+        fixture = self.dir / "hyprland.json"
+        dump(fixture, self.fixture)
+        self.command(BAR, "up", self.name, fixture, json.dumps(self.spec["config"]), wrapper, timeout=12)
+        display = (self.runtime / "agent-bg" / self.session / "display").read_text().strip()
+        if not re.fullmatch(r"wayland-\d+", display):
+            raise RuntimeError(f"unexpected headless display: {display}")
+        self.daemon_socket = self.runtime / f"rshell-start-menu-{display}.sock"
+        self.pid = int(pid.read_text())
+        self.address = address.read_text().strip()
+        self.socket_inode = self.daemon_socket.stat().st_ino
+        proc_sample(self.pid)
+        self.ipc()
+
+    def type_search(self, query):
+        # Sway can drop layer-shell focus as soon as the last virtual keyboard disconnects.
+        command = (BGWL, "exec", self.session, "--", self.wtype, "-s", "120", query, "-s", "1100")
+        self.keyboard = subprocess.Popen(command, cwd=ROOT, env=self.env,
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+    def check_keyboard(self):
+        _, errors = self.keyboard.communicate(timeout=2)
+        if self.keyboard.returncode:
+            raise RuntimeError(f"virtual keyboard: {errors.decode(errors='replace').strip()}")
+        self.keyboard = None
+
+    def ipc(self, command=None):
+        unix_request(self.daemon_socket, f"{command}\n" if command else None)
+
+    def hypr(self, command):
+        return unix_request(self.hypr_socket, command, reply=True)
+
+    def control(self, command):
+        response = self.hypr(f"bench/{command}")
+        if response != "ok":
+            raise RuntimeError(f"fake Hyprland rejected {command}: {response}")
+
+    def pointer(self, *command):
+        self.command(BAR, "ptr", self.name, *map(str, command))
+
+    def tray_icon(self, changed):
+        self.command("busctl", f"--address={self.address}", "--timeout=2s", "call",
+                     "org.kde.StatusNotifierWatcher", "/Item7", "org.kde.StatusNotifierItem",
+                     "BenchSetIcon", "b", str(changed).lower())
+
+    def shot(self, label, geometry=None):
+        target = self.dir / f"{label}.png"
+        self.command(BGWL, "shot", self.session, target, *([geometry] if geometry else []))
+        return target
+
+    def finish(self, failed):
+        if self.keyboard is not None:
+            self.keyboard.kill()
+            self.keyboard.communicate()
+        if failed and self.daemon_socket:
+            try:
+                text(BGWL, "shot", self.session, self.dir / "failure.png", timeout=3)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if self.daemon_socket:
+            try:
+                self.ipc("quit")
+                require("daemon quit", False, self.daemon_socket.exists, timeout=0.8)
+            except (OSError, RuntimeError):
+                pass  # The targeted systemd teardown below also handles a crashed or hung GUI.
+        units = [f"agent-bg-{self.session}-sway.service"]
+        unit_dir = self.runtime / "agent-bg" / self.session
+        units.extend(f"agent-bg-{self.session}-{entry.name.replace('app-', 'app')}.service"
+                     for entry in sorted(unit_dir.glob("app-*")))
+        filters = [part for unit in units for part in ("-u", unit)]
+        try:
+            log = text("journalctl", "--user", "--no-pager", "-o", "short-monotonic",
+                       "--since", f"@{self.started_at}", *filters, timeout=3)
+            (self.dir / "journal.txt").write_text(log + "\n")
+        finally:
+            text(BAR, "down", self.name, env=self.env, timeout=6)
+            try:
+                if self.daemon_socket and self.daemon_socket.stat().st_ino == self.socket_inode:
+                    self.daemon_socket.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def require(name, expected, read, timeout=1.5):
+    end = time.monotonic() + timeout
+    while True:
+        actual = read()
+        if actual == expected:
+            return actual
+        if time.monotonic() >= end:
+            raise RuntimeError(f"{name}: expected {expected!r}, got {actual!r}")
+        time.sleep(0.04)
+
+
+def pixels_with_color(rows, color):
+    return sum(1 for row in rows for px in row if max(abs(a - b) for a, b in zip(px, color)) <= 6)
+
+
+def verify_frames(frames, workspace_x):
+    closed, shown, search, hidden = (read_png(frames[key]) for key in ("before", "shown", "search", "hidden"))
+    if closed == shown:
+        raise RuntimeError("Start menu did not appear")
+    if closed != hidden:
+        raise RuntimeError("Start menu did not close")
+    if pixels_with_color(shown, SEARCH_INK) or pixels_with_color(search, SEARCH_INK) < 12:
+        raise RuntimeError("the mock Telegram result did not appear after typing")
+    before, after = (read_png(frames[key]) for key in ("bar-before", "bar-after"))
+    region = slice(workspace_x + 6, workspace_x + 21)
+    if pixels_with_color([row[region] for row in before], ACCENT) or \
+       pixels_with_color([row[region] for row in after], ACCENT) < 8:
+        raise RuntimeError("the active workspace mark did not move to the clicked workspace")
+    if pixels_with_color(before, TRAY_INK) or pixels_with_color(after, TRAY_INK) < 12:
+        raise RuntimeError("the tray did not paint the NewIcon update")
+    if max(before[4][17]) - max(after[4][17]) < 5:
+        raise RuntimeError("the bar did not apply the higher opacity after reload")
+
+
+def prepare(stand):
+    stand.pointer("abs", 20, 20)
+    stand.control("reset")
+    stand.tray_icon(False)
+    dump(stand.bar_config, stand.spec["config"])
+    stand.ipc("reload")
+    time.sleep(0.65)  # Same settled state before each cycle, including auto-hide.
+
+
+def cycle(stand, sampler=None, capture=False):
+    spec = stand.spec
+    expect = spec["expect"]
+    frames = {}
+    checks = {}
+    menu_crop = "960,700 640x620"
+    bar_crop = "0,1400 2560x40"
+    shots = {"show": "shown", "search": "search", "hide": "hidden"}
+    if capture:
+        frames["before"] = stand.shot("before", menu_crop)
+
+    def state(request, path):
+        value = json.loads(stand.hypr(request))
+        for part in path:
+            value = value[part]
+        return value
+
+    start = time.monotonic()
+    stand.control("start")
+    if sampler:
+        sampler.mark("menu")
+    for action in spec["actions"]:
+        time.sleep(max(0, start + action["after_ms"] / 1000 - time.monotonic()))
+        kind = action["type"]
+        if kind in ("show", "hide", "reload"):
+            if kind == "reload":
+                dump(stand.bar_config, dict(spec["config"], opacity=0.98))
+            stand.ipc(kind)
+        elif kind == "search":
+            stand.type_search(action["text"])
+        elif kind in ("focus", "workspace", "layout"):
+            if kind == "focus":
+                if sampler:
+                    sampler.mark("bar")
+                stand.pointer("abs", 16, 1439)
+                time.sleep(0.34)  # The heavy profile opens the auto-hidden bar from its hot edge.
+                if capture:
+                    frames["bar-before"] = stand.shot("bar-before", bar_crop)
+            stand.pointer("abs", action["x"], 1420)
+            stand.pointer("click", "left")
+            request, path, key = {
+                "focus": ("j/activewindow", ("address",), "active_window"),
+                "workspace": ("j/monitors", (0, "activeWorkspace", "id"), "workspace"),
+                "layout": ("j/devices", ("keyboards", 0, "active_keymap"), "keymap"),
+            }[kind]
+            checks[key] = require(key, expect[key], lambda: state(request, path))
+        elif kind == "tray_refresh":
+            stand.tray_icon(True)
+        else:
+            raise ValueError(f"unknown action {kind!r}")
+        if capture and kind in shots:
+            time.sleep(0.28)
+            frames[shots[kind]] = stand.shot(shots[kind], menu_crop)
+
+    stand.check_keyboard()
+    if capture:
+        time.sleep(0.15)
+        frames["bar-after"] = stand.shot("bar-after", bar_crop)
+    expected_events = {"running": False, "sent": len(stand.fixture["events"]), "snapshot_after_burst": True}
+    checks["hyprland_events"] = require("Hyprland event batch", expected_events,
+                                        lambda: json.loads(stand.hypr("bench/status")))
+    stand.ipc()
+    if sampler:
+        sampler.mark("idle")
+    stand.pointer("abs", 20, 20)
+    time.sleep(0.75)
+    if sampler:
+        sampler.mark("end")
+    if capture:
+        workspace_x = next(action["x"] for action in spec["actions"] if action["type"] == "workspace")
+        verify_frames(frames, workspace_x)
+        checks["frames"] = ["menu", "search", "hide", "workspace", "tray", "reload"]
+    return checks
+
+
+def run_profile(args, directory, profile, name):
+    spec, fixture, inputs = scenario(profile)
+    result = {"profile": profile, "inputs": inputs, "status": "FAIL", "cycles": 0,
+              "loadavg_start": os.getloadavg()}
+    stand = Stand(args, directory, name, spec, fixture)
+    started = time.monotonic()
+    try:
+        stand.start(args)
+        prepare(stand)
+        sampler = Sampler(stand.pid)
+        sampler.mark("idle")
+        sampler.thread.start()
+        end = time.monotonic() + (args.duration if args.mode == "soak" else 0)
+        try:
+            time.sleep(0.65)
+            while True:
+                result["checks"] = cycle(stand, sampler)
+                result["cycles"] += 1
+                if time.monotonic() >= end:
+                    break
+                sampler.mark("idle")
+                prepare(stand)
+        finally:
+            result["metrics"] = sampler.finish()
+        result["events_sent"] = result["cycles"] * len(fixture["events"])
+        prepare(stand)
+        result["checks"] = cycle(stand, capture=True)
+        result["status"] = "PASS"
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, StopIteration) as error:
+        result["error"] = describe_error(error)
+    finally:
+        try:
+            stand.finish(result["status"] == "FAIL")
+        except (OSError, subprocess.SubprocessError) as error:
+            result["cleanup_error"] = describe_error(error)
+            result["status"] = "FAIL"
+        result["elapsed_s"] = round(time.monotonic() - started, 3)
+    return result
+
+
+def history(path, append=None):
+    if append is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as out:
+            fcntl.flock(out, fcntl.LOCK_EX)
+            out.write(json.dumps(append, ensure_ascii=False, separators=(",", ":")) + "\n")
+        return
+    if not path.exists():
+        return []
+    with path.open(encoding="utf-8") as source:
+        fcntl.flock(source, fcntl.LOCK_SH)
+        return [json.loads(line) for line in source if line.strip()]
+
+
+def ancestors(source, revision):
+    graph = dict((line[0], line[1:]) for line in
+                 (row.split() for row in text("git", "rev-list", "--parents", revision, cwd=source).splitlines()))
+    todo = deque([revision])
+    seen = set()
+    while todo:
+        commit = todo.popleft()
+        if commit not in seen:
+            seen.add(commit)
+            yield commit
+            todo.extend(graph[commit])
+
+
+def medians(samples):
+    return {metric: statistics.median(sample["metrics"][metric] for sample in samples) for metric in METRICS}
+
+
+def comparison(group, record, rows, revisions):
+    if any(sample["status"] != "PASS" for sample in group):
+        return {"status": "FAIL"}
+    sample = group[0]
+    current = medians(group)
+    by_commit = defaultdict(list)
+    for old in rows:
+        if (old.get("schema_version") != record["schema_version"] or old["git"]["dirty"] or
+                old["status"] == "FAIL" or old["host"] != record["host"] or old["workload"] != record["workload"]):
+            continue
+        for run_result in old["samples"]:
+            if (run_result["profile"] == sample["profile"] and run_result["status"] == "PASS" and
+                    run_result["inputs"] == sample["inputs"]):
+                by_commit[old["git"]["commit"]].append(run_result)
+    for revision in revisions:
+        baseline = by_commit[revision][-5:]
+        if len(baseline) < 3:
+            continue
+        previous = medians(baseline)
+        delta = {key: round(current[key] - previous[key], 4) for key in METRICS}
+        warnings = [key for key, floor in WARNING_FLOORS.items() if delta[key] > max(previous[key] * 0.2, floor)]
+        return {"status": "WARN" if warnings else "PASS", "current": current, "baseline": previous,
+                "delta": delta, "warnings": warnings, "baseline_commit": revision, "baseline_samples": len(baseline)}
+    return {"status": "PASS-UNBASED", "current": current}
+
+
+def duration(value):
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)([smh]?)", value)
+    if not match or not float(match[1]):
+        raise argparse.ArgumentTypeError("use a positive duration such as 30s, 5m or 1h")
+    seconds = float(match[1]) * {"": 1, "s": 1, "m": 60, "h": 3600}[match[2]]
+    if not seconds < 1e7:
+        raise argparse.ArgumentTypeError("duration is too large")
+    return seconds
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=("quick", "quick-batch", "soak"), default="quick")
+    parser.add_argument("--profile", choices=(*PROFILES, "both"), default="both")
+    parser.add_argument("--runs", type=int, help="repetitions in quick-batch (default 3)")
+    parser.add_argument("--duration", type=duration, help="soak duration (default 5m)")
+    parser.add_argument("--bin", type=Path, default=ROOT / "target/release/start-menu")
+    parser.add_argument("--source", type=Path, default=ROOT, help="checkout used to build --bin")
+    parser.add_argument("--baseline", help="explicit baseline Git revision")
+    parser.add_argument("--results", type=Path, default=ROOT / "benchmarks/results.jsonl")
+    parser.add_argument("--no-record", action="store_true", help="do not append a JSONL entry")
+    args = parser.parse_args()
+    if args.runs is not None and (args.mode != "quick-batch" or args.runs < 1):
+        parser.error("--runs requires quick-batch and a positive repeat count")
+    if args.duration is not None and args.mode != "soak":
+        parser.error("--duration requires soak")
+    if args.mode == "soak" and args.profile == "both":
+        parser.error("soak requires --profile normal or heavy")
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if not runtime or not os.environ.get("LD_LIBRARY_PATH"):
+        parser.error("run inside nix develop in a Linux user session")
+    args.runtime = Path(runtime)
+    args.duration = (args.duration or 300) if args.mode == "soak" else 0
+    args.runs = args.runs or (3 if args.mode == "quick-batch" else 1)
+    args.bin, args.source, args.results = (path.resolve() for path in (args.bin, args.source, args.results))
+    args.pointer = ROOT / "target/release/examples/vpointer"
+    args.tray = ROOT / "target/release/examples/gridlines_tray"
+    cached_wtype = args.runtime / "agent-bg/.tools/wtype"
+    if cached_wtype.is_file():
+        args.wtype = cached_wtype
+    elif installed := shutil.which("wtype"):
+        args.wtype = Path(installed)
+    else:
+        args.wtype = Path(text("nix", "build", "--no-link", "--print-out-paths", "nixpkgs#wtype", timeout=60)) / "bin/wtype"
+    for executable in (args.bin, args.pointer, args.tray, BGWL, args.wtype):
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            parser.error(f"missing executable: {executable}. See BENCHMARK.md for setup.")
+    return args
+
+
+def summarize(profile, data):
+    print(f"{profile}: {data['status']}")
+    for key, value in data.get("current", {}).items():
+        if "baseline" not in data:
+            print(f"  {key:<16} {'—':>9} -> {value:>9.4f}")
+            continue
+        baseline = data["baseline"][key]
+        delta = data["delta"][key]
+        relative = f" ({delta / baseline:+.1%})" if baseline else ""
+        mark = " WARN" if key in data["warnings"] else ""
+        print(f"  {key:<16} {baseline:>9.4f} -> {value:>9.4f}  {delta:+.4f}{relative}{mark}")
+
+
+def main():
+    args = parse_args()
+    git = git_info(args.source)
+    revisions = ([text("git", "rev-parse", "--verify", f"{args.baseline}^{{commit}}", cwd=args.source)]
+                 if args.baseline else list(ancestors(args.source, git["commit"])))
+    rows = history(args.results)
+    profiles = PROFILES if args.profile == "both" else (args.profile,)
+    now = datetime.now(timezone.utc)
+    token = uuid.uuid4().hex[:8]
+    run_id = f"{now:%Y%m%dT%H%M%SZ}-{token}"
+    record = {
+        "schema_version": 1, "run_id": run_id, "recorded_at": now.isoformat(), "git": git,
+        "build": {"profile": "release", "binary_sha256": file_sha(args.bin)},
+        "workload": {"kind": "soak" if args.mode == "soak" else "quick", "duration_s": args.duration,
+                     "driver_sha256": sha(b"".join(bytes.fromhex(file_sha(path)) for path in (
+                         Path(__file__), BAR, ROOT / "scripts/fake-hyprland.py", ROOT / "scripts/gridlines.py",
+                         BGWL, args.pointer, args.tray, args.wtype)))},
+        "mode": args.mode, "runs": args.runs, "samples": [],
+    }
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="rshell-benchmark-") as temp:
+        locations = []
+        for index in range(args.runs):
+            for profile in profiles:
+                directory = Path(temp) / f"{index + 1:02d}-{profile}"
+                directory.mkdir()
+                sample = run_profile(args, directory, profile, f"bench-{token}-{index}-{profile}")
+                record["samples"].append(sample)
+                locations.append((directory, sample))
+                print(f"{profile} {index + 1}/{args.runs}: {sample['status']} ({sample['elapsed_s']:.2f}s)", flush=True)
+                if "error" in sample:
+                    print(sample["error"], file=sys.stderr)
+                if "cleanup_error" in sample:
+                    print(sample["cleanup_error"], file=sys.stderr)
+        record["host"] = host_info(args.runtime)
+        comparisons = {profile: comparison([s for s in record["samples"] if s["profile"] == profile],
+                                           record, rows, revisions) for profile in profiles}
+        record["comparison"] = comparisons
+        statuses = {data["status"] for data in comparisons.values()}
+        record["status"] = next(status for status in ("FAIL", "WARN", "PASS-UNBASED", "PASS") if status in statuses)
+        record["elapsed_s"] = round(time.monotonic() - started, 3)
+        artifact_dir = args.results.parent / "artifacts" / run_id
+        for directory, sample in locations:
+            if sample["status"] == "FAIL" or comparisons[sample["profile"]]["status"] == "WARN":
+                target = artifact_dir / directory.name
+                target.mkdir(parents=True)
+                for path in (*directory.glob("*.png"), *directory.glob("*.txt"), directory / "hyprland.json"):
+                    if path.is_file():
+                        shutil.copy2(path, target / path.name)
+                dump(target / "sample.json", sample)
+        record["artifact_dir"] = str(artifact_dir) if artifact_dir.is_dir() else None
+    if not args.no_record:
+        history(args.results, record)
+    for profile, data in comparisons.items():
+        summarize(profile, data)
+    if "WARN" in statuses:
+        print("Repeat with: " + shlex.join(["nix", "develop", "-c", "scripts/bench-run", *sys.argv[1:]]))
+    print(json.dumps({"run_id": run_id, "status": record["status"], "elapsed_s": record["elapsed_s"],
+                      "results": None if args.no_record else str(args.results), "artifacts": record["artifact_dir"],
+                      "comparison": comparisons}, ensure_ascii=False))
+    return int(record["status"] == "FAIL")
+
+
+def interrupt(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupt)
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(describe_error(error))
