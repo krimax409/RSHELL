@@ -13,9 +13,12 @@
 mod apps;
 mod assets;
 mod bar;
+mod capture;
 mod hypr;
 mod icons;
+mod player;
 mod popup;
+mod preview;
 mod ipc;
 mod raster;
 mod search;

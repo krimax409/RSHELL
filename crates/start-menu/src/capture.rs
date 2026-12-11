@@ -1,0 +1,476 @@
+//! Window thumbnails via the compositor's ext-image-copy-capture protocol.
+//!
+//! The taskbar preview needs the contents of a window, not of the output: a window can be
+//! partly covered by another one, and grim's output copy would show the covering window.
+//! Hyprland exports every client as an ext-foreign-toplevel (its identifier is the same
+//! stableId as in hyprctl clients), and ext-image-copy-capture can capture that source.
+//!
+//! One worker thread owns the Wayland connection, the foreign-toplevel list and the
+//! capture objects. A request names a stableId and the largest thumbnail it wants; the
+//! worker copies the full-size frame into a shm buffer, shrinks it on the CPU and sends
+//! the BGRA pixels back through a oneshot channel. The UI keeps showing its placeholder
+//! until that arrives, and falls back to the old tooltip if the protocol is missing.
+//!
+//! Hyprland only copies a window when its box intersects the monitor it is on. A window
+//! scrolled out of the scrolling layout has no buffer to copy, so such a request times
+//! out; the bar checks geometry first and does not even ask for those.
+
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use futures::channel::oneshot;
+use image::imageops::FilterType;
+use image::{ImageBuffer, Rgba};
+use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::protocol::{wl_buffer, wl_registry, wl_shm, wl_shm_pool};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop, event_created_child};
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::{
+    self, ExtForeignToplevelHandleV1,
+};
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_list_v1::{
+    self, ExtForeignToplevelListV1,
+};
+use wayland_protocols::ext::image_capture_source::v1::client::ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1;
+use wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_source_v1::ExtImageCaptureSourceV1;
+use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_frame_v1::{
+    self, ExtImageCopyCaptureFrameV1,
+};
+use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_manager_v1::{
+    ExtImageCopyCaptureManagerV1, Options,
+};
+use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_session_v1::{
+    self, ExtImageCopyCaptureSessionV1,
+};
+
+/// How long the compositor gets to describe a source and paint a frame. A visible window
+/// is ready in ~27 ms; an occluded one that the compositor never paints must not hold the
+/// single worker for seconds.
+const CONSTRAINTS_TIMEOUT: Duration = Duration::from_millis(120);
+const FRAME_TIMEOUT: Duration = Duration::from_millis(260);
+
+#[derive(Clone, Debug)]
+pub struct Thumbnail {
+    pub width: u32,
+    pub height: u32,
+    /// Straight-alpha BGRA, already at the size the card draws.
+    pub bgra: Arc<Vec<u8>>,
+}
+
+struct Request {
+    stable_id: String,
+    max: (u32, u32),
+    reply: oneshot::Sender<Result<Thumbnail, String>>,
+}
+
+/// A handle to the capture worker. available stays false on a compositor without the
+/// protocol, and requests then fail at once instead of waiting for a tooltip timeout.
+pub struct Capture {
+    tx: std::sync::mpsc::Sender<Request>,
+    available: Arc<AtomicBool>,
+}
+
+impl Capture {
+    pub fn start() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let available = Arc::new(AtomicBool::new(false));
+        let worker_available = available.clone();
+        let _ = std::thread::Builder::new()
+            .name("rshell-preview-capture".into())
+            .spawn(move || worker(rx, worker_available));
+        Self { tx, available }
+    }
+
+    pub fn available(&self) -> bool {
+        self.available.load(Ordering::Relaxed)
+    }
+
+    /// Asks for stable_id scaled into max device pixels. None means the worker is
+    /// not running (no Wayland, the thread failed, or the daemon is shutting down).
+    pub fn request(
+        &self,
+        stable_id: &str,
+        max: (u32, u32),
+    ) -> Option<oneshot::Receiver<Result<Thumbnail, String>>> {
+        if !self.available() {
+            return None;
+        }
+        let (reply, result) = oneshot::channel();
+        let request = Request { stable_id: stable_id.to_string(), max, reply };
+        self.tx.send(request).ok()?;
+        Some(result)
+    }
+}
+
+fn debug() -> bool {
+    std::env::var_os("START_MENU_DEBUG").is_some()
+}
+
+fn worker(rx: std::sync::mpsc::Receiver<Request>, available: Arc<AtomicBool>) {
+    let mut ctx = match Ctx::new() {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            if debug() {
+                eprintln!("preview: capture unavailable: {err}");
+            }
+            while let Ok(request) = rx.recv() {
+                let _ = request.reply.send(Err(err.clone()));
+            }
+            return;
+        }
+    };
+    available.store(true, Ordering::Relaxed);
+    while let Ok(request) = rx.recv() {
+        let result = ctx.capture(&request);
+        if debug() {
+            match &result {
+                Ok(thumb) => eprintln!("preview: {} -> {}x{}", request.stable_id, thumb.width, thumb.height),
+                Err(err) => eprintln!("preview: {}: {err}", request.stable_id),
+            }
+        }
+        let _ = request.reply.send(result);
+    }
+    available.store(false, Ordering::Relaxed);
+}
+
+#[derive(Default)]
+struct State {
+    by_id: HashMap<String, ExtForeignToplevelHandleV1>,
+    width: u32,
+    height: u32,
+    formats: Vec<u32>,
+    constraints_done: bool,
+    stopped: bool,
+    ready: bool,
+    failed: Option<u32>,
+}
+
+impl State {
+    fn reset_capture(&mut self) {
+        self.width = 0;
+        self.height = 0;
+        self.formats.clear();
+        self.constraints_done = false;
+        self.stopped = false;
+        self.ready = false;
+        self.failed = None;
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtForeignToplevelListV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &ExtForeignToplevelListV1,
+        event: ext_foreign_toplevel_list_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let ext_foreign_toplevel_list_v1::Event::Toplevel { toplevel } = event {
+            // The identifier event follows on the same handle, before the roundtrip ends.
+            state.by_id.retain(|_, handle| handle != &toplevel);
+            let _ = toplevel;
+        }
+    }
+
+    event_created_child!(State, ExtForeignToplevelListV1, [
+        ext_foreign_toplevel_list_v1::EVT_TOPLEVEL_OPCODE => (ExtForeignToplevelHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<ExtForeignToplevelHandleV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        handle: &ExtForeignToplevelHandleV1,
+        event: ext_foreign_toplevel_handle_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use ext_foreign_toplevel_handle_v1::Event;
+        match event {
+            Event::Identifier { identifier } => {
+                state.by_id.insert(identifier, handle.clone());
+            }
+            Event::Closed => {
+                state.by_id.retain(|_, stored| stored != handle);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &ExtImageCopyCaptureSessionV1,
+        event: ext_image_copy_capture_session_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use ext_image_copy_capture_session_v1::Event;
+        match event {
+            Event::BufferSize { width, height } => {
+                state.width = width;
+                state.height = height;
+            }
+            Event::ShmFormat { format } => state.formats.push(u32::from(format)),
+            Event::Done => state.constraints_done = true,
+            Event::Stopped => state.stopped = true,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &ExtImageCopyCaptureFrameV1,
+        event: ext_image_copy_capture_frame_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use ext_image_copy_capture_frame_v1::Event;
+        match event {
+            Event::Ready => state.ready = true,
+            Event::Failed { reason } => state.failed = Some(u32::from(reason)),
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(State: ignore ExtForeignToplevelImageCaptureSourceManagerV1);
+delegate_noop!(State: ignore ExtImageCopyCaptureManagerV1);
+delegate_noop!(State: ignore ExtImageCaptureSourceV1);
+delegate_noop!(State: ignore wl_shm::WlShm);
+delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(State: ignore wl_buffer::WlBuffer);
+
+struct Mapped {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.ptr.cast(), self.len);
+        }
+    }
+}
+
+struct Ctx {
+    conn: Connection,
+    queue: EventQueue<State>,
+    state: State,
+    /// Kept alive for the lifetime of the worker: dropping it stops the toplevel events.
+    _list: ExtForeignToplevelListV1,
+    sources: ExtForeignToplevelImageCaptureSourceManagerV1,
+    capture: ExtImageCopyCaptureManagerV1,
+    shm: wl_shm::WlShm,
+}
+
+impl Ctx {
+    fn new() -> Result<Self, String> {
+        let conn = Connection::connect_to_env().map_err(|e| format!("no Wayland connection: {e}"))?;
+        let (globals, mut queue) = registry_queue_init::<State>(&conn).map_err(|e| format!("registry: {e}"))?;
+        let qh = queue.handle();
+        let list: ExtForeignToplevelListV1 =
+            globals.bind(&qh, 1..=1, ()).map_err(|e| format!("ext-foreign-toplevel-list: {e}"))?;
+        let sources: ExtForeignToplevelImageCaptureSourceManagerV1 = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("ext-foreign-toplevel-image-capture-source: {e}"))?;
+        let capture: ExtImageCopyCaptureManagerV1 =
+            globals.bind(&qh, 1..=1, ()).map_err(|e| format!("ext-image-copy-capture: {e}"))?;
+        let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).map_err(|e| format!("wl_shm: {e}"))?;
+        let mut state = State::default();
+        queue.roundtrip(&mut state).map_err(|e| format!("roundtrip: {e}"))?;
+        Ok(Self { conn, queue, state, _list: list, sources, capture, shm })
+    }
+
+    fn capture(&mut self, request: &Request) -> Result<Thumbnail, String> {
+        self.state.reset_capture();
+        self.queue.roundtrip(&mut self.state).map_err(|e| format!("roundtrip: {e}"))?;
+        let Some(handle) = self.state.by_id.get(&request.stable_id).cloned() else {
+            return Err("no such toplevel".into());
+        };
+        let qh = self.queue.handle();
+
+        let source = self.sources.create_source(&handle, &qh, ());
+        let session = self.capture.create_session(&source, Options::empty(), &qh, ());
+        let started = Instant::now();
+        while !self.state.constraints_done && !self.state.stopped {
+            if started.elapsed() > CONSTRAINTS_TIMEOUT {
+                break;
+            }
+            self.queue.roundtrip(&mut self.state).map_err(|e| format!("roundtrip: {e}"))?;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let (width, height) = (self.state.width, self.state.height);
+        if width == 0 || height == 0 || self.state.stopped {
+            session.destroy();
+            source.destroy();
+            return Err("capture source has no size".into());
+        }
+        let format = if self.state.formats.contains(&1) {
+            1u32
+        } else if self.state.formats.contains(&0) {
+            0u32
+        } else {
+            session.destroy();
+            source.destroy();
+            return Err(format!("unsupported formats {:?}", self.state.formats));
+        };
+        let wl_format =
+            wl_shm::Format::try_from(format).map_err(|_| format!("unsupported shm format {format}"))?;
+
+        let stride = width * 4;
+        let len = stride as usize * height as usize;
+        let name = CString::new("rshell-preview").map_err(|e| e.to_string())?;
+        let raw_fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+        if raw_fd < 0 {
+            session.destroy();
+            source.destroy();
+            return Err(format!("memfd_create: {}", std::io::Error::last_os_error()));
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        if unsafe { libc::ftruncate(fd.as_raw_fd(), len as i64) } != 0 {
+            session.destroy();
+            source.destroy();
+            return Err(format!("ftruncate: {}", std::io::Error::last_os_error()));
+        }
+        let raw_ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if raw_ptr == libc::MAP_FAILED {
+            session.destroy();
+            source.destroy();
+            return Err(format!("mmap: {}", std::io::Error::last_os_error()));
+        }
+        let mapped = Mapped { ptr: raw_ptr.cast(), len };
+
+        let pool = self.shm.create_pool(fd.as_fd(), len as i32, &qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            width as i32,
+            height as i32,
+            stride as i32,
+            wl_format,
+            &qh,
+            (),
+        );
+        let frame = session.create_frame(&qh, ());
+        frame.attach_buffer(&buffer);
+        frame.damage_buffer(0, 0, width as i32, height as i32);
+        frame.capture();
+        self.conn.flush().map_err(|e| format!("flush: {e}"))?;
+
+        let started = Instant::now();
+        while !self.state.ready && self.state.failed.is_none() && !self.state.stopped {
+            if started.elapsed() > FRAME_TIMEOUT {
+                break;
+            }
+            self.queue.roundtrip(&mut self.state).map_err(|e| format!("roundtrip: {e}"))?;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let ready = self.state.ready;
+        let failed = self.state.failed;
+        let stopped = self.state.stopped;
+        let bytes = if ready {
+            // XRGB's fourth byte is padding, ARGB's is alpha; the preview is a window
+            // thumbnail over an opaque card, so both are treated as opaque.
+            let mut bytes = unsafe { std::slice::from_raw_parts(mapped.ptr, len) }.to_vec();
+            for pixel in bytes.as_chunks_mut::<4>().0 {
+                pixel[3] = 255;
+            }
+            Some(bytes)
+        } else {
+            None
+        };
+
+        frame.destroy();
+        buffer.destroy();
+        pool.destroy();
+        session.destroy();
+        source.destroy();
+        drop(mapped);
+
+        let Some(bytes) = bytes else {
+            return Err(match failed {
+                Some(reason) => format!("capture failed: {reason}"),
+                None if stopped => "capture stopped".into(),
+                None => "capture timed out (off-screen?)".into(),
+            });
+        };
+        Ok(shrink(width, height, bytes, request.max))
+    }
+}
+
+/// Lanczos-shrinks a straight-alpha BGRA frame into max, never enlarging it.
+fn shrink(width: u32, height: u32, bytes: Vec<u8>, max: (u32, u32)) -> Thumbnail {
+    let scale = (max.0 as f32 / width as f32)
+        .min(max.1 as f32 / height as f32)
+        .min(1.);
+    if scale >= 0.999 {
+        return Thumbnail { width, height, bgra: Arc::new(bytes) };
+    }
+    let out_width = ((width as f32 * scale).round() as u32).max(1);
+    let out_height = ((height as f32 * scale).round() as u32).max(1);
+    // The image crate has no BGRA buffer type, so resize through RGBA and swap back.
+    let rgba: Vec<u8> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|p| [p[2], p[1], p[0], p[3]])
+        .collect();
+    let Some(image) = ImageBuffer::<Rgba<u8>, _>::from_raw(width, height, rgba) else {
+        return Thumbnail { width: 1, height: 1, bgra: Arc::new(vec![0, 0, 0, 0]) };
+    };
+    let out = image::imageops::resize(&image, out_width, out_height, FilterType::Lanczos3);
+    let bgra: Vec<u8> = out
+        .into_raw()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|p| [p[2], p[1], p[0], p[3]])
+        .collect();
+    Thumbnail { width: out_width, height: out_height, bgra: Arc::new(bgra) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shrink_keeps_aspect_and_never_enlarges() {
+        let small = shrink(8, 4, vec![0x40; 8 * 4 * 4], (40, 40));
+        assert_eq!((small.width, small.height), (8, 4));
+        let big = shrink(800, 400, vec![0x40; 800 * 400 * 4], (36, 20));
+        assert_eq!((big.width, big.height), (36, 18));
+        assert_eq!(big.bgra.len(), 36 * 18 * 4);
+    }
+}

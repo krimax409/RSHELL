@@ -140,6 +140,11 @@ pub struct Client {
     /// to right in x even when scrolled off screen, so this is the order Hyprland uses.
     #[serde(default)]
     pub at: [i32; 2],
+    #[serde(default)]
+    pub size: [i32; 2],
+    /// The foreign-toplevel identifier, the key for window screenshots.
+    #[serde(default)]
+    pub stable_id: String,
 }
 
 impl Client {

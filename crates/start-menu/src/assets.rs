@@ -48,6 +48,10 @@ pub const BAR_CHECK: &str = "icons/bar-check.svg";
 pub const BAR_ARROW: &str = "icons/bar-arrow.svg";
 pub const BAR_BACK: &str = "icons/bar-back.svg";
 pub const BAR_LAUNCH: &str = "icons/bar-launch.svg";
+pub const BAR_PLAY: &str = "icons/bar-play.svg";
+pub const BAR_PAUSE: &str = "icons/bar-pause.svg";
+pub const BAR_PREV: &str = "icons/bar-prev.svg";
+pub const BAR_NEXT: &str = "icons/bar-next.svg";
 
 fn svg(path: &str) -> Option<&'static str> {
     Some(match path {
@@ -66,6 +70,10 @@ fn svg(path: &str) -> Option<&'static str> {
         BAR_ARROW => glyph!(r#"<path d="M7 17 17 7"/><path d="M9 7h8v8"/>"#),
         BAR_BACK => glyph!(r#"<path d="M19 12H5"/><path d="m11 6-6 6 6 6"/>"#),
         BAR_LAUNCH => glyph!(r#"<path d="M12 5v14"/><path d="M5 12h14"/>"#),
+        BAR_PLAY => glyph!(r#"<path d="M8 5.5v13l10.5-6.5Z"/>"#),
+        BAR_PAUSE => glyph!(r#"<path d="M9 6v12"/><path d="M15 6v12"/>"#),
+        BAR_PREV => glyph!(r#"<path d="M7 6v12"/><path d="M18 6l-8.5 6L18 18Z"/>"#),
+        BAR_NEXT => glyph!(r#"<path d="M17 6v12"/><path d="M6 6l8.5 6L6 18Z"/>"#),
         SEARCH => icon!(r#"<circle cx="10.5" cy="10.5" r="6.25"/><path d="M15.2 15.2 20 20"/>"#),
         POWER => icon!(r#"<path d="M12 3.5v7.5"/><path d="M7.05 6.4a7.5 7.5 0 1 0 9.9 0"/>"#),
         CHEVRON_RIGHT => icon!(r#"<path d="m9.5 6 6 6-6 6"/>"#),

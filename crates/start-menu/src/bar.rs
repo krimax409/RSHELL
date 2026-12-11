@@ -12,6 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -20,12 +21,14 @@ use futures::StreamExt as _;
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, Context, DisplayId, Entity, FontWeight, Global,
     ImageSource, MouseButton, Pixels, MouseDownEvent, Render, ScrollEvent, SharedString, Size,
+    popup::{PopupAnchor, PopupConstraintAdjustment, PopupGravity, PopupOptions},
     Subscription, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
     WindowOptions, div, ease_out_quint, img, layer_shell::*, point, prelude::*, px, svg,
 };
 
 use crate::assets;
 use crate::popup::{self, Entry, Glyph};
+use crate::preview;
 use crate::raster;
 use crate::tray::{self, TrayCmd, TrayEvent, TrayIcon, TrayItem};
 use crate::hypr::{self, Snapshot};
@@ -46,6 +49,10 @@ const SHOW_ANIMATION: Duration = Duration::from_millis(200);
 const HIDE_ANIMATION: Duration = Duration::from_millis(150);
 const TIP_DELAY: Duration = Duration::from_millis(500);
 const TIP_WARM: Duration = Duration::from_millis(800);
+/// The pointer rests on a taskbar icon this long before its preview card opens.
+const PREVIEW_DELAY: Duration = Duration::from_millis(400);
+/// Time to move from an icon to its card (or back) without the card closing.
+const PREVIEW_GRACE: Duration = Duration::from_millis(250);
 const DEFAULT_OPACITY: f32 = 0.78;
 const SIDE_PAD: f32 = 28.;
 const TASK_W: f32 = 44.;
@@ -263,6 +270,8 @@ pub struct Bars {
     tray_menu: Option<(String, gpui::AnyWindowHandle, Bounds<Pixels>)>,
     /// The overflow drawer of hidden tray icons is open.
     drawer_open: bool,
+    /// Window thumbnails, on its own Wayland connection.
+    capture: crate::capture::Capture,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -340,6 +349,7 @@ pub fn start(shell: &Entity<Shell>, cx: &mut App) {
             tray_tx: None,
             tray_menu: None,
             drawer_open: false,
+            capture: crate::capture::Capture::start(),
             _subscriptions: vec![displays, catalog],
         }
     });
@@ -918,6 +928,18 @@ pub struct BarView {
     tip_closed: Option<Instant>,
     /// The overflow drawer was open when the current press began.
     drawer_was_open: bool,
+    preview: Option<gpui::WindowHandle<crate::preview::Preview>>,
+    /// The card's entity, to hand it a thumbnail after the window opened.
+    preview_card: Option<Entity<crate::preview::Preview>>,
+    /// Bumped whenever the card opens or closes, so stale open and close timers stop.
+    preview_gen: u64,
+    /// The pointer is on a taskbar icon or on the card: the card must stay open.
+    preview_held: bool,
+    /// The window the current card belongs to.
+    preview_address: Option<String>,
+    /// The taskbar icon the pointer is on: GPUI can report the old cell's leave after
+    /// the new cell's enter, and that stale leave must not close the new card or tip.
+    hovered_task: Option<String>,
 }
 
 fn motion_off(cx: &App) -> bool {
@@ -931,6 +953,7 @@ impl BarView {
             // task would stay on screen.
             if model.read(cx).menu_open {
                 view.close_tip(cx);
+                view.close_preview(cx);
             }
             cx.notify();
         })
@@ -949,6 +972,12 @@ impl BarView {
             tip_gen: 0,
             tip_closed: None,
             drawer_was_open: false,
+            preview: None,
+            preview_card: None,
+            preview_gen: 0,
+            preview_held: false,
+            preview_address: None,
+            hovered_task: None,
         }
     }
 
@@ -1241,6 +1270,7 @@ impl BarView {
     /// The windows that did not fit, as a menu.
     fn more_menu(&mut self, addresses: &[String], window: &mut Window, cx: &mut Context<Self>) {
         self.close_tip(cx);
+        self.close_preview(cx);
         let model = self.model.read(cx);
         let entries = addresses
             .iter()
@@ -1261,6 +1291,7 @@ impl BarView {
 
     fn task_menu(&mut self, address: &str, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.close_tip(cx);
+        self.close_preview(cx);
         let model = self.model.read(cx);
         let Some(client) = model.snap.clients.iter().find(|c| c.address == address) else { return };
         let class = if client.class.is_empty() { client.initial_class.clone() } else { client.class.clone() };
@@ -1549,7 +1580,7 @@ impl Render for BarView {
         let clock = model.clock.clone();
         let opacity = model.config.opacity;
         let menu_open = model.menu_open;
-        let held = menu_open || model.holds > 0;
+        let held = menu_open || model.holds > 0 || self.preview.is_some();
         let monitor = self.monitor(&snap).cloned();
         let fullscreen = monitor.as_ref().is_some_and(|m| snap.fullscreen_on(m));
         self.settle(fullscreen, held, window, cx);
@@ -1644,6 +1675,7 @@ impl Render for BarView {
 
 impl BarView {
     fn bar_menu(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_preview(cx);
         let config = self.model.read(cx).config.clone();
         let (m1, m2) = (self.model.clone(), self.model.clone());
         let entries = vec![
@@ -1669,7 +1701,8 @@ impl BarView {
     /// Opens a tooltip above the pointer: after `TIP_DELAY` the first time, at once while
     /// moving from one item to the next.
     fn open_tip_later(&mut self, title: String, tag: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.model.read(cx).holds > 0 || self.model.read(cx).menu_open {
+        let (holds, menu_open) = { let model = self.model.read(cx); (model.holds, model.menu_open) };
+        if holds > 0 || menu_open {
             return;
         }
         let warm = self.tip_closed.is_some_and(|t| t.elapsed() < TIP_WARM);
@@ -1716,19 +1749,237 @@ impl BarView {
         }
     }
 
-    /// Window titles on hover: after a short wait the first time, at once while moving
-    /// along the taskbar.
+    /// A card with the window's picture after the pointer rests on its taskbar icon: the
+    /// old tooltip stays as the fallback when the compositor cannot provide one.
     fn task_hover(&mut self, address: &str, hovered: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_tip(cx);
-        if !hovered || self.model.read(cx).holds > 0 {
+        if self.hovered_task.as_deref() == Some(address) && !hovered {
+            self.hovered_task = None;
+        } else if hovered {
+            self.hovered_task = Some(address.to_string());
+        } else {
+            // The pointer already entered another cell: this leave is out of order.
             return;
         }
-        let model = self.model.read(cx);
-        let Some(client) = model.snap.clients.iter().find(|c| c.address == address) else { return };
-        let class = if client.class.is_empty() { &client.initial_class } else { &client.class };
-        let title = if client.title.trim().is_empty() { model.name(class).to_string() } else { client.title.clone() };
-        let tag = format!("{} · WS {:02}", truncate(model.name(class), 20), client.workspace.id);
-        self.open_tip_later(title, tag, window, cx);
+        self.close_tip(cx);
+        if !hovered {
+            self.preview_held = false;
+            self.schedule_preview_close(cx);
+            return;
+        }
+        if self.model.read(cx).holds > 0 {
+            return;
+        }
+        // Moving from the card back to its icon keeps the card: just cancel a pending close.
+        if self.preview.is_some() && self.preview_address.as_deref() == Some(address) {
+            self.preview_gen += 1;
+            self.preview_held = true;
+            return;
+        }
+
+        self.close_preview(cx);
+
+        let (title, class, workspace, stable_id, icon, app_name, player, visible) = {
+            let model = self.model.read(cx);
+            let Some(client) = model.snap.clients.iter().find(|c| c.address == address) else { return };
+            let class = if client.class.is_empty() { client.initial_class.clone() } else { client.class.clone() };
+            let title = if client.title.trim().is_empty() { model.name(&class).to_string() } else { client.title.clone() };
+            let monitor = self.monitor(&model.snap);
+            // Hyprland only paints a window whose box intersects its output. A window
+            // scrolled off the scrolling layout has no buffer, so do not ask for it.
+            let visible = monitor.is_some_and(|m| {
+                client.at[0] < m.x + m.width
+                    && client.at[0] + client.size[0] > m.x
+                    && client.at[1] < m.y + m.height
+                    && client.at[1] + client.size[1] > m.y
+            });
+            (
+                title,
+                class.clone(),
+                client.workspace.id,
+                client.stable_id.clone(),
+                model.icon(&class).cloned(),
+                model.name(&class).to_string(),
+                class.eq_ignore_ascii_case("spotify"),
+                visible,
+            )
+        };
+
+        let scale = window.scale_factor();
+        let max = (
+            (preview::IMAGE_W * scale).round().max(1.) as u32,
+            (preview::IMAGE_H * scale).round().max(1.) as u32,
+        );
+        let shot = visible
+            .then(|| (!stable_id.is_empty()).then(|| self.model.read(cx).capture.request(&stable_id, max)).flatten())
+            .flatten();
+        // Off-screen windows still get the card: Hyprland has no picture for them, but
+        // the title, workspace, close button and the Spotify strip stay useful.
+        let note = if !visible {
+            "NOT ON SCREEN"
+        } else if shot.is_none() {
+            "NO PREVIEW"
+        } else {
+            "CAPTURING"
+        };
+
+        let data = preview::Data {
+            address: address.to_string(),
+            title,
+            class,
+            workspace,
+            icon: icon.map(|path| raster::file(path, 64.)),
+            monogram: monogram(&app_name),
+            player,
+            note: note.into(),
+        };
+
+        let generation = self.preview_gen;
+        let address = address.to_string();
+        let shown = self.shown.value(Instant::now());
+        // The card is centred on the anchor rect, so the rect itself sits under the pointer.
+        let half = preview::WIDTH / 2.;
+        let viewport = f32::from(window.viewport_size().width);
+        let x = f32::from(window.mouse_position().x).clamp(half + 8., (viewport - half - 8.).max(half + 8.));
+        let anchor = Bounds {
+            origin: point(px(x), px((1. - shown) * BAR_H)),
+            size: Size::new(px(1.), px(1.)),
+        };
+        let parent = window.window_handle();
+        let options = WindowOptions {
+            titlebar: None,
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(0.), px(0.)),
+                size: Size::new(px(preview::WIDTH), px(preview::height(player))),
+            })),
+            app_id: Some("rshell-bar".into()),
+            window_background: WindowBackgroundAppearance::Transparent,
+            kind: WindowKind::AnchoredPopup(PopupOptions {
+                parent,
+                anchor_rect: anchor,
+                anchor: PopupAnchor::Top,
+                gravity: PopupGravity::Top,
+                constraint_adjustment: PopupConstraintAdjustment::SLIDE_X
+                    | PopupConstraintAdjustment::SLIDE_Y
+                    | PopupConstraintAdjustment::FLIP_X
+                    | PopupConstraintAdjustment::FLIP_Y,
+                offset: point(px(0.), px(-4.)),
+                grab: false,
+            }),
+            focus: false,
+            show: true,
+            is_resizable: false,
+            ..Default::default()
+        };
+        let hooks = {
+            let weak = cx.entity().downgrade();
+            let hover_weak = weak.clone();
+            preview::Hooks {
+                hover: Rc::new(move |hovered, cx| {
+                    let _ = hover_weak.update(cx, |view, cx| view.card_hover(hovered, cx));
+                }),
+                released: Rc::new(move |cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if view.preview_gen == generation {
+                            view.preview = None;
+                            view.preview_card = None;
+                            view.preview_address = None;
+                            view.preview_held = false;
+                            cx.notify();
+                        }
+                    });
+                }),
+            }
+        };
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PREVIEW_DELAY).await;
+            let Some(task) = this
+                .update(cx, |view, cx| {
+                    if view.preview_gen != generation || view.preview_held {
+                        return None;
+                    }
+                    let blocked = {
+                        let model = view.model.read(cx);
+                        model.holds > 0 || model.menu_open
+                    };
+                    if blocked {
+                        return None;
+                    }
+                    Some(cx.open_window(options, move |_, cx| {
+                        cx.new(|cx| preview::Preview::new(data, hooks, cx))
+                    }))
+                })
+                .ok()
+                .flatten()
+            else {
+                return;
+            };
+            let Ok(handle) = task.await else { return };
+            let Ok(card) = handle.entity(cx) else { return };
+            let stored = card.clone();
+            let orphan = this
+                .update(cx, |view, cx| {
+                    if view.preview_gen != generation {
+                        return Some(handle);
+                    }
+                    view.preview = Some(handle);
+                    view.preview_card = Some(stored);
+                    view.preview_address = Some(address);
+                    cx.notify();
+                    None
+                })
+                .ok()
+                .flatten();
+            if let Some(handle) = orphan {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                return;
+            }
+            let Some(shot) = shot else { return };
+            match shot.await {
+                Ok(Ok(thumb)) => {
+                    card.update(cx, |card, cx| card.set_thumbnail(thumb, scale, cx));
+                }
+                Ok(Err(error)) => {
+                    eprintln!("preview: capture failed: {error}");
+                    card.update(cx, |card, cx| card.set_note("NO PREVIEW", cx));
+                }
+                Err(_) => {
+                    card.update(cx, |card, cx| card.set_note("NO PREVIEW", cx));
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn card_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        self.preview_held = hovered;
+        if !hovered {
+            self.schedule_preview_close(cx);
+        }
+    }
+
+    fn schedule_preview_close(&mut self, cx: &mut Context<Self>) {
+        let generation = self.preview_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PREVIEW_GRACE).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.preview_gen == generation && !view.preview_held {
+                    view.close_preview(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn close_preview(&mut self, cx: &mut Context<Self>) {
+        self.preview_gen += 1;
+        self.preview_held = false;
+        self.preview_card = None;
+        self.preview_address = None;
+        if let Some(preview) = self.preview.take() {
+            let _ = preview.update(cx, |_, window, _| window.remove_window());
+        }
+        cx.notify();
     }
 }
 
