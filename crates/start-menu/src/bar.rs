@@ -881,6 +881,23 @@ enum Input {
     None,
 }
 
+impl Input {
+    fn region(self, size: Size<Pixels>) -> Option<Bounds<Pixels>> {
+        if size.width <= px(0.) || size.height <= px(0.) || size.height > px(BAR_H) {
+            return None;
+        }
+        let height = match self {
+            Self::Full => size.height,
+            Self::Edge => px(HOT_EDGE).min(size.height),
+            Self::None => return None,
+        };
+        Some(Bounds {
+            origin: point(px(0.), size.height - height),
+            size: Size::new(size.width, height),
+        })
+    }
+}
+
 pub struct BarView {
     model: Entity<Bars>,
     /// The output's top-left in the global layout, to find the Hyprland monitor.
@@ -1002,14 +1019,16 @@ impl BarView {
         };
         let size = window.viewport_size();
         if self.input != Some((input, size)) {
-            match input {
-                Input::Full => window.set_input_region(None),
-                Input::None => window.set_input_region(Some(&[])),
-                Input::Edge => window.set_input_region(Some(&[Bounds {
-                    origin: point(px(0.), size.height - px(HOT_EDGE)),
-                    size: Size::new(size.width, px(HOT_EDGE)),
-                }])),
+            // An oversized layer can cover the entire output. Reassert the bar height
+            // once per unexpected size and leave its input region empty until it fits.
+            if size.width > px(0.) && size.height > px(BAR_H)
+                && self.input.is_none_or(|(_, previous_size)| previous_size != size)
+            {
+                eprintln!("rshell-bar: configured at {}×{}, restoring height {BAR_H}",
+                    f32::from(size.width), f32::from(size.height));
+                window.resize(Size::new(size.width, px(BAR_H)));
             }
+            window.set_input_region(Some(input.region(size).as_slice()));
             self.input = Some((input, size));
         }
     }
@@ -1716,6 +1735,21 @@ impl BarView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bar_input_is_limited_to_configured_bar() {
+        let normal = Size::new(px(2560.), px(BAR_H));
+        assert_eq!(Input::Full.region(normal).unwrap().size, normal);
+        let edge = Input::Edge.region(normal).unwrap();
+        assert_eq!(edge.origin.y, px(BAR_H - HOT_EDGE));
+        assert_eq!(edge.size.height, px(HOT_EDGE));
+        assert_eq!(Input::None.region(normal), None);
+
+        let oversized = Size::new(px(2560.), px(1440.));
+        for input in [Input::Full, Input::Edge, Input::None] {
+            assert_eq!(input.region(oversized), None);
+        }
+    }
 
     #[test]
     fn reads_hidden_tray_ids() {
