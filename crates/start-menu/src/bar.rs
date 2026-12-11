@@ -44,6 +44,8 @@ const HOT_EDGE: f32 = 2.;
 const REVEAL_DWELL: Duration = Duration::from_millis(80);
 /// How long the bar stays after the pointer leaves it.
 const HIDE_DELAY: Duration = Duration::from_millis(450);
+/// How long a keyboard focus jump keeps an auto-hidden bar on screen.
+const PEEK_DURATION: Duration = Duration::from_millis(1600);
 /// Slide in: a drawer, decelerating.
 const SHOW_ANIMATION: Duration = Duration::from_millis(200);
 /// Slide out, faster than in: the user is already looking elsewhere.
@@ -269,6 +271,10 @@ pub struct Bars {
     /// exits and a new one starts at once.
     clock_gen: u64,
     menu_open: bool,
+    /// Keyboard focus jumps keep the bar up until this instant.
+    peek_until: Option<Instant>,
+    /// Bumped on every peek so an older expiry timer cannot hide a newer peek.
+    peek_gen: u64,
     /// Open popup menus; the bar stays up while any is open.
     holds: usize,
     tray: Vec<TrayItem>,
@@ -307,6 +313,29 @@ pub fn menu_state_changed(open: bool, cx: &mut App) {
     if open {
         popup::close_all(cx);
     }
+}
+
+/// Reveals an auto-hidden bar for `PEEK_DURATION` (the `peek` command).
+pub fn peek(cx: &mut App) {
+    let Some(bars) = global_bars(cx) else { return };
+    let deadline = Instant::now() + PEEK_DURATION;
+    let generation = bars.update(cx, |b, cx| {
+        b.peek_until = Some(deadline);
+        b.peek_gen += 1;
+        cx.notify();
+        b.peek_gen
+    });
+    let weak = bars.downgrade();
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(PEEK_DURATION).await;
+        let _ = weak.update(cx, |b, cx| {
+            if b.peek_gen == generation {
+                b.peek_until = None;
+                cx.notify();
+            }
+        });
+    })
+    .detach();
 }
 
 /// Re-reads bar.json (the `reload` command).
@@ -351,6 +380,8 @@ pub fn start(shell: &Entity<Shell>, cx: &mut App) {
             windows: Vec::new(),
             clock_gen: 0,
             menu_open: false,
+            peek_until: None,
+            peek_gen: 0,
             holds: 0,
             tray: Vec::new(),
             tray_tx: None,
@@ -1602,7 +1633,10 @@ impl Render for BarView {
         let clock = model.clock.clone();
         let opacity = model.config.opacity;
         let menu_open = model.menu_open;
-        let held = menu_open || model.holds > 0 || self.preview.is_some();
+        let held = menu_open
+            || model.holds > 0
+            || self.preview.is_some()
+            || model.peek_until.is_some_and(|until| until > Instant::now());
         let monitor = self.monitor(&snap).cloned();
         let fullscreen = monitor.as_ref().is_some_and(|m| snap.fullscreen_on(m));
         self.settle(fullscreen, held, window, cx);

@@ -11,6 +11,8 @@ pub enum Command {
     Toggle,
     Show,
     Hide,
+    /// Briefly reveal the auto-hidden bar (keyboard focus jumps).
+    Peek,
     Quit,
     /// Re-read the bar config.
     Reload,
@@ -22,6 +24,7 @@ impl Command {
             "toggle" => Some(Self::Toggle),
             "show" => Some(Self::Show),
             "hide" => Some(Self::Hide),
+            "peek" => Some(Self::Peek),
             "quit" => Some(Self::Quit),
             "reload" => Some(Self::Reload),
             _ => None,
@@ -33,6 +36,7 @@ impl Command {
             Self::Toggle => "toggle",
             Self::Show => "show",
             Self::Hide => "hide",
+            Self::Peek => "peek",
             Self::Quit => "quit",
             Self::Reload => "reload",
         }
@@ -84,4 +88,14 @@ pub fn listen(tx: UnboundedSender<Command>) -> std::io::Result<()> {
 
 pub fn cleanup() {
     let _ = std::fs::remove_file(socket_path());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Command;
+
+    #[test]
+    fn parses_peek() {
+        assert_eq!(Command::parse("peek"), Some(Command::Peek));
+    }
 }

@@ -5,7 +5,7 @@
 //! invocations forward their command over a Unix socket:
 //!
 //!   start-menu            toggle the menu (starts the daemon if none runs)
-//!   start-menu show|hide|toggle|quit
+//!   start-menu show|hide|peek|toggle|quit
 //!   start-menu reload     re-read the bar config (~/.config/rshell/bar.json)
 //!   start-menu daemon     start resident without opening the menu; `--no-bar` leaves
 //!                         the taskbar out
@@ -55,7 +55,7 @@ fn main() {
     let command = match arg.as_str() {
         "daemon" => None,
         "-h" | "--help" | "help" => {
-            println!("usage: start-menu [toggle|show|hide|quit|reload|daemon [--no-bar]]");
+            println!("usage: start-menu [toggle|show|hide|peek|quit|reload|daemon [--no-bar]]");
             return;
         }
         other => match Command::parse(other) {
@@ -69,7 +69,7 @@ fn main() {
 
     match command {
         Some(cmd) if ipc::send(cmd) => return,
-        Some(Command::Hide | Command::Quit | Command::Reload) => return,
+        Some(Command::Hide | Command::Peek | Command::Quit | Command::Reload) => return,
         // `daemon` replaces a running daemon (e.g. after an upgrade): ask it to quit and
         // wait until its socket is gone, so the two never share it.
         None if ipc::alive() => {
@@ -116,6 +116,10 @@ fn main() {
                         }
                         Command::Hide => {
                             ui::hide(&shell, cx);
+                            false
+                        }
+                        Command::Peek => {
+                            bar::peek(cx);
                             false
                         }
                         Command::Reload => {
