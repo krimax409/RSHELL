@@ -33,6 +33,24 @@ printf '#!/bin/sh
 chmod +x "$inputs/noctalia"
 export PATH="$inputs:$PATH"
 
+# The private bus must not activate desktop services: GPUI always asks
+# org.freedesktop.portal.Settings for the desktop appearance, and a portal
+# started on this bus shares the session's XDG_RUNTIME_DIR with the real one,
+# unmounts the real document portal and leaves Flatpak apps unable to start.
+# scripts/bench-run uses the same bus config for the same reason.
+cat > "$inputs/session-bus.conf" <<'EOF'
+<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow own="*"/>
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+  </policy>
+</busconfig>
+EOF
+
 # Neither `show` nor `hide` should start a process if the daemon failed to launch.
 ipc() {
   "$B" exec "$session" -- python3 - "$1" <<'PY'
@@ -57,9 +75,9 @@ PY
 up() { # fixture, config, HH:MM:SS, tray count, output size
   local wrapper=$inputs/daemon.sh
   printf '#!/usr/bin/env bash
-exec dbus-run-session -- env GRIDLINES_PRIVATE_BUS=1 FAKETIME_DONT_FAKE_MONOTONIC=1 %q %q %q -f %q %q "$@"
+exec dbus-run-session --config-file=%q -- env GRIDLINES_PRIVATE_BUS=1 FAKETIME_DONT_FAKE_MONOTONIC=1 %q %q %q -f %q %q "$@"
 ' \
-    "$fixture" "$4" "$ft" "2026-12-11 $3" "$bin" > "$wrapper"
+    "$inputs/session-bus.conf" "$fixture" "$4" "$ft" "2026-12-11 $3" "$bin" > "$wrapper"
   chmod +x "$wrapper"
   BAR_HEADLESS_SIZE=${5:-2560x1440} "$S" up "$name" "$1" "$2" "$wrapper"
   ipc ready
