@@ -3,7 +3,7 @@ name = "start-menu"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "Windows 11 style Start menu and taskbar for Hyprland, built on GPUI Fast"
+description = "RhinE archive-style Start menu and taskbar for Hyprland, built on GPUI Fast"
 
 [dependencies]
 async-io = "2"

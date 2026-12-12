@@ -1,5 +1,6 @@
-//! The bar's look, after the RhinE "audio archive" theme: Swiss typography in Geist Mono,
-//! a monochrome palette with one orange accent, square corners, hairline rules, tracked
+//! The bar's and Start menu's look, after the RhinE "audio archive" theme: Swiss
+//! typography in Geist Mono, a monochrome palette with one orange accent, square corners,
+//! hairline rules, tracked
 //! uppercase labels, corner brackets around the selected thing and a small orange square
 //! marking what is active.
 
@@ -22,7 +23,7 @@ pub fn load_fonts(cx: &App) {
     }
 }
 
-/// The bar's ground, near black; its alpha comes from the config.
+/// The shared ground of the bar and menu, near black; alpha comes from the config.
 pub fn ground(alpha: f32) -> Hsla {
     gpui::Rgba { r: 0x0c as f32 / 255., g: 0x0c as f32 / 255., b: 0x0c as f32 / 255., a: alpha }.into()
 }

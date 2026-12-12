@@ -1,5 +1,5 @@
-//! `start-menu`: the RSHELL daemon for Hyprland on GPUI Fast — a Windows 11 style Start
-//! menu and the taskbar along the bottom of every output.
+//! `start-menu`: the RSHELL daemon for Hyprland on GPUI Fast — a RhinE archive-style
+//! Start menu and the taskbar along the bottom of every output.
 //!
 //! The first invocation stays resident as a daemon (so opening is instant); later
 //! invocations forward their command over a Unix socket:

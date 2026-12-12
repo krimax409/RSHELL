@@ -1,4 +1,5 @@
-//! The Start menu: a Windows 11 style panel on a wlr-layer-shell surface.
+//! The Start menu: an application archive in the bar's RhinE language on a
+//! wlr-layer-shell surface.
 //!
 //! `Shell` lives as long as the daemon and owns the catalog and the pins; each time the menu
 //! opens a new layer surface is created with a fresh `Menu` view, and it is destroyed on close.
@@ -9,17 +10,18 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Bounds, BoxShadow, ClickEvent, Context, DragMoveEvent, Entity,
+    AnyElement, App, Bounds, ClickEvent, Context, DragMoveEvent, Entity,
     FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
     ScrollHandle, SharedString, Size, Window, WindowBackgroundAppearance,
     WindowBounds, WindowHandle, WindowKind, WindowOptions, anchored, deferred, div, ease_out_quint,
-    img, layer_shell::*, point, prelude::*, px, rgb, rgba, svg,
+    img, layer_shell::*, point, prelude::*, px, rgba, svg,
 };
 
 use crate::apps::{self, AppEntry};
 use crate::assets;
 use crate::search::{self, SearchRow};
 use crate::state::{DropAt, Dragged, Pin, State};
+use crate::theme;
 
 // Geometry, in logical pixels.
 const PANEL_W: f32 = 640.;
@@ -33,8 +35,8 @@ const CLOSE_ANIMATION: Duration = Duration::from_millis(120);
 const SLIDE: f32 = 18.;
 const GRID_COLS: usize = 6;
 const PIN_ROWS: usize = 2;
-/// A 2 px focus border on each side, then a 32 px icon and two 15 px label lines:
-/// 2 + 12 + 32 + 6 + 30 + 2 = 84, plus 4 px of air.
+/// A 32 px icon and two 14 px label lines under 12 px of air: 12 + 32 + 6 + 28.
+/// Brackets and the marker are drawn over the cell and take no space.
 const TILE_H: f32 = 88.;
 const TILE_PAD_TOP: f32 = 12.;
 const TILE_GAP: f32 = 6.;
@@ -67,42 +69,40 @@ fn sp(v: f32) -> Pixels {
     px(v * ui_scale())
 }
 
-// Windows 11 dark palette.
-/// The acrylic tint: Windows 11's #202020 at the configured opacity. Hyprland blurs
-/// what is behind it (layer rule for namespace `rshell-start-menu`).
+// The bar's palette is the only source of colour in the menu. These names keep the
+// layout code readable; the values themselves live in `theme.rs`.
+/// The acrylic ground: near-black at the configured opacity. Hyprland blurs what is
+/// behind it (layer rule for namespace `rshell-start-menu`).
 fn panel_bg(opacity: f32) -> Hsla {
-    gpui::Rgba { r: 0x20 as f32 / 255., g: 0x20 as f32 / 255., b: 0x20 as f32 / 255., a: opacity }.into()
+    theme::ground(opacity)
 }
-/// A darker band over the tint, so the footer reads as a separate surface.
+/// A barely darker band, so the footer reads as a separate surface on the acrylic.
 fn footer_bg() -> Hsla {
-    rgba(0x00000033).into()
+    rgba(0x00000026).into()
 }
 fn stroke() -> Hsla {
-    rgba(0xffffff14).into()
+    theme::rule()
 }
 fn text1() -> Hsla {
-    rgb(0xffffff).into()
+    theme::ink()
 }
 fn text2() -> Hsla {
-    rgba(0xffffffc8).into()
+    theme::ink2()
 }
 fn text3() -> Hsla {
-    rgba(0xffffff8a).into()
+    theme::ink3()
 }
 fn hover_bg() -> Hsla {
-    rgba(0xffffff0f).into()
+    theme::hover()
 }
 fn press_bg() -> Hsla {
-    rgba(0xffffff0a).into()
-}
-fn subtle_fill() -> Hsla {
-    rgba(0xffffff0b).into()
+    theme::press()
 }
 fn accent() -> Hsla {
-    rgb(0x60cdff).into()
+    theme::accent()
 }
 fn flyout_bg() -> Hsla {
-    rgba(0x2c2c2cfa).into()
+    theme::sheet()
 }
 
 pub struct Catalog {
@@ -475,12 +475,11 @@ impl Render for DragPreview {
             .items_center()
             .pt(sp(TILE_PAD_TOP))
             .gap(sp(TILE_GAP))
-            .rounded(sp(4.))
-            .bg(rgba(0xffffff1f))
+            .bg(theme::sheet())
             .border_1()
-            .border_color(rgba(0xffffff26))
-            .opacity(0.9)
-            .font_family("Noto Sans")
+            .border_color(theme::rule_strong())
+            .opacity(0.92)
+            .font_family(theme::MONO)
             .text_color(text1())
             .child(glyph)
             .child(Menu::tile_label(label))
@@ -632,16 +631,24 @@ impl Menu {
             let _ = this.update(cx, |_, cx| cx.notify());
         })
         .detach();
-        // Development aid for screenshots: START_MENU_PREVIEW=power|context.
+        // Development aid for screenshots: START_MENU_PREVIEW=power|context|folder|search.
         let preview = std::env::var("START_MENU_PREVIEW").unwrap_or_default();
+        let preview_query = if preview == "search" { "brave".to_string() } else { String::new() };
+        let preview_results = if preview_query.is_empty() {
+            Vec::new()
+        } else {
+            let mut results = search::search(&shell.read(cx).catalog.rows, &preview_query);
+            results.truncate(SEARCH_MAX);
+            results
+        };
         Self {
             power_open: preview == "power",
             context_menu: (preview == "context").then(|| (0, point(px(1100.), px(860.)))),
             shell,
             focus,
             caret: cx.new(Caret::new),
-            query: String::new(),
-            results: Vec::new(),
+            query: preview_query,
+            results: preview_results,
             sel: 0,
             home_sel: None,
             scroll: ScrollHandle::new(),
@@ -655,8 +662,8 @@ impl Menu {
                 duration: if motion_off(cx) { Duration::ZERO } else { OPEN_ANIMATION },
             },
             fade_gen: 0,
-            open_folder: None,
-            folder_sel: None,
+            open_folder: (preview == "folder").then_some(0),
+            folder_sel: (preview == "folder").then_some(0),
             renaming: None,
             drop_hint: None,
             press: None,
@@ -773,7 +780,7 @@ impl Menu {
     fn home_rows(&self, cx: &App) -> Vec<HomeRow> {
         let catalog = self.catalog(cx);
         let n_pins = self.pin_views(cx).len();
-        let mut rows = vec![HomeRow::Gap(18.), HomeRow::Header(Section::Pinned)];
+        let mut rows = vec![HomeRow::Gap(12.), HomeRow::Header(Section::Pinned)];
         if n_pins == 0 {
             rows.push(HomeRow::Hint("Перетащите сюда приложение или закрепите его через правый клик."));
         } else {
@@ -781,7 +788,7 @@ impl Menu {
             let pins: Vec<usize> = (0..shown).collect();
             rows.extend(pins.chunks(GRID_COLS).map(|c| HomeRow::Pins(c.to_vec())));
         }
-        rows.push(HomeRow::Gap(14.));
+        rows.push(HomeRow::Gap(18.));
         rows.push(HomeRow::Header(Section::All));
         let all: Vec<usize> = (0..catalog.apps.len()).collect();
         rows.extend(all.chunks(GRID_COLS).map(|c| HomeRow::Tiles(c.to_vec())));
@@ -1258,7 +1265,43 @@ impl Menu {
         cx.listener(move |menu: &mut Menu, _: &ClickEvent, window, cx| menu.launch(index, window, cx))
     }
 
-    fn render_search_box(&self) -> AnyElement {
+    /// The archive masthead: an inverted START tab, then the surface name, with the
+    /// local index on the right. The tab is what makes the menu the active surface.
+    fn render_header(&self) -> AnyElement {
+        div()
+            .h(sp(44.))
+            .flex_none()
+            .px(sp(32.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .border_b_1()
+            .border_color(stroke())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(sp(14.))
+                    .child(
+                        div()
+                            .relative()
+                            .h(sp(22.))
+                            .px(sp(9.))
+                            .flex()
+                            .items_center()
+                            .bg(theme::paper())
+                            .child(theme::tracked("START", 9., 1.2, gpui::FontWeight::SEMIBOLD, theme::on_paper()))
+                            .child(theme::marker(sp(4.).into())),
+                    )
+                    .child(theme::tracked("ARCHIVE", 9., 1.5, gpui::FontWeight::NORMAL, text3())),
+            )
+            .child(theme::tracked("LOCAL INDEX", 8., 1.2, gpui::FontWeight::NORMAL, text3()))
+            .into_any_element()
+    }
+
+    /// A terminal command line, not a Windows search pill: a FIND cell, a prompt glyph,
+    /// the query and the number of matches on the right.
+    fn render_search_box(&self, cx: &App) -> AnyElement {
         // One caret at a time: while a folder is renamed, it blinks there.
         let caret = self.renaming.is_none().then(|| self.caret.clone());
         let text: AnyElement = if self.query.is_empty() {
@@ -1266,7 +1309,7 @@ impl Menu {
                 .flex()
                 .items_center()
                 .children(caret)
-                .child(div().ml(sp(1.)).text_color(text3()).child("Поиск приложений"))
+                .child(div().ml(sp(2.)).text_color(text3()).child("Поиск приложений"))
                 .into_any_element()
         } else {
             div()
@@ -1277,28 +1320,37 @@ impl Menu {
                 .children(caret)
                 .into_any_element()
         };
+        let count = if self.query.is_empty() { self.catalog(cx).apps.len() } else { self.results.len() };
         div()
             .mx(sp(32.))
-            .mt(sp(28.))
-            .h(sp(36.))
-            // The field's box shares the tile grid's 32 px line; its magnifier sits on the
-            // 52 px text line of the section titles and the footer (ink to ink: the glyph
-            // has 2 px more side bearing than the titles' letters).
-            .pl(sp(17.))
-            .pr(sp(14.))
+            .mt(sp(16.))
+            .h(sp(38.))
             .flex()
             .flex_none()
             .items_center()
-            .gap(sp(10.))
-            .rounded_full()
-            .bg(rgba(0x0000003a))
+            .bg(rgba(0x0000002e))
             .border_1()
-            .border_color(rgba(0xffffff1a))
-            .text_size(sp(14.))
-            .child(svg().path(assets::SEARCH).size(sp(16.)).flex_none().text_color(text2()))
-            .child(text)
+            .border_color(theme::rule_strong())
+            .child(
+                div()
+                    .w(sp(70.))
+                    .h_full()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_r_1()
+                    .border_color(stroke())
+                    .child(theme::tracked("FIND", 9., 1.2, gpui::FontWeight::MEDIUM, text3())),
+            )
+            .child(div().w(sp(12.)).flex_none())
+            .child(div().text_size(sp(13.)).text_color(accent()).child(">"))
+            .child(div().ml(sp(7.)).flex_1().min_w_0().text_size(sp(13.)).child(text))
+            .child(div().pr(sp(12.)).child(theme::tracked(&format!("{count:02}"), 8., 1.2, gpui::FontWeight::NORMAL, text3())))
             .into_any_element()
     }
+
+
 
     fn pill_button(
         id: &'static str,
@@ -1307,51 +1359,47 @@ impl Menu {
         icon_first: bool,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> AnyElement {
-        let icon_el = svg().path(icon).size(sp(12.)).flex_none().text_color(text2());
+        let icon_el = svg().path(icon).size(sp(9.)).flex_none().text_color(text2());
+        let label_el = theme::tracked(label, 9., 1.0, gpui::FontWeight::NORMAL, text2());
         let mut el = div()
             .id(id)
-            .h(sp(24.))
-            .px(sp(10.))
+            .h(sp(21.))
+            .px(sp(7.))
             .flex()
             .items_center()
-            .gap(sp(6.))
-            .rounded(sp(4.))
-            .bg(subtle_fill())
+            .gap(sp(4.))
             .border_1()
-            .border_color(rgba(0xffffff0d))
-            .text_size(sp(12.))
-            .hover(|s| s.bg(rgba(0xffffff15)))
+            .border_color(stroke())
+            .hover(|s| s.bg(hover_bg()).border_color(theme::rule_strong()))
             .active(|s| s.bg(press_bg()))
             .on_click(on_click);
         if icon_first {
-            el = el.child(icon_el).child(label);
+            el = el.child(icon_el).child(label_el);
         } else {
-            el = el.child(label).child(icon_el);
+            el = el.child(label_el).child(icon_el);
         }
         el.into_any_element()
     }
 
-    fn focus_ring(selected: bool) -> Hsla {
-        if selected { rgba(0xffffffe0).into() } else { gpui::transparent_black() }
-    }
-
-    /// A tile's name: up to two lines, like Windows 11, so "Discord Canary" or
-    /// "Brave Web Browser" stay readable. 15 px lines keep two of them inside `TILE_H`.
+    /// A tile's name: up to two mono lines, so "Discord Canary" or "Brave Web Browser"
+    /// stay readable. 14 px lines keep two of them inside `TILE_H`.
     fn tile_label(label: SharedString) -> gpui::Div {
         div()
             .w_full()
-            .px(sp(6.))
-            .text_size(sp(12.))
-            .line_height(sp(15.))
+            .px(sp(4.))
+            .text_size(sp(11.))
+            .line_height(sp(14.))
             .text_center()
             .line_clamp(2)
             .text_ellipsis()
             .child(label)
     }
 
-    /// The common look of a grid tile: glyph over a label of up to two lines.
-    fn tile_frame(id: impl Into<gpui::ElementId>, selected: bool, glyph: AnyElement, label: SharedString) -> gpui::Stateful<gpui::Div> {
-        div()
+    /// The common look of a grid tile: a faint archive number, glyph, then the name.
+    /// The keyboard selection is four corner brackets and an orange marker; hover only
+    /// tints the cell, so the grid does not turn into a field of boxes.
+    fn tile_frame(id: impl Into<gpui::ElementId>, selected: bool, ordinal: usize, glyph: AnyElement, label: SharedString) -> gpui::Stateful<gpui::Div> {
+        let mut frame = div()
             .id(id)
             .relative()
             .w(sp(TILE_W))
@@ -1362,18 +1410,30 @@ impl Menu {
             .items_center()
             .pt(sp(TILE_PAD_TOP))
             .gap(sp(TILE_GAP))
-            .rounded(sp(4.))
-            .border_2()
-            .border_color(Self::focus_ring(selected))
             .when(selected, |d| d.bg(hover_bg()))
             .hover(|s| s.bg(hover_bg()))
             // Only the fill changes on press: fading the whole tile made the icon look disabled.
             .active(|s| s.bg(press_bg()))
+            .child(
+                div()
+                    .absolute()
+                    .left(sp(7.))
+                    .top(sp(5.))
+                    .text_size(sp(8.))
+                    .text_color(if selected { accent() } else { text3() })
+                    .child(format!("{ordinal:02}")),
+            )
             .child(glyph)
-            .child(Self::tile_label(label).text_color(text1()))
+            .child(Self::tile_label(label).text_color(text1()));
+        if selected {
+            frame = frame
+                .children(theme::brackets(text1(), sp(7.).into(), sp(1.).into()))
+                .child(theme::marker(sp(4.).into()));
+        }
+        frame
     }
 
-    /// Up to four app icons in a rounded square, like a Windows 11 Start folder. 32 px,
+    /// Up to four app icons in a square frame, like an archive folder. 32 px,
     /// the size of an app icon, so labels line up.
     fn folder_glyph(apps: &[usize], catalog: &Catalog) -> AnyElement {
         let mini = |k: usize| match apps.get(k) {
@@ -1386,10 +1446,9 @@ impl Menu {
             .flex()
             .flex_col()
             .justify_between()
-            .rounded(sp(6.))
-            .bg(rgba(0xffffff14))
+            .bg(rgba(0x00000040))
             .border_1()
-            .border_color(rgba(0xffffff12))
+            .border_color(theme::rule_strong())
             .child(div().flex().justify_between().child(mini(0)).child(mini(1)))
             .child(div().flex().justify_between().child(mini(2)).child(mini(3)))
             .into_any_element()
@@ -1418,7 +1477,6 @@ impl Menu {
             .when(!left, |d| d.right(sp(-3.)))
             .w(sp(3.))
             .h(sp(TILE_H - 20.))
-            .rounded_full()
             .bg(accent())
             .into_any_element()
     }
@@ -1427,7 +1485,7 @@ impl Menu {
     fn tile(&self, r: usize, c: usize, i: usize, catalog: &Arc<Catalog>, cx: &mut Context<Self>) -> AnyElement {
         let app = &catalog.apps[i];
         let selected = self.home_sel == Some((r, c));
-        Self::tile_frame(("tile", r * GRID_COLS + c), selected, Self::app_icon(app, 32.), app.name.clone().into())
+        Self::tile_frame(("tile", r * GRID_COLS + c), selected, i + 1, Self::app_icon(app, 32.), app.name.clone().into())
             .on_click(Self::launch_listener(i, cx))
             .on_mouse_down(MouseButton::Left, Self::press_listener(cx))
             .on_mouse_down(MouseButton::Right, Self::context_listener(i, cx))
@@ -1456,7 +1514,7 @@ impl Menu {
             ),
         };
         let view = pin.clone();
-        let mut tile = Self::tile_frame(("pin", v), selected, glyph, label)
+        let mut tile = Self::tile_frame(("pin", v), selected, v + 1, glyph, label)
             .when(mark == Some(Mark::Into(v)), |d| d.bg(rgba(0x60cdff1f)).border_color(accent()))
             .when(mark == Some(Mark::Before(v)), |d| d.child(Self::drop_bar(true)))
             .when(mark == Some(Mark::After(v)), |d| d.child(Self::drop_bar(false)))
@@ -1490,7 +1548,7 @@ impl Menu {
         }))
     }
 
-    /// One scroll surface, like the 2025 Windows 11 Start: pinned, then all apps.
+    /// One scroll surface: the pinned shelf, then the whole application index.
     fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let catalog = self.catalog(cx);
         let rows = self.home_rows(cx);
@@ -1508,13 +1566,12 @@ impl Menu {
                     .end_zone(
                         div()
                             .mx(sp(32.))
-                            .px(sp(20.))
-                            .py(sp(10.))
+                            .px(sp(14.))
+                            .py(sp(14.))
                             .flex_none()
-                            .rounded(sp(4.))
                             .border_1()
-                            .border_color(if end_marked { accent() } else { gpui::transparent_black() })
-                            .text_size(sp(12.))
+                            .border_color(if end_marked { accent() } else { stroke() })
+                            .text_size(sp(11.))
                             .text_color(text3())
                             .child(*text),
                         cx,
@@ -1535,14 +1592,16 @@ impl Menu {
                         .into_any_element()
                 }
                 HomeRow::Header(section) => {
-                    let (title, button): (&'static str, Option<AnyElement>) = match section {
+                    let (number, title, count, button): (&'static str, &'static str, usize, Option<AnyElement>) = match section {
                         Section::Pinned => (
-                            "Закреплённые",
+                            "01",
+                            "PINNED",
+                            n_pinned,
                             (n_pinned > GRID_COLS * PIN_ROWS).then(|| {
                                 let expanded = self.pins_expanded;
                                 Self::pill_button(
                                     "pins-more",
-                                    if expanded { "Свернуть" } else { "Показать все" },
+                                    if expanded { "LESS" } else { "ALL" },
                                     if expanded { assets::CHEVRON_UP } else { assets::CHEVRON_DOWN },
                                     false,
                                     cx.listener(|menu, _, _, cx| {
@@ -1553,26 +1612,34 @@ impl Menu {
                                 )
                             }),
                         ),
-                        Section::All => ("Все", None),
+                        Section::All => ("02", "ALL APPLICATIONS", n_apps, None),
                     };
-                    let count = (*section == Section::All)
-                        .then(|| div().text_size(sp(12.)).text_color(text3()).child(format!("{n_apps}")));
                     div()
-                        .px(sp(52.))
-                        .h(sp(32.))
+                        .px(sp(32.))
+                        .h(sp(30.))
                         .flex()
                         .flex_none()
                         .items_center()
                         .justify_between()
+                        .border_b_1()
+                        .border_color(stroke())
                         .child(
                             div()
                                 .flex()
-                                .items_baseline()
-                                .gap(sp(8.))
-                                .child(div().text_size(sp(14.)).font_weight(gpui::FontWeight::SEMIBOLD).child(title))
-                                .children(count),
+                                .items_center()
+                                .gap(sp(9.))
+                                .child(div().text_size(sp(8.)).text_color(text3()).child(number))
+                                .child(div().w(sp(14.)).h(sp(1.)).bg(theme::rule_strong()))
+                                .child(theme::tracked(title, 9., 1.3, gpui::FontWeight::MEDIUM, text2())),
                         )
-                        .children(button)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(sp(10.))
+                                .child(div().text_size(sp(8.)).text_color(text3()).child(format!("{count:02}")))
+                                .children(button),
+                        )
                         .into_any_element()
                 }
                 HomeRow::Tiles(apps) => div()
@@ -1601,12 +1668,19 @@ impl Menu {
         let catalog = self.catalog(cx);
         if self.results.is_empty() {
             return div()
+                .flex()
+                .flex_col()
                 .flex_1()
-                .px(sp(52.))
-                .pt(sp(28.))
-                .text_size(sp(13.))
-                .text_color(text2())
-                .child(format!("Ничего не найдено по запросу «{}»", self.query.trim()))
+                .px(sp(32.))
+                .pt(sp(25.))
+                .gap(sp(10.))
+                .child(theme::tracked("NO MATCHES", 9., 1.3, gpui::FontWeight::MEDIUM, text3()))
+                .child(
+                    div()
+                        .text_size(sp(12.))
+                        .text_color(text2())
+                        .child(format!("Ничего не найдено по запросу «{}»", self.query.trim())),
+                )
                 .into_any_element();
         }
         let sel = self.sel.min(self.results.len() - 1);
@@ -1615,34 +1689,29 @@ impl Menu {
         let row = |pos: usize, i: usize, big: bool, cx: &mut Context<Self>| {
             let app = &catalog.apps[i];
             let selected = pos == sel;
-            div()
+            let mut row = div()
                 .id(("result", pos))
                 .relative()
-                .h(sp(if big { 64. } else { ROW_H }))
-                .px(sp(12.))
+                .h(sp(if big { 60. } else { ROW_H }))
+                .px(sp(9.))
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(sp(12.))
-                .rounded(sp(4.))
-                .when(selected, |d| d.bg(rgba(0xffffff12)))
+                .gap(sp(9.))
+                .when(selected, |d| d.bg(hover_bg()))
                 .hover(|s| s.bg(hover_bg()))
                 .active(|s| s.bg(press_bg()))
                 .on_click(Self::launch_listener(i, cx))
                 .on_mouse_down(MouseButton::Right, Self::context_listener(i, cx))
-                .when(selected, |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .left(sp(0.))
-                            .top(sp(if big { 22. } else { 12. }))
-                            .w(sp(3.))
-                            .h(sp(16.))
-                            .rounded_full()
-                            .bg(accent()),
-                    )
-                })
-                .child(Self::app_icon(app, if big { 32. } else { 24. }))
+                .child(
+                    div()
+                        .w(sp(17.))
+                        .flex_none()
+                        .text_size(sp(8.))
+                        .text_color(if selected { accent() } else { text3() })
+                        .child(format!("{:02}", pos + 1)),
+                )
+                .child(Self::app_icon(app, if big { 30. } else { 22. }))
                 .child(
                     div()
                         .flex()
@@ -1650,26 +1719,27 @@ impl Menu {
                         .min_w_0()
                         .child(
                             div()
-                                .text_size(sp(if big { 14. } else { 13. }))
-                                .when(big, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
+                                .text_size(sp(if big { 12. } else { 11. }))
+                                .when(big, |d| d.font_weight(gpui::FontWeight::MEDIUM))
                                 .truncate()
                                 .child(app.name.clone()),
-                        )
-                        .when(big, |d| {
-                            d.child(div().text_size(sp(12.)).text_color(text3()).child("Приложение"))
-                        }),
-                )
+                        ),
+                );
+            if selected {
+                row = row.children(theme::brackets(text1(), sp(6.).into(), sp(1.).into()));
+            }
+            row
         };
 
         let caption = |text: &'static str| {
             div()
-                .px(sp(12.))
-                .pt(sp(10.))
-                .pb(sp(6.))
-                .text_size(sp(12.))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(text2())
-                .child(text)
+                .h(sp(25.))
+                .px(sp(9.))
+                .flex()
+                .items_center()
+                .border_b_1()
+                .border_color(stroke())
+                .child(theme::tracked(text, 9., 1.3, gpui::FontWeight::MEDIUM, text3()))
         };
 
         let rest: Vec<_> = self.results[1..]
@@ -1684,65 +1754,70 @@ impl Menu {
             .flex()
             .flex_col()
             .overflow_y_scroll()
-            .child(caption("Лучшее соответствие"))
+            .child(caption("BEST MATCH"))
             .child(row(0, best, true, cx))
-            .when(!rest.is_empty(), |d| d.child(caption("Приложения")).children(rest));
+            .when(!rest.is_empty(), |d| d.child(caption("APPLICATIONS")).children(rest));
 
         let chosen = self.results[sel];
         let app = &catalog.apps[chosen];
         let pinned = self.shell.read(cx).state.is_pinned(&app.id);
-        let action = |id: &'static str, icon: &'static str, label: &'static str| {
+        let action = |id: &'static str, number: usize, icon: &'static str, label: &'static str| {
             div()
                 .id(id)
-                .h(sp(36.))
-                .px(sp(12.))
+                .h(sp(34.))
+                .px(sp(8.))
                 .flex()
                 .items_center()
-                .gap(sp(12.))
-                .rounded(sp(4.))
-                .text_size(sp(13.))
-                .hover(|s| s.bg(hover_bg()))
-                .active(|s| s.bg(press_bg()))
-                .child(svg().path(icon).size(sp(16.)).flex_none().text_color(accent()))
+                .gap(sp(9.))
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .text_size(sp(11.))
+                .hover(|s| s.bg(hover_bg()).border_color(accent()))
+                .active(|s| s.bg(press_bg()).border_color(accent()))
+                .child(div().w(sp(16.)).flex_none().text_size(sp(8.)).text_color(text3()).child(format!("{number:02}")))
+                .child(svg().path(icon).size(sp(13.)).flex_none().text_color(text2()))
                 .child(label)
         };
         let preview = div()
             .flex_1()
+            .min_w_0()
             .flex()
             .flex_col()
-            .rounded(sp(8.))
-            .bg(subtle_fill())
+            .bg(rgba(0x00000026))
             .border_1()
-            .border_color(rgba(0xffffff0a))
+            .border_color(theme::rule_strong())
+            .child(Self::flyout_header("APPLICATION", "PREVIEW"))
             .child(
                 div()
+                    .relative()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .pt(sp(28.))
-                    .pb(sp(20.))
-                    .gap(sp(10.))
-                    .child(Self::app_icon(app, 64.))
+                    .pt(sp(24.))
+                    .pb(sp(18.))
+                    .gap(sp(9.))
+                    .child(Self::app_icon(app, 56.))
                     .child(
                         div()
-                            .px(sp(16.))
-                            .text_size(sp(18.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .px(sp(14.))
+                            .text_size(sp(13.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_center()
                             .child(app.name.clone()),
                     )
-                    .child(div().text_size(sp(12.)).text_color(text3()).child("Приложение")),
+                    .child(theme::tracked("APPLICATION", 8., 1.2, gpui::FontWeight::NORMAL, text3())),
             )
-            .child(div().mx(sp(16.)).h(sp(1.)).bg(stroke()))
+            .child(div().h(sp(1.)).bg(stroke()))
             .child(
                 div()
-                    .p(sp(8.))
+                    .p(sp(7.))
                     .flex()
                     .flex_col()
-                    .child(action("open", assets::OPEN, "Открыть").on_click(Self::launch_listener(chosen, cx)))
+                    .child(action("open", 1, assets::OPEN, "Открыть").on_click(Self::launch_listener(chosen, cx)))
                     .child(
                         action(
                             "pin",
+                            2,
                             if pinned { assets::UNPIN } else { assets::PIN },
                             if pinned { "Открепить от начального экрана" } else { "Закрепить на начальном экране" },
                         )
@@ -1752,22 +1827,36 @@ impl Menu {
             .when_some(app.comment.clone(), |d, comment| {
                 d.child(
                     div()
-                        .px(sp(20.))
-                        .pt(sp(8.))
-                        .text_size(sp(12.))
+                        .px(sp(12.))
+                        .pt(sp(2.))
+                        .text_size(sp(10.))
                         .text_color(text3())
                         .line_clamp(3)
                         .child(comment),
                 )
-            });
+            })
+            .child(
+                div()
+                    .mt_auto()
+                    .h(sp(32.))
+                    .px(sp(12.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(sp(10.))
+                    .border_t_1()
+                    .border_color(stroke())
+                    .child(theme::tracked("ENTRY", 8., 1.2, gpui::FontWeight::NORMAL, text3()))
+                    .child(div().min_w_0().truncate().text_size(sp(9.)).text_color(text3()).child(app.id.clone())),
+            );
 
         div()
             .flex()
             .flex_1()
             .min_h_0()
-            .gap(sp(12.))
+            .gap(sp(14.))
             .px(sp(32.))
-            .pt(sp(16.))
+            .pt(sp(14.))
             .pb(sp(16.))
             .child(left)
             .child(preview)
@@ -1778,9 +1867,9 @@ impl Menu {
         let user = self.shell.read(cx).user.clone();
         let initial: String = user.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
         div()
-            .h(sp(64.))
+            .h(sp(56.))
             .flex_none()
-            .px(sp(52.))
+            .px(sp(32.))
             .flex()
             .items_center()
             .justify_between()
@@ -1789,47 +1878,52 @@ impl Menu {
             .border_color(stroke())
             .child(
                 div()
-                    .id("user")
-                    .h(sp(40.))
-                    .ml(sp(-12.))
-                    .px(sp(12.))
                     .flex()
                     .items_center()
-                    .gap(sp(12.))
-                    .rounded(sp(4.))
-                    .hover(|s| s.bg(hover_bg()))
+                    .gap(sp(10.))
                     .child(
                         div()
-                            .size(sp(32.))
-                            .rounded_full()
-                            .bg(rgb(0x3a6f8f))
+                            .size(sp(26.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(sp(14.))
+                            .bg(theme::paper())
+                            .text_color(theme::on_paper())
+                            .text_size(sp(11.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(initial),
                     )
-                    .child(div().text_size(sp(12.)).child(user)),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(sp(1.))
+                            .child(theme::tracked("SESSION", 9., 1.2, gpui::FontWeight::NORMAL, text3()))
+                            .child(div().text_size(sp(11.)).text_color(text1()).child(user)),
+                    ),
             )
             .child(
                 div()
                     .id("power")
-                    .size(sp(40.))
-                    .mr(sp(-12.))
+                    .relative()
+                    .h(sp(28.))
+                    .px(sp(8.))
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .rounded(sp(4.))
+                    .gap(sp(7.))
+                    .border_1()
+                    .border_color(if self.power_open { accent() } else { stroke() })
                     .when(self.power_open, |d| d.bg(hover_bg()))
-                    .hover(|s| s.bg(hover_bg()))
+                    .hover(|s| s.bg(hover_bg()).border_color(theme::rule_strong()))
                     .active(|s| s.bg(press_bg()))
                     .on_click(cx.listener(|menu, _, _, cx| {
                         menu.power_open = !menu.power_open;
                         menu.context_menu = None;
                         cx.notify();
                     }))
-                    .child(svg().path(assets::POWER).size(sp(16.)).text_color(text1())),
+                    .child(svg().path(assets::POWER).size(sp(12.)).flex_none().text_color(if self.power_open { accent() } else { text2() }))
+                    .child(theme::tracked("POWER", 9., 1.1, gpui::FontWeight::NORMAL, text2()))
+                    .when(self.power_open, |d| d.child(theme::marker(sp(4.).into()))),
             )
             .into_any_element()
     }
@@ -1838,37 +1932,49 @@ impl Menu {
         div()
             .id("flyout")
             .occlude()
-            .py(sp(4.))
             .flex()
             .flex_col()
-            .rounded(sp(8.))
             .bg(flyout_bg())
             .border_1()
-            .border_color(rgba(0xffffff17))
-            .shadow(vec![BoxShadow {
-                color: rgba(0x00000066).into(),
-                offset: point(sp(0.), sp(8.)),
-                blur_radius: sp(16.),
-                spread_radius: sp(0.),
-                inset: false,
-            }])
-            .text_size(sp(13.))
+            .border_color(theme::rule_strong())
+            .text_size(sp(12.))
     }
 
-    fn flyout_item(id: impl Into<gpui::ElementId>, icon: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    /// A popup masthead, the bar's inverse paper strip: a name on the left, a short
+    /// tag on the right. Every flyout and the folder use it, so they read as siblings.
+    fn flyout_header(name: impl Into<SharedString>, tag: &str) -> AnyElement {
+        div()
+            .h(sp(28.))
+            .px(sp(11.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap(sp(12.))
+            .bg(theme::paper())
+            .text_color(theme::on_paper())
+            .child(div().min_w_0().truncate().text_size(sp(11.)).font_weight(gpui::FontWeight::MEDIUM).child(name.into()))
+            .child(theme::tracked(tag, 9., 1.1, gpui::FontWeight::NORMAL, theme::on_paper()))
+            .into_any_element()
+    }
+
+    fn flyout_item(id: impl Into<gpui::ElementId>, number: usize, icon: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
         div()
             .id(id)
             .mx(sp(4.))
-            .h(sp(34.))
-            .px(sp(12.))
+            .mb(sp(2.))
+            .h(sp(32.))
+            .px(sp(7.))
             .flex()
             .items_center()
-            .gap(sp(12.))
-            .rounded(sp(4.))
-            .hover(|s| s.bg(hover_bg()))
-            .active(|s| s.bg(press_bg()))
+            .gap(sp(9.))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .hover(|s| s.bg(hover_bg()).border_color(accent()))
+            .active(|s| s.bg(press_bg()).border_color(accent()))
+            .child(div().w(sp(16.)).flex_none().text_size(sp(8.)).text_color(text3()).child(format!("{number:02}")))
             // flex_none: a long label ("Открепить от начального экрана") squeezed the glyph to a dot.
-            .child(svg().path(icon).size(sp(16.)).flex_none().text_color(text1()))
+            .child(svg().path(icon).size(sp(13.)).flex_none().text_color(text2()))
             .child(div().whitespace_nowrap().child(label))
     }
 
@@ -1881,27 +1987,28 @@ impl Menu {
 
         let title: AnyElement = match &self.renaming {
             Some(text) => div()
-                .h(sp(32.))
-                .px(sp(10.))
+                .h(sp(30.))
+                .px(sp(8.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(sp(4.))
                 .bg(rgba(0x0000003a))
                 .border_1()
                 .border_color(accent())
+                .text_size(sp(11.))
                 .child(div().whitespace_nowrap().child(text.clone()))
                 .child(self.caret.clone())
                 .into_any_element(),
             None => div()
                 .id("folder-name")
-                .h(sp(32.))
-                .px(sp(10.))
+                .h(sp(30.))
+                .px(sp(8.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(sp(4.))
                 .hover(|s| s.bg(hover_bg()))
+                .text_size(sp(11.))
+                .font_weight(gpui::FontWeight::MEDIUM)
                 .child(div().truncate().child(name.clone()))
                 .on_click(cx.listener(move |menu, _, _, cx| {
                     menu.renaming = Some(name.to_string());
@@ -1916,7 +2023,7 @@ impl Menu {
             .map(|(k, &i)| {
                 let app = &catalog.apps[i];
                 let id = app.id.clone();
-                Self::tile_frame(("folder-tile", k), self.folder_sel == Some(k), Self::app_icon(app, 32.), app.name.clone().into())
+                Self::tile_frame(("folder-tile", k), self.folder_sel == Some(k), k + 1, Self::app_icon(app, 32.), app.name.clone().into())
                     .when(mark == Some(Mark::FolderBefore(k)), |d| d.child(Self::drop_bar(true)))
                     .when(mark == Some(Mark::FolderAfter(k)), |d| d.child(Self::drop_bar(false)))
                     .on_click(Self::launch_listener(i, cx))
@@ -1955,25 +2062,25 @@ impl Menu {
             .id("folder")
             .occlude()
             .w(sp(FOLDER_COLS as f32 * TILE_W + 32.))
-            .p(sp(16.))
             .flex()
             .flex_col()
-            .gap(sp(8.))
-            .rounded(sp(8.))
             .bg(flyout_bg())
             .border_1()
-            .border_color(rgba(0xffffff17))
-            .shadow(vec![BoxShadow {
-                color: rgba(0x00000066).into(),
-                offset: point(sp(0.), sp(8.)),
-                blur_radius: sp(16.),
-                spread_radius: sp(0.),
-                inset: false,
-            }])
-            .text_size(sp(14.))
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .child(title)
-            .child(div().flex().flex_col().font_weight(gpui::FontWeight::NORMAL).children(grid))
+            .border_color(theme::rule_strong())
+            .text_size(sp(11.))
+            .child(Self::flyout_header("FOLDER", &format!("{:02}", v + 1)))
+            .child(
+                div()
+                    .h(sp(36.))
+                    .px(sp(12.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_b_1()
+                    .border_color(stroke())
+                    .child(title),
+            )
+            .child(div().p(sp(16.)).flex().flex_col().children(grid))
             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
             // Occluding elements hide the root from drops, so they take drops themselves.
             .on_drop(cx.listener(|menu, item: &DragItem, window, cx| menu.finish_drag(item, window, cx)))
@@ -1996,8 +2103,8 @@ impl Menu {
                 .flex()
                 .flex_col()
                 .items_center()
-                .pt(sp(96.))
-                .bg(rgba(0x00000040))
+                .pt(sp(100.))
+                .bg(rgba(0x00000066))
                 .on_drop(cx.listener(|menu, item: &DragItem, window, cx| menu.finish_drag(item, window, cx)))
                 .on_mouse_down(
                     MouseButton::Left,
@@ -2015,20 +2122,21 @@ impl Menu {
 
     fn render_power_flyout(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let items = PowerAction::ALL.into_iter().enumerate().map(|(k, action)| {
-            Self::flyout_item(("power-action", k), action.icon(), action.label())
+            Self::flyout_item(("power-action", k), k + 1, action.icon(), action.label())
                 .on_click(cx.listener(move |menu, _, window, cx| menu.run_power(action, window, cx)))
         });
         div()
             .absolute()
-            .right(sp(40.))
-            .bottom(sp(60.))
-            .w(sp(220.))
+            .right(sp(32.))
+            .bottom(sp(58.))
+            .w(sp(232.))
             .child(
                 Self::flyout()
                     .on_mouse_down_out(cx.listener(|menu, _, _, cx| {
                         menu.power_open = false;
                         cx.notify();
                     }))
+                    .child(Self::flyout_header("SYSTEM", "PWR"))
                     .children(items),
             )
             .into_any_element()
@@ -2042,25 +2150,26 @@ impl Menu {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let catalog = self.catalog(cx);
-        let pinned = catalog
-            .apps
-            .get(index)
-            .is_some_and(|a| self.shell.read(cx).state.is_pinned(&a.id));
+        let app = catalog.apps.get(index);
+        let pinned = app.is_some_and(|a| self.shell.read(cx).state.is_pinned(&a.id));
+        let name = app.map(|a| a.name.clone()).unwrap_or_default();
         deferred(
             anchored().position(position).snap_to_window().child(
-                div().min_w(sp(260.)).opacity(shown).child(
+                div().min_w(sp(268.)).opacity(shown).child(
                     Self::flyout()
                         .on_mouse_down_out(cx.listener(|menu, _, _, cx| {
                             menu.context_menu = None;
                             cx.notify();
                         }))
+                        .child(Self::flyout_header(name, "APP"))
                         .child(
-                            Self::flyout_item("ctx-open", assets::OPEN, "Открыть")
+                            Self::flyout_item("ctx-open", 1, assets::OPEN, "Открыть")
                                 .on_click(Self::launch_listener(index, cx)),
                         )
                         .child(
                             Self::flyout_item(
                                 "ctx-pin",
+                                2,
                                 if pinned { assets::UNPIN } else { assets::PIN },
                                 if pinned { "Открепить от начального экрана" } else { "Закрепить на начальном экране" },
                             )
@@ -2111,19 +2220,9 @@ impl Render for Menu {
             .h(sp(PANEL_H))
             .flex()
             .flex_col()
-            .rounded(sp(8.))
             .bg(panel_bg(self.shell.read(cx).opacity))
             .border_1()
-            .border_color(stroke())
-            .shadow(vec![
-                BoxShadow {
-                    color: rgba(0x00000073).into(),
-                    offset: point(sp(0.), sp(8.)),
-                    blur_radius: sp(22.),
-                    spread_radius: sp(0.),
-                    inset: false,
-                },
-            ])
+            .border_color(theme::rule_strong())
             .overflow_hidden()
             .on_mouse_down_out(cx.listener(|menu, ev: &MouseDownEvent, window, cx| {
                 if std::env::var_os("START_MENU_DEBUG").is_some() {
@@ -2134,12 +2233,19 @@ impl Render for Menu {
                     menu.close(window, cx);
                 }
             }))
-            .child(self.render_search_box())
+            .child(self.render_header())
+            .child(self.render_search_box(cx))
             .child(body)
             .child(self.render_footer(cx))
             .children(folder)
             .children(power)
-            // Windows 11 "slide up and fade in" (180 ms); closing runs the same path back
+            // The registration marks sit just inside the frame, over the surface but under
+            // the flyouts that are anchored outside it.
+            .child(theme::crosshair(sp(11.), sp(11.), theme::rule_strong()))
+            .child(theme::crosshair(sp(PANEL_W - 11.), sp(11.), theme::rule_strong()))
+            .child(theme::crosshair(sp(11.), sp(PANEL_H - 11.), theme::rule_strong()))
+            .child(theme::crosshair(sp(PANEL_W - 11.), sp(PANEL_H - 11.), theme::rule_strong()))
+            // The panel slides up and fades in (180 ms); closing runs the same path back
             // down in 120 ms. Both decelerate, so the close is mostly gone in ~40 ms.
             .opacity(shown)
             .top(sp((1. - shown) * SLIDE));
@@ -2164,7 +2270,7 @@ impl Render for Menu {
             .items_center()
             .justify_end()
             .pb(sp(GAP_ABOVE_BAR))
-            .font_family("Noto Sans")
+            .font_family(theme::MONO)
             .text_color(text1())
             .child(panel)
             .children(context)

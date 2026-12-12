@@ -470,19 +470,24 @@ def popup_columns(rows, width):
 
 
 def start_columns(rows, width, scale):
-    # Standard Start capture, cropped just inside the panel outline.
-    frame, text, pitch = round(32 * scale), round(52 * scale), round(96 * scale)
+    # Standard Start capture, cropped just inside the panel outline. The menu uses the
+    # bar's 32 px frame line for the masthead, search field, section headings and footer;
+    # app tiles keep their 96 px column pitch.
+    frame, text, pitch = round(32 * scale), round(32 * scale), round(96 * scale)
     centres = [frame + (i + 0.5) * pitch - 0.5 for i in range(6)]
     print(f"   reference: frame x{frame}, text x{text}, tile centres {centres} (step {pitch}px)")
     misses = []
-    for label, y0, y1 in (('search', 36, 57), ('pinned heading', 85, 111),
-                          ('all heading', 307, 330), ('footer avatar', 662, 710)):
+    for label, y0, y1 in (('search', 54, 100), ('pinned heading', 106, 140),
+                          ('all heading', 330, 368), ('footer avatar', 660, 718)):
         row = next((r for r in rows if y0 * scale <= r[0]["y0"] < y1 * scale), None)
         if row is None:
             raise ValueError(f"Start capture missing {label} ink; check panel crop and scale")
-        it = row[0]
-        if abs(it["x0"] - text) > 1:
-            msg = f"{label} starts at x{it['x0']} vs x{text}"
+        # The translucent panel treats its own tint and a field border as separate ink
+        # boxes; accept whichever edge of the box nearest the line falls on it.
+        it = next((b for b in row if b["x0"] <= text <= b["x1"] or abs(b["x0"] - text) <= 1 or abs(b["x1"] - text) <= 1), row[0])
+        edge = it["x0"] if abs(it["x0"] - text) <= abs(it["x1"] - text) else it["x1"]
+        if abs(edge - text) > 1:
+            msg = f"{label} edge at x{edge} vs x{text}"
             print(f"   MISS {msg}")
             misses.append((it, msg))
     return [text], [frame, width - 1 - frame], centres, misses
