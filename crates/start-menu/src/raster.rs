@@ -8,11 +8,13 @@
 //! with a real filter (in premultiplied alpha, so edges get no dark fringe); the GPU then
 //! draws the result 1:1.
 //!
-//! The work runs on GPUI's asset loader, in the background, keyed by source and device
-//! size; the image appears on the next frame, as with a plain `img(path)`.
+//! A bitmap pixmap is ready synchronously on the first paint: tray items swap their
+//! icon on state changes, and going through the asset loader made the old icon vanish
+//! for a frame before the new one arrived. Files still decode in the background, keyed by
+//! path and device size; the image appears on the next frame, as with a plain `img(path)`.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -67,19 +69,25 @@ impl Asset for IconLoader {
     #[allow(clippy::manual_async_fn)]
     fn load(key: Key, _: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
         // `App` runs the future on the background executor.
-        async move {
-            let bgra = match &key.origin {
-                Origin::File(path) => load_file(path, key.size)?,
-                Origin::Pixmap(p) => fit(p.width, p.height, p.bgra.as_ref().clone(), key.size),
-            };
-            Ok(Arc::new(RenderImage::new(vec![Frame::new(bgra)])))
-        }
+        async move { rasterize(&key.origin, key.size) }
     }
 }
 
 thread_local! {
-    /// Keys handed to the asset cache, so `forget` can find every size of a source.
+    /// Keys handed to an asset loader or a synchronous source, so `forget` can find every
+    /// size of a source.
     static LOADED: RefCell<HashSet<Key>> = RefCell::new(HashSet::new());
+    /// Pixmaps already rasterized. They never touch the asset loader, so without this map
+    /// every paint would resample them again.
+    static READY: RefCell<HashMap<Key, Arc<RenderImage>>> = RefCell::new(HashMap::new());
+}
+
+fn rasterize(origin: &Origin, size: u32) -> Result<Arc<RenderImage>, ImageCacheError> {
+    let bgra = match origin {
+        Origin::File(path) => load_file(path, size)?,
+        Origin::Pixmap(p) => fit(p.width, p.height, p.bgra.as_ref().clone(), size),
+    };
+    Ok(Arc::new(RenderImage::new(vec![Frame::new(bgra)])))
 }
 
 fn source(origin: Origin, logical: f32) -> ImageSource {
@@ -96,15 +104,42 @@ fn source(origin: Origin, logical: f32) -> ImageSource {
     }))
 }
 
+/// Rasterizes a pixmap on first use, then reuses the texture. Only for in-memory pixmaps:
+/// a file can be large enough that decoding it on the UI thread would be worse than a late
+/// frame.
+fn ready_image(key: &Key) -> Result<Arc<RenderImage>, ImageCacheError> {
+    if let Some(image) = READY.with(|r| r.borrow().get(key).cloned()) {
+        return Ok(image);
+    }
+    let image = rasterize(&key.origin, key.size)?;
+    READY.with(|r| r.borrow_mut().insert(key.clone(), image.clone()));
+    Ok(image)
+}
+
+fn ready_source(origin: Origin, logical: f32) -> ImageSource {
+    ImageSource::Custom(Arc::new(move |window: &mut Window, _: &mut App| {
+        let size = (logical * window.scale_factor()).round().max(1.) as u32;
+        let key = Key { origin: origin.clone(), size };
+        LOADED.with(|l| {
+            let mut l = l.borrow_mut();
+            if !l.contains(&key) {
+                l.insert(key.clone());
+            }
+        });
+        Some(ready_image(&key))
+    }))
+}
+
 /// An image file (PNG, SVG, …) drawn `logical` px square.
 pub fn file(path: impl Into<PathBuf>, logical: f32) -> ImageSource {
     source(Origin::File(path.into()), logical)
 }
 
 /// Straight-alpha BGRA pixels drawn `logical` px square. The same `Arc` must come back
-/// for the same picture: it is the cache key.
+/// for the same picture: it is the cache key. Rasterized on the first paint, so a tray
+/// icon that changes does not paint an empty frame while the asset loader catches up.
 pub fn pixmap(width: u32, height: u32, bgra: Arc<Vec<u8>>, logical: f32) -> ImageSource {
-    source(Origin::Pixmap(Pixels { width, height, bgra }), logical)
+    ready_source(Origin::Pixmap(Pixels { width, height, bgra }), logical)
 }
 
 /// Drops every size cached for a file or pixmap that is no longer shown, with its texture.
@@ -126,6 +161,10 @@ fn forget(matches: impl Fn(&Origin) -> bool, cx: &mut App) {
         gone
     });
     for key in keys {
+        let ready = READY.with(|r| r.borrow_mut().remove(&key));
+        if let Some(image) = ready {
+            cx.drop_image(image, None);
+        }
         if let Some(Ok(image)) = cx.fetch_asset::<IconLoader>(&key) {
             cx.drop_image(image, None);
         }
@@ -236,6 +275,23 @@ pub fn preview_image(width: u32, height: u32, bgra: Arc<Vec<u8>>) -> Option<Arc<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pixmaps_are_ready_on_the_first_paint() {
+        let key = Key {
+            origin: Origin::Pixmap(Pixels {
+                width: 4,
+                height: 4,
+                bgra: Arc::new(vec![255; 4 * 4 * 4]),
+            }),
+            size: 16,
+        };
+        let first = ready_image(&key).unwrap();
+        let second = ready_image(&key).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.size(0).width.0, 16);
+        assert_eq!(first.size(0).height.0, 16);
+    }
 
     #[test]
     fn fits_into_square_keeping_aspect() {
