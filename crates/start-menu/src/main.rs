@@ -18,6 +18,7 @@ mod hypr;
 mod icons;
 mod player;
 mod popup;
+mod power;
 mod preview;
 mod ipc;
 mod raster;

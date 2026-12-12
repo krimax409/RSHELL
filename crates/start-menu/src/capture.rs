@@ -18,11 +18,11 @@
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use futures::channel::oneshot;
+use futures::channel::{mpsc, oneshot};
 use image::imageops::FilterType;
 use image::{ImageBuffer, Rgba};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
@@ -66,6 +66,58 @@ struct Request {
     reply: oneshot::Sender<Result<Thumbnail, String>>,
 }
 
+/// The newest frame produced by a live capture stream.
+#[derive(Default)]
+pub struct Latest {
+    frame: Mutex<Option<Thumbnail>>,
+    version: AtomicU64,
+}
+
+impl Latest {
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    pub fn snapshot(&self) -> Option<Thumbnail> {
+        self.frame.lock().unwrap().clone()
+    }
+
+    fn publish(&self, frame: Thumbnail) {
+        *self.frame.lock().unwrap() = Some(frame);
+        self.version.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Everything the card needs to consume a live stream.
+pub struct Feed {
+    pub latest: Arc<Latest>,
+    pub wake: mpsc::Receiver<()>,
+}
+
+/// A running capture stream. Dropping it asks the worker to stop.
+pub struct Live {
+    stop: Arc<AtomicBool>,
+    latest: Arc<Latest>,
+    wake: Option<mpsc::Receiver<()>>,
+}
+
+impl Live {
+    /// Hands the receiver to the card. The stream still publishes into `latest`.
+    pub fn take_feed(&mut self) -> Option<Feed> {
+        self.wake.take().map(|wake| Feed { latest: self.latest.clone(), wake })
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// A handle to the capture worker. available stays false on a compositor without the
 /// protocol, and requests then fail at once instead of waiting for a tooltip timeout.
 pub struct Capture {
@@ -102,6 +154,27 @@ impl Capture {
         let request = Request { stable_id: stable_id.to_string(), max, reply };
         self.tx.send(request).ok()?;
         Some(result)
+    }
+
+    /// Starts a live capture stream for `stable_id`. One stream at a time is enough:
+    /// the bar owns it while the pointer rests on a taskbar icon.
+    pub fn live(&self, stable_id: &str, max: (u32, u32), fps: u32) -> Option<Live> {
+        if !self.available() {
+            return None;
+        }
+        let latest = Arc::new(Latest::default());
+        let (wake, wake_rx) = mpsc::channel(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let worker_latest = latest.clone();
+        let stable_id = stable_id.to_string();
+        let spawned = std::thread::Builder::new()
+            .name("rshell-live-capture".into())
+            .spawn(move || live_worker(stable_id, max, fps, worker_latest, wake, worker_stop));
+        if spawned.is_err() {
+            return None;
+        }
+        Some(Live { stop, latest, wake: Some(wake_rx) })
     }
 }
 
@@ -276,6 +349,41 @@ impl Drop for Mapped {
     }
 }
 
+struct CaptureSession {
+    source: ExtImageCaptureSourceV1,
+    session: ExtImageCopyCaptureSessionV1,
+    width: u32,
+    height: u32,
+    format: u32,
+}
+
+impl CaptureSession {
+    fn destroy(self) {
+        self.session.destroy();
+        self.source.destroy();
+    }
+}
+
+/// One attached shm buffer. The stream reuses it for every frame.
+struct FrameBuffer {
+    pool: wl_shm_pool::WlShmPool,
+    buffer: wl_buffer::WlBuffer,
+    mapped: Mapped,
+}
+
+impl FrameBuffer {
+    fn bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.mapped.ptr, self.mapped.len) }
+    }
+}
+
+impl Drop for FrameBuffer {
+    fn drop(&mut self) {
+        self.buffer.destroy();
+        self.pool.destroy();
+    }
+}
+
 struct Ctx {
     conn: Connection,
     queue: EventQueue<State>,
@@ -305,22 +413,27 @@ impl Ctx {
         Ok(Self { conn, queue, state, _list: list, sources, capture, shm })
     }
 
-    fn capture(&mut self, request: &Request) -> Result<Thumbnail, String> {
-        self.state.reset_capture();
-        self.queue.roundtrip(&mut self.state).map_err(|e| format!("roundtrip: {e}"))?;
-        let Some(handle) = self.state.by_id.get(&request.stable_id).cloned() else {
-            return Err("no such toplevel".into());
-        };
-        let qh = self.queue.handle();
+    fn source(&mut self, stable_id: &str) -> Result<ExtForeignToplevelHandleV1, String> {
+        self.queue
+            .roundtrip(&mut self.state)
+            .map_err(|e| format!("roundtrip: {e}"))?;
+        self.state.by_id.get(stable_id).cloned().ok_or_else(|| "no such toplevel".into())
+    }
 
-        let source = self.sources.create_source(&handle, &qh, ());
+    /// Creates a source and its capture session, and waits for the buffer constraints.
+    fn open(&mut self, handle: &ExtForeignToplevelHandleV1) -> Result<CaptureSession, String> {
+        self.state.reset_capture();
+        let qh = self.queue.handle();
+        let source = self.sources.create_source(handle, &qh, ());
         let session = self.capture.create_session(&source, Options::empty(), &qh, ());
         let started = Instant::now();
         while !self.state.constraints_done && !self.state.stopped {
             if started.elapsed() > CONSTRAINTS_TIMEOUT {
                 break;
             }
-            self.queue.roundtrip(&mut self.state).map_err(|e| format!("roundtrip: {e}"))?;
+            self.queue
+                .roundtrip(&mut self.state)
+                .map_err(|e| format!("roundtrip: {e}"))?;
             std::thread::sleep(Duration::from_millis(2));
         }
         let (width, height) = (self.state.width, self.state.height);
@@ -338,22 +451,21 @@ impl Ctx {
             source.destroy();
             return Err(format!("unsupported formats {:?}", self.state.formats));
         };
-        let wl_format =
-            wl_shm::Format::try_from(format).map_err(|_| format!("unsupported shm format {format}"))?;
+        Ok(CaptureSession { source, session, width, height, format })
+    }
 
-        let stride = width * 4;
-        let len = stride as usize * height as usize;
-        let name = CString::new("rshell-preview").map_err(|e| e.to_string())?;
+    fn buffer(&mut self, session: &CaptureSession, name: &str) -> Result<FrameBuffer, String> {
+        let wl_format = wl_shm::Format::try_from(session.format)
+            .map_err(|_| format!("unsupported shm format {}", session.format))?;
+        let stride = session.width * 4;
+        let len = stride as usize * session.height as usize;
+        let name = CString::new(name).map_err(|e| e.to_string())?;
         let raw_fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
         if raw_fd < 0 {
-            session.destroy();
-            source.destroy();
             return Err(format!("memfd_create: {}", std::io::Error::last_os_error()));
         }
         let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
         if unsafe { libc::ftruncate(fd.as_raw_fd(), len as i64) } != 0 {
-            session.destroy();
-            source.destroy();
             return Err(format!("ftruncate: {}", std::io::Error::last_os_error()));
         }
         let raw_ptr = unsafe {
@@ -367,67 +479,193 @@ impl Ctx {
             )
         };
         if raw_ptr == libc::MAP_FAILED {
-            session.destroy();
-            source.destroy();
             return Err(format!("mmap: {}", std::io::Error::last_os_error()));
         }
         let mapped = Mapped { ptr: raw_ptr.cast(), len };
-
+        let qh = self.queue.handle();
         let pool = self.shm.create_pool(fd.as_fd(), len as i32, &qh, ());
         let buffer = pool.create_buffer(
             0,
-            width as i32,
-            height as i32,
+            session.width as i32,
+            session.height as i32,
             stride as i32,
             wl_format,
             &qh,
             (),
         );
-        let frame = session.create_frame(&qh, ());
-        frame.attach_buffer(&buffer);
-        frame.damage_buffer(0, 0, width as i32, height as i32);
+        Ok(FrameBuffer { pool, buffer, mapped })
+    }
+
+    /// Captures one frame into the already attached buffer and waits for `ready`.
+    fn capture_frame(
+        &mut self,
+        session: &CaptureSession,
+        buffer: &FrameBuffer,
+        stop: Option<&AtomicBool>,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        if self.state.stopped {
+            return Err("capture session stopped".into());
+        }
+        self.state.ready = false;
+        self.state.failed = None;
+        let qh = self.queue.handle();
+        let frame = session.session.create_frame(&qh, ());
+        frame.attach_buffer(&buffer.buffer);
+        frame.damage_buffer(0, 0, session.width as i32, session.height as i32);
         frame.capture();
-        self.conn.flush().map_err(|e| format!("flush: {e}"))?;
+        if let Err(err) = self.conn.flush() {
+            frame.destroy();
+            return Err(format!("flush: {err}"));
+        }
 
         let started = Instant::now();
         while !self.state.ready && self.state.failed.is_none() && !self.state.stopped {
-            if started.elapsed() > FRAME_TIMEOUT {
+            if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+                frame.destroy();
+                return Err("stream stopped".into());
+            }
+            if started.elapsed() > timeout {
                 break;
             }
-            self.queue.roundtrip(&mut self.state).map_err(|e| format!("roundtrip: {e}"))?;
-            std::thread::sleep(Duration::from_millis(2));
+            if let Err(err) = self.queue.roundtrip(&mut self.state) {
+                frame.destroy();
+                return Err(format!("roundtrip: {err}"));
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
         let ready = self.state.ready;
         let failed = self.state.failed;
         let stopped = self.state.stopped;
-        let bytes = if ready {
-            // XRGB's fourth byte is padding, ARGB's is alpha; the preview is a window
-            // thumbnail over an opaque card, so both are treated as opaque.
-            let mut bytes = unsafe { std::slice::from_raw_parts(mapped.ptr, len) }.to_vec();
-            for pixel in bytes.as_chunks_mut::<4>().0 {
-                pixel[3] = 255;
-            }
-            Some(bytes)
-        } else {
-            None
-        };
-
         frame.destroy();
-        buffer.destroy();
-        pool.destroy();
-        session.destroy();
-        source.destroy();
-        drop(mapped);
-
-        let Some(bytes) = bytes else {
-            return Err(match failed {
+        if ready {
+            Ok(())
+        } else {
+            Err(match failed {
                 Some(reason) => format!("capture failed: {reason}"),
                 None if stopped => "capture stopped".into(),
                 None => "capture timed out (off-screen?)".into(),
-            });
+            })
+        }
+    }
+
+    fn capture(&mut self, request: &Request) -> Result<Thumbnail, String> {
+        let handle = self.source(&request.stable_id)?;
+        let session = self.open(&handle)?;
+        let buffer = match self.buffer(&session, "rshell-preview") {
+            Ok(buffer) => buffer,
+            Err(err) => {
+                session.destroy();
+                return Err(err);
+            }
         };
+        if let Err(err) = self.capture_frame(&session, &buffer, None, FRAME_TIMEOUT) {
+            drop(buffer);
+            session.destroy();
+            return Err(err);
+        }
+        let mut bytes = buffer.bytes().to_vec();
+        for pixel in bytes.as_chunks_mut::<4>().0 {
+            pixel[3] = 255;
+        }
+        let (width, height) = (session.width, session.height);
+        drop(buffer);
+        session.destroy();
         Ok(shrink(width, height, bytes, request.max))
     }
+}
+
+/// Runs one live stream until the bar stops it or the source disappears.
+fn live_worker(
+    stable_id: String,
+    max: (u32, u32),
+    fps: u32,
+    latest: Arc<Latest>,
+    mut wake: mpsc::Sender<()>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut ctx = match Ctx::new() {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            if debug() {
+                eprintln!("preview: live capture unavailable: {err}");
+            }
+            return;
+        }
+    };
+    let result = (|| -> Result<(), String> {
+        let handle = ctx.source(&stable_id)?;
+        let session = ctx.open(&handle)?;
+        let buffer = match ctx.buffer(&session, "rshell-live") {
+            Ok(buffer) => buffer,
+            Err(err) => {
+                session.destroy();
+                return Err(err);
+            }
+        };
+        let interval = Duration::from_secs_f64(1. / fps.max(1) as f64);
+        let result = (|| -> Result<(), String> {
+            while !stop.load(Ordering::Acquire) {
+                let started = Instant::now();
+                ctx.capture_frame(&session, &buffer, Some(&stop), FRAME_TIMEOUT)?;
+                let Some(thumb) = thumbnail_from_bgra(
+                    session.width,
+                    session.height,
+                    buffer.bytes(),
+                    max,
+                ) else {
+                    return Err("cannot scale captured frame".into());
+                };
+                latest.publish(thumb);
+                let _ = wake.try_send(());
+                // Pace from the start of the frame, not from the end: otherwise the
+                // processing time is added on top of the interval and 30 fps becomes ~18.
+                let next = started + interval;
+                while Instant::now() < next {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            Ok(())
+        })();
+        drop(buffer);
+        session.destroy();
+        result
+    })();
+    if debug() {
+        match result {
+            Ok(()) => eprintln!("preview: live {stable_id} worker stopped"),
+            Err(err) => eprintln!("preview: live {stable_id}: {err}"),
+        }
+    }
+}
+
+/// Scales an in-memory BGRA frame without copying the full source into a Vec.
+fn thumbnail_from_bgra(width: u32, height: u32, bytes: &[u8], max: (u32, u32)) -> Option<Thumbnail> {
+    let scale = (max.0 as f32 / width as f32)
+        .min(max.1 as f32 / height as f32)
+        .min(1.);
+    if scale >= 0.999 {
+        let mut bgra = bytes.to_vec();
+        for pixel in bgra.as_chunks_mut::<4>().0 {
+            pixel[3] = 255;
+        }
+        return Some(Thumbnail { width, height, bgra: Arc::new(bgra) });
+    }
+    let out_width = ((width as f32 * scale).round() as u32).max(1);
+    let out_height = ((height as f32 * scale).round() as u32).max(1);
+    // The buffer is BGRA, but resize treats channels independently; call it RGBA and
+    // swap the channels on the small output afterwards.
+    let image = ImageBuffer::<Rgba<u8>, _>::from_raw(width, height, bytes)?;
+    let out = image::imageops::resize(&image, out_width, out_height, FilterType::Triangle);
+    let mut bgra = out.into_raw();
+    for pixel in bgra.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+        pixel[3] = 255;
+    }
+    Some(Thumbnail { width: out_width, height: out_height, bgra: Arc::new(bgra) })
 }
 
 /// Lanczos-shrinks a straight-alpha BGRA frame into max, never enlarging it.
@@ -464,6 +702,26 @@ fn shrink(width: u32, height: u32, bytes: Vec<u8>, max: (u32, u32)) -> Thumbnail
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn thumbnail_fills_alpha_and_keeps_bgra_order() {
+        let bytes = [10, 20, 30, 0, 40, 50, 60, 0];
+        let thumb = thumbnail_from_bgra(2, 1, &bytes, (2, 1)).unwrap();
+        assert_eq!((thumb.width, thumb.height), (2, 1));
+        // Without a resize the pixels are already BGRA; only the alpha is normalized.
+        assert_eq!(&*thumb.bgra, &[10, 20, 30, 255, 40, 50, 60, 255]);
+    }
+
+    #[test]
+    fn thumbnail_downscales_with_triangle_and_restores_bgra() {
+        let bytes = [10u8, 20, 30, 0].repeat(8 * 4);
+        let thumb = thumbnail_from_bgra(8, 4, &bytes, (4, 4)).unwrap();
+        assert_eq!((thumb.width, thumb.height), (4, 2));
+        assert_eq!(thumb.bgra.len(), 4 * 2 * 4);
+        // resize works on RGBA, so the small output has its red and blue swapped back.
+        assert_eq!(&thumb.bgra[..4], &[30, 20, 10, 255]);
+    }
 
     #[test]
     fn shrink_keeps_aspect_and_never_enlarges() {

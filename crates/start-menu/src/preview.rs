@@ -57,6 +57,8 @@ pub struct Data {
     /// frame, so hovering an icon does not flash an empty picture while a fresh capture
     /// is in flight.
     pub thumb: Option<Thumbnail>,
+    /// A live capture stream for this card, if live previews are enabled.
+    pub live: Option<crate::capture::Feed>,
     /// Window scale factor that `thumb` was captured for.
     pub scale: f32,
 }
@@ -98,6 +100,7 @@ pub struct Preview {
     state: Option<player::State>,
     player_failed: bool,
     _task: Option<Task<()>>,
+    _live_task: Option<Task<()>>,
 }
 
 impl Preview {
@@ -105,6 +108,22 @@ impl Preview {
         let shot = data.thumb.take().and_then(|thumb| make_shot(thumb, data.scale));
         let note = if shot.is_some() { String::new() } else { data.note.clone() };
         let badge = data.badge.clone();
+        let live = data.live.take();
+        let live_scale = data.scale;
+        let live_task = live.map(|mut feed| {
+            cx.spawn(async move |this, cx| {
+                let mut seen = feed.latest.version();
+                while feed.wake.next().await.is_some() {
+                    let version = feed.latest.version();
+                    if version == seen {
+                        continue;
+                    }
+                    seen = version;
+                    let Some(thumb) = feed.latest.snapshot() else { continue };
+                    let _ = this.update(cx, |this, cx| this.set_thumbnail(thumb, live_scale, cx));
+                }
+            })
+        });
         let released = hooks.released.clone();
         // The texture belongs to this card: drop it when the popup window goes away.
         cx.on_release(move |this, cx| {
@@ -125,6 +144,7 @@ impl Preview {
             state: None,
             player_failed: false,
             _task: None,
+            _live_task: live_task,
         };
         card.connect_player(cx);
         card

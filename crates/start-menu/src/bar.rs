@@ -27,7 +27,7 @@ use gpui::{
 };
 
 use crate::assets;
-use crate::capture::Thumbnail;
+use crate::capture::{Feed, Live, Thumbnail};
 use crate::popup::{self, Entry, Glyph};
 use crate::preview;
 use crate::raster;
@@ -81,6 +81,16 @@ pub fn menu_margin() -> f32 {
     f32::from_bits(MENU_MARGIN.load(Ordering::Relaxed))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LivePreview {
+    /// Live on desktop/AC, static on a laptop battery.
+    Auto,
+    /// Live even on battery (for testing).
+    Always,
+    /// Always static.
+    Never,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct BarConfig {
     pub autohide: bool,
@@ -94,11 +104,20 @@ pub struct BarConfig {
     /// Ask the compositor for windows scrolled off the monitor too. Needs a patched
     /// Hyprland; without it the request just times out and the last-seen frame stays.
     pub offscreen_preview: bool,
+    /// Whether a hovered window gets a live stream or only a still thumbnail.
+    pub live_preview: LivePreview,
 }
 
 impl Default for BarConfig {
     fn default() -> Self {
-        Self { autohide: false, opacity: DEFAULT_OPACITY, seconds: false, tray_hidden: Vec::new(), offscreen_preview: false }
+        Self {
+            autohide: false,
+            opacity: DEFAULT_OPACITY,
+            seconds: false,
+            tray_hidden: Vec::new(),
+            offscreen_preview: false,
+            live_preview: LivePreview::Auto,
+        }
     }
 }
 
@@ -135,6 +154,20 @@ impl BarConfig {
                 .map(|ids| ids.iter().filter_map(|id| id.as_str().map(str::to_string)).collect())
                 .unwrap_or(d.tray_hidden),
             offscreen_preview: value.get("offscreen_preview").and_then(|v| v.as_bool()).unwrap_or(d.offscreen_preview),
+            live_preview: match value.get("live_preview").and_then(|v| v.as_str()) {
+                Some("always") => LivePreview::Always,
+                Some("never") => LivePreview::Never,
+                _ => d.live_preview,
+            },
+        }
+    }
+
+    /// LIVE only when the config allows it and the machine is not running from a battery.
+    pub fn live_previews(&self) -> bool {
+        match self.live_preview {
+            LivePreview::Always => true,
+            LivePreview::Never => false,
+            LivePreview::Auto => !crate::power::on_battery(),
         }
     }
 
@@ -988,6 +1021,10 @@ pub struct BarView {
     /// Last good picture per window. Hyprland does not paint a window that is fully
     /// off-screen, so there is nothing fresh to copy; this keeps its last seen frame.
     preview_cache: HashMap<String, CachedPreview>,
+    /// The live capture stream for the hovered taskbar icon, while a live card is wanted.
+    live: Option<Live>,
+    live_address: Option<String>,
+    live_gen: u64,
     /// Window scale factor; background captures are sized for it.
     scale: f32,
 }
@@ -1035,6 +1072,9 @@ impl BarView {
             preview_address: None,
             hovered_task: None,
             preview_cache: HashMap::new(),
+            live: None,
+            live_address: None,
+            live_gen: 0,
             scale: window.scale_factor().max(0.1),
         };
         view.warm_previews(cx);
@@ -1055,7 +1095,7 @@ impl BarView {
                         return None;
                     }
                     let model = view.model.read(cx);
-                    if model.menu_open {
+                    if model.menu_open || !model.config.live_previews() {
                         return None;
                     }
                     let snap = &model.snap;
@@ -1937,6 +1977,72 @@ impl BarView {
         }
     }
 
+
+    fn stop_live(&mut self) {
+        self.live_gen += 1;
+        self.live_address = None;
+        if let Some(mut live) = self.live.take() {
+            live.stop();
+        }
+    }
+
+    /// Starts the live stream for a visible window. Returns the feed the card consumes;
+    /// the stream itself stays with the bar so it can be stopped when the card closes.
+    fn start_live(
+        &mut self,
+        address: &str,
+        stable_id: &str,
+        max: (u32, u32),
+        cx: &mut Context<Self>,
+    ) -> Option<Feed> {
+        self.stop_live();
+        let live = {
+            let model = self.model.read(cx);
+            if stable_id.is_empty() || !model.config.live_previews() {
+                return None;
+            }
+            model.capture.live(stable_id, max, 30)
+        };
+        let mut live = live?;
+        let feed = live.take_feed();
+        if std::env::var_os("START_MENU_DEBUG").is_some() {
+            eprintln!("preview: live {stable_id} start");
+        }
+        self.live = Some(live);
+        self.live_address = Some(address.to_string());
+        self.live_gen += 1;
+        let generation = self.live_gen;
+        self.watch_live_power(generation, cx);
+        feed
+    }
+
+    /// Stops the stream if the charger disappears or `live_preview` stops allowing it.
+    fn watch_live_power(&mut self, generation: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let stop = this
+                    .update(cx, |view, cx| {
+                        if view.live_gen != generation || view.live.is_none() {
+                            return true;
+                        }
+                        !view.model.read(cx).config.live_previews()
+                    })
+                    .unwrap_or(true);
+                if !stop {
+                    continue;
+                }
+                let _ = this.update(cx, |view, _| {
+                    if view.live_gen == generation {
+                        view.stop_live();
+                    }
+                });
+                break;
+            }
+        })
+        .detach();
+    }
+
     /// A card with the window's picture after the pointer rests on its taskbar icon: the
     /// old tooltip stays as the fallback when the compositor cannot provide one.
     fn task_hover(&mut self, address: &str, hovered: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1995,15 +2101,40 @@ impl BarView {
         // Off-screen capture needs the local Hyprland patch; without it the request
         // times out and the cached frame below is what the card keeps showing.
         let want_shot = visible || self.model.read(cx).config.offscreen_preview;
-        let shot = want_shot
-            .then(|| (!stable_id.is_empty()).then(|| self.model.read(cx).capture.request(&stable_id, max)).flatten())
-            .flatten();
+        // Start the stream before the card's dwell timer: by the time the card opens it
+        // already has frames, so there is no static phase after it appears.
+        let live_feed = if visible {
+            self.start_live(address, &stable_id, max, cx)
+        } else {
+            None
+        };
+        let live_thumb = live_feed.as_ref().and_then(|feed| feed.latest.snapshot());
+        let shot = if live_feed.is_some() {
+            None
+        } else {
+            want_shot
+                .then(|| (!stable_id.is_empty()).then(|| self.model.read(cx).capture.request(&stable_id, max)).flatten())
+                .flatten()
+        };
         let cached = self.preview_cache.get(&stable_id).cloned();
         let cached_thumb = cached.as_ref().map(|cached| cached.thumb.clone());
         let had_cached = cached_thumb.is_some();
+        // A live frame always wins over the cache. If the stream has not produced one yet,
+        // the cached still is the first paint; the feed replaces it as soon as it arrives.
+        let thumb = live_thumb.clone().or(cached_thumb);
+        let badge = if live_thumb.is_some() {
+            None
+        } else {
+            cached.as_ref().and_then(|cached| {
+                let age = cached.at.elapsed();
+                (age >= PREVIEW_BADGE_AFTER).then(|| seen_badge(age))
+            })
+        };
         // Off-screen windows still get the card: the last seen frame, title, workspace,
         // close button and the Spotify strip stay useful while a fresh frame is missing.
-        let note = if had_cached {
+        let note = if live_thumb.is_some() {
+            ""
+        } else if had_cached {
             "LAST SEEN"
         } else if !want_shot {
             "NOT ON SCREEN"
@@ -2021,11 +2152,9 @@ impl BarView {
             monogram: monogram(&app_name),
             player,
             note: note.into(),
-            badge: cached.as_ref().and_then(|cached| {
-                let age = cached.at.elapsed();
-                (age >= PREVIEW_BADGE_AFTER).then(|| seen_badge(age))
-            }),
-            thumb: cached_thumb,
+            badge,
+            thumb,
+            live: live_feed,
             scale,
         };
 
@@ -2076,6 +2205,7 @@ impl BarView {
                 released: Rc::new(move |cx| {
                     let _ = weak.update(cx, |view, cx| {
                         if view.preview_gen == generation {
+                            view.stop_live();
                             view.preview = None;
                             view.preview_card = None;
                             view.preview_address = None;
@@ -2092,6 +2222,9 @@ impl BarView {
             let Some(task) = this
                 .update(cx, |view, cx| {
                     if view.preview_gen != generation || view.preview_held {
+                        if view.live_address.as_deref() == Some(address.as_str()) {
+                            view.stop_live();
+                        }
                         return None;
                     }
                     let blocked = {
@@ -2099,6 +2232,9 @@ impl BarView {
                         model.holds > 0 || model.menu_open
                     };
                     if blocked {
+                        if view.live_address.as_deref() == Some(address.as_str()) {
+                            view.stop_live();
+                        }
                         return None;
                     }
                     Some(cx.open_window(options, move |_, cx| {
@@ -2110,8 +2246,22 @@ impl BarView {
             else {
                 return;
             };
-            let Ok(handle) = task.await else { return };
-            let Ok(card) = handle.entity(cx) else { return };
+            let Ok(handle) = task.await else {
+                let _ = this.update(cx, |view, _| {
+                    if view.live_address.as_deref() == Some(address.as_str()) {
+                        view.stop_live();
+                    }
+                });
+                return;
+            };
+            let Ok(card) = handle.entity(cx) else {
+                let _ = this.update(cx, |view, _| {
+                    if view.live_address.as_deref() == Some(address.as_str()) {
+                        view.stop_live();
+                    }
+                });
+                return;
+            };
             let stored = card.clone();
             let orphan = this
                 .update(cx, |view, cx| {
@@ -2120,13 +2270,18 @@ impl BarView {
                     }
                     view.preview = Some(handle);
                     view.preview_card = Some(stored);
-                    view.preview_address = Some(address);
+                    view.preview_address = Some(address.clone());
                     cx.notify();
                     None
                 })
                 .ok()
                 .flatten();
             if let Some(handle) = orphan {
+                let _ = this.update(cx, |view, _| {
+                    if view.live_address.as_deref() == Some(address.as_str()) {
+                        view.stop_live();
+                    }
+                });
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
                 return;
             }
@@ -2199,6 +2354,7 @@ impl BarView {
     }
 
     fn close_preview(&mut self, cx: &mut Context<Self>) {
+        self.stop_live();
         self.preview_gen += 1;
         self.preview_held = false;
         self.preview_card = None;
@@ -2233,6 +2389,15 @@ mod tests {
     fn reads_offscreen_preview() {
         assert!(BarConfig::from_value(&serde_json::json!({ "offscreen_preview": true })).offscreen_preview);
         assert!(!BarConfig::from_value(&serde_json::Value::Null).offscreen_preview);
+    }
+
+    #[test]
+    fn reads_live_preview_mode() {
+        let parse = |value: serde_json::Value| BarConfig::from_value(&value).live_preview;
+        assert_eq!(parse(serde_json::Value::Null), LivePreview::Auto);
+        assert_eq!(parse(serde_json::json!({ "live_preview": "always" })), LivePreview::Always);
+        assert_eq!(parse(serde_json::json!({ "live_preview": "never" })), LivePreview::Never);
+        assert_eq!(parse(serde_json::json!({ "live_preview": "nonsense" })), LivePreview::Auto);
     }
 
     #[test]
