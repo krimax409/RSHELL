@@ -666,22 +666,21 @@ fn poll_frames(
     // The source handle stays alive across sessions; destroying it would leave a stale
     // object in the registry map and the next create_session call would panic.
     let handle = ctx.source(stable_id)?;
+    // One shm buffer for the whole poll. Allocating a full 2534x1422 buffer per frame
+    // would leave tens of MiB of mapped pages behind even though each FrameBuffer is
+    // dropped; the card only needs the small scaled copy.
+    let probe = ctx.open(&handle)?;
+    let buffer = ctx.buffer(&probe, "rshell-live");
+    probe.destroy();
     let result = (|| -> Result<(), String> {
+        let buffer = buffer?;
         while !stop.load(Ordering::Acquire) {
             let started = Instant::now();
             let session = ctx.open(&handle)?;
-            let buffer = match ctx.buffer(&session, "rshell-live") {
-                Ok(buffer) => buffer,
-                Err(err) => {
-                    session.destroy();
-                    return Err(err);
-                }
-            };
             let frame = ctx.capture_frame(&session, &buffer, Some(stop), FRAME_TIMEOUT);
             let scaled = frame.and_then(|()| {
                 publish_frame(session.width, session.height, &buffer, max, latest, wake)
             });
-            drop(buffer);
             session.destroy();
             scaled?;
             pace(started, interval, stop);
