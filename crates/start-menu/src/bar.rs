@@ -58,6 +58,11 @@ const PREVIEW_DELAY: Duration = Duration::from_millis(400);
 const PREVIEW_GRACE: Duration = Duration::from_millis(250);
 /// Last-seen pictures kept per bar. Each is one card-sized BGRA frame (about 290 KiB).
 const PREVIEW_CACHE_MAX: usize = 12;
+/// Refresh the last-seen pictures in the background this often. A hover then starts from
+/// a frame from the last few seconds instead of an empty card.
+const PREVIEW_WARM_INTERVAL: Duration = Duration::from_secs(5);
+/// Give the bar its first Hyprland snapshot before the first warm-up.
+const PREVIEW_WARM_START: Duration = Duration::from_millis(600);
 const DEFAULT_OPACITY: f32 = 0.78;
 const SIDE_PAD: f32 = 28.;
 const TASK_W: f32 = 44.;
@@ -981,6 +986,8 @@ pub struct BarView {
     /// Last good picture per window. Hyprland does not paint a window that is fully
     /// off-screen, so there is nothing fresh to copy; this keeps its last seen frame.
     preview_cache: HashMap<String, CachedPreview>,
+    /// Window scale factor; background captures are sized for it.
+    scale: f32,
 }
 
 #[derive(Clone)]
@@ -994,7 +1001,7 @@ fn motion_off(cx: &App) -> bool {
 }
 
 impl BarView {
-    fn new(model: Entity<Bars>, origin: (f32, f32), _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(model: Entity<Bars>, origin: (f32, f32), window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&model, |view: &mut BarView, model: Entity<Bars>, cx| {
             // The Start menu opens above the bar: a tooltip left over from hovering a
             // task would stay on screen.
@@ -1006,7 +1013,7 @@ impl BarView {
         })
         .detach();
         let autohide = model.read(cx).config.autohide;
-        Self {
+        let mut view = Self {
             model,
             origin,
             shown: Slide::at(if autohide { 0. } else { 1. }),
@@ -1026,7 +1033,66 @@ impl BarView {
             preview_address: None,
             hovered_task: None,
             preview_cache: HashMap::new(),
-        }
+            scale: window.scale_factor().max(0.1),
+        };
+        view.warm_previews(cx);
+        view
+    }
+
+    /// Keeps the last-seen picture of every visible window on this monitor fresh. The
+    /// pointer has only `PREVIEW_DELAY` to spare before the card opens; a cached frame
+    /// from this loop fills that gap until the fresh capture arrives.
+    fn warm_previews(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut delay = PREVIEW_WARM_START;
+            loop {
+                cx.background_executor().timer(delay).await;
+                delay = PREVIEW_WARM_INTERVAL;
+                let targets = match this.update(cx, |view, cx| {
+                    if view.preview.is_some() {
+                        return None;
+                    }
+                    let model = view.model.read(cx);
+                    if model.menu_open {
+                        return None;
+                    }
+                    let snap = &model.snap;
+                    let monitor = view.monitor(snap)?;
+                    if snap.fullscreen_on(monitor) {
+                        return None;
+                    }
+                    let max = (
+                        (preview::IMAGE_W * view.scale).round().max(1.) as u32,
+                        (preview::IMAGE_H * view.scale).round().max(1.) as u32,
+                    );
+                    let ids: Vec<String> = snap
+                        .clients
+                        .iter()
+                        .filter(|c| c.monitor == monitor.id && c.workspace.id == monitor.active_workspace.id)
+                        .filter(|c| !c.stable_id.is_empty())
+                        .filter(|c| window_on_monitor(c, monitor))
+                        .take(PREVIEW_CACHE_MAX)
+                        .map(|c| c.stable_id.clone())
+                        .collect();
+                    (!ids.is_empty()).then_some((ids, max))
+                }) {
+                    Ok(Some(targets)) => targets,
+                    Ok(None) => continue,
+                    Err(_) => return,
+                };
+                let (ids, max) = targets;
+                for stable_id in ids {
+                    let shot = match this.update(cx, |view, cx| view.model.read(cx).capture.request(&stable_id, max)) {
+                        Ok(shot) => shot,
+                        Err(_) => return,
+                    };
+                    let Some(shot) = shot else { continue };
+                    let Ok(Ok(thumb)) = shot.await else { continue };
+                    let _ = this.update(cx, |view, _| view.cache_preview(stable_id.clone(), thumb));
+                }
+            }
+        })
+        .detach();
     }
 
     fn monitor<'a>(&self, snap: &'a Snapshot) -> Option<&'a hypr::Monitor> {
@@ -1622,6 +1688,15 @@ impl BarView {
     }
 }
 
+/// Whether Hyprland paints the window on this output. A window scrolled fully off the
+/// monitor has no buffer, so a capture of it would only time out.
+fn window_on_monitor(client: &hypr::Client, monitor: &hypr::Monitor) -> bool {
+    client.at[0] < monitor.x + monitor.width
+        && client.at[0] + client.size[0] > monitor.x
+        && client.at[1] < monitor.y + monitor.height
+        && client.at[1] + client.size[1] > monitor.y
+}
+
 /// The next window in taskbar order, wrapping around. `None` when there is nothing to
 /// cycle.
 fn next_window(addresses: &[String], active: &str, direction: i32) -> Option<String> {
@@ -1664,6 +1739,13 @@ fn vrule() -> gpui::Div {
 
 impl Render for BarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scale = window.scale_factor().max(0.1);
+        if (self.scale - scale).abs() > 0.01 {
+            self.scale = scale;
+            // Cached frames were sized for the old scale; a card must not draw them at
+            // the wrong resolution.
+            self.preview_cache.clear();
+        }
         let model = self.model.read(cx);
         let snap = model.snap.clone();
         let clock = model.clock.clone();
@@ -1887,12 +1969,7 @@ impl BarView {
             let monitor = self.monitor(&model.snap);
             // Hyprland only paints a window whose box intersects its output. A window
             // scrolled off the scrolling layout has no buffer, so do not ask for it.
-            let visible = monitor.is_some_and(|m| {
-                client.at[0] < m.x + m.width
-                    && client.at[0] + client.size[0] > m.x
-                    && client.at[1] < m.y + m.height
-                    && client.at[1] + client.size[1] > m.y
-            });
+            let visible = monitor.is_some_and(|m| window_on_monitor(client, m));
             (
                 title,
                 class.clone(),
@@ -1940,6 +2017,8 @@ impl BarView {
             player,
             note: note.into(),
             badge: cached.as_ref().map(|cached| seen_badge(cached.at.elapsed())),
+            thumb: cached_thumb,
+            scale,
         };
 
         let generation = self.preview_gen;
@@ -2042,9 +2121,6 @@ impl BarView {
             if let Some(handle) = orphan {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
                 return;
-            }
-            if let Some(thumb) = cached_thumb {
-                card.update(cx, |card, cx| card.set_thumbnail(thumb, scale, cx));
             }
             let Some(shot) = shot else { return };
             match shot.await {
@@ -2158,6 +2234,19 @@ mod tests {
         assert_eq!(next_window(&windows, "missing", -1).as_deref(), Some("c"));
         assert_eq!(next_window(&windows[..1], "a", 1), None);
         assert_eq!(next_window(&[], "a", 1), None);
+    }
+
+    #[test]
+    fn windows_are_visible_only_where_their_box_intersects_the_monitor() {
+        let monitor = hypr::Monitor { x: 0, y: 0, width: 2560, height: 1440, ..Default::default() };
+        let mut client = hypr::Client { at: [3000, 0], size: [800, 600], ..Default::default() };
+        assert!(!window_on_monitor(&client, &monitor));
+        client.at = [2500, 0];
+        assert!(window_on_monitor(&client, &monitor));
+        client.at = [-100, 0];
+        assert!(window_on_monitor(&client, &monitor));
+        client.at = [-900, 0];
+        assert!(!window_on_monitor(&client, &monitor));
     }
 
     #[test]

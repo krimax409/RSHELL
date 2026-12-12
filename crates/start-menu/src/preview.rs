@@ -52,6 +52,12 @@ pub struct Data {
     pub note: String,
     /// A picture from an earlier capture, not the window as it is now.
     pub badge: Option<String>,
+    /// The last captured frame, if the bar still has one. The card draws it on its first
+    /// frame, so hovering an icon does not flash an empty picture while a fresh capture
+    /// is in flight.
+    pub thumb: Option<Thumbnail>,
+    /// Window scale factor that `thumb` was captured for.
+    pub scale: f32,
 }
 
 /// The card tells the bar when the pointer is over it, so the bar can keep it open, and
@@ -72,6 +78,14 @@ struct Shot {
     height: f32,
 }
 
+fn make_shot(thumb: Thumbnail, scale: f32) -> Shot {
+    let scale = scale.max(0.1);
+    let width = thumb.width as f32 / scale;
+    let height = thumb.height as f32 / scale;
+    let source = raster::preview(thumb.width, thumb.height, thumb.bgra.clone());
+    Shot { source, bytes: thumb.bgra, width, height }
+}
+
 pub struct Preview {
     data: Data,
     hooks: Hooks,
@@ -85,8 +99,9 @@ pub struct Preview {
 }
 
 impl Preview {
-    pub fn new(data: Data, hooks: Hooks, cx: &mut Context<Self>) -> Self {
-        let note = data.note.clone();
+    pub fn new(mut data: Data, hooks: Hooks, cx: &mut Context<Self>) -> Self {
+        let shot = data.thumb.take().map(|thumb| make_shot(thumb, data.scale));
+        let note = if shot.is_some() { String::new() } else { data.note.clone() };
         let badge = data.badge.clone();
         let released = hooks.released.clone();
         // The texture belongs to this card: drop it when the popup window goes away.
@@ -101,7 +116,7 @@ impl Preview {
         let mut card = Self {
             data,
             hooks,
-            shot: None,
+            shot,
             note,
             badge,
             player: None,
@@ -119,10 +134,7 @@ impl Preview {
         if let Some(old) = self.shot.take() {
             raster::forget_preview(&old.bytes, cx);
         }
-        let width = thumb.width as f32 / scale.max(0.1);
-        let height = thumb.height as f32 / scale.max(0.1);
-        let source = raster::preview(thumb.width, thumb.height, thumb.bgra.clone());
-        self.shot = Some(Shot { source, bytes: thumb.bgra, width, height });
+        self.shot = Some(make_shot(thumb, scale));
         self.note.clear();
         cx.notify();
     }
