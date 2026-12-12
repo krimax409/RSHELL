@@ -5,7 +5,7 @@
 #   scripts/bar-headless.sh up NAME FIXTURE [CONFIG_JSON] [BIN]
 #       FIXTURE: scripts/fixtures/<FIXTURE>.json or a path to a .json; CONFIG_JSON: bar.json content
 #       BIN: daemon binary, default ./target/debug/start-menu
-#   scripts/bar-headless.sh ptr NAME COMMAND...   abs X Y | click left|right|middle | scroll DY
+#   scripts/bar-headless.sh ptr NAME COMMAND...   abs X Y | click left|right|middle | scroll DY (120 = one notch)
 #   scripts/bar-headless.sh shot NAME OUT.png [GEOMETRY]
 #   scripts/bar-headless.sh log NAME              the daemon's log, without Mesa noise
 #   scripts/bar-headless.sh down NAME             (or bgwl down --all)

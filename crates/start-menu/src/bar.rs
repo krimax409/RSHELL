@@ -1035,6 +1035,25 @@ impl BarView {
             .find(|m| (m.x as f32 - self.origin.0).abs() < 1. && (m.y as f32 - self.origin.1).abs() < 1.)
             .or_else(|| (snap.monitors.len() == 1).then(|| &snap.monitors[0]))
     }
+    /// Scrolls through the windows of this output's active workspace, wrapping at the ends.
+    fn cycle_window(&mut self, direction: i32, cx: &mut Context<Self>) {
+        let addresses: Vec<String> = {
+            let model = self.model.read(cx);
+            let snap = &model.snap;
+            let monitor = self.monitor(snap);
+            let workspace = monitor.map(|m| m.active_workspace.id);
+            snap.clients
+                .iter()
+                .filter(|c| monitor.is_none_or(|m| c.monitor == m.id) && workspace.is_none_or(|w| c.workspace.id == w))
+                .map(|c| c.address.clone())
+                .collect()
+        };
+        let active = self.model.read(cx).snap.active_window.clone();
+        let Some(address) = next_window(&addresses, &active, direction) else { return };
+        self.close_tip(cx);
+        self.close_preview(cx);
+        hypr::focus_window(&address);
+    }
 
     fn on_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
         if hovered == self.hovered {
@@ -1144,7 +1163,8 @@ impl BarView {
         }
         let _ = cx;
         row.id("workspaces")
-            .on_scroll(|ev: &ScrollEvent, _, _| {
+            .on_scroll(|ev: &ScrollEvent, _, cx: &mut App| {
+                cx.stop_propagation();
                 let dy = f32::from(ev.delta.pixel_delta(px(16.)).y);
                 if dy.abs() > 0.5 {
                     hypr::focus_workspace_relative(if dy < 0. { 1 } else { -1 });
@@ -1466,6 +1486,7 @@ impl BarView {
                     view.tray_cmd(TrayCmd::SecondaryActivate { key: k3.clone(), x: 0, y: 0 }, cx);
                 }))
                 .on_scroll(cx.listener(move |view, ev: &ScrollEvent, _, cx| {
+                    cx.stop_propagation();
                     let d = ev.delta.pixel_delta(px(16.));
                     let (dx, dy) = (f32::from(d.x), f32::from(d.y));
                     if dy.abs() >= 1. {
@@ -1601,6 +1622,21 @@ impl BarView {
     }
 }
 
+/// The next window in taskbar order, wrapping around. `None` when there is nothing to
+/// cycle.
+fn next_window(addresses: &[String], active: &str, direction: i32) -> Option<String> {
+    if addresses.len() < 2 {
+        return None;
+    }
+    let len = addresses.len() as i32;
+    let index = match addresses.iter().position(|a| a == active) {
+        Some(i) => (i as i32 + direction).rem_euclid(len),
+        None if direction > 0 => 0,
+        None => len - 1,
+    };
+    addresses.get(index as usize).cloned()
+}
+
 fn seen_badge(age: Duration) -> String {
     let minutes = age.as_secs() / 60;
     if minutes == 0 { "SEEN NOW".into() } else { format!("SEEN {minutes}M AGO") }
@@ -1704,7 +1740,16 @@ impl Render for BarView {
             .child(right)
             .child(theme::crosshair(px(10.), px(BAR_H / 2.), theme::ink3()))
             .child(theme::crosshair(width - px(10.), px(BAR_H / 2.), theme::ink3()))
-            .on_mouse_down(MouseButton::Right, cx.listener(|view, ev: &MouseDownEvent, window, cx| view.bar_menu(ev, window, cx)));
+            .on_mouse_down(MouseButton::Right, cx.listener(|view, ev: &MouseDownEvent, window, cx| view.bar_menu(ev, window, cx)))
+            .on_scroll(cx.listener(|view, ev: &ScrollEvent, _, cx| {
+                cx.stop_propagation();
+                let dy = f32::from(ev.delta.pixel_delta(px(16.)).y);
+                if dy.abs() >= 0.5 {
+                    // GPUI reports a wheel-down tick as a negative line delta, the same
+                    // way the workspace strip below reads it.
+                    view.cycle_window(if dy < 0. { 1 } else { -1 }, cx);
+                }
+            }));
 
         div()
             .id("bar")
@@ -2100,6 +2145,19 @@ mod tests {
     fn reads_offscreen_preview() {
         assert!(BarConfig::from_value(&serde_json::json!({ "offscreen_preview": true })).offscreen_preview);
         assert!(!BarConfig::from_value(&serde_json::Value::Null).offscreen_preview);
+    }
+
+    #[test]
+    fn cycles_windows_in_taskbar_order_and_wraps() {
+        let windows = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        assert_eq!(next_window(&windows, "b", 1).as_deref(), Some("c"));
+        assert_eq!(next_window(&windows, "c", 1).as_deref(), Some("a"));
+        assert_eq!(next_window(&windows, "a", -1).as_deref(), Some("c"));
+        assert_eq!(next_window(&windows, "c", -1).as_deref(), Some("b"));
+        assert_eq!(next_window(&windows, "missing", 1).as_deref(), Some("a"));
+        assert_eq!(next_window(&windows, "missing", -1).as_deref(), Some("c"));
+        assert_eq!(next_window(&windows[..1], "a", 1), None);
+        assert_eq!(next_window(&[], "a", 1), None);
     }
 
     #[test]

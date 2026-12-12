@@ -6,7 +6,7 @@
 //!   abs X Y            move to X,Y on the output (default 2560x1440)
 //!   click left|right|middle
 //!   down BTN / up BTN
-//!   scroll DY          vertical wheel, in pixels (negative is up)
+//!   scroll DY          vertical wheel in 120ths of a notch (negative is up)
 //!   quit
 //!
 //! `wlrctl pointer` creates and destroys its device per command, so clients never bind a
@@ -73,8 +73,19 @@ fn main() {
                 ["down", b] => pointer.button(time(), button_code(b), wl_pointer::ButtonState::Pressed),
                 ["up", b] => pointer.button(time(), button_code(b), wl_pointer::ButtonState::Released),
                 ["scroll", dy] => {
-                    pointer.axis_source(wl_pointer::AxisSource::Wheel);
-                    pointer.axis(time(), wl_pointer::Axis::VerticalScroll, dy.parse().unwrap_or(0.));
+                    // GPUI's Wayland backend ignores wl_pointer.axis for a wheel and
+                    // reads axis_discrete instead. One notch is 120 units; send the
+                    // step count with a matching non-zero axis value.
+                    let steps = (dy.parse::<f32>().unwrap_or(0.) / 120.).round() as i32;
+                    if steps != 0 {
+                        pointer.axis_source(wl_pointer::AxisSource::Wheel);
+                        pointer.axis_discrete(
+                            time(),
+                            wl_pointer::Axis::VerticalScroll,
+                            f64::from(steps) * 120.,
+                            steps,
+                        );
+                    }
                 }
                 ["quit"] => return,
                 _ => {
