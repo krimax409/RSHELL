@@ -217,91 +217,20 @@ pub fn fit(width: u32, height: u32, pixels: Vec<u8>, size: u32) -> RgbaImage {
 
 // ---------- window previews ----------
 
-/// A window thumbnail that is already at its final device size. GPUI draws it 1:1, so no
-/// second GPU rescale blurs the text inside the capture.
-struct PreviewLoader;
-
-#[derive(Clone)]
-struct PreviewKey {
-    bgra: Arc<Vec<u8>>,
-    width: u32,
-    height: u32,
-}
-
-impl PartialEq for PreviewKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.width == other.width
-            && self.height == other.height
-            && Arc::ptr_eq(&self.bgra, &other.bgra)
-    }
-}
-impl Eq for PreviewKey {}
-impl Hash for PreviewKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        (Arc::as_ptr(&self.bgra) as usize).hash(state);
-        self.width.hash(state);
-        self.height.hash(state);
-    }
-}
-
-impl Asset for PreviewLoader {
-    type Source = PreviewKey;
-    type Output = Result<Arc<RenderImage>, ImageCacheError>;
-
-    #[allow(clippy::manual_async_fn)]
-    fn load(key: PreviewKey, _: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
-        async move {
-            let rgba: Vec<u8> = key
-                .bgra
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .flat_map(|p| [p[2], p[1], p[0], p[3]])
-                .collect();
-            let Some(frame) = ImageBuffer::<Rgba<u8>, _>::from_raw(key.width, key.height, rgba)
-            else {
-                return Err(ImageCacheError::Asset("preview buffer size".into()));
-            };
-            Ok(Arc::new(RenderImage::new(vec![Frame::new(frame)])))
-        }
-    }
-}
-
-thread_local! {
-    static PREVIEW_LOADED: RefCell<HashSet<PreviewKey>> = RefCell::new(HashSet::new());
-}
-
-/// BGRA pixels at their final device size, for a window preview card.
-pub fn preview(width: u32, height: u32, bgra: Arc<Vec<u8>>) -> ImageSource {
-    let key = PreviewKey { bgra, width, height };
-    PREVIEW_LOADED.with(|l| {
-        l.borrow_mut().insert(key.clone());
-    });
-    ImageSource::Custom(Arc::new(move |window: &mut Window, cx: &mut App| {
-        window.use_asset::<PreviewLoader>(&key, cx)
-    }))
-}
-
-/// Drops the preview texture once its card is gone.
-pub fn forget_preview(bgra: &Arc<Vec<u8>>, cx: &mut App) {
-    let keys: Vec<PreviewKey> = PREVIEW_LOADED.with(|l| {
-        let mut loaded = l.borrow_mut();
-        let gone: Vec<PreviewKey> = loaded
-            .iter()
-            .filter(|key| Arc::ptr_eq(&key.bgra, bgra))
-            .cloned()
-            .collect();
-        for key in &gone {
-            loaded.remove(key);
-        }
-        gone
-    });
-    for key in keys {
-        if let Some(Ok(image)) = cx.fetch_asset::<PreviewLoader>(&key) {
-            cx.drop_image(image, None);
-        }
-        cx.remove_asset::<PreviewLoader>(&key);
-    }
+/// BGRA pixels at their final device size as an image that is ready to draw.
+///
+/// Going through `ImageSource::Custom` would put the conversion on GPUI's asset loader:
+/// the first frame would paint no image and the texture would only appear a frame or two
+/// later. A `RenderImage` is uploaded synchronously by the first paint instead.
+pub fn preview_image(width: u32, height: u32, bgra: Arc<Vec<u8>>) -> Option<Arc<RenderImage>> {
+    let rgba: Vec<u8> = bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|p| [p[2], p[1], p[0], p[3]])
+        .collect();
+    let frame = ImageBuffer::<Rgba<u8>, _>::from_raw(width, height, rgba)?;
+    Some(Arc::new(RenderImage::new(vec![Frame::new(frame)])))
 }
 
 #[cfg(test)]

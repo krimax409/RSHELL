@@ -63,6 +63,8 @@ const PREVIEW_CACHE_MAX: usize = 12;
 const PREVIEW_WARM_INTERVAL: Duration = Duration::from_secs(5);
 /// Give the bar its first Hyprland snapshot before the first warm-up.
 const PREVIEW_WARM_START: Duration = Duration::from_millis(600);
+/// A cached frame younger than this is treated as current; no "last seen" badge.
+const PREVIEW_BADGE_AFTER: Duration = Duration::from_secs(60);
 const DEFAULT_OPACITY: f32 = 0.78;
 const SIDE_PAD: f32 = 28.;
 const TASK_W: f32 = 44.;
@@ -1065,12 +1067,15 @@ impl BarView {
                         (preview::IMAGE_W * view.scale).round().max(1.) as u32,
                         (preview::IMAGE_H * view.scale).round().max(1.) as u32,
                     );
+                    // Off-screen capture needs the local Hyprland patch, which is what
+                    // `offscreen_preview` opts into; then those windows can be warmed too.
+                    let include_offscreen = model.config.offscreen_preview;
                     let ids: Vec<String> = snap
                         .clients
                         .iter()
                         .filter(|c| c.monitor == monitor.id && c.workspace.id == monitor.active_workspace.id)
                         .filter(|c| !c.stable_id.is_empty())
-                        .filter(|c| window_on_monitor(c, monitor))
+                        .filter(|c| include_offscreen || window_on_monitor(c, monitor))
                         .take(PREVIEW_CACHE_MAX)
                         .map(|c| c.stable_id.clone())
                         .collect();
@@ -2016,7 +2021,10 @@ impl BarView {
             monogram: monogram(&app_name),
             player,
             note: note.into(),
-            badge: cached.as_ref().map(|cached| seen_badge(cached.at.elapsed())),
+            badge: cached.as_ref().and_then(|cached| {
+                let age = cached.at.elapsed();
+                (age >= PREVIEW_BADGE_AFTER).then(|| seen_badge(age))
+            }),
             thumb: cached_thumb,
             scale,
         };
@@ -2126,10 +2134,14 @@ impl BarView {
             match shot.await {
                 Ok(Ok(thumb)) => {
                     let _ = this.update(cx, |view, _| view.cache_preview(cache_id, thumb.clone()));
-                    card.update(cx, |card, cx| {
-                        card.set_thumbnail(thumb, scale, cx);
-                        card.clear_badge(cx);
-                    });
+                    // A card that opened from the cache keeps that frame: swapping it
+                    // for the fresh capture a moment later reads as a late load.
+                    if !had_cached {
+                        card.update(cx, |card, cx| {
+                            card.set_thumbnail(thumb, scale, cx);
+                            card.clear_badge(cx);
+                        });
+                    }
                 }
                 Ok(Err(error)) => {
                     eprintln!("preview: capture failed: {error}");

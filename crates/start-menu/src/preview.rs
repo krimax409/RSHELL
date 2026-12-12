@@ -9,11 +9,12 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use futures::StreamExt as _;
 use gpui::{
-    AnyElement, App, Context, FontWeight, ImageSource, IntoElement, Render, SharedString, Task,
-    Window, div, img, prelude::*, px, svg,
+    AnyElement, App, Context, FontWeight, ImageSource, IntoElement, Render, RenderImage,
+    SharedString, Task, Window, div, img, prelude::*, px, svg,
 };
 use zbus::zvariant::OwnedValue;
 
@@ -73,17 +74,18 @@ pub struct Hooks {
 
 struct Shot {
     source: ImageSource,
-    bytes: std::sync::Arc<Vec<u8>>,
+    image: Arc<RenderImage>,
     width: f32,
     height: f32,
 }
 
-fn make_shot(thumb: Thumbnail, scale: f32) -> Shot {
+fn make_shot(thumb: Thumbnail, scale: f32) -> Option<Shot> {
+    let image = raster::preview_image(thumb.width, thumb.height, thumb.bgra)?;
     let scale = scale.max(0.1);
     let width = thumb.width as f32 / scale;
     let height = thumb.height as f32 / scale;
-    let source = raster::preview(thumb.width, thumb.height, thumb.bgra.clone());
-    Shot { source, bytes: thumb.bgra, width, height }
+    let source = ImageSource::Render(image.clone());
+    Some(Shot { source, image, width, height })
 }
 
 pub struct Preview {
@@ -100,14 +102,14 @@ pub struct Preview {
 
 impl Preview {
     pub fn new(mut data: Data, hooks: Hooks, cx: &mut Context<Self>) -> Self {
-        let shot = data.thumb.take().map(|thumb| make_shot(thumb, data.scale));
+        let shot = data.thumb.take().and_then(|thumb| make_shot(thumb, data.scale));
         let note = if shot.is_some() { String::new() } else { data.note.clone() };
         let badge = data.badge.clone();
         let released = hooks.released.clone();
         // The texture belongs to this card: drop it when the popup window goes away.
         cx.on_release(move |this, cx| {
             if let Some(shot) = this.shot.take() {
-                raster::forget_preview(&shot.bytes, cx);
+                cx.drop_image(shot.image, None);
             }
             released(cx);
         })
@@ -132,9 +134,9 @@ impl Preview {
     /// pixels are device pixels: divide by the window scale to get the layout size.
     pub fn set_thumbnail(&mut self, thumb: Thumbnail, scale: f32, cx: &mut Context<Self>) {
         if let Some(old) = self.shot.take() {
-            raster::forget_preview(&old.bytes, cx);
+            cx.drop_image(old.image, None);
         }
-        self.shot = Some(make_shot(thumb, scale));
+        self.shot = make_shot(thumb, scale);
         self.note.clear();
         cx.notify();
     }
