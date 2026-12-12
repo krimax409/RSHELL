@@ -1993,6 +1993,7 @@ impl BarView {
         address: &str,
         stable_id: &str,
         max: (u32, u32),
+        poll: bool,
         cx: &mut Context<Self>,
     ) -> Option<Feed> {
         self.stop_live();
@@ -2001,12 +2002,12 @@ impl BarView {
             if stable_id.is_empty() || !model.config.live_previews() {
                 return None;
             }
-            model.capture.live(stable_id, max, 30)
+            model.capture.live(stable_id, max, 30, poll)
         };
         let mut live = live?;
         let feed = live.take_feed();
         if std::env::var_os("START_MENU_DEBUG").is_some() {
-            eprintln!("preview: live {stable_id} start");
+            eprintln!("preview: live {stable_id} start (poll {poll})");
         }
         self.live = Some(live);
         self.live_address = Some(address.to_string());
@@ -2102,9 +2103,11 @@ impl BarView {
         // times out and the cached frame below is what the card keeps showing.
         let want_shot = visible || self.model.read(cx).config.offscreen_preview;
         // Start the stream before the card's dwell timer: by the time the card opens it
-        // already has frames, so there is no static phase after it appears.
-        let live_feed = if visible {
-            self.start_live(address, &stable_id, max, cx)
+        // already has frames, so there is no static phase after it appears. The scrolling
+        // layout keeps most windows off the output, so gate this on the capture policy
+        // (`offscreen_preview`, with the Hyprland patch), not on the window's position.
+        let live_feed = if want_shot {
+            self.start_live(address, &stable_id, max, !visible, cx)
         } else {
             None
         };

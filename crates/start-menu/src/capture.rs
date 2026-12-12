@@ -158,7 +158,7 @@ impl Capture {
 
     /// Starts a live capture stream for `stable_id`. One stream at a time is enough:
     /// the bar owns it while the pointer rests on a taskbar icon.
-    pub fn live(&self, stable_id: &str, max: (u32, u32), fps: u32) -> Option<Live> {
+    pub fn live(&self, stable_id: &str, max: (u32, u32), fps: u32, poll: bool) -> Option<Live> {
         if !self.available() {
             return None;
         }
@@ -170,7 +170,7 @@ impl Capture {
         let stable_id = stable_id.to_string();
         let spawned = std::thread::Builder::new()
             .name("rshell-live-capture".into())
-            .spawn(move || live_worker(stable_id, max, fps, worker_latest, wake, worker_stop));
+            .spawn(move || live_worker(stable_id, max, fps, poll, worker_latest, wake, worker_stop));
         if spawned.is_err() {
             return None;
         }
@@ -580,6 +580,7 @@ fn live_worker(
     stable_id: String,
     max: (u32, u32),
     fps: u32,
+    poll: bool,
     latest: Arc<Latest>,
     mut wake: mpsc::Sender<()>,
     stop: Arc<AtomicBool>,
@@ -593,47 +594,11 @@ fn live_worker(
             return;
         }
     };
-    let result = (|| -> Result<(), String> {
-        let handle = ctx.source(&stable_id)?;
-        let session = ctx.open(&handle)?;
-        let buffer = match ctx.buffer(&session, "rshell-live") {
-            Ok(buffer) => buffer,
-            Err(err) => {
-                session.destroy();
-                return Err(err);
-            }
-        };
-        let interval = Duration::from_secs_f64(1. / fps.max(1) as f64);
-        let result = (|| -> Result<(), String> {
-            while !stop.load(Ordering::Acquire) {
-                let started = Instant::now();
-                ctx.capture_frame(&session, &buffer, Some(&stop), FRAME_TIMEOUT)?;
-                let Some(thumb) = thumbnail_from_bgra(
-                    session.width,
-                    session.height,
-                    buffer.bytes(),
-                    max,
-                ) else {
-                    return Err("cannot scale captured frame".into());
-                };
-                latest.publish(thumb);
-                let _ = wake.try_send(());
-                // Pace from the start of the frame, not from the end: otherwise the
-                // processing time is added on top of the interval and 30 fps becomes ~18.
-                let next = started + interval;
-                while Instant::now() < next {
-                    if stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-            }
-            Ok(())
-        })();
-        drop(buffer);
-        session.destroy();
-        result
-    })();
+    let result = if poll {
+        poll_frames(&mut ctx, &stable_id, max, fps, &latest, &mut wake, &stop)
+    } else {
+        stream_frames(&mut ctx, &stable_id, max, fps, &latest, &mut wake, &stop)
+    };
     if debug() {
         match result {
             Ok(()) => eprintln!("preview: live {stable_id} worker stopped"),
@@ -642,6 +607,116 @@ fn live_worker(
     }
 }
 
+/// One session for the whole hover: the compositor keeps sending frames for a window
+/// that is on screen.
+fn stream_frames(
+    ctx: &mut Ctx,
+    stable_id: &str,
+    max: (u32, u32),
+    fps: u32,
+    latest: &Latest,
+    wake: &mut mpsc::Sender<()>,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    let handle = ctx.source(stable_id)?;
+    let session = match ctx.open(&handle) {
+        Ok(session) => session,
+        Err(err) => {
+            handle.destroy();
+            return Err(err);
+        }
+    };
+    let buffer = match ctx.buffer(&session, "rshell-live") {
+        Ok(buffer) => buffer,
+        Err(err) => {
+            session.destroy();
+            handle.destroy();
+            return Err(err);
+        }
+    };
+    let interval = Duration::from_secs_f64(1. / fps.max(1) as f64);
+    let result = (|| -> Result<(), String> {
+        while !stop.load(Ordering::Acquire) {
+            let started = Instant::now();
+            ctx.capture_frame(&session, &buffer, Some(stop), FRAME_TIMEOUT)?;
+            publish_frame(session.width, session.height, &buffer, max, latest, wake)?;
+            pace(started, interval, stop);
+        }
+        Ok(())
+    })();
+    drop(buffer);
+    session.destroy();
+    handle.destroy();
+    result
+}
+
+/// Off-screen windows are not painted by the compositor, so one long capture session
+/// delivers a single frame and then waits forever. Open a fresh session per frame: the
+/// patched compositor then paints the window on demand each time.
+fn poll_frames(
+    ctx: &mut Ctx,
+    stable_id: &str,
+    max: (u32, u32),
+    fps: u32,
+    latest: &Latest,
+    wake: &mut mpsc::Sender<()>,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    let interval = Duration::from_secs_f64(1. / fps.max(1) as f64);
+    // The source handle stays alive across sessions; destroying it would leave a stale
+    // object in the registry map and the next create_session call would panic.
+    let handle = ctx.source(stable_id)?;
+    let result = (|| -> Result<(), String> {
+        while !stop.load(Ordering::Acquire) {
+            let started = Instant::now();
+            let session = ctx.open(&handle)?;
+            let buffer = match ctx.buffer(&session, "rshell-live") {
+                Ok(buffer) => buffer,
+                Err(err) => {
+                    session.destroy();
+                    return Err(err);
+                }
+            };
+            let frame = ctx.capture_frame(&session, &buffer, Some(stop), FRAME_TIMEOUT);
+            let scaled = frame.and_then(|()| {
+                publish_frame(session.width, session.height, &buffer, max, latest, wake)
+            });
+            drop(buffer);
+            session.destroy();
+            scaled?;
+            pace(started, interval, stop);
+        }
+        Ok(())
+    })();
+    handle.destroy();
+    result
+}
+
+fn publish_frame(
+    width: u32,
+    height: u32,
+    buffer: &FrameBuffer,
+    max: (u32, u32),
+    latest: &Latest,
+    wake: &mut mpsc::Sender<()>,
+) -> Result<(), String> {
+    let Some(thumb) = thumbnail_from_bgra(width, height, buffer.bytes(), max) else {
+        return Err("cannot scale captured frame".into());
+    };
+    latest.publish(thumb);
+    let _ = wake.try_send(());
+    Ok(())
+}
+
+fn pace(started: Instant, interval: Duration, stop: &AtomicBool) {
+    let next = started + interval;
+    while Instant::now() < next {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
 /// Scales an in-memory BGRA frame without copying the full source into a Vec.
 fn thumbnail_from_bgra(width: u32, height: u32, bytes: &[u8], max: (u32, u32)) -> Option<Thumbnail> {
     let scale = (max.0 as f32 / width as f32)
