@@ -338,17 +338,23 @@ fn escape_unit_part(text: &str) -> String {
     out
 }
 
-/// Starts `argv` in its own transient systemd scope (`app-<id>-<rand>.scope`), so the app
-/// outlives the menu and per-app drop-ins apply. Falls back to a plain spawn.
-pub fn spawn_scoped(id: &str, argv: &[String], working_dir: Option<&str>) {
-    if argv.is_empty() {
-        return;
-    }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
-    let unit = format!("app-{}-{:x}.scope", escape_unit_part(id), nanos & 0xffff_ffff);
+/// The daemon inherits its Nix wrapper's `LD_LIBRARY_PATH` (GPUI loads Vulkan,
+/// Wayland, xkbcommon and fonts from it). Launched apps must not inherit that:
+/// the paths point at the menu's libraries, and some clients treat any
+/// `LD_LIBRARY_PATH` as a foreign environment — Sunbird's loader aborts with the
+/// misleading "XDG_RUNTIME_DIR is not set". Every app has its own wrapper or
+/// RUNPATH, so a clean environment is the safe default.
+fn with_app_env(mut cmd: Command, working_dir: Option<&str>) -> Command {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+    cmd.current_dir(working_dir.unwrap_or(&home))
+        .env_remove("LD_LIBRARY_PATH")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
+fn scoped_command(unit: &str, argv: &[String], working_dir: Option<&str>) -> Command {
     let mut cmd = Command::new("systemd-run");
     cmd.args([
         "--user",
@@ -360,20 +366,29 @@ pub fn spawn_scoped(id: &str, argv: &[String], working_dir: Option<&str>) {
     .arg(format!("--unit={unit}"))
     .arg("--")
     .args(argv);
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
-    cmd.current_dir(working_dir.unwrap_or(&home))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let child = cmd.spawn().or_else(|_| {
-        Command::new(&argv[0])
-            .args(&argv[1..])
-            .current_dir(working_dir.unwrap_or(&home))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-    });
+    with_app_env(cmd, working_dir)
+}
+
+fn direct_command(argv: &[String], working_dir: Option<&str>) -> Command {
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
+    with_app_env(cmd, working_dir)
+}
+
+/// Starts `argv` in its own transient systemd scope (`app-<id>-<rand>.scope`), so the app
+/// outlives the menu and per-app drop-ins apply. Falls back to a plain spawn.
+pub fn spawn_scoped(id: &str, argv: &[String], working_dir: Option<&str>) {
+    if argv.is_empty() {
+        return;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let unit = format!("app-{}-{:x}.scope", escape_unit_part(id), nanos & 0xffff_ffff);
+    let child = scoped_command(&unit, argv, working_dir)
+        .spawn()
+        .or_else(|_| direct_command(argv, working_dir).spawn());
     match child {
         // Reap it when it exits so a long-running menu daemon collects no zombies.
         Ok(mut child) => {
@@ -414,6 +429,20 @@ mod tests {
     fn unit_escaping() {
         assert_eq!(escape_unit_part("org.telegram.desktop"), "org.telegram.desktop");
         assert_eq!(escape_unit_part("dev-zed"), "dev\\x2dzed");
+    }
+
+    #[test]
+    fn launched_apps_do_not_inherit_the_wrapper_library_path() {
+        let argv = vec!["/bin/true".to_string()];
+        for cmd in [
+            scoped_command("app-test-1.scope", &argv, None),
+            direct_command(&argv, None),
+        ] {
+            let removed = cmd
+                .get_envs()
+                .any(|(key, value)| key.to_str() == Some("LD_LIBRARY_PATH") && value.is_none());
+            assert!(removed, "launched apps must not inherit LD_LIBRARY_PATH");
+        }
     }
 }
 

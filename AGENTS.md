@@ -38,7 +38,9 @@ GPUI Fast с двумя частями:
     при закрытии.
 - `apps.rs` — разбор `.desktop` по XDG и поля `Exec` с field codes. Запуск идёт через
   `systemd-run --user --scope … app-<id>-<rand>.scope`, чтобы работали drop-in'ы
-  `app-<id>-.scope.d` из nixos-config.
+  `app-<id>-.scope.d` из nixos-config. Окружение демона при запуске чистится от
+  `LD_LIBRARY_PATH`: он нужен только Nix-обёртке GPUI, а приложениям мешает (Sunbird
+  падает с «XDG_RUNTIME_DIR is not set» на любом `LD_LIBRARY_PATH`).
 - `icons.rs` — свой поиск иконок по теме (GTK-тема → `Inherits` → hicolor → pixmaps).
 - `search.rs` — ранжирование. Запрос, набранный в русской раскладке, тоже ищется в
   английской: «еуд» находит «Telegram».
