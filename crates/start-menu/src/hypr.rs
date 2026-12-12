@@ -269,6 +269,17 @@ impl Snapshot {
             .iter()
             .any(|c| c.is_fullscreen() && c.monitor == monitor.id && shown.contains(&c.workspace.id) && c.workspace.id != 0)
     }
+
+    /// Whether the focused window is a real fullscreen one on `monitor`. The bar keeps
+    /// auto-hide suspended only while such a window is active, not merely present.
+    pub fn active_fullscreen_on(&self, monitor: &Monitor) -> bool {
+        let active = self.active_window.as_str();
+        !active.is_empty()
+            && self
+                .clients
+                .iter()
+                .any(|c| c.address == active && c.monitor == monitor.id && c.is_fullscreen())
+    }
 }
 
 /// A short label for a keymap: "English (US)" → "EN", "Russian" → "RU".
@@ -394,5 +405,25 @@ mod tests {
         client.workspace.id = 2;
         snap.clients = vec![client];
         assert!(!snap.fullscreen_on(&monitor));
+    }
+
+    #[test]
+    fn active_fullscreen_follows_the_focused_window() {
+        let monitor = Monitor { id: 0, name: "A".into(), active_workspace: WorkspaceRef { id: 1, name: "1".into() }, ..Default::default() };
+        let client = Client { address: "0x1".into(), mapped: true, monitor: 0, fullscreen: 2, workspace: WorkspaceRef { id: 1, name: "1".into() }, ..Default::default() };
+        let mut snap = Snapshot {
+            clients: vec![client.clone()],
+            monitors: vec![monitor.clone()],
+            active_window: "0x1".into(),
+            ..Default::default()
+        };
+        assert!(snap.active_fullscreen_on(&monitor));
+        snap.active_window = "0x2".into();
+        assert!(!snap.active_fullscreen_on(&monitor));
+        snap.active_window = "0x1".into();
+        let mut windowed = client;
+        windowed.fullscreen = 1;
+        snap.clients = vec![windowed];
+        assert!(!snap.active_fullscreen_on(&monitor));
     }
 }

@@ -7,8 +7,9 @@
 //! Auto-hide: the surface keeps its 40 px but reserves no space, and while hidden its
 //! input region is only the bottom `HOT_EDGE` px, so clicks pass through to windows.
 //! Pushing the pointer into the edge slides the bar up over the windows; it slides back
-//! once the pointer leaves and nothing holds it (the Start menu, a popup). While the
-//! output shows a real fullscreen window (a game, a video), the hot edge is switched off.
+//! once the pointer leaves and nothing holds it (the Start menu, a popup). While a real
+//! fullscreen window is focused on the output (a game, a video), auto-hide is suspended
+//! and the bar stays on screen: there is no edge to hit, so it must not leave.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -966,7 +967,6 @@ impl Slide {
 enum Input {
     Full,
     Edge,
-    None,
 }
 
 impl Input {
@@ -977,12 +977,22 @@ impl Input {
         let height = match self {
             Self::Full => size.height,
             Self::Edge => px(HOT_EDGE).min(size.height),
-            Self::None => return None,
         };
         Some(Bounds {
             origin: point(px(0.), size.height - height),
             size: Size::new(size.width, height),
         })
+    }
+}
+
+/// How much of the bar is on screen: 1 — fully, 0 — tucked below the bottom edge. A
+/// permanent bar and a focused fullscreen window keep it up; otherwise auto-hide waits
+/// for the pointer edge or something holding it (the Start menu, a popup, a card).
+fn slide_target(autohide: bool, fullscreen: bool, armed: bool, held: bool) -> f32 {
+    if fullscreen || !autohide || armed || held {
+        1.
+    } else {
+        0.
     }
 }
 
@@ -1201,29 +1211,15 @@ impl BarView {
             window.set_exclusive_zone(px(if autohide { 0. } else { BAR_H }));
             self.zone = Some(autohide);
         }
-        let want = if !autohide {
-            1.
-        } else if fullscreen {
-            0.
-        } else if self.armed || held {
-            1.
-        } else {
-            0.
-        };
+        let want = slide_target(autohide, fullscreen, self.armed, held);
         if std::env::var_os("START_MENU_DEBUG").is_some() && want != self.shown.to {
             eprintln!("bar: shown -> {want} (autohide {autohide}, fullscreen {fullscreen}, armed {}, hovered {}, held {held})", self.armed, self.hovered);
         }
-        let instant = motion_off(cx) || fullscreen;
+        let instant = motion_off(cx);
         let full = if want > 0.5 { SHOW_ANIMATION } else { HIDE_ANIMATION };
         self.shown.retarget(want, full, instant);
 
-        let input = if fullscreen && autohide {
-            Input::None
-        } else if want > 0.5 || !autohide {
-            Input::Full
-        } else {
-            Input::Edge
-        };
+        let input = if want > 0.5 { Input::Full } else { Input::Edge };
         let size = window.viewport_size();
         if self.input != Some((input, size)) {
             // An oversized layer can cover the entire output. Reassert the bar height
@@ -1801,7 +1797,7 @@ impl Render for BarView {
             || self.preview.is_some()
             || model.peek_until.is_some_and(|until| until > Instant::now());
         let monitor = self.monitor(&snap).cloned();
-        let fullscreen = monitor.as_ref().is_some_and(|m| snap.fullscreen_on(m));
+        let fullscreen = monitor.as_ref().is_some_and(|m| snap.active_fullscreen_on(m));
         self.settle(fullscreen, held, window, cx);
 
         let now = Instant::now();
@@ -2380,12 +2376,23 @@ mod tests {
         let edge = Input::Edge.region(normal).unwrap();
         assert_eq!(edge.origin.y, px(BAR_H - HOT_EDGE));
         assert_eq!(edge.size.height, px(HOT_EDGE));
-        assert_eq!(Input::None.region(normal), None);
 
         let oversized = Size::new(px(2560.), px(1440.));
-        for input in [Input::Full, Input::Edge, Input::None] {
+        for input in [Input::Full, Input::Edge] {
             assert_eq!(input.region(oversized), None);
         }
+    }
+
+    #[test]
+    fn fullscreen_keeps_an_auto_hidden_bar_up() {
+        // A focused fullscreen window suspends auto-hide: no edge to hit, the bar stays.
+        assert_eq!(slide_target(true, true, false, false), 1.);
+        // Outside fullscreen, auto-hide still tucks the bar away until the pointer edge.
+        assert_eq!(slide_target(true, false, false, false), 0.);
+        assert_eq!(slide_target(true, false, true, false), 1.);
+        assert_eq!(slide_target(true, false, false, true), 1.);
+        // A permanent bar ignores the flags entirely.
+        assert_eq!(slide_target(false, false, false, false), 1.);
     }
 
     #[test]
