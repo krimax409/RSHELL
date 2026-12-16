@@ -66,16 +66,34 @@ pub fn press() -> Hsla {
 pub fn sheet() -> Hsla {
     rgba(0x0f0f0ff5).into()
 }
+/// A faint tint behind the tile a dragged app would land in.
+pub fn mark_bg() -> Hsla {
+    rgba(0x60cdff1f).into()
+}
 
 /// An uppercase label with letter spacing. GPUI has no tracking, so each character is
-/// its own box; fine for the short labels this is used for.
+/// its own box; fine for the short labels this is used for. This version stays at the
+/// given size for the bar, popups and preview; the menu uses `tracked_scaled`.
 pub fn tracked(text: &str, size: f32, tracking: f32, weight: FontWeight, color: Hsla) -> Div {
-    let mut row = div().flex().flex_none().items_center().text_size(px(size)).font_weight(weight).text_color(color).line_height(px(size + 2.));
+    tracked_scaled(text, size, tracking, weight, color, 1.)
+}
+
+/// Like `tracked`, with every measure multiplied by `scale` so the label follows the
+/// menu's UI zoom.
+pub fn tracked_scaled(text: &str, size: f32, tracking: f32, weight: FontWeight, color: Hsla, scale: f32) -> Div {
+    let mut row = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .text_size(px(size * scale))
+        .font_weight(weight)
+        .text_color(color)
+        .line_height(px((size + 2.) * scale));
     let chars: Vec<char> = text.to_uppercase().chars().collect();
     let last = chars.len().saturating_sub(1);
     for (i, c) in chars.into_iter().enumerate() {
         let cell = div().child(c.to_string());
-        row = row.child(if i < last { cell.mr(px(tracking)) } else { cell });
+        row = row.child(if i < last { cell.mr(px(tracking * scale)) } else { cell });
     }
     row
 }

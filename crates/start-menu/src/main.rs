@@ -8,7 +8,9 @@
 //!   start-menu show|hide|peek|toggle|quit
 //!   start-menu reload     re-read the bar config (~/.config/rshell/bar.json)
 //!   start-menu daemon     start resident without opening the menu; `--no-bar` leaves
-//!                         the taskbar out
+//!                         the taskbar out (also via START_MENU_NO_BAR for toggle/show)
+//!   start-menu help       print usage (`--help` / `-h` also work)
+//!   start-menu tray-dump  print tray items and their menus, read-only
 
 mod apps;
 mod assets;
@@ -35,51 +37,116 @@ use futures::StreamExt as _;
 use gpui::AppContext as _;
 use ipc::Command;
 
-/// The command word among the arguments. `--no-bar` is a modifier, but `--help` is a
-/// command of its own and must not be filtered out with the modifiers.
-fn command_arg(args: &[String]) -> String {
-    args.iter()
-        .find(|arg| *arg == "--help" || !arg.starts_with("--"))
-        .cloned()
-        .unwrap_or_else(|| "toggle".into())
+#[derive(Debug, PartialEq, Eq)]
+enum Cli {
+    Help,
+    TrayDump,
+    Daemon { no_bar: bool },
+    Command(Command),
+}
+
+fn usage() -> &'static str {
+    "usage: start-menu [toggle|show|hide|peek|quit|reload|daemon [--no-bar]|tray-dump|help]"
+}
+
+fn parse_args(args: &[String]) -> Result<Cli, String> {
+    let mut command: Option<String> = None;
+    let mut no_bar = false;
+    for arg in args {
+        if arg == "--no-bar" {
+            if no_bar {
+                return Err("--no-bar was given more than once".into());
+            }
+            no_bar = true;
+        } else if arg.starts_with('-') {
+            if arg == "-h" || arg == "--help" {
+                if command.is_some() && command.as_deref() != Some("help") {
+                    return Err(format!("unexpected argument {arg:?}"));
+                }
+                command = Some("help".into());
+            } else {
+                return Err(format!("unknown option {arg:?}"));
+            }
+        } else if command.is_some() {
+            return Err(format!("unexpected argument {arg:?}"));
+        } else {
+            command = Some(arg.clone());
+        }
+    }
+    let word = command.unwrap_or_else(|| "toggle".into());
+    let cli = match word.as_str() {
+        "-h" | "--help" | "help" => Cli::Help,
+        "tray-dump" => Cli::TrayDump,
+        "daemon" => Cli::Daemon { no_bar },
+        other => match Command::parse(other) {
+            Some(cmd) => Cli::Command(cmd),
+            None => return Err(format!("unknown command {other:?}")),
+        },
+    };
+    if no_bar && !matches!(cli, Cli::Daemon { .. }) {
+        return Err("--no-bar is only valid with daemon".into());
+    }
+    Ok(cli)
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let no_bar = args.iter().any(|a| a == "--no-bar") || std::env::var_os("START_MENU_NO_BAR").is_some();
-    let arg = command_arg(&args);
-    // Debug-only, read-only tray inspection; must run before any daemon/IPC logic.
-    if arg == "tray-dump" {
-        tray_dump();
-        return;
-    }
-    let command = match arg.as_str() {
-        "daemon" => None,
-        "-h" | "--help" | "help" => {
-            println!("usage: start-menu [toggle|show|hide|peek|quit|reload|daemon [--no-bar]]");
+    let cli = match parse_args(&args) {
+        Ok(cli) => cli,
+        Err(err) => {
+            eprintln!("start-menu: {err}; try --help");
+            std::process::exit(2);
+        }
+    };
+    let env_no_bar = std::env::var_os("START_MENU_NO_BAR").is_some();
+    let (no_bar, command) = match cli {
+        Cli::Help => {
+            println!("{}", usage());
             return;
         }
-        other => match Command::parse(other) {
-            Some(cmd) => Some(cmd),
-            None => {
-                eprintln!("start-menu: unknown command {other:?}; try --help");
-                std::process::exit(2);
-            }
-        },
+        Cli::TrayDump => {
+            tray_dump();
+            return;
+        }
+        Cli::Daemon { no_bar } => (no_bar || env_no_bar, None),
+        Cli::Command(cmd) => (env_no_bar, Some(cmd)),
     };
 
+    let mut retry_cmd = None;
     match command {
-        Some(cmd) if ipc::send(cmd) => return,
-        Some(Command::Hide | Command::Peek | Command::Quit | Command::Reload) => return,
+        Some(cmd) => {
+            if ipc::send(cmd) {
+                return;
+            }
+            match cmd {
+                Command::Toggle | Command::Show => {
+                    if ipc::daemon_lock_held() {
+                        eprintln!("start-menu: a daemon is starting or stuck and did not accept the command");
+                        std::process::exit(1);
+                    }
+                    retry_cmd = Some(cmd);
+                }
+                Command::Hide | Command::Peek | Command::Quit | Command::Reload => return,
+            }
+        }
         // `daemon` replaces a running daemon (e.g. after an upgrade): ask it to quit and
-        // wait until its socket is gone, so the two never share it.
-        None if ipc::alive() => {
-            ipc::send(Command::Quit);
+        // wait until its lock is released, so the two never share the socket.
+        None if ipc::daemon_lock_held() => {
+            if !ipc::send(Command::Quit) {
+                eprintln!("start-menu: failed to ask the running daemon to quit");
+                std::process::exit(1);
+            }
+            let mut released = false;
             for _ in 0..100 {
-                if !ipc::alive() {
+                if !ipc::daemon_lock_held() {
+                    released = true;
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if !released {
+                eprintln!("start-menu: timed out waiting for the running daemon to quit");
+                std::process::exit(1);
             }
         }
         _ => {}
@@ -88,6 +155,12 @@ fn main() {
 
     let (tx, mut rx) = futures::channel::mpsc::unbounded();
     if let Err(err) = ipc::listen(tx) {
+        if err.kind() == std::io::ErrorKind::WouldBlock
+            && let Some(cmd) = retry_cmd
+            && ipc::send(cmd)
+        {
+            return;
+        }
         match ipc::socket_path() {
             Ok(path) => eprintln!("start-menu: cannot listen on {}: {err}", path.display()),
             Err(path_err) => eprintln!("start-menu: cannot listen on IPC socket: {path_err}"),
@@ -133,6 +206,9 @@ fn main() {
                         Command::Quit => true,
                     });
                     if quit {
+                        if !state::State::flush(Duration::from_millis(1500)) {
+                            eprintln!("start-menu: state flush timed out");
+                        }
                         break;
                     }
                 }
@@ -179,21 +255,28 @@ fn tray_dump() {
         println!("  item_is_menu: {}", item.item_is_menu);
     }
 
-    for item in items.iter().filter(|item| item.has_menu) {
+    let menu_items: Vec<(u64, &tray::TrayItem)> = items
+        .iter()
+        .filter(|item| item.has_menu)
+        .enumerate()
+        .map(|(i, item)| ((i as u64) + 1, item))
+        .collect();
+    for (request_id, item) in &menu_items {
         let _ = commands.unbounded_send(tray::TrayCmd::OpenMenu {
+            request_id: *request_id,
             key: item.key.clone(),
         });
     }
 
-    let expected_menus = items.iter().filter(|item| item.has_menu).count();
+    let expected_menus = menu_items.len();
     let menus_deadline = Instant::now() + Duration::from_millis(2000);
     let menus = futures::executor::block_on(async {
-        let mut menus = HashMap::new();
+        let mut menus: HashMap<u64, tray::MenuNode> = HashMap::new();
         while menus.len() < expected_menus && Instant::now() < menus_deadline {
             let remaining = menus_deadline.saturating_duration_since(Instant::now());
             match recv_tray_event(&mut events_rx, remaining).await {
-                Some(tray::TrayEvent::Menu { key, root }) => {
-                    menus.insert(key, root);
+                Some(tray::TrayEvent::Menu { request_id, key: _, root }) => {
+                    menus.insert(request_id, root);
                 }
                 Some(tray::TrayEvent::Items(_)) => {}
                 None => break,
@@ -202,8 +285,8 @@ fn tray_dump() {
         menus
     });
 
-    for item in items.iter().filter(|item| item.has_menu) {
-        match menus.get(&item.key) {
+    for (request_id, item) in &menu_items {
+        match menus.get(request_id) {
             Some(root) => {
                 println!(
                     "menu {}: {} top-level entr{}",
@@ -271,18 +354,35 @@ fn print_menu_nodes(nodes: &[tray::MenuNode], depth: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::command_arg;
+    use super::*;
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|arg| (*arg).to_string()).collect()
     }
 
     #[test]
-    fn help_is_not_swallowed_by_the_modifier_filter() {
-        assert_eq!(command_arg(&args(&["--help"])), "--help");
-        assert_eq!(command_arg(&args(&["-h"])), "-h");
-        assert_eq!(command_arg(&args(&["daemon", "--no-bar"])), "daemon");
-        assert_eq!(command_arg(&args(&["--no-bar", "show"])), "show");
-        assert_eq!(command_arg(&args(&["--no-bar"])), "toggle");
+    fn parse_args_defaults_to_toggle() {
+        assert_eq!(parse_args(&args(&[])), Ok(Cli::Command(Command::Toggle)));
+    }
+
+    #[test]
+    fn parse_args_accepts_commands() {
+        assert_eq!(parse_args(&args(&["show"])), Ok(Cli::Command(Command::Show)));
+        assert_eq!(parse_args(&args(&["daemon", "--no-bar"])), Ok(Cli::Daemon { no_bar: true }));
+        assert_eq!(parse_args(&args(&["--no-bar", "daemon"])), Ok(Cli::Daemon { no_bar: true }));
+        assert_eq!(parse_args(&args(&["--help"])), Ok(Cli::Help));
+        assert_eq!(parse_args(&args(&["-h"])), Ok(Cli::Help));
+        assert_eq!(parse_args(&args(&["tray-dump"])), Ok(Cli::TrayDump));
+    }
+
+    #[test]
+    fn parse_args_rejects_invalid_arguments() {
+        assert!(parse_args(&args(&["daemon", "--no-bar", "--junk"])).is_err());
+        assert!(parse_args(&args(&["show", "--bogus"])).is_err());
+        assert!(parse_args(&args(&["unknown-command"])).is_err());
+        assert!(parse_args(&args(&["show", "--help"])).is_err());
+        assert!(parse_args(&args(&["toggle", "--no-bar"])).is_err());
+        assert!(parse_args(&args(&["daemon", "--no-bar", "--no-bar"])).is_err());
+        assert!(parse_args(&args(&["daemon", "extra"])).is_err());
     }
 }

@@ -16,6 +16,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
@@ -86,21 +87,121 @@ pub enum TrayEvent {
     /// Full current list in registration order, Passive items included (the UI filters).
     /// Sent on every change.
     Items(Vec<TrayItem>),
-    /// Reply to [`TrayCmd::OpenMenu`]: the root node (its children are the top-level entries).
-    Menu { key: String, root: MenuNode },
+    /// Reply to [`TrayCmd::OpenMenu`] (or an Activate that fell back to its menu): the
+    /// root node (its children are the top-level entries), tagged with the request id.
+    Menu { request_id: u64, key: String, root: MenuNode },
 }
 
 #[derive(Clone, Debug)]
 pub enum TrayCmd {
-    Activate { key: String, x: i32, y: i32 },
-    SecondaryActivate { key: String, x: i32, y: i32 },
+    Activate { request_id: u64, key: String, x: i32, y: i32 },
+    SecondaryActivate { request_id: u64, key: String, x: i32, y: i32 },
     Scroll { key: String, delta: i32, horizontal: bool },
     /// AboutToShow(0), then GetLayout(0, -1, []), then send [`TrayEvent::Menu`].
-    OpenMenu { key: String },
-    /// Event(id, "clicked", Variant(i32 0), timestamp 0)
-    MenuClicked { key: String, id: i32 },
-    /// Event(0, "closed", Variant(i32 0), 0); a nicety, errors ignored.
-    MenuClosed { key: String },
+    OpenMenu { request_id: u64, key: String },
+    /// Event(id, "clicked", Variant(i32 0), timestamp 0), only for the open menu instance.
+    MenuClicked { request_id: u64, key: String, id: i32 },
+    /// Event(0, "opened", Variant(i32 0), 0); sent once the root popup really opened.
+    MenuOpened { request_id: u64, key: String },
+    /// Event(0, "closed", Variant(i32 0), 0); only for the root popup that was opened.
+    MenuClosed { request_id: u64, key: String },
+}
+
+/// The DBusMenu object a menu request belongs to. Captured when the request starts so
+/// clicks, opened and closed events cannot drift to a re-registered item with the same key.
+#[derive(Clone, Debug)]
+struct MenuTarget {
+    key: String,
+    bus: String,
+    menu: String,
+}
+
+/// Correlates menu requests and replies by a monotonic request id. Only the latest
+/// request may produce a reply; opened/clicked/closed apply to the opened instance only.
+struct MenuRequests {
+    latest: Arc<AtomicU64>,
+    pending: HashMap<u64, MenuTarget>,
+    opened: HashMap<u64, MenuTarget>,
+    active: Option<u64>,
+}
+
+impl MenuRequests {
+    fn new() -> Self {
+        Self {
+            latest: Arc::new(AtomicU64::new(0)),
+            pending: HashMap::new(),
+            opened: HashMap::new(),
+            active: None,
+        }
+    }
+
+    fn latest_handle(&self) -> Arc<AtomicU64> {
+        self.latest.clone()
+    }
+
+    fn is_current(latest: &Arc<AtomicU64>, request_id: u64) -> bool {
+        latest.load(Ordering::SeqCst) == request_id
+    }
+
+    /// Accepts a new menu request (OpenMenu or an Activate that may fall back to the
+    /// menu). Requests older than the newest are ignored. Returns false when superseded.
+    fn begin(&mut self, request_id: u64, target: Option<MenuTarget>) -> bool {
+        let current = self.latest.load(Ordering::SeqCst);
+        if request_id < current {
+            return false;
+        }
+        self.latest.store(request_id, Ordering::SeqCst);
+        if let Some(target) = target {
+            self.pending.insert(request_id, target);
+        }
+        let keep_from = request_id.saturating_sub(64);
+        self.pending.retain(|id, _| *id >= keep_from);
+        self.opened.retain(|id, _| *id >= keep_from);
+        true
+    }
+
+    /// Marks a pending request as actually opened in the UI, returning its target so
+    /// the backend can send the DBusMenu "opened" event.
+    fn opened(&mut self, request_id: u64, key: &str) -> Option<MenuTarget> {
+        if !Self::is_current(&self.latest, request_id) {
+            return None;
+        }
+        if self.pending.get(&request_id).is_some_and(|target| target.key != key) {
+            return None;
+        }
+        let target = self.pending.remove(&request_id)?;
+        self.opened.insert(request_id, target.clone());
+        self.active = Some(request_id);
+        Some(target)
+    }
+
+    /// The currently open menu instance for `request_id`; stale clicks find nothing.
+    fn clicked(&mut self, request_id: u64, key: &str) -> Option<MenuTarget> {
+        if self.active != Some(request_id) {
+            return None;
+        }
+        let target = self.opened.get(&request_id)?;
+        (target.key == key).then(|| target.clone())
+    }
+
+    /// Closes an opened menu instance; duplicate/stale closes find nothing.
+    fn closed(&mut self, request_id: u64, key: &str) -> Option<MenuTarget> {
+        if self.opened.get(&request_id).is_none_or(|target| target.key != key) {
+            return None;
+        }
+        let target = self.opened.remove(&request_id)?;
+        self.pending.remove(&request_id);
+        if self.active == Some(request_id) {
+            self.active = None;
+        }
+        Some(target)
+    }
+
+    fn reset(&mut self) {
+        self.pending.clear();
+        self.opened.clear();
+        self.active = None;
+    }
 }
 
 /// Starts the backend on its own std::thread (e.g. futures::executor::block_on of an async loop).
@@ -197,6 +298,8 @@ struct Backend {
     /// Successfully read items, keyed by service string. Entries whose key is not in `order`
     /// are ignored (they can only be left over from a race with an unregister signal).
     entries: HashMap<String, Entry>,
+    /// Request/open bookkeeping for DBusMenu menus.
+    menus: MenuRequests,
     reads: FuturesUnordered<ReadFuture>,
     jobs: FuturesUnordered<JobFuture>,
     in_flight: HashSet<String>,
@@ -255,6 +358,7 @@ impl Backend {
             generation: 0,
             order: Vec::new(),
             entries: HashMap::new(),
+            menus: MenuRequests::new(),
             reads: FuturesUnordered::new(),
             jobs: FuturesUnordered::new(),
             in_flight: HashSet::new(),
@@ -306,6 +410,7 @@ impl Backend {
         self.pending.clear();
         self.last_read.clear();
         self.retry_reads.clear();
+        self.menus.reset();
         self.retry_at = Some(Instant::now());
         if self.order.is_empty() {
             self.announce_empty();
@@ -676,13 +781,49 @@ impl Backend {
         }
     }
 
+    fn menu_target(&self, key: &str) -> Option<MenuTarget> {
+        self.entries.get(key).and_then(|entry| {
+            entry.menu.as_ref().map(|menu| MenuTarget {
+                key: key.to_string(),
+                bus: entry.bus.clone(),
+                menu: menu.clone(),
+            })
+        })
+    }
+
+    fn spawn_menu_event(&mut self, conn: Connection, target: MenuTarget, id: i32, event: &'static str) {
+        self.jobs.push(Box::pin(async move {
+            let data = Value::new(0i32);
+            let _ = with_timeout(
+                ACTION_TIMEOUT,
+                call(
+                    &conn,
+                    &target.bus,
+                    &target.menu,
+                    MENU_IFACE,
+                    "Event",
+                    &(id, event, data, 0u32),
+                ),
+            )
+            .await;
+        }));
+    }
+
     fn handle_cmd(&mut self, cmd: TrayCmd) {
         match cmd {
-            TrayCmd::Activate { key, x, y } => {
-                self.spawn_activation(&key, x, y, false);
+            TrayCmd::Activate { request_id, key, x, y } => {
+                let target = self.menu_target(&key);
+                if !self.menus.begin(request_id, target.clone()) {
+                    return;
+                }
+                self.spawn_activation(&key, x, y, false, Some((request_id, target)));
             }
-            TrayCmd::SecondaryActivate { key, x, y } => {
-                self.spawn_activation(&key, x, y, true);
+            TrayCmd::SecondaryActivate { request_id, key, x, y } => {
+                let target = self.menu_target(&key);
+                if !self.menus.begin(request_id, target.clone()) {
+                    return;
+                }
+                self.spawn_activation(&key, x, y, true, Some((request_id, target)));
             }
             TrayCmd::Scroll {
                 key,
@@ -706,16 +847,14 @@ impl Backend {
                     .await;
                 }));
             }
-            TrayCmd::OpenMenu { key } => {
-                let Some(entry) = self.entries.get(&key) else {
-                    let _ = self.events.unbounded_send(TrayEvent::Menu {
-                        key,
-                        root: empty_menu_root(),
-                    });
+            TrayCmd::OpenMenu { request_id, key } => {
+                let target = self.menu_target(&key);
+                if !self.menus.begin(request_id, target.clone()) {
                     return;
-                };
-                let Some(menu) = entry.menu.clone() else {
+                }
+                let Some(target) = target else {
                     let _ = self.events.unbounded_send(TrayEvent::Menu {
+                        request_id,
                         key,
                         root: empty_menu_root(),
                     });
@@ -724,70 +863,50 @@ impl Backend {
                 let Some(conn) = self.conn.clone() else {
                     return;
                 };
-                let bus = entry.bus.clone();
+                let latest = self.menus.latest_handle();
                 let events = self.events.clone();
                 self.jobs.push(Box::pin(async move {
-                    open_menu(&conn, &bus, &menu, &key, &events).await;
+                    open_menu(&conn, &target.bus, &target.menu, &target.key, request_id, &latest, &events).await;
                 }));
             }
-            TrayCmd::MenuClicked { key, id } => {
-                let Some(entry) = self.entries.get(&key) else {
-                    return;
-                };
-                let Some(menu) = entry.menu.clone() else {
+            TrayCmd::MenuClicked { request_id, key, id } => {
+                let Some(target) = self.menus.clicked(request_id, &key) else {
                     return;
                 };
                 let Some(conn) = self.conn.clone() else {
                     return;
                 };
-                let bus = entry.bus.clone();
-                self.jobs.push(Box::pin(async move {
-                    let data = Value::new(0i32);
-                    let _ = with_timeout(
-                        ACTION_TIMEOUT,
-                        call(
-                            &conn,
-                            &bus,
-                            &menu,
-                            MENU_IFACE,
-                            "Event",
-                            &(id, "clicked", data, 0u32),
-                        ),
-                    )
-                    .await;
-                }));
+                self.spawn_menu_event(conn, target, id, "clicked");
             }
-            TrayCmd::MenuClosed { key } => {
-                let Some(entry) = self.entries.get(&key) else {
+            TrayCmd::MenuOpened { request_id, key } => {
+                let Some(conn) = self.conn.clone() else {
                     return;
                 };
-                let Some(menu) = entry.menu.clone() else {
+                let Some(target) = self.menus.opened(request_id, &key) else {
+                    return;
+                };
+                self.spawn_menu_event(conn, target, 0, "opened");
+            }
+            TrayCmd::MenuClosed { request_id, key } => {
+                let Some(target) = self.menus.closed(request_id, &key) else {
                     return;
                 };
                 let Some(conn) = self.conn.clone() else {
                     return;
                 };
-                let bus = entry.bus.clone();
-                self.jobs.push(Box::pin(async move {
-                    let data = Value::new(0i32);
-                    let _ = with_timeout(
-                        ACTION_TIMEOUT,
-                        call(
-                            &conn,
-                            &bus,
-                            &menu,
-                            MENU_IFACE,
-                            "Event",
-                            &(0i32, "closed", data, 0u32),
-                        ),
-                    )
-                    .await;
-                }));
+                self.spawn_menu_event(conn, target, 0, "closed");
             }
         }
     }
 
-    fn spawn_activation(&mut self, key: &str, x: i32, y: i32, secondary: bool) {
+    fn spawn_activation(
+        &mut self,
+        key: &str,
+        x: i32,
+        y: i32,
+        secondary: bool,
+        menu_request: Option<(u64, Option<MenuTarget>)>,
+    ) {
         let Some(entry) = self.entries.get(key) else {
             return;
         };
@@ -796,8 +915,8 @@ impl Backend {
         };
         let bus = entry.bus.clone();
         let path = entry.path.clone();
-        let menu = entry.menu.clone();
-        let menu_key = key.to_string();
+        let fallback = menu_request.and_then(|(request_id, target)| target.map(|target| (request_id, target)));
+        let latest = self.menus.latest_handle();
         let events = self.events.clone();
         self.jobs.push(Box::pin(async move {
             let method = if secondary {
@@ -813,9 +932,19 @@ impl Backend {
             // UnknownMethod is common (many items only implement ContextMenu); a tray menu is
             // the best fallback for a non-activatable icon.
             if !matches!(result, Some(Ok(_)))
-                && let Some(menu) = menu
+                && let Some((request_id, target)) = fallback
+                && MenuRequests::is_current(&latest, request_id)
             {
-                open_menu(&conn, &bus, &menu, &menu_key, &events).await;
+                open_menu(
+                    &conn,
+                    &target.bus,
+                    &target.menu,
+                    &target.key,
+                    request_id,
+                    &latest,
+                    &events,
+                )
+                .await;
             }
         }));
     }
@@ -1150,11 +1279,22 @@ async fn open_menu(
     bus: &str,
     menu: &str,
     key: &str,
+    request_id: u64,
+    latest: &Arc<AtomicU64>,
     events: &UnboundedSender<TrayEvent>,
 ) {
+    if !MenuRequests::is_current(latest, request_id) {
+        return;
+    }
     let request = async {
+        if !MenuRequests::is_current(latest, request_id) {
+            return None;
+        }
         // Failures here are not fatal: GetLayout often works anyway.
         let _ = call(conn, bus, menu, MENU_IFACE, "AboutToShow", &(0i32,)).await;
+        if !MenuRequests::is_current(latest, request_id) {
+            return None;
+        }
         let properties: Vec<&str> = Vec::new();
         let reply = call(
             conn,
@@ -1164,16 +1304,24 @@ async fn open_menu(
             "GetLayout",
             &(0i32, -1i32, properties),
         )
-        .await?;
-        let layout = reply.body().deserialize::<MenuLayoutWire>()?;
-        Ok::<MenuNode, zbus::Error>(parse_layout_wire(layout))
+        .await
+        .ok()?;
+        if !MenuRequests::is_current(latest, request_id) {
+            return None;
+        }
+        let layout = reply.body().deserialize::<MenuLayoutWire>().ok()?;
+        Some(parse_layout_wire(layout))
     };
 
     let root = match with_timeout(MENU_TIMEOUT, request).await {
-        Some(Ok(root)) => root,
-        Some(Err(_)) | None => empty_menu_root(),
+        Some(Some(root)) => root,
+        Some(None) | None => empty_menu_root(),
     };
+    if !MenuRequests::is_current(latest, request_id) {
+        return;
+    }
     let _ = events.unbounded_send(TrayEvent::Menu {
+        request_id,
         key: key.to_string(),
         root,
     });
@@ -2313,5 +2461,56 @@ mod tests {
         );
         assert!(root.children.is_empty());
         assert!(root.label.is_empty());
+    }
+
+    #[test]
+    fn accepts_only_latest_menu_reply_and_opened_instance() {
+        let target = |key: &str, menu: &str| MenuTarget {
+            key: key.to_string(),
+            bus: ":1.9".into(),
+            menu: menu.to_string(),
+        };
+        let mut menus = MenuRequests::new();
+
+        // Request 1 starts; request 2 supersedes it before any reply is accepted.
+        assert!(menus.begin(1, Some(target("k", "/menu/old"))));
+        assert!(menus.begin(2, Some(target("k", "/menu/new"))));
+        assert!(!menus.begin(1, Some(target("k", "/menu/stale"))));
+        let latest = menus.latest_handle();
+        assert!(!MenuRequests::is_current(&latest, 1));
+        assert!(MenuRequests::is_current(&latest, 2));
+        // A late reply from request 1 cannot open or consume request 2's instance.
+        assert!(menus.opened(1, "k").is_none());
+        let opened = menus.opened(2, "k").expect("latest request opens");
+        assert_eq!(opened.menu, "/menu/new");
+        assert_eq!(menus.clicked(2, "k").map(|t| t.menu).as_deref(), Some("/menu/new"));
+        // A click tagged with the superseded request is ignored.
+        assert!(menus.clicked(1, "k").is_none());
+        // Closing the opened instance works once; duplicates are ignored.
+        assert_eq!(menus.closed(2, "k").map(|t| t.menu).as_deref(), Some("/menu/new"));
+        assert!(menus.closed(2, "k").is_none());
+        assert!(menus.clicked(2, "k").is_none());
+    }
+
+    #[test]
+    fn delayed_close_keeps_menu_instances_separate() {
+        let target = |key: &str, menu: &str| MenuTarget {
+            key: key.to_string(),
+            bus: ":1.9".into(),
+            menu: menu.to_string(),
+        };
+        let mut menus = MenuRequests::new();
+        // Old menu instance opens, then a second opens before the old popup's close arrives.
+        assert!(menus.begin(1, Some(target("k", "/menu/old"))));
+        assert!(menus.opened(1, "k").is_some());
+        assert!(menus.begin(2, Some(target("k", "/menu/new"))));
+        assert!(menus.opened(2, "k").is_some());
+        // Click applies to the active (new) instance only.
+        assert_eq!(menus.clicked(2, "k").unwrap().menu, "/menu/new");
+        assert!(menus.clicked(1, "k").is_none());
+        // Delayed close of the old instance still goes to its own target and keeps #2 active.
+        assert_eq!(menus.closed(1, "k").unwrap().menu, "/menu/old");
+        assert_eq!(menus.clicked(2, "k").unwrap().menu, "/menu/new");
+        assert!(menus.closed(2, "k").is_some());
     }
 }

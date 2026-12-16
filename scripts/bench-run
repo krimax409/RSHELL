@@ -63,7 +63,7 @@ def dump(path, value):
 
 def git_info(source):
     paths = ("--", ".", ":(exclude)benchmarks/results.jsonl", ":(exclude)benchmarks/artifacts/**")
-    porcelain = run("git", "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames",
+    porcelain = run("git", "status", "--porcelain", "-z", "--untracked-files=no", "--no-renames",
                     *paths, cwd=source).stdout
     diff = run("git", "diff", "--binary", "HEAD", *paths, cwd=source).stdout
     rows = [os.fsdecode(row) for row in porcelain.split(b"\0") if row]

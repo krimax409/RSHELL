@@ -7,6 +7,8 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::Duration;
 
 use futures::channel::mpsc::UnboundedSender;
@@ -48,6 +50,7 @@ pub fn request(cmd: &str) -> std::io::Result<String> {
     let dir = socket_dir()?;
     let mut stream = connect_socket(&dir.join(".socket.sock"))?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     stream.write_all(cmd.as_bytes())?;
     let mut out = String::new();
     stream.read_to_string(&mut out)?;
@@ -86,19 +89,45 @@ fn lua_str(s: &str) -> String {
     out
 }
 
-/// Runs a dispatcher. Hyprland 0.57 with a Lua config takes Lua expressions here
+/// Bounded FIFO of dispatchers. A single background worker executes them in the order
+/// the UI issued them, so focus/close/workspace sequences cannot be reordered by
+/// per-command threads. The bounded queue keeps a stuck compositor from accumulating
+/// an unbounded backlog.
+static DISPATCH: OnceLock<SyncSender<String>> = OnceLock::new();
+
+fn dispatch_queue() -> &'static SyncSender<String> {
+    DISPATCH.get_or_init(|| {
+        let (tx, rx) = sync_channel::<String>(64);
+        let spawned = std::thread::Builder::new().name("hypr-dispatch".into()).spawn(move || {
+            for expr in rx {
+                match request(&format!("dispatch {expr}")) {
+                    Ok(reply) if reply.trim() == "ok" => {}
+                    Ok(reply) => {
+                        if std::env::var_os("START_MENU_DEBUG").is_some() {
+                            eprintln!("hypr: dispatch {expr} failed: {}", reply.trim());
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("hypr: dispatch {expr} failed: {err}");
+                    }
+                }
+            }
+        });
+        if let Err(err) = spawned {
+            eprintln!("hypr: cannot start dispatch worker: {err}");
+        }
+        tx
+    })
+}
+
+/// Queues a dispatcher. Hyprland 0.57 with a Lua config takes Lua expressions here
 /// (`hl.dsp.focus({...})`); the old `focuswindow address:…` syntax is rejected.
 fn dispatch(expr: &str) {
-    let expr = expr.to_string();
     // Off the UI thread: Hyprland answers fast, but a stuck compositor must not freeze the bar.
-    std::thread::spawn(move || {
-        if let Ok(reply) = request(&format!("dispatch {expr}"))
-            && reply.trim() != "ok"
-            && std::env::var_os("START_MENU_DEBUG").is_some()
-        {
-            eprintln!("hypr: dispatch {expr}: {}", reply.trim());
-        }
-    });
+    match dispatch_queue().try_send(expr.to_string()) {
+        Ok(()) => {}
+        Err(err) => eprintln!("hypr: dispatch queue unavailable for {expr}: {err}"),
+    }
 }
 
 pub fn focus_window(address: &str) {
@@ -113,12 +142,6 @@ pub fn close_window(address: &str) {
 
 pub fn focus_workspace(id: i64) {
     dispatch(&format!("hl.dsp.focus({{workspace = {id}}})"));
-}
-
-/// The next (`+1`) or previous (`-1`) workspace that has windows.
-pub fn focus_workspace_relative(step: i32) {
-    let target = lua_str(&format!("e{step:+}"));
-    dispatch(&format!("hl.dsp.focus({{workspace = {target}}})"));
 }
 
 pub fn next_layout() {
@@ -310,6 +333,8 @@ impl Snapshot {
 pub fn keymap_label(keymap: &str) -> String {
     let lower = keymap.to_lowercase();
     let known = [
+        ("portuguese (brazil)", "BR"),
+        ("portuguese", "PT"),
         ("english", "EN"),
         ("russian", "RU"),
         ("ukrainian", "UA"),
@@ -317,7 +342,8 @@ pub fn keymap_label(keymap: &str) -> String {
         ("french", "FR"),
         ("spanish", "ES"),
         ("polish", "PL"),
-        ("japanese", "JA"),
+        ("japanese", "JP"),
+        ("swiss", "CH"),
     ];
     if let Some((_, label)) = known.iter().find(|(k, _)| lower.starts_with(k)) {
         return (*label).to_string();
@@ -330,6 +356,14 @@ pub fn layout_code_label(code: &str) -> String {
     match code {
         "us" | "gb" => "EN".into(),
         "ua" => "UA".into(),
+        "de" => "DE".into(),
+        "fr" => "FR".into(),
+        "es" | "latam" => "ES".into(),
+        "pl" => "PL".into(),
+        "jp" => "JP".into(),
+        "pt" => "PT".into(),
+        "br" => "BR".into(),
+        "ch" => "CH".into(),
         other => other.chars().take(2).collect::<String>().to_uppercase(),
     }
 }
@@ -416,6 +450,22 @@ mod tests {
         assert_eq!(keymap_label("Czech"), "CZ");
         assert_eq!(layout_code_label("us"), "EN");
         assert_eq!(layout_code_label("ru"), "RU");
+        // The active-layout highlight compares keymap_label against layout_code_label.
+        for (keymap_codes, code) in [
+            ("English (US)", "us"),
+            ("Russian", "ru"),
+            ("Ukrainian", "ua"),
+            ("German", "de"),
+            ("French", "fr"),
+            ("Spanish", "es"),
+            ("Polish", "pl"),
+            ("Japanese", "jp"),
+            ("Portuguese", "pt"),
+            ("Portuguese (Brazil)", "br"),
+            ("Swiss German", "ch"),
+        ] {
+            assert_eq!(keymap_label(keymap_codes), layout_code_label(code), "{keymap_codes} vs {code}");
+        }
     }
 
     #[test]

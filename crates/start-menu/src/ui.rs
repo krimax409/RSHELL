@@ -69,6 +69,12 @@ fn sp(v: f32) -> Pixels {
     px(v * ui_scale())
 }
 
+/// A tracked label whose size and spacing follow the menu's UI zoom. Bar, popup and
+/// preview labels keep calling `theme::tracked` unscaled.
+fn tracked(text: &str, size: f32, tracking: f32, weight: gpui::FontWeight, color: Hsla) -> gpui::Div {
+    theme::tracked_scaled(text, size, tracking, weight, color, ui_scale())
+}
+
 // The bar's palette is the only source of colour in the menu. These names keep the
 // layout code readable; the values themselves live in `theme.rs`.
 /// The acrylic ground: near-black at the configured opacity. Hyprland blurs what is
@@ -125,6 +131,66 @@ impl Catalog {
     }
 }
 
+/// The desired visibility of the menu, bumped whenever that intent changes, and the
+/// generation of an in-flight `open_window`. Async completions compare against this so a
+/// late finish cannot open a menu that was hidden meanwhile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct VisibilityState {
+    desired: bool,
+    generation: u64,
+    opening: Option<u64>,
+}
+
+impl VisibilityState {
+    /// Records the desired visibility. Repeating the current intent is idempotent and
+    /// returns the same generation.
+    fn set_desired(&mut self, desired: bool) -> u64 {
+        if self.desired != desired {
+            self.desired = desired;
+            self.generation = self.generation.wrapping_add(1);
+        }
+        self.generation
+    }
+
+    /// Flips the desired visibility and returns the new desired state.
+    fn toggle(&mut self) -> bool {
+        let desired = !self.desired;
+        self.set_desired(desired);
+        desired
+    }
+
+    /// Starts an open request unless one is already in flight.
+    fn begin_open(&mut self) -> Option<u64> {
+        if self.opening.is_some() {
+            return None;
+        }
+        self.opening = Some(self.generation);
+        self.opening
+    }
+
+    /// Clears the in-flight open if this completion belongs to it.
+    fn finish_open(&mut self, generation: u64) -> bool {
+        if self.opening == Some(generation) {
+            self.opening = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears a failed open request. Only drop the pending intent when this failure
+    /// still belongs to the current desired state; a newer show after a hide keeps its
+    /// intent and is retried by the caller.
+    fn open_failed(&mut self, generation: u64) {
+        let was_current = self.opening == Some(generation);
+        self.finish_open(generation);
+        if was_current && self.generation == generation {
+            self.desired = false;
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+}
+
 pub struct Shell {
     catalog: Arc<Catalog>,
     state: State,
@@ -132,7 +198,7 @@ pub struct Shell {
     /// Panel tint opacity, 0..1.
     opacity: f32,
     menu: Option<WindowHandle<Menu>>,
-    opening: bool,
+    visibility: VisibilityState,
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     heap_trim: Option<gpui::Task<()>>,
 }
@@ -185,7 +251,7 @@ impl Shell {
             user: SharedString::default(),
             opacity: DEFAULT_OPACITY,
             menu: None,
-            opening: false,
+            visibility: VisibilityState::default(),
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             heap_trim: None,
         }
@@ -223,6 +289,13 @@ fn system_user_name() -> String {
 
 /// Reloads the catalog on a background thread, then shows the menu if `then_show`.
 pub fn reload_catalog(shell: &Entity<Shell>, then_show: bool, cx: &mut App) {
+    // Register the show intent before the background task starts, so a hide arriving
+    // while the catalog loads can cancel it.
+    let show_generation = if then_show {
+        Some(shell.update(cx, |s, _| s.visibility.set_desired(true)))
+    } else {
+        None
+    };
     let shell = shell.clone();
     let task = cx.background_spawn(async move {
         let t = std::time::Instant::now();
@@ -239,8 +312,14 @@ pub fn reload_catalog(shell: &Entity<Shell>, then_show: bool, cx: &mut App) {
                 s.catalog = catalog;
                 cx.notify();
             });
-            if then_show {
-                show(&shell, cx);
+            if let Some(generation) = show_generation {
+                let still_wanted = {
+                    let s = shell.read(cx);
+                    s.visibility.desired && s.visibility.generation == generation
+                };
+                if still_wanted {
+                    show(&shell, cx);
+                }
             }
         });
     })
@@ -253,46 +332,77 @@ fn current(shell: &Entity<Shell>, cx: &mut App) -> Option<(WindowHandle<Menu>, b
     match handle.update(cx, |menu, _, _| menu.closing) {
         Ok(closing) => Some((handle, closing)),
         Err(_) => {
-            shell.update(cx, |s, _| s.menu = None);
+            shell.update(cx, |s, _| {
+                s.menu = None;
+                s.visibility.opening = None;
+                s.visibility.set_desired(false);
+            });
             None
         }
     }
 }
 
 pub fn toggle(shell: &Entity<Shell>, cx: &mut App) {
-    if matches!(current(shell, cx), Some((_, false))) {
-        hide(shell, cx);
-    } else {
+    let show_now = shell.update(cx, |s, _| s.visibility.toggle());
+    if show_now {
         show(shell, cx);
+    } else {
+        hide(shell, cx);
     }
 }
 
 pub fn hide(shell: &Entity<Shell>, cx: &mut App) {
+    let pending_open = shell.update(cx, |s, _| {
+        s.visibility.set_desired(false);
+        s.visibility.opening.is_some()
+    });
     if let Some((handle, false)) = current(shell, cx) {
         let _ = handle.update(cx, |menu, window, cx| menu.close(window, cx));
+    }
+    // If the window has not appeared yet, release the bar hold at once; the late
+    // completion will close the fresh surface instead of showing it.
+    if pending_open {
+        crate::bar::menu_state_changed(false, cx);
     }
 }
 
 pub fn show(shell: &Entity<Shell>, cx: &mut App) {
     match current(shell, cx) {
-        Some((_, false)) => return,
+        Some((_, false)) => {
+            shell.update(cx, |s, _| {
+                s.visibility.set_desired(true);
+            });
+            return;
+        }
         // Shown again while closing: turn the same panel around from where it is.
         Some((handle, true)) => {
-            shell.update(cx, |s, _| s.reload_config());
+            shell.update(cx, |s, _| {
+                s.visibility.set_desired(true);
+                s.reload_config();
+            });
             let _ = handle.update(cx, |menu, window, cx| menu.reopen(window, cx));
             return;
         }
         None => {}
     }
-    if shell.read(cx).opening {
-        return;
-    }
-    shell.update(cx, |s, _| {
+    let was_desired = shell.read(cx).visibility.desired;
+    let started = shell.update(cx, |s, _| {
+        s.visibility.set_desired(true);
+        if s.visibility.opening.is_some() {
+            return None;
+        }
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         drop(s.heap_trim.take());
-        s.opening = true;
         s.reload_config();
+        s.visibility.begin_open()
     });
+    let Some(request_generation) = started else {
+        // An open is already in flight; restore the bar hold if this show follows a hide.
+        if !was_desired {
+            crate::bar::menu_state_changed(true, cx);
+        }
+        return;
+    };
     crate::bar::menu_state_changed(true, cx);
     // A full-screen transparent overlay (minus the bar's exclusive zone) with exclusive
     // keyboard focus: a click outside the panel closes the menu, and with Hyprland's
@@ -332,13 +442,59 @@ pub fn show(shell: &Entity<Shell>, cx: &mut App) {
             if failed {
                 crate::bar::menu_state_changed(false, cx);
             }
+            let mut outcome: Option<(WindowHandle<Menu>, bool)> = None;
             shell.update(cx, |s, _| {
-                s.opening = false;
+                let current_open = s.visibility.finish_open(request_generation);
                 match result {
-                    Ok(handle) => s.menu = Some(handle),
-                    Err(err) => eprintln!("start-menu: cannot open the layer surface: {err:#}"),
+                    Ok(handle) => {
+                        if current_open && s.visibility.desired && s.menu.is_none() {
+                            s.menu = Some(handle);
+                        } else if s.menu.is_none() && !s.visibility.desired {
+                            // Hidden while opening: close the fresh surface, but remember its
+                            // handle so the deferred close clears the slot.
+                            s.menu = Some(handle);
+                            outcome = Some((handle, true));
+                        } else {
+                            // Another window is already present, or this completion is stale.
+                            outcome = Some((handle, false));
+                        }
+                    }
+                    Err(err) => {
+                        s.visibility.open_failed(request_generation);
+                        eprintln!("start-menu: cannot open the layer surface: {err:#}");
+                    }
                 }
-            })
+            });
+            if let Some((handle, close_normally)) = outcome {
+                if close_normally {
+                    let closed = handle
+                        .update(cx, |menu, window, cx| menu.close(window, cx))
+                        .is_ok();
+                    if !closed {
+                        shell.update(cx, |s, _| {
+                            if s.menu == Some(handle) {
+                                s.menu = None;
+                                s.visibility.opening = None;
+                                s.visibility.set_desired(false);
+                            }
+                        });
+                        crate::bar::menu_state_changed(false, cx);
+                    }
+                } else {
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.remove_window();
+                    });
+                }
+            }
+            if failed {
+                let retry = {
+                    let s = shell.read(cx);
+                    s.visibility.desired && s.menu.is_none() && s.visibility.opening.is_none()
+                };
+                if retry {
+                    show(&shell, cx);
+                }
+            }
         });
         // Pick up newly installed or removed apps for the next frames.
         cx.update(|cx| reload_catalog(&shell, false, cx));
@@ -379,7 +535,7 @@ impl Render for Caret {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Section {
     Pinned,
     All,
@@ -387,7 +543,7 @@ enum Section {
 
 /// One row of the scrolling home page. Rows are the direct children of the scroll
 /// container, so a row index is also the `ScrollHandle` item index.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 enum HomeRow {
     Gap(f32),
     Header(Section),
@@ -396,6 +552,9 @@ enum HomeRow {
     Pins(Vec<usize>),
     /// Up to `GRID_COLS` app tiles of the "All" grid.
     Tiles(Vec<usize>),
+    /// A full-width trailing strip that accepts a drop after the last pin. Used when
+    /// the last pinned row is complete and has no free cell left for the end target.
+    EndZone(f32),
 }
 
 impl HomeRow {
@@ -415,12 +574,93 @@ enum PinView {
     Folder { key: String, name: SharedString, apps: Vec<usize> },
 }
 
-/// What the keyboard selection or a click activates.
+/// What the keyboard selection or a click activates, named by a stable app id or
+/// folder key instead of a catalog/pin index.
 enum Picked {
-    App(usize),
-    Folder(usize),
+    App(String),
+    Folder(String),
 }
 
+/// Resolves the stored pins against the catalog. A folder's key is its first stored app
+/// id, even if that app is no longer installed, so the key stays stable across reloads.
+fn resolve_pin_views(catalog: &Catalog, state: &State) -> Vec<PinView> {
+    state
+        .pinned
+        .iter()
+        .filter_map(|pin| match pin {
+            Pin::App(id) => catalog.by_id.get(id).copied().map(PinView::App),
+            Pin::Folder { name, apps } => {
+                let resolved: Vec<usize> =
+                    apps.iter().filter_map(|id| catalog.by_id.get(id).copied()).collect();
+                if resolved.is_empty() {
+                    return None;
+                }
+                let key = apps.first()?.clone();
+                Some(PinView::Folder { key, name: name.clone().into(), apps: resolved })
+            }
+        })
+        .collect()
+}
+
+/// The canonical key (first stored app id) of the folder containing `key`.
+fn folder_key_containing(state: &State, key: &str) -> Option<String> {
+    state.pinned.iter().find_map(|pin| match pin {
+        Pin::Folder { apps, .. } if apps.iter().any(|app| app == key) => apps.first().cloned(),
+        _ => None,
+    })
+}
+
+/// The canonical key of the folder containing `key` if at least one of its apps is installed.
+fn visible_folder_key(catalog: &Catalog, state: &State, key: &str) -> Option<String> {
+    state.pinned.iter().find_map(|pin| match pin {
+        Pin::Folder { apps, .. } if apps.iter().any(|app| app == key) => {
+            if apps.iter().any(|app| catalog.by_id.contains_key(app)) {
+                apps.first().cloned()
+            } else {
+                None
+            }
+        }
+        _ => None,
+    })
+}
+
+/// Keeps the selected item across a list change: by stable id when it is still present,
+/// otherwise clamps the previous index into the new range.
+fn normalize_selection(previous: usize, selected_id: Option<&str>, new_ids: &[&str]) -> usize {
+    if let Some(id) = selected_id
+        && let Some(position) = new_ids.iter().position(|candidate| *candidate == id)
+    {
+        return position;
+    }
+    previous.min(new_ids.len().saturating_sub(1))
+}
+
+/// The home page rows for a resolved state and catalog.
+fn home_rows_for(catalog: &Catalog, state: &State, pins_expanded: bool) -> Vec<HomeRow> {
+    let n_pins = resolve_pin_views(catalog, state).len();
+    let mut rows = vec![HomeRow::Gap(12.), HomeRow::Header(Section::Pinned)];
+    let mut full_pins = false;
+    if n_pins == 0 {
+        rows.push(HomeRow::Hint("Перетащите сюда приложение или закрепите его через правый клик."));
+    } else {
+        let shown = if pins_expanded { n_pins } else { n_pins.min(GRID_COLS * PIN_ROWS) };
+        let pins: Vec<usize> = (0..shown).collect();
+        rows.extend(pins.chunks(GRID_COLS).map(|c| HomeRow::Pins(c.to_vec())));
+        full_pins = shown > 0 && shown % GRID_COLS == 0;
+    }
+    // A complete last pinned row has no leftover cell for the end drop zone; replace
+    // the separator gap with a strip of the same height so the layout does not shift.
+    if full_pins {
+        rows.push(HomeRow::EndZone(18.));
+    } else {
+        rows.push(HomeRow::Gap(18.));
+    }
+    rows.push(HomeRow::Header(Section::All));
+    let all: Vec<usize> = (0..catalog.apps.len()).collect();
+    rows.extend(all.chunks(GRID_COLS).map(|c| HomeRow::Tiles(c.to_vec())));
+    rows.push(HomeRow::Gap(16.));
+    rows
+}
 /// The value carried by a drag.
 #[derive(Clone)]
 struct DragItem {
@@ -576,7 +816,8 @@ pub struct Menu {
     focus: FocusHandle,
     caret: Entity<Caret>,
     query: String,
-    results: Vec<usize>,
+    /// Search results as stable app ids in ranked order.
+    results: Vec<String>,
     /// Selected search result.
     sel: usize,
     /// Keyboard selection on the home page as (row, column); `None` until an arrow key.
@@ -584,16 +825,17 @@ pub struct Menu {
     scroll: ScrollHandle,
     pins_expanded: bool,
     power_open: bool,
-    context_menu: Option<(usize, Point<Pixels>)>,
+    /// The right-clicked app's stable id and the flyout position.
+    context_menu: Option<(String, Point<Pixels>)>,
     was_active: bool,
     closing: bool,
     fade: Fade,
     /// Bumped on every close and reopen, so a stale close timer does nothing.
     fade_gen: u64,
-    /// The open folder, as an index into [`Menu::pin_views`].
-    open_folder: Option<usize>,
-    /// Keyboard selection inside the open folder.
-    folder_sel: Option<usize>,
+    /// The open folder, identified by its stable [`PinView`] folder key.
+    open_folder: Option<String>,
+    /// Keyboard selection inside the open folder, by stable app id.
+    folder_sel: Option<String>,
     /// The folder name being edited.
     renaming: Option<String>,
     drop_hint: Option<DropHint>,
@@ -634,16 +876,42 @@ impl Menu {
         // Development aid for screenshots: START_MENU_PREVIEW=power|context|folder|search.
         let preview = std::env::var("START_MENU_PREVIEW").unwrap_or_default();
         let preview_query = if preview == "search" { "brave".to_string() } else { String::new() };
-        let preview_results = if preview_query.is_empty() {
-            Vec::new()
-        } else {
-            let mut results = search::search(&shell.read(cx).catalog.rows, &preview_query);
-            results.truncate(SEARCH_MAX);
-            results
+        let (preview_results, preview_folder, preview_context) = {
+            let shell = shell.read(cx);
+            let preview_results: Vec<String> = if preview_query.is_empty() {
+                Vec::new()
+            } else {
+                let mut indices = search::search(&shell.catalog.rows, &preview_query);
+                indices.truncate(SEARCH_MAX);
+                indices
+                    .into_iter()
+                    .filter_map(|i| shell.catalog.apps.get(i).map(|app| app.id.clone()))
+                    .collect()
+            };
+            let preview_folder = (preview == "folder")
+                .then(|| {
+                    resolve_pin_views(&shell.catalog, &shell.state).into_iter().find_map(|view| match view {
+                        PinView::Folder { key, apps, .. } => Some((
+                            key,
+                            apps.first()
+                                .and_then(|&i| shell.catalog.apps.get(i))
+                                .map(|app| app.id.clone()),
+                        )),
+                        PinView::App(_) => None,
+                    })
+                })
+                .flatten();
+            let preview_context = (preview == "context")
+                .then(|| shell.catalog.apps.first().map(|app| app.id.clone()))
+                .flatten()
+                .map(|id| (id, point(px(1100.), px(860.))));
+            (preview_results, preview_folder, preview_context)
         };
+        let preview_folder_key = preview_folder.as_ref().map(|(key, _)| key.clone());
+        let preview_folder_sel = preview_folder.and_then(|(_, first)| first);
         Self {
             power_open: preview == "power",
-            context_menu: (preview == "context").then(|| (0, point(px(1100.), px(860.)))),
+            context_menu: preview_context,
             shell,
             focus,
             caret: cx.new(Caret::new),
@@ -662,8 +930,8 @@ impl Menu {
                 duration: if motion_off(cx) { Duration::ZERO } else { OPEN_ANIMATION },
             },
             fade_gen: 0,
-            open_folder: (preview == "folder").then_some(0),
-            folder_sel: (preview == "folder").then_some(0),
+            open_folder: preview_folder_key,
+            folder_sel: preview_folder_sel,
             renaming: None,
             drop_hint: None,
             press: None,
@@ -695,6 +963,12 @@ impl Menu {
         if self.closing {
             return;
         }
+        // A folder name still being edited is committed on every close path
+        // (click outside, escape/deactivation, launch) before the view goes away.
+        self.commit_rename(cx);
+        self.shell.update(cx, |s, _| {
+            s.visibility.set_desired(false);
+        });
         self.closing = true;
         window.set_input_region(Some(&[]));
         crate::bar::menu_state_changed(false, cx);
@@ -721,6 +995,8 @@ impl Menu {
             shell.update(cx, |s, _cx| {
                 if s.menu == me {
                     s.menu = None;
+                    s.visibility.opening = None;
+                    s.visibility.set_desired(false);
                     #[cfg(all(target_os = "linux", target_env = "gnu"))]
                     s.reclaim_heap(Duration::from_millis(400), _cx);
                 }
@@ -734,75 +1010,113 @@ impl Menu {
             return;
         }
         self.closing = false;
+        self.shell.update(cx, |s, _| {
+            s.visibility.set_desired(true);
+        });
         window.set_input_region(None);
         crate::bar::menu_state_changed(true, cx);
         window.focus(&self.focus, cx);
         self.fade_to(1., OPEN_ANIMATION, cx);
     }
 
-    fn refresh_results(&mut self, cx: &App) {
+    fn refresh_results(&mut self, cx: &mut Context<Self>) {
         let catalog = self.catalog(cx);
-        self.results = search::search(&catalog.rows, &self.query);
-        self.results.truncate(SEARCH_MAX);
+        let selected_id = self.results.get(self.sel).cloned();
+        let new_results: Vec<String> = search::search(&catalog.rows, &self.query)
+            .into_iter()
+            .take(SEARCH_MAX)
+            .filter_map(|index| catalog.apps.get(index).map(|app| app.id.clone()))
+            .collect();
+        let result_ids: Vec<&str> = new_results.iter().map(String::as_str).collect();
+        self.sel = normalize_selection(self.sel, selected_id.as_deref(), &result_ids);
+        self.results = new_results;
+
+        // Drop a context menu whose app left the catalog; otherwise it re-resolves by id.
+        let stale_context = self
+            .context_menu
+            .as_ref()
+            .is_some_and(|(id, _)| !catalog.by_id.contains_key(id));
+        if stale_context {
+            self.context_menu = None;
+        }
+
+        // Re-resolve the open folder by its stable key and normalize its selection.
+        if self.open_folder.is_some() {
+            let resolved = self.resolved_open_folder(cx);
+            match resolved {
+                Some((_, PinView::Folder { apps, .. })) => {
+                    let folder_ids: Vec<String> = apps
+                        .iter()
+                        .filter_map(|&index| catalog.apps.get(index))
+                        .map(|app| app.id.clone())
+                        .collect();
+                    let ids: Vec<&str> = folder_ids.iter().map(String::as_str).collect();
+                    let selected = self.folder_sel.clone();
+                    if let Some(selected) = selected.as_deref() {
+                        let position = normalize_selection(0, Some(selected), &ids);
+                        self.folder_sel = folder_ids.get(position).cloned();
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    // The folder vanished or became invisible: commit a typed name if
+                    // possible, then clear the folder state safely.
+                    self.commit_rename(cx);
+                    self.open_folder = None;
+                    self.folder_sel = None;
+                    self.renaming = None;
+                }
+            }
+        }
+
+        if let Some((row, col)) = self.home_sel {
+            let rows = self.home_rows(cx);
+            let valid = rows
+                .get(row)
+                .and_then(HomeRow::items)
+                .is_some_and(|(items, _)| col < items.len());
+            if !valid {
+                self.home_sel = None;
+            }
+        }
     }
 
     fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
+        // Commit any folder rename before leaving the folder view.
+        self.commit_rename(cx);
         self.query = query;
+        self.results.clear();
         self.sel = 0;
         self.power_open = false;
         self.context_menu = None;
         // Typing searches; an open folder gives way.
         self.open_folder = None;
         self.folder_sel = None;
+        self.renaming = None;
         self.refresh_results(cx);
         cx.notify();
     }
 
     fn pin_views(&self, cx: &App) -> Vec<PinView> {
         let shell = self.shell.read(cx);
-        let known = |id: &String| shell.catalog.by_id.get(id).copied();
-        shell
-            .state
-            .pinned
-            .iter()
-            .filter_map(|pin| match pin {
-                Pin::App(id) => known(id).map(PinView::App),
-                Pin::Folder { name, apps } => {
-                    let apps: Vec<usize> = apps.iter().filter_map(known).collect();
-                    let key = shell.catalog.apps.get(*apps.first()?)?.id.clone();
-                    Some(PinView::Folder { key, name: name.clone().into(), apps })
-                }
-            })
-            .collect()
+        resolve_pin_views(&shell.catalog, &shell.state)
     }
 
     /// The home page as one continuous list: pinned, then every app.
     fn home_rows(&self, cx: &App) -> Vec<HomeRow> {
-        let catalog = self.catalog(cx);
-        let n_pins = self.pin_views(cx).len();
-        let mut rows = vec![HomeRow::Gap(12.), HomeRow::Header(Section::Pinned)];
-        if n_pins == 0 {
-            rows.push(HomeRow::Hint("Перетащите сюда приложение или закрепите его через правый клик."));
-        } else {
-            let shown = if self.pins_expanded { n_pins } else { n_pins.min(GRID_COLS * PIN_ROWS) };
-            let pins: Vec<usize> = (0..shown).collect();
-            rows.extend(pins.chunks(GRID_COLS).map(|c| HomeRow::Pins(c.to_vec())));
-        }
-        rows.push(HomeRow::Gap(18.));
-        rows.push(HomeRow::Header(Section::All));
-        let all: Vec<usize> = (0..catalog.apps.len()).collect();
-        rows.extend(all.chunks(GRID_COLS).map(|c| HomeRow::Tiles(c.to_vec())));
-        rows.push(HomeRow::Gap(16.));
-        rows
+        let shell = self.shell.read(cx);
+        home_rows_for(&shell.catalog, &shell.state, self.pins_expanded)
     }
 
     fn all_header_row(rows: &[HomeRow]) -> Option<usize> {
         rows.iter().position(|r| matches!(r, HomeRow::Header(Section::All)))
     }
 
-    fn launch(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn launch(&mut self, app_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let catalog = self.catalog(cx);
+        let Some(&index) = catalog.by_id.get(app_id) else { return };
         let Some(app) = catalog.apps.get(index) else { return };
+        self.commit_rename(cx);
         apps::launch(app);
         let id = app.id.clone();
         self.shell.update(cx, |s, _| {
@@ -812,10 +1126,12 @@ impl Menu {
         self.close(window, cx);
     }
 
-    fn toggle_pin(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn toggle_pin(&mut self, app_id: &str, cx: &mut Context<Self>) {
         let catalog = self.catalog(cx);
-        let Some(app) = catalog.apps.get(index) else { return };
-        let id = app.id.clone();
+        if !catalog.by_id.contains_key(app_id) {
+            return;
+        }
+        let id = app_id.to_string();
         self.shell.update(cx, |s, cx| {
             s.state.toggle_pin(&id);
             s.state.save();
@@ -833,14 +1149,29 @@ impl Menu {
 
     fn activate(&mut self, picked: Picked, keyboard: bool, window: &mut Window, cx: &mut Context<Self>) {
         match picked {
-            Picked::App(i) => self.launch(i, window, cx),
-            Picked::Folder(v) => self.open_folder(v, keyboard, cx),
+            Picked::App(id) => self.launch(&id, window, cx),
+            Picked::Folder(key) => self.open_folder_key(&key, keyboard, cx),
         }
     }
 
-    fn open_folder(&mut self, v: usize, keyboard: bool, cx: &mut Context<Self>) {
-        self.open_folder = Some(v);
-        self.folder_sel = keyboard.then_some(0);
+    fn open_folder_key(&mut self, key: &str, keyboard: bool, cx: &mut Context<Self>) {
+        let current_key = {
+            let shell = self.shell.read(cx);
+            visible_folder_key(&shell.catalog, &shell.state, key)
+        };
+        let Some(current_key) = current_key else { return };
+        self.commit_rename(cx);
+        let catalog = self.catalog(cx);
+        let views = self.pin_views(cx);
+        let first_id = views.iter().find_map(|view| match view {
+            PinView::Folder { key, apps, .. } if key == &current_key => apps
+                .first()
+                .and_then(|&index| catalog.apps.get(index))
+                .map(|app| app.id.clone()),
+            _ => None,
+        });
+        self.open_folder = Some(current_key);
+        self.folder_sel = if keyboard { first_id } else { None };
         self.renaming = None;
         self.context_menu = None;
         self.power_open = false;
@@ -855,11 +1186,24 @@ impl Menu {
         cx.notify();
     }
 
+    /// Resolves the open folder by its stable key: the current pin-view index and view.
+    fn resolved_open_folder(&self, cx: &App) -> Option<(usize, PinView)> {
+        let stored = self.open_folder.as_deref()?;
+        let shell = self.shell.read(cx);
+        let key = visible_folder_key(&shell.catalog, &shell.state, stored)?;
+        let views = resolve_pin_views(&shell.catalog, &shell.state);
+        let index = views.iter().position(|view| match view {
+            PinView::Folder { key: candidate, .. } => candidate == &key,
+            PinView::App(_) => false,
+        })?;
+        let view = views.into_iter().nth(index)?;
+        Some((index, view))
+    }
+
     fn folder_key(&self, cx: &App) -> Option<String> {
-        match self.pin_views(cx).into_iter().nth(self.open_folder?)? {
-            PinView::Folder { key, .. } => Some(key),
-            PinView::App(_) => None,
-        }
+        let stored = self.open_folder.as_deref()?;
+        let shell = self.shell.read(cx);
+        folder_key_containing(&shell.state, stored)
     }
 
     fn commit_rename(&mut self, cx: &mut Context<Self>) {
@@ -880,17 +1224,8 @@ impl Menu {
         cx.notify();
         if press.is_some_and(|p| (window.mouse_position() - p).magnitude() < CLICK_SLOP) {
             let picked = match &item.what {
-                Dragged::App(_) => Picked::App(item.apps[0]),
-                Dragged::Folder(key) => {
-                    let views = self.pin_views(cx);
-                    let Some(v) = views
-                        .iter()
-                        .position(|p| matches!(p, PinView::Folder { key: k, .. } if k == key))
-                    else {
-                        return;
-                    };
-                    Picked::Folder(v)
-                }
+                Dragged::App(id) => Picked::App(id.clone()),
+                Dragged::Folder(key) => Picked::Folder(key.clone()),
             };
             self.activate(picked, false, window, cx);
             return;
@@ -906,8 +1241,10 @@ impl Menu {
         });
         if changed {
             self.home_sel = None;
-            // The open folder's index may now point at another pin.
+            // A drop outside the open folder closes it; inside, the stable key survives
+            // and refresh_results normalizes the selected app.
             if self.open_folder.is_some() && !matches!(hint.at, DropAt::InFolder { .. }) {
+                self.commit_rename(cx);
                 self.open_folder = None;
                 self.folder_sel = None;
             }
@@ -997,13 +1334,21 @@ impl Menu {
     }
 
     /// What the keyboard selection points at, if anything.
+    /// What the keyboard selection points at, if anything.
     fn picked(&self, cx: &App) -> Option<Picked> {
+        let catalog = self.catalog(cx);
         if !self.query.is_empty() {
-            return self.results.get(self.sel).copied().map(Picked::App);
+            return self.results.get(self.sel).cloned().map(Picked::App);
         }
-        if let Some(v) = self.open_folder {
-            let PinView::Folder { apps, .. } = self.pin_views(cx).into_iter().nth(v)? else { return None };
-            return apps.get(self.folder_sel?).copied().map(Picked::App);
+        if self.open_folder.is_some() {
+            let (_, view) = self.resolved_open_folder(cx)?;
+            let PinView::Folder { apps, .. } = view else { return None };
+            let selected = self.folder_sel.as_deref()?;
+            let app = apps
+                .iter()
+                .filter_map(|&index| catalog.apps.get(index))
+                .find(|app| app.id.as_str() == selected)?;
+            return Some(Picked::App(app.id.clone()));
         }
         let (r, c) = self.home_sel?;
         let rows = self.home_rows(cx);
@@ -1011,33 +1356,44 @@ impl Menu {
         let item = *row.items()?.0.get(c)?;
         Some(match row {
             HomeRow::Pins(_) => match self.pin_views(cx).into_iter().nth(item)? {
-                PinView::App(i) => Picked::App(i),
-                PinView::Folder { .. } => Picked::Folder(item),
+                PinView::App(index) => Picked::App(catalog.apps.get(index)?.id.clone()),
+                PinView::Folder { key, .. } => Picked::Folder(key),
             },
-            _ => Picked::App(item),
+            _ => Picked::App(catalog.apps.get(item)?.id.clone()),
         })
     }
 
     fn move_selection(&mut self, key: &str, cx: &mut Context<Self>) {
-        if let Some(v) = self.open_folder {
-            let n = match self.pin_views(cx).into_iter().nth(v) {
-                Some(PinView::Folder { apps, .. }) => apps.len(),
-                _ => 0,
-            };
+        if self.open_folder.is_some() {
+            let resolved = self.resolved_open_folder(cx);
+            let Some((_, PinView::Folder { apps, .. })) = resolved else { return };
+            let n = apps.len();
             if n == 0 {
                 return;
             }
-            let Some(s) = self.folder_sel else {
-                self.folder_sel = Some(0);
+            let catalog = self.catalog(cx);
+            let current = self.folder_sel.as_deref().and_then(|id| {
+                apps.iter()
+                    .position(|&index| catalog.apps.get(index).is_some_and(|app| app.id.as_str() == id))
+            });
+            let Some(s) = current else {
+                self.folder_sel = apps
+                    .first()
+                    .and_then(|&index| catalog.apps.get(index))
+                    .map(|app| app.id.clone());
                 return;
             };
-            self.folder_sel = Some(match key {
+            let next = match key {
                 "left" => s.saturating_sub(1),
                 "right" => (s + 1).min(n - 1),
                 "up" if s >= FOLDER_COLS => s - FOLDER_COLS,
                 "down" if s + FOLDER_COLS < n => s + FOLDER_COLS,
                 _ => s,
-            });
+            };
+            self.folder_sel = apps
+                .get(next)
+                .and_then(|&index| catalog.apps.get(index))
+                .map(|app| app.id.clone());
             return;
         }
         if !self.query.is_empty() {
@@ -1045,12 +1401,13 @@ impl Menu {
             if n == 0 {
                 return;
             }
+            let cur = self.sel.min(n - 1);
             self.sel = match key {
-                "up" => self.sel.saturating_sub(1),
-                "down" => (self.sel + 1).min(n - 1),
-                "pageup" => self.sel.saturating_sub(8),
-                "pagedown" => (self.sel + 8).min(n - 1),
-                _ => self.sel,
+                "up" => cur.saturating_sub(1),
+                "down" => (cur + 1).min(n - 1),
+                "pageup" => cur.saturating_sub(8),
+                "pagedown" => (cur + 8).min(n - 1),
+                _ => cur,
             };
             return;
         }
@@ -1245,24 +1602,26 @@ impl Menu {
         }
     }
 
-    /// Right click opens the context menu for app `index`.
+    /// Right click opens the context menu for the app with this stable id.
     fn context_listener(
-        index: usize,
+        app_id: String,
         cx: &mut Context<Self>,
     ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
         cx.listener(move |menu: &mut Menu, ev: &MouseDownEvent, _, cx| {
             menu.power_open = false;
-            menu.context_menu = Some((index, ev.position));
+            menu.context_menu = Some((app_id.clone(), ev.position));
             cx.stop_propagation();
             cx.notify();
         })
     }
 
     fn launch_listener(
-        index: usize,
+        app_id: String,
         cx: &mut Context<Self>,
     ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
-        cx.listener(move |menu: &mut Menu, _: &ClickEvent, window, cx| menu.launch(index, window, cx))
+        cx.listener(move |menu: &mut Menu, _: &ClickEvent, window, cx| {
+            menu.launch(&app_id, window, cx)
+        })
     }
 
     /// The archive masthead: an inverted START tab, then the surface name, with the
@@ -1290,12 +1649,12 @@ impl Menu {
                             .flex()
                             .items_center()
                             .bg(theme::paper())
-                            .child(theme::tracked("START", 9., 1.2, gpui::FontWeight::SEMIBOLD, theme::on_paper()))
+                            .child(tracked("START", 9., 1.2, gpui::FontWeight::SEMIBOLD, theme::on_paper()))
                             .child(theme::marker(sp(4.).into())),
                     )
-                    .child(theme::tracked("ARCHIVE", 9., 1.5, gpui::FontWeight::NORMAL, text3())),
+                    .child(tracked("ARCHIVE", 9., 1.5, gpui::FontWeight::NORMAL, text3())),
             )
-            .child(theme::tracked("LOCAL INDEX", 8., 1.2, gpui::FontWeight::NORMAL, text3()))
+            .child(tracked("LOCAL INDEX", 8., 1.2, gpui::FontWeight::NORMAL, text3()))
             .into_any_element()
     }
 
@@ -1341,12 +1700,12 @@ impl Menu {
                     .justify_center()
                     .border_r_1()
                     .border_color(stroke())
-                    .child(theme::tracked("FIND", 9., 1.2, gpui::FontWeight::MEDIUM, text3())),
+                    .child(tracked("FIND", 9., 1.2, gpui::FontWeight::MEDIUM, text3())),
             )
             .child(div().w(sp(12.)).flex_none())
             .child(div().text_size(sp(13.)).text_color(accent()).child(">"))
             .child(div().ml(sp(7.)).flex_1().min_w_0().text_size(sp(13.)).child(text))
-            .child(div().pr(sp(12.)).child(theme::tracked(&format!("{count:02}"), 8., 1.2, gpui::FontWeight::NORMAL, text3())))
+            .child(div().pr(sp(12.)).child(tracked(&format!("{count:02}"), 8., 1.2, gpui::FontWeight::NORMAL, text3())))
             .into_any_element()
     }
 
@@ -1360,7 +1719,7 @@ impl Menu {
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> AnyElement {
         let icon_el = svg().path(icon).size(sp(9.)).flex_none().text_color(text2());
-        let label_el = theme::tracked(label, 9., 1.0, gpui::FontWeight::NORMAL, text2());
+        let label_el = tracked(label, 9., 1.0, gpui::FontWeight::NORMAL, text2());
         let mut el = div()
             .id(id)
             .h(sp(21.))
@@ -1410,6 +1769,10 @@ impl Menu {
             .items_center()
             .pt(sp(TILE_PAD_TOP))
             .gap(sp(TILE_GAP))
+            // The frame is always reserved so a drop target's accent border does not
+            // shift the tile's contents; outside a drag it is transparent.
+            .border_1()
+            .border_color(gpui::transparent_black())
             .when(selected, |d| d.bg(hover_bg()))
             .hover(|s| s.bg(hover_bg()))
             // Only the fill changes on press: fading the whole tile made the icon look disabled.
@@ -1486,9 +1849,9 @@ impl Menu {
         let app = &catalog.apps[i];
         let selected = self.home_sel == Some((r, c));
         Self::tile_frame(("tile", r * GRID_COLS + c), selected, i + 1, Self::app_icon(app, 32.), app.name.clone().into())
-            .on_click(Self::launch_listener(i, cx))
+            .on_click(Self::launch_listener(app.id.clone(), cx))
             .on_mouse_down(MouseButton::Left, Self::press_listener(cx))
-            .on_mouse_down(MouseButton::Right, Self::context_listener(i, cx))
+            .on_mouse_down(MouseButton::Right, Self::context_listener(app.id.clone(), cx))
             .on_drag(Self::app_drag(i, app, false), Self::drag_preview(catalog.clone()))
             .into_any_element()
     }
@@ -1515,7 +1878,7 @@ impl Menu {
         };
         let view = pin.clone();
         let mut tile = Self::tile_frame(("pin", v), selected, v + 1, glyph, label)
-            .when(mark == Some(Mark::Into(v)), |d| d.bg(rgba(0x60cdff1f)).border_color(accent()))
+            .when(mark == Some(Mark::Into(v)), |d| d.bg(theme::mark_bg()).border_color(accent()))
             .when(mark == Some(Mark::Before(v)), |d| d.child(Self::drop_bar(true)))
             .when(mark == Some(Mark::After(v)), |d| d.child(Self::drop_bar(false)))
             .on_mouse_down(MouseButton::Left, Self::press_listener(cx))
@@ -1529,10 +1892,15 @@ impl Menu {
                 menu.set_hint(hint, cx);
             }));
         tile = match pin {
-            PinView::App(i) => tile
-                .on_click(Self::launch_listener(*i, cx))
-                .on_mouse_down(MouseButton::Right, Self::context_listener(*i, cx)),
-            PinView::Folder { .. } => tile.on_click(cx.listener(move |menu, _, _, cx| menu.open_folder(v, false, cx))),
+            PinView::App(i) => {
+                let app_id = catalog.apps[*i].id.clone();
+                tile.on_click(Self::launch_listener(app_id.clone(), cx))
+                    .on_mouse_down(MouseButton::Right, Self::context_listener(app_id, cx))
+            }
+            PinView::Folder { key, .. } => {
+                let key = key.clone();
+                tile.on_click(cx.listener(move |menu, _, _, cx| menu.open_folder_key(&key, false, cx)))
+            }
         };
         tile.into_any_element()
     }
@@ -1561,6 +1929,24 @@ impl Menu {
         for (r, row) in rows.iter().enumerate() {
             let el = match row {
                 HomeRow::Gap(h) => div().h(sp(*h)).flex_none().into_any_element(),
+                HomeRow::EndZone(h) => {
+                    let zone = div()
+                        .relative()
+                        .h(sp(*h))
+                        .flex_none()
+                        .when(end_marked, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .left(sp(32.))
+                                    .right(sp(32.))
+                                    .top(sp(8.))
+                                    .h(sp(1.))
+                                    .bg(accent()),
+                            )
+                        });
+                    self.end_zone(zone, cx).into_any_element()
+                }
                 // Only the empty pinned section has a hint; it takes drops.
                 HomeRow::Hint(text) => self
                     .end_zone(
@@ -1630,7 +2016,7 @@ impl Menu {
                                 .gap(sp(9.))
                                 .child(div().text_size(sp(8.)).text_color(text3()).child(number))
                                 .child(div().w(sp(14.)).h(sp(1.)).bg(theme::rule_strong()))
-                                .child(theme::tracked(title, 9., 1.3, gpui::FontWeight::MEDIUM, text2())),
+                                .child(tracked(title, 9., 1.3, gpui::FontWeight::MEDIUM, text2())),
                         )
                         .child(
                             div()
@@ -1666,7 +2052,12 @@ impl Menu {
 
     fn render_search(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let catalog = self.catalog(cx);
-        if self.results.is_empty() {
+        let resolved: Vec<(String, usize)> = self
+            .results
+            .iter()
+            .filter_map(|id| catalog.by_id.get(id).copied().map(|index| (id.clone(), index)))
+            .collect();
+        if resolved.is_empty() {
             return div()
                 .flex()
                 .flex_col()
@@ -1674,7 +2065,7 @@ impl Menu {
                 .px(sp(32.))
                 .pt(sp(25.))
                 .gap(sp(10.))
-                .child(theme::tracked("NO MATCHES", 9., 1.3, gpui::FontWeight::MEDIUM, text3()))
+                .child(tracked("NO MATCHES", 9., 1.3, gpui::FontWeight::MEDIUM, text3()))
                 .child(
                     div()
                         .text_size(sp(12.))
@@ -1683,10 +2074,11 @@ impl Menu {
                 )
                 .into_any_element();
         }
-        let sel = self.sel.min(self.results.len() - 1);
-        let best = self.results[0];
+        let sel = self.sel.min(resolved.len() - 1);
+        let best_id = resolved[0].0.clone();
+        let best_index = resolved[0].1;
 
-        let row = |pos: usize, i: usize, big: bool, cx: &mut Context<Self>| {
+        let row = |pos: usize, app_id: String, i: usize, big: bool, cx: &mut Context<Self>| {
             let app = &catalog.apps[i];
             let selected = pos == sel;
             let mut row = div()
@@ -1701,8 +2093,8 @@ impl Menu {
                 .when(selected, |d| d.bg(hover_bg()))
                 .hover(|s| s.bg(hover_bg()))
                 .active(|s| s.bg(press_bg()))
-                .on_click(Self::launch_listener(i, cx))
-                .on_mouse_down(MouseButton::Right, Self::context_listener(i, cx))
+                .on_click(Self::launch_listener(app_id.clone(), cx))
+                .on_mouse_down(MouseButton::Right, Self::context_listener(app_id, cx))
                 .child(
                     div()
                         .w(sp(17.))
@@ -1739,13 +2131,13 @@ impl Menu {
                 .items_center()
                 .border_b_1()
                 .border_color(stroke())
-                .child(theme::tracked(text, 9., 1.3, gpui::FontWeight::MEDIUM, text3()))
+                .child(tracked(text, 9., 1.3, gpui::FontWeight::MEDIUM, text3()))
         };
 
-        let rest: Vec<_> = self.results[1..]
+        let rest: Vec<_> = resolved[1..]
             .iter()
             .enumerate()
-            .map(|(k, &i)| row(k + 1, i, false, cx))
+            .map(|(k, (id, i))| row(k + 1, id.clone(), *i, false, cx))
             .collect();
         let left = div()
             .id("results")
@@ -1755,11 +2147,12 @@ impl Menu {
             .flex_col()
             .overflow_y_scroll()
             .child(caption("BEST MATCH"))
-            .child(row(0, best, true, cx))
+            .child(row(0, best_id, best_index, true, cx))
             .when(!rest.is_empty(), |d| d.child(caption("APPLICATIONS")).children(rest));
 
-        let chosen = self.results[sel];
-        let app = &catalog.apps[chosen];
+        let chosen_id = resolved[sel].0.clone();
+        let chosen_index = resolved[sel].1;
+        let app = &catalog.apps[chosen_index];
         let pinned = self.shell.read(cx).state.is_pinned(&app.id);
         let action = |id: &'static str, number: usize, icon: &'static str, label: &'static str| {
             div()
@@ -1805,7 +2198,7 @@ impl Menu {
                             .text_center()
                             .child(app.name.clone()),
                     )
-                    .child(theme::tracked("APPLICATION", 8., 1.2, gpui::FontWeight::NORMAL, text3())),
+                    .child(tracked("APPLICATION", 8., 1.2, gpui::FontWeight::NORMAL, text3())),
             )
             .child(div().h(sp(1.)).bg(stroke()))
             .child(
@@ -1813,7 +2206,7 @@ impl Menu {
                     .p(sp(7.))
                     .flex()
                     .flex_col()
-                    .child(action("open", 1, assets::OPEN, "Открыть").on_click(Self::launch_listener(chosen, cx)))
+                    .child(action("open", 1, assets::OPEN, "Открыть").on_click(Self::launch_listener(chosen_id.clone(), cx)))
                     .child(
                         action(
                             "pin",
@@ -1821,7 +2214,10 @@ impl Menu {
                             if pinned { assets::UNPIN } else { assets::PIN },
                             if pinned { "Открепить от начального экрана" } else { "Закрепить на начальном экране" },
                         )
-                        .on_click(cx.listener(move |menu, _, _, cx| menu.toggle_pin(chosen, cx))),
+                        .on_click({
+                            let pin_id = chosen_id.clone();
+                            cx.listener(move |menu, _, _, cx| menu.toggle_pin(&pin_id, cx))
+                        }),
                     ),
             )
             .when_some(app.comment.clone(), |d, comment| {
@@ -1846,7 +2242,7 @@ impl Menu {
                     .gap(sp(10.))
                     .border_t_1()
                     .border_color(stroke())
-                    .child(theme::tracked("ENTRY", 8., 1.2, gpui::FontWeight::NORMAL, text3()))
+                    .child(tracked("ENTRY", 8., 1.2, gpui::FontWeight::NORMAL, text3()))
                     .child(div().min_w_0().truncate().text_size(sp(9.)).text_color(text3()).child(app.id.clone())),
             );
 
@@ -1898,7 +2294,7 @@ impl Menu {
                             .flex()
                             .flex_col()
                             .gap(sp(1.))
-                            .child(theme::tracked("SESSION", 9., 1.2, gpui::FontWeight::NORMAL, text3()))
+                            .child(tracked("SESSION", 9., 1.2, gpui::FontWeight::NORMAL, text3()))
                             .child(div().text_size(sp(11.)).text_color(text1()).child(user)),
                     ),
             )
@@ -1922,7 +2318,7 @@ impl Menu {
                         cx.notify();
                     }))
                     .child(svg().path(assets::POWER).size(sp(12.)).flex_none().text_color(if self.power_open { accent() } else { text2() }))
-                    .child(theme::tracked("POWER", 9., 1.1, gpui::FontWeight::NORMAL, text2()))
+                    .child(tracked("POWER", 9., 1.1, gpui::FontWeight::NORMAL, text2()))
                     .when(self.power_open, |d| d.child(theme::marker(sp(4.).into()))),
             )
             .into_any_element()
@@ -1954,7 +2350,7 @@ impl Menu {
             .bg(theme::paper())
             .text_color(theme::on_paper())
             .child(div().min_w_0().truncate().text_size(sp(11.)).font_weight(gpui::FontWeight::MEDIUM).child(name.into()))
-            .child(theme::tracked(tag, 9., 1.1, gpui::FontWeight::NORMAL, theme::on_paper()))
+            .child(tracked(tag, 9., 1.1, gpui::FontWeight::NORMAL, theme::on_paper()))
             .into_any_element()
     }
 
@@ -1980,9 +2376,10 @@ impl Menu {
 
     /// The open folder over the panel: a name you can click to edit, and its apps.
     /// Dragging an app past the folder's edge closes it, so the app can go anywhere.
-    fn render_folder(&mut self, v: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_folder(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let catalog = self.catalog(cx);
-        let PinView::Folder { name, apps, .. } = self.pin_views(cx).into_iter().nth(v)? else { return None };
+        let (v, view) = self.resolved_open_folder(cx)?;
+        let PinView::Folder { name, apps, .. } = view else { return None };
         let mark = self.drop_hint.as_ref().map(|h| h.mark);
 
         let title: AnyElement = match &self.renaming {
@@ -2023,12 +2420,13 @@ impl Menu {
             .map(|(k, &i)| {
                 let app = &catalog.apps[i];
                 let id = app.id.clone();
-                Self::tile_frame(("folder-tile", k), self.folder_sel == Some(k), k + 1, Self::app_icon(app, 32.), app.name.clone().into())
+                let selected = self.folder_sel.as_deref() == Some(id.as_str());
+                Self::tile_frame(("folder-tile", k), selected, k + 1, Self::app_icon(app, 32.), app.name.clone().into())
                     .when(mark == Some(Mark::FolderBefore(k)), |d| d.child(Self::drop_bar(true)))
                     .when(mark == Some(Mark::FolderAfter(k)), |d| d.child(Self::drop_bar(false)))
-                    .on_click(Self::launch_listener(i, cx))
+                    .on_click(Self::launch_listener(id.clone(), cx))
                     .on_mouse_down(MouseButton::Left, Self::press_listener(cx))
-                    .on_mouse_down(MouseButton::Right, Self::context_listener(i, cx))
+                    .on_mouse_down(MouseButton::Right, Self::context_listener(id.clone(), cx))
                     .on_drag(Self::app_drag(i, app, true), Self::drag_preview(catalog.clone()))
                     .on_drag_move(cx.listener(move |menu, ev: &DragMoveEvent<DragItem>, _, cx| {
                         let pos = ev.event.position;
@@ -2144,15 +2542,18 @@ impl Menu {
 
     fn render_context_menu(
         &mut self,
-        index: usize,
+        app_id: &str,
         position: Point<Pixels>,
         shown: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let catalog = self.catalog(cx);
-        let app = catalog.apps.get(index);
-        let pinned = app.is_some_and(|a| self.shell.read(cx).state.is_pinned(&a.id));
-        let name = app.map(|a| a.name.clone()).unwrap_or_default();
+        let Some(&index) = catalog.by_id.get(app_id) else {
+            return div().into_any_element();
+        };
+        let app = &catalog.apps[index];
+        let pinned = self.shell.read(cx).state.is_pinned(&app.id);
+        let name = app.name.clone();
         deferred(
             anchored().position(position).snap_to_window().child(
                 div().min_w(sp(268.)).opacity(shown).child(
@@ -2164,7 +2565,7 @@ impl Menu {
                         .child(Self::flyout_header(name, "APP"))
                         .child(
                             Self::flyout_item("ctx-open", 1, assets::OPEN, "Открыть")
-                                .on_click(Self::launch_listener(index, cx)),
+                                .on_click(Self::launch_listener(app_id.to_string(), cx)),
                         )
                         .child(
                             Self::flyout_item(
@@ -2173,7 +2574,10 @@ impl Menu {
                                 if pinned { assets::UNPIN } else { assets::PIN },
                                 if pinned { "Открепить от начального экрана" } else { "Закрепить на начальном экране" },
                             )
-                            .on_click(cx.listener(move |menu, _, _, cx| menu.toggle_pin(index, cx))),
+                            .on_click({
+                                let id = app_id.to_string();
+                                cx.listener(move |menu, _, _, cx| menu.toggle_pin(&id, cx))
+                            }),
                         ),
                 ),
             ),
@@ -2200,11 +2604,12 @@ impl Render for Menu {
             self.render_home(cx).into_any_element()
         };
         let folder = match self.open_folder {
-            Some(v) if self.query.is_empty() => self.render_folder(v, cx),
+            Some(_) if self.query.is_empty() => self.render_folder(cx),
             _ => None,
         };
         if self.open_folder.is_some() && folder.is_none() {
             // The folder went away (its apps were uninstalled or moved out).
+            self.commit_rename(cx);
             self.open_folder = None;
             self.folder_sel = None;
             self.renaming = None;
@@ -2212,7 +2617,8 @@ impl Render for Menu {
         let power = self.power_open.then(|| self.render_power_flyout(cx));
         let context = self
             .context_menu
-            .map(|(index, position)| self.render_context_menu(index, position, shown, cx));
+            .clone()
+            .map(|(id, position)| self.render_context_menu(&id, position, shown, cx));
 
         let panel = div()
             .relative()
@@ -2274,5 +2680,125 @@ impl Render for Menu {
             .text_color(text1())
             .child(panel)
             .children(context)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(id: &str) -> AppEntry {
+        AppEntry { id: id.to_string(), name: id.to_string(), ..Default::default() }
+    }
+
+    fn catalog(ids: &[&str]) -> Catalog {
+        let apps: Vec<AppEntry> = ids.iter().map(|id| app(id)).collect();
+        let rows = apps.iter().map(SearchRow::new).collect();
+        let by_id = ids.iter().enumerate().map(|(i, id)| (id.to_string(), i)).collect();
+        Catalog { apps, rows, by_id }
+    }
+
+    fn state(pinned: Vec<Pin>) -> State {
+        State { version: 3, pinned, recent: Vec::new() }
+    }
+
+    #[test]
+    fn visibility_is_idempotent_and_toggles_desired_state() {
+        let mut vis = VisibilityState::default();
+        assert_eq!(vis.set_desired(true), 1);
+        assert_eq!(vis.set_desired(true), 1);
+        assert!(!vis.toggle());
+        assert_eq!(vis.set_desired(false), 2);
+        assert_eq!(vis.set_desired(true), 3);
+        assert!(!vis.toggle());
+        assert!(!vis.desired);
+    }
+
+    #[test]
+    fn hide_cancels_an_opening_request_and_finish_clears_it() {
+        let mut vis = VisibilityState::default();
+        vis.set_desired(true);
+        let request = vis.begin_open().unwrap();
+        assert!(vis.begin_open().is_none());
+        vis.set_desired(false);
+        assert!(vis.finish_open(request));
+        assert_eq!(vis.opening, None);
+        assert!(!vis.desired);
+        assert!(!vis.finish_open(request));
+    }
+
+    #[test]
+    fn failed_old_open_keeps_newer_show_intent() {
+        let mut vis = VisibilityState::default();
+        vis.set_desired(true);
+        let old = vis.begin_open().unwrap();
+        vis.set_desired(false);
+        vis.set_desired(true);
+        vis.open_failed(old);
+        assert_eq!(vis.opening, None);
+        assert!(vis.desired);
+    }
+
+    #[test]
+    fn pin_views_keep_a_stable_folder_key_and_skip_hidden_folders() {
+        let catalog = catalog(&["a", "b", "c"]);
+        let state = state(vec![
+            Pin::Folder {
+                name: "F".into(),
+                apps: vec!["missing".into(), "a".into(), "b".into()],
+            },
+            Pin::App("c".into()),
+            Pin::Folder { name: "G".into(), apps: vec!["gone".into()] },
+        ]);
+        let views = resolve_pin_views(&catalog, &state);
+        assert_eq!(views.len(), 2);
+        match &views[0] {
+            PinView::Folder { key, apps, .. } => {
+                assert_eq!(key.as_str(), "missing");
+                assert_eq!(apps.as_slice(), &[0, 1]);
+            }
+            PinView::App(_) => panic!("first pin should be a folder"),
+        }
+        assert!(matches!(views[1], PinView::App(2)));
+        assert_eq!(visible_folder_key(&catalog, &state, "b").as_deref(), Some("missing"));
+        assert_eq!(folder_key_containing(&state, "b").as_deref(), Some("missing"));
+    }
+
+    #[test]
+    fn selection_by_stable_id_and_clamping() {
+        assert_eq!(normalize_selection(1, Some("b"), &["c", "a", "b"]), 2);
+        assert_eq!(normalize_selection(2, Some("x"), &["c", "a"]), 1);
+        assert_eq!(normalize_selection(5, None, &[]), 0);
+        assert_eq!(normalize_selection(0, Some("a"), &["a", "b"]), 0);
+    }
+
+    fn has_end_zone(rows: &[HomeRow]) -> bool {
+        rows.iter().any(|row| matches!(row, HomeRow::EndZone(_)))
+    }
+
+    #[test]
+    fn end_drop_zone_exists_for_full_pin_rows_including_multiples() {
+        let catalog = catalog(&["a", "b", "c", "d", "e", "f"]);
+        let mut pins = Vec::new();
+        for id in ["a", "b", "c", "d", "e"] {
+            pins.push(Pin::App(id.into()));
+        }
+        let partial = state(pins.clone());
+        assert!(!has_end_zone(&home_rows_for(&catalog, &partial, false)));
+
+        pins.push(Pin::App("f".into()));
+        let six = state(pins.clone());
+        let rows = home_rows_for(&catalog, &six, false);
+        assert!(has_end_zone(&rows));
+        assert!(rows.iter().all(|row| !matches!(row, HomeRow::EndZone(_)) || row.items().is_none()));
+
+        for _ in 0..6 {
+            pins.push(Pin::App("a".into()));
+        }
+        let twelve = state(pins.clone());
+        assert!(has_end_zone(&home_rows_for(&catalog, &twelve, false)));
+        pins.push(Pin::App("b".into()));
+        let thirteen = state(pins);
+        assert!(!has_end_zone(&home_rows_for(&catalog, &thirteen, true)));
     }
 }

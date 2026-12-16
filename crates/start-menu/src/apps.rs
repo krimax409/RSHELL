@@ -227,9 +227,13 @@ fn parse_entry(
     let localized = |key: &str| {
         locales
             .iter()
-            .find_map(|l| fields.get(format!("{key}[{l}]").as_str()).map(|v| unescape_value(v)))
-            .or_else(|| get(key))
-            .filter(|v| !v.is_empty())
+            .find_map(|l| {
+                fields
+                    .get(format!("{key}[{l}]").as_str())
+                    .map(|v| unescape_value(v))
+                    .filter(|v| !v.is_empty())
+            })
+            .or_else(|| get(key).filter(|v| !v.is_empty()))
     };
     let is_true = |key: &str| fields.get(key).is_some_and(|v| *v == "true");
 
@@ -251,7 +255,7 @@ fn parse_entry(
             return None;
         }
 
-    let name = localized("Name")?;
+    let name = localized("Name").unwrap_or_else(|| id.to_string());
     let icon = get("Icon").filter(|s| !s.is_empty());
     let exec = parse_exec(&get("Exec")?, &name, icon.as_deref(), file);
     if exec.is_empty() {
@@ -282,10 +286,11 @@ fn program_exists(program: &str, path_dirs: &[PathBuf]) -> bool {
 }
 
 /// Splits an `Exec` value into argv and expands field codes (Desktop Entry spec, "The Exec key").
-/// The menu passes no files or URLs, so `%f %F %u %U` and deprecated codes are dropped.
+/// The menu passes no files or URLs, so standalone `%f %F %u %U` and deprecated codes are dropped.
 pub fn parse_exec(exec: &str, name: &str, icon: Option<&str>, file: &Path) -> Vec<String> {
     // Tokenize: double quotes group, and inside them \" \` \$ \\ are escapes.
-    let mut tokens: Vec<(String, bool)> = Vec::new();
+    // Explicit empty quotes are kept as an empty argument.
+    let mut tokens: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut in_token = false;
     let mut quoted = false;
@@ -305,7 +310,7 @@ pub fn parse_exec(exec: &str, name: &str, icon: Option<&str>, file: &Path) -> Ve
             in_token = true;
         } else if c.is_whitespace() {
             if in_token {
-                tokens.push((std::mem::take(&mut cur), true));
+                tokens.push(std::mem::take(&mut cur));
                 in_token = false;
             }
         } else {
@@ -314,11 +319,11 @@ pub fn parse_exec(exec: &str, name: &str, icon: Option<&str>, file: &Path) -> Ve
         }
     }
     if in_token {
-        tokens.push((cur, true));
+        tokens.push(cur);
     }
 
     let mut argv = Vec::new();
-    for (token, _) in tokens {
+    for token in tokens {
         match token.as_str() {
             "%f" | "%F" | "%u" | "%U" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m" => continue,
             "%i" => {
@@ -341,10 +346,15 @@ pub fn parse_exec(exec: &str, name: &str, icon: Option<&str>, file: &Path) -> Ve
                 Some('%') => out.push('%'),
                 Some('c') => out.push_str(name),
                 Some('k') => out.push_str(&file.to_string_lossy()),
-                Some(_) | None => {}
+                Some('f' | 'F' | 'u' | 'U' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm') => {}
+                Some(other) => {
+                    out.push('%');
+                    out.push(other);
+                }
+                None => out.push('%'),
             }
         }
-        if !out.is_empty() {
+        if !out.is_empty() || token.is_empty() {
             argv.push(out);
         }
     }
@@ -369,7 +379,9 @@ pub fn resolve_icons(apps: &mut [AppEntry]) {
     }
 }
 
-/// Systemd unit names allow `[A-Za-z0-9:_.]`; everything else becomes `\xNN`.
+/// Systemd unit names allow `[A-Za-z0-9:_.-]`, but `-` is escaped to `\x2d`
+/// to match the drop-in names in nixos-config (`app-discord\x2dcanary-.scope.d`).
+/// Every byte outside `[A-Za-z0-9:_.]` becomes `\xNN`; a leading `.` becomes `\x2e`.
 fn escape_unit_part(text: &str) -> String {
     let mut out = String::new();
     for b in text.bytes() {
@@ -575,9 +587,57 @@ mod tests {
     }
 
     #[test]
+    fn exec_keeps_empty_quoted_arguments() {
+        let f = Path::new("/x/a.desktop");
+        assert_eq!(parse_exec(r#"foo "" bar"#, "A", None, f), ["foo", "", "bar"]);
+        assert_eq!(parse_exec(r#"foo "" "#, "A", None, f), ["foo", ""]);
+        assert_eq!(parse_exec(r#""""#, "A", None, f), [""]);
+        // An explicitly empty argument survives even when a field code is dropped.
+        assert_eq!(parse_exec(r#"foo "" %f"#, "A", None, f), ["foo", ""]);
+    }
+
+    #[test]
+    fn exec_field_codes_are_expanded_or_preserved() {
+        let f = Path::new("/x/a.desktop");
+        assert_eq!(parse_exec("foo --file=%f", "App", None, f), ["foo", "--file="]);
+        assert_eq!(parse_exec("foo --file=%u %x", "App", None, f), ["foo", "--file=", "%x"]);
+        assert_eq!(parse_exec("foo %c", "App", None, f), ["foo", "App"]);
+        assert_eq!(parse_exec("foo %k", "App", None, f), ["foo", "/x/a.desktop"]);
+        assert_eq!(parse_exec("foo %i", "App", Some("ico"), f), ["foo", "--icon", "ico"]);
+        assert_eq!(parse_exec("foo %i", "App", None, f), ["foo"]);
+        assert_eq!(parse_exec("foo %x", "App", None, f), ["foo", "%x"]);
+        assert_eq!(parse_exec("foo %", "App", None, f), ["foo", "%"]);
+        // A token emptied only by dropping field codes is omitted.
+        assert_eq!(parse_exec("foo %f%u", "App", None, f), ["foo"]);
+    }
+
+    #[test]
+    fn localized_falls_back_past_empty_values() {
+        let file = Path::new("/x/a.desktop");
+        let locales = vec!["ru".to_string()];
+        let text = "[Desktop Entry]\nType=Application\nName=Base\nName[ru]=\nComment=Comment\nComment[ru]=\nExec=true\n";
+        let app = parse_entry("fallback-id", file, text, &locales, &[], &[]).unwrap();
+        assert_eq!(app.name, "Base");
+        assert_eq!(app.comment.as_deref(), Some("Comment"));
+        assert_eq!(app.generic_name, None);
+
+        let text = "[Desktop Entry]\nType=Application\nName[ru]=\nExec=true\n";
+        let app = parse_entry("my-id", file, text, &locales, &[], &[]).unwrap();
+        assert_eq!(app.name, "my-id");
+
+        let text = "[Desktop Entry]\nType=Application\nName=Base\nName[ru]=Локаль\nExec=true\n";
+        let app = parse_entry("id", file, text, &locales, &[], &[]).unwrap();
+        assert_eq!(app.name, "Локаль");
+    }
+
+    #[test]
     fn unit_escaping() {
         assert_eq!(escape_unit_part("org.telegram.desktop"), "org.telegram.desktop");
+        // `-` is escaped to match nixos-config drop-ins such as
+        // `app-discord\x2dcanary-.scope.d` and `app-com.google.Chrome-.scope.d`.
         assert_eq!(escape_unit_part("dev-zed"), "dev\\x2dzed");
+        assert_eq!(escape_unit_part("google-chrome"), "google\\x2dchrome");
+        assert_eq!(escape_unit_part(".hidden"), "\\x2ehidden");
     }
 
     #[test]

@@ -3,10 +3,28 @@
 
 use futures::channel::mpsc::UnboundedSender;
 use std::ffi::OsString;
-use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Maximum IPC request line, including the trailing newline.
+const MAX_LINE_BYTES: usize = 64;
+/// Maximum number of clients served concurrently; excess connections are closed immediately.
+const MAX_ACTIVE_CONNECTIONS: usize = 8;
+/// Client-side read timeout while waiting for the daemon's ACK.
+const ACK_READ_TIMEOUT: Duration = Duration::from_secs(2);
+/// Client-side write timeout while sending a command.
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Server-side timeout for reading one request line from a client.
+const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(2);
+/// Server-side timeout for writing the ACK.
+const SERVER_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -136,26 +154,114 @@ pub(crate) fn connect_socket(path: &Path) -> io::Result<UnixStream> {
     UnixStream::connect(path)
 }
 
-/// Sends `cmd` to a running daemon. `false` means no daemon answered.
-pub fn send(cmd: Command) -> bool {
-    let Ok(path) = socket_path() else { return false };
-    match connect_socket(&path) {
-        Ok(mut stream) => stream
-            .write_all(format!("{}\n", cmd.as_str()).as_bytes())
-            .is_ok(),
-        Err(_) => false,
+const ACK: &[u8] = b"ok\n";
+
+struct DaemonState {
+    lock: File,
+    socket_dev: u64,
+    socket_ino: u64,
+}
+
+static DAEMON: Mutex<Option<DaemonState>> = Mutex::new(None);
+
+fn lock_path(path: &Path) -> PathBuf {
+    path.with_extension("lock")
+}
+
+fn open_lock_file(lock: &Path, create: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).custom_flags(libc::O_NOFOLLOW);
+    if create {
+        options.create(true).mode(0o600);
+    }
+    let file = options
+        .open(lock)
+        .map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", lock.display())))?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() || meta.uid() != euid() {
+        return Err(io::Error::other(format!(
+            "{} is not a lock file owned by the current user",
+            lock.display()
+        )));
+    }
+    Ok(file)
+}
+
+fn try_lock_file(lock: &Path) -> io::Result<File> {
+    let file = open_lock_file(lock, true)?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        return Ok(file);
+    }
+    let err = io::Error::last_os_error();
+    if err.kind() == io::ErrorKind::WouldBlock {
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("{} is locked by another daemon", lock.display()),
+        ))
+    } else {
+        Err(err)
     }
 }
 
-/// Whether a daemon answers on the socket.
-pub fn alive() -> bool {
+fn lock_held_at(lock: &Path) -> bool {
+    let Ok(file) = open_lock_file(lock, false) else { return false; };
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
+        false
+    } else {
+        io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
+    }
+}
+
+pub(crate) fn daemon_lock_held() -> bool {
+    socket_path()
+        .map(|path| lock_held_at(&lock_path(&path)))
+        .unwrap_or(false)
+}
+
+/// Sends cmd to a running daemon and waits for its acknowledgement.
+pub fn send(cmd: Command) -> bool {
     let Ok(path) = socket_path() else { return false };
-    connect_socket(&path).is_ok()
+    let Ok(mut stream) = connect_socket(&path) else { return false };
+    let _ = stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(ACK_READ_TIMEOUT));
+    if stream
+        .write_all(format!("{}\n", cmd.as_str()).as_bytes())
+        .and_then(|_| stream.flush())
+        .is_err()
+    {
+        return false;
+    }
+    let mut ack = String::new();
+    let mut reader = BufReader::new((&stream).take(16));
+    reader.read_line(&mut ack).is_ok() && ack.trim() == "ok"
+}
+
+fn handle_client(stream: UnixStream, tx: &UnboundedSender<Command>) {
+    let _ = stream.set_read_timeout(Some(SERVER_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(SERVER_WRITE_TIMEOUT));
+    let Ok(read_half) = stream.try_clone() else { return };
+    let mut reader = BufReader::new(read_half.take(MAX_LINE_BYTES as u64 + 1));
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() || line.len() > MAX_LINE_BYTES {
+        return;
+    }
+    let Some(cmd) = Command::parse(&line) else { return };
+    if tx.unbounded_send(cmd).is_err() {
+        return;
+    }
+    let mut writer = stream;
+    let _ = writer.write_all(ACK).and_then(|_| writer.flush());
 }
 
 /// Binds the socket (replacing a stale one) and forwards commands from a listener thread.
 pub fn listen(tx: UnboundedSender<Command>) -> io::Result<()> {
     let path = socket_path()?;
+    let lock = try_lock_file(&lock_path(&path))?;
     if existing_socket(&path)?.is_some() {
         std::fs::remove_file(&path)
             .map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", path.display())))?;
@@ -166,26 +272,57 @@ pub fn listen(tx: UnboundedSender<Command>) -> io::Result<()> {
         let _ = std::fs::remove_file(&path);
         return Err(io::Error::new(err.kind(), format!("{}: {err}", path.display())));
     }
+    let meta = std::fs::symlink_metadata(&path)?;
+    if !meta.file_type().is_socket() || meta.uid() != euid() {
+        let _ = std::fs::remove_file(&path);
+        return Err(io::Error::other(format!("{} is not our socket", path.display())));
+    }
+    *DAEMON
+        .lock()
+        .map_err(|_| io::Error::other("daemon state lock poisoned"))? =
+        Some(DaemonState { lock, socket_dev: meta.dev(), socket_ino: meta.ino() });
     std::thread::Builder::new()
         .name("start-menu-ipc".into())
         .spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let mut line = String::new();
-                if BufReader::new(stream).read_line(&mut line).is_ok()
-                    && let Some(cmd) = Command::parse(&line)
-                        && tx.unbounded_send(cmd).is_err() {
-                            break;
-                        }
+            let active = Arc::new(AtomicUsize::new(0));
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue; };
+                if active.load(Ordering::Acquire) >= MAX_ACTIVE_CONNECTIONS {
+                    drop(stream);
+                    continue;
+                }
+                active.fetch_add(1, Ordering::AcqRel);
+                let tx = tx.clone();
+                let guard = Arc::clone(&active);
+                let spawned = std::thread::Builder::new()
+                    .name("start-menu-ipc-client".into())
+                    .spawn(move || {
+                        handle_client(stream, &tx);
+                        guard.fetch_sub(1, Ordering::AcqRel);
+                    });
+                if spawned.is_err() {
+                    active.fetch_sub(1, Ordering::AcqRel);
+                }
             }
         })?;
     Ok(())
 }
 
 pub fn cleanup() {
-    let Ok(path) = socket_path() else { return };
-    if matches!(existing_socket(&path), Ok(Some(_))) {
+    let state = match DAEMON.lock() {
+        Ok(mut guard) => guard.take(),
+        Err(poisoned) => poisoned.into_inner().take(),
+    };
+    let Some(DaemonState { lock, socket_dev, socket_ino }) = state else { return; };
+    if let Ok(path) = socket_path()
+        && let Ok(Some(meta)) = existing_socket(&path)
+        && meta.dev() == socket_dev
+        && meta.ino() == socket_ino
+    {
         let _ = std::fs::remove_file(&path);
     }
+    unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN); }
+    drop(lock);
 }
 
 #[cfg(test)]
@@ -266,6 +403,22 @@ mod tests {
         set_mode(&dir, 0o777);
         assert!(runtime_dir_from(Some(dir.clone().into_os_string())).is_err());
         set_mode(&dir, 0o700);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_file_is_exclusive_and_released() {
+        let dir = temp_dir();
+        set_mode(&dir, 0o700);
+        let lock = lock_path(&dir.join("rshell-test.sock"));
+        let held = try_lock_file(&lock).expect("first lock");
+        assert!(lock_held_at(&lock));
+        let err = try_lock_file(&lock).expect_err("second lock must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        drop(held);
+        assert!(!lock_held_at(&lock));
+        let again = try_lock_file(&lock).expect("lock after release");
+        drop(again);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

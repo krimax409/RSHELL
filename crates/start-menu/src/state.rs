@@ -6,7 +6,12 @@
 //! imports the Quickshell menu's state.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const VERSION: u32 = 3;
 const MAX_RECENT: usize = 8;
@@ -71,6 +76,223 @@ pub struct State {
     pub recent: Vec<String>,
 }
 
+static JSON_LOCK: Mutex<()> = Mutex::new(());
+
+/// Unique suffix for temporary and backup files: pid, a per-process counter and the
+/// wall-clock time in nanoseconds.
+fn unique_suffix() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{}-{}-{}", std::process::id(), counter, nanos)
+}
+
+fn sibling_file(path: &Path, suffix: &str) -> PathBuf {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    path.with_file_name(format!("{name}{suffix}"))
+}
+
+/// Writes all bytes to a uniquely named temp file in the same directory, fsyncs it,
+/// renames it over `path`, and best-effort fsyncs the directory. Removes the temp file
+/// on any failure.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent)?;
+    let tmp = path.with_file_name(format!(
+        ".{}.tmp-{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        unique_suffix()
+    ));
+    let result = (|| -> io::Result<()> {
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Moves an unreadable or corrupt file aside to a unique `*.corrupt-*` sibling and logs
+/// it. Returns `Ok(None)` if the file vanished on its own.
+pub(crate) fn backup_corrupt(path: &Path, reason: &str) -> io::Result<Option<PathBuf>> {
+    let backup = sibling_file(path, &format!(".corrupt-{}", unique_suffix()));
+    match fs::rename(path, &backup) {
+        Ok(()) => {
+            eprintln!(
+                "start-menu: {} is unreadable ({reason}); backed up to {}",
+                path.display(),
+                backup.display()
+            );
+            Ok(Some(backup))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => {
+            eprintln!(
+                "start-menu: {} is unreadable ({reason}); cannot back it up: {err}",
+                path.display()
+            );
+            Err(err)
+        }
+    }
+}
+
+/// Read-modify-write one top-level key of a JSON object file, preserving every other key
+/// (including unknown ones). Serialized within this process by a global mutex. A missing
+/// file starts from an empty object; an existing but unreadable/invalid/non-object file is
+/// backed up as `*.corrupt-*` rather than silently overwritten. Errors are returned.
+pub(crate) fn update_json_key(path: &Path, key: &str, new_value: serde_json::Value) -> io::Result<()> {
+    let _guard = JSON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = match fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(serde_json::Value::Object(map)) => map,
+            Ok(_) => {
+                backup_corrupt(path, "not a JSON object")?;
+                serde_json::Map::new()
+            }
+            Err(err) => {
+                backup_corrupt(path, &format!("invalid JSON: {err}"))?;
+                serde_json::Map::new()
+            }
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(err) => {
+            backup_corrupt(path, &format!("cannot read: {err}"))?;
+            serde_json::Map::new()
+        }
+    };
+    map.insert(key.to_string(), new_value);
+    let mut text = serde_json::to_string_pretty(&serde_json::Value::Object(map))
+        .map_err(io::Error::other)?;
+    text.push('\n');
+    write_atomic(path, text.as_bytes())
+}
+
+fn write_state(path: &Path, state: &State) -> io::Result<()> {
+    let mut text = serde_json::to_string_pretty(state).map_err(io::Error::other)?;
+    text.push('\n');
+    write_atomic(path, text.as_bytes())
+}
+
+struct WriterShared {
+    path: PathBuf,
+    state: Mutex<WriterState>,
+    cond: Condvar,
+}
+
+struct WriterState {
+    pending: Option<State>,
+    writing: bool,
+    started: bool,
+}
+
+/// Single background writer: coalesces rapid saves to the latest snapshot and writes it
+/// atomically. Started lazily on the first save.
+struct StateWriter {
+    shared: Arc<WriterShared>,
+}
+
+impl StateWriter {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            shared: Arc::new(WriterShared {
+                path,
+                state: Mutex::new(WriterState { pending: None, writing: false, started: false }),
+                cond: Condvar::new(),
+            }),
+        }
+    }
+
+    fn save(&self, state: State) {
+        let fallback = {
+            let mut inner = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            inner.pending = Some(state);
+            if inner.started {
+                None
+            } else {
+                let shared = Arc::clone(&self.shared);
+                match std::thread::Builder::new()
+                    .name("state-writer".into())
+                    .spawn(move || writer_loop(shared))
+                {
+                    Ok(_) => {
+                        inner.started = true;
+                        None
+                    }
+                    Err(err) => {
+                        eprintln!("start-menu: cannot start state writer: {err}");
+                        inner.pending.take()
+                    }
+                }
+            }
+        };
+        if let Some(state) = fallback
+            && let Err(err) = write_state(&self.shared.path, &state)
+        {
+            eprintln!("start-menu: cannot save {}: {err}", self.shared.path.display());
+        }
+        self.shared.cond.notify_all();
+    }
+
+    fn flush(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut inner = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !inner.started {
+            return true;
+        }
+        loop {
+            if inner.pending.is_none() && !inner.writing {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return inner.pending.is_none() && !inner.writing;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (guard, _) = self
+                .shared
+                .cond
+                .wait_timeout(inner, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            inner = guard;
+        }
+    }
+}
+
+fn writer_loop(shared: Arc<WriterShared>) {
+    loop {
+        let state = {
+            let mut inner = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            while inner.pending.is_none() {
+                inner = shared.cond.wait(inner).unwrap_or_else(|e| e.into_inner());
+            }
+            inner.writing = true;
+            inner.pending.take().expect("pending is Some")
+        };
+        if let Err(err) = write_state(&shared.path, &state) {
+            eprintln!("start-menu: cannot save {}: {err}", shared.path.display());
+        }
+        let mut inner = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        inner.writing = false;
+        shared.cond.notify_all();
+    }
+}
+
+fn writer() -> &'static StateWriter {
+    static WRITER: OnceLock<StateWriter> = OnceLock::new();
+    WRITER.get_or_init(|| StateWriter::new(path()))
+}
+
 fn state_home() -> PathBuf {
     std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -83,42 +305,68 @@ fn path() -> PathBuf {
     state_home().join("rshell/start-menu.json")
 }
 
-fn read(path: PathBuf) -> Option<State> {
-    let state: State = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
-    matches!(state.version, 2 | VERSION).then_some(state)
+fn legacy_path() -> PathBuf {
+    state_home().join("win11-start-menu/state.json")
+}
+
+fn default_state() -> State {
+    State {
+        version: VERSION,
+        pinned: DEFAULT_PINS.iter().map(|s| Pin::App(s.to_string())).collect(),
+        recent: Vec::new(),
+    }
+}
+
+/// Reads one state file; a present but unreadable, invalid or unsupported-version file is
+/// moved to a `.corrupt-*` backup and logged. A missing file is not backed up.
+fn read_state_file(path: &Path) -> Option<State> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            let _ = backup_corrupt(path, &format!("cannot read: {err}"));
+            return None;
+        }
+    };
+    match serde_json::from_str::<State>(&text) {
+        Ok(state) if matches!(state.version, 2 | VERSION) => Some(state),
+        Ok(state) => {
+            let _ = backup_corrupt(path, &format!("unsupported version {}", state.version));
+            None
+        }
+        Err(err) => {
+            let _ = backup_corrupt(path, &format!("invalid JSON: {err}"));
+            None
+        }
+    }
+}
+
+fn load_from(primary: &Path, legacy: &Path) -> State {
+    let mut state = read_state_file(primary)
+        .or_else(|| read_state_file(legacy))
+        .unwrap_or_else(default_state);
+    state.version = VERSION;
+    state.normalize();
+    dedup(&mut state.recent);
+    state.recent.truncate(MAX_RECENT);
+    state
 }
 
 impl State {
     pub fn load() -> Self {
-        let mut state = read(path())
-            .or_else(|| read(state_home().join("win11-start-menu/state.json")))
-            .unwrap_or_else(|| State {
-                version: VERSION,
-                pinned: DEFAULT_PINS.iter().map(|s| Pin::App(s.to_string())).collect(),
-                recent: Vec::new(),
-            });
-        state.version = VERSION;
-        state.normalize();
-        dedup(&mut state.recent);
-        state.recent.truncate(MAX_RECENT);
-        state
+        load_from(&path(), &legacy_path())
     }
 
-    /// Writes atomically (temp file + rename) on a background thread.
+    /// Writes atomically (temp file + rename) on a single coalescing background writer.
     pub fn save(&self) {
-        let state = self.clone();
-        std::thread::spawn(move || {
-            let path = path();
-            let result = (|| -> std::io::Result<()> {
-                std::fs::create_dir_all(path.parent().unwrap())?;
-                let tmp = path.with_extension("json.tmp");
-                std::fs::write(&tmp, serde_json::to_string_pretty(&state)? + "\n")?;
-                std::fs::rename(tmp, &path)
-            })();
-            if let Err(err) = result {
-                eprintln!("start-menu: cannot save {}: {err}", path.display());
-            }
-        });
+        writer().save(self.clone());
+    }
+
+    /// Waits until all pending saves are on disk (or `timeout` elapses). Returns `true`
+    /// when nothing is pending and no write is in progress; `true` if the writer has not
+    /// been started yet.
+    pub fn flush(timeout: Duration) -> bool {
+        writer().flush(timeout)
     }
 
     /// Each app at most once, no empty ids, no folders of fewer than two apps.
@@ -399,5 +647,269 @@ mod tests {
         assert_eq!(s.pinned, vec![Pin::Folder { name: "Игры".into(), apps: vec!["a".into(), "b".into()] }]);
         s.rename_folder("a", "   ");
         assert_eq!(s.pinned, vec![folder(&["a", "b"])]);
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("rshell-state-test-{tag}-{}", unique_suffix()));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn corrupt_backups(dir: &Path, name: &str) -> Vec<PathBuf> {
+        let prefix = format!("{name}.corrupt-");
+        let Ok(entry_iter) = fs::read_dir(dir) else { return Vec::new(); };
+        let mut paths: Vec<PathBuf> = entry_iter
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&prefix))
+            })
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    fn dir_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn writes_state_atomically_without_leftover_temp_files() {
+        let dir = TempDir::new("atomic");
+        let path = dir.path().join("rshell/start-menu.json");
+        let saved = state(vec![app("a"), folder(&["b", "c"])]);
+        write_state(&path, &saved).unwrap();
+        let loaded = load_from(&path, &dir.path().join("legacy.json"));
+        assert_eq!(loaded.version, VERSION);
+        assert_eq!(loaded.pinned, saved.pinned);
+        assert!(fs::read_to_string(&path).unwrap().ends_with('\n'));
+        assert_eq!(dir_names(path.parent().unwrap()), vec!["start-menu.json"]);
+        assert!(corrupt_backups(path.parent().unwrap(), "start-menu.json").is_empty());
+    }
+
+    #[test]
+    fn writer_flushes_latest_snapshot_under_concurrent_saves() {
+        let dir = TempDir::new("writer");
+        let path = dir.path().join("rshell/start-menu.json");
+        let writer = Arc::new(StateWriter::new(path.clone()));
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let mut handles = Vec::new();
+        for worker in 0..2 {
+            let writer = Arc::clone(&writer);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for i in 0..250 {
+                    writer.save(State {
+                        version: VERSION,
+                        pinned: vec![Pin::App(format!("{worker}-{i}"))],
+                        recent: vec![format!("w{worker}-{i}")],
+                    });
+                }
+            }));
+        }
+        barrier.wait();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let final_state = State {
+            version: VERSION,
+            pinned: vec![app("final")],
+            recent: vec!["final".into()],
+        };
+        writer.save(final_state.clone());
+        assert!(writer.flush(Duration::from_secs(10)));
+        let legacy = dir.path().join("legacy.json");
+        let loaded = load_from(&path, &legacy);
+        assert_eq!(loaded.version, VERSION);
+        assert_eq!(loaded.pinned, final_state.pinned);
+        assert_eq!(loaded.recent, final_state.recent);
+        assert_eq!(dir_names(path.parent().unwrap()), vec!["start-menu.json"]);
+
+        // The same writer can be used again after a flush.
+        let next_state = State {
+            version: VERSION,
+            pinned: vec![app("after-flush")],
+            recent: vec!["after".into()],
+        };
+        writer.save(next_state.clone());
+        assert!(writer.flush(Duration::from_secs(10)));
+        let loaded = load_from(&path, &legacy);
+        assert_eq!(loaded.pinned, next_state.pinned);
+        assert_eq!(loaded.recent, next_state.recent);
+        assert!(corrupt_backups(path.parent().unwrap(), "start-menu.json").is_empty());
+    }
+
+    #[test]
+    fn load_backs_up_corrupt_state_and_falls_back_to_default() {
+        let dir = TempDir::new("corrupt");
+        let primary_dir = dir.path().join("rshell");
+        let primary = primary_dir.join("start-menu.json");
+        let legacy = dir.path().join("win11-start-menu/state.json");
+
+        // A missing file is not backed up.
+        let loaded = load_from(&primary, &legacy);
+        assert_eq!(loaded.version, VERSION);
+        assert_eq!(loaded.pinned.len(), DEFAULT_PINS.len());
+        assert!(corrupt_backups(&primary_dir, "start-menu.json").is_empty());
+
+        // Invalid JSON is moved aside, then the default state is returned.
+        fs::create_dir_all(&primary_dir).unwrap();
+        fs::write(&primary, "{not json").unwrap();
+        let loaded = load_from(&primary, &legacy);
+        assert_eq!(loaded.version, VERSION);
+        assert_eq!(loaded.pinned.len(), DEFAULT_PINS.len());
+        let backups = corrupt_backups(&primary_dir, "start-menu.json");
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), "{not json");
+        assert!(!primary.exists());
+
+        // An unsupported version is backed up too.
+        fs::write(&primary, r#"{"version":99,"pinned":["x"]}"#).unwrap();
+        let loaded = load_from(&primary, &legacy);
+        assert_eq!(loaded.version, VERSION);
+        assert_eq!(loaded.pinned.len(), DEFAULT_PINS.len());
+        let backups = corrupt_backups(&primary_dir, "start-menu.json");
+        assert_eq!(backups.len(), 2);
+        assert!(backups.iter().any(|p| fs::read_to_string(p).unwrap() == r#"{"version":99,"pinned":["x"]}"#));
+        assert!(!primary.exists());
+
+        // A corrupt primary falls back to a valid legacy file.
+        fs::write(&primary, "garbage").unwrap();
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, r#"{"version":2,"pinned":["legacy-app"],"recent":["r"]}"#).unwrap();
+        let loaded = load_from(&primary, &legacy);
+        assert_eq!(loaded.version, VERSION);
+        assert_eq!(loaded.pinned, vec![app("legacy-app")]);
+        assert_eq!(loaded.recent, vec!["r"]);
+        assert_eq!(corrupt_backups(&primary_dir, "start-menu.json").len(), 3);
+    }
+
+    #[test]
+    fn round_trips_version_2_and_3() {
+        let dir = TempDir::new("roundtrip");
+        let primary = dir.path().join("start-menu.json");
+        let legacy = dir.path().join("legacy.json");
+
+        fs::write(&primary, r#"{"version":2,"pinned":["a","b"],"recent":["a"]}"#).unwrap();
+        let v2 = load_from(&primary, &legacy);
+        assert_eq!(v2.version, VERSION);
+        assert_eq!(v2.pinned, vec![app("a"), app("b")]);
+        assert_eq!(v2.recent, vec!["a"]);
+        write_state(&primary, &v2).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&primary).unwrap()).unwrap();
+        assert_eq!(saved["version"], VERSION);
+
+        let v3 = State {
+            version: VERSION,
+            pinned: vec![app("a"), folder(&["b", "c"])],
+            recent: vec!["a".into(), "b".into()],
+        };
+        write_state(&primary, &v3).unwrap();
+        let loaded = load_from(&primary, &legacy);
+        assert_eq!(loaded.version, VERSION);
+        assert_eq!(loaded.pinned, v3.pinned);
+        assert_eq!(loaded.recent, v3.recent);
+        assert!(corrupt_backups(dir.path(), "start-menu.json").is_empty());
+    }
+
+    #[test]
+    fn update_json_key_preserves_unknown_keys_and_is_atomic() {
+        let dir = TempDir::new("json-key");
+        let path = dir.path().join("rshell/bar.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{
+  "autohide": true,
+  "opacity": 0.78,
+  "future_setting": {"nested": [1, 2, 3]},
+  "tray_hidden": ["Throne"]
+}"#,
+        )
+        .unwrap();
+        update_json_key(&path, "seconds", serde_json::Value::Bool(true)).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["autohide"], true);
+        assert_eq!(value["opacity"], 0.78);
+        assert_eq!(value["future_setting"], serde_json::json!({"nested": [1, 2, 3]}));
+        assert_eq!(value["tray_hidden"], serde_json::json!(["Throne"]));
+        assert_eq!(value["seconds"], true);
+        assert_eq!(dir_names(path.parent().unwrap()), vec!["bar.json"]);
+
+        let missing = dir.path().join("rshell/new.json");
+        update_json_key(&missing, "autohide", serde_json::Value::Bool(false)).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&missing).unwrap()).unwrap();
+        assert_eq!(value, serde_json::json!({"autohide": false}));
+        assert!(corrupt_backups(path.parent().unwrap(), "new.json").is_empty());
+    }
+
+    #[test]
+    fn update_json_key_serializes_concurrent_writers() {
+        let dir = TempDir::new("json-key-concurrent");
+        let path = dir.path().join("bar.json");
+        let mut handles = Vec::new();
+        for key in ["autohide", "seconds"] {
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..25 {
+                    update_json_key(&path, key, serde_json::Value::from(i % 2 == 0)).unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(value.get("autohide").is_some());
+        assert!(value.get("seconds").is_some());
+    }
+
+    #[test]
+    fn update_json_key_backs_up_corrupt_or_non_object_file() {
+        let dir = TempDir::new("json-key-corrupt");
+        let path = dir.path().join("bar.json");
+
+        fs::write(&path, "{broken").unwrap();
+        update_json_key(&path, "seconds", serde_json::Value::Bool(true)).unwrap();
+        let backups = corrupt_backups(dir.path(), "bar.json");
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), "{broken");
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value, serde_json::json!({"seconds": true}));
+
+        fs::write(&path, "[]").unwrap();
+        update_json_key(&path, "autohide", serde_json::Value::Bool(true)).unwrap();
+        let backups = corrupt_backups(dir.path(), "bar.json");
+        assert_eq!(backups.len(), 2);
+        assert!(backups.iter().any(|p| fs::read_to_string(p).unwrap() == "[]"));
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value, serde_json::json!({"autohide": true}));
     }
 }

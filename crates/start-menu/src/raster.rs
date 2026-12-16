@@ -426,19 +426,27 @@ pub fn fit(width: u32, height: u32, pixels: Vec<u8>, size: u32) -> RgbaImage {
 
 // ---------- window previews ----------
 
-/// BGRA pixels at their final device size as an image that is ready to draw.
+/// Straight-alpha BGRA pixels at their final device size as an image that is ready to draw.
 ///
-/// Going through `ImageSource::Custom` would put the conversion on GPUI's asset loader:
-/// the first frame would paint no image and the texture would only appear a frame or two
-/// later. A `RenderImage` is uploaded synchronously by the first paint instead.
+/// GPUI interprets the bytes of a `Frame` as BGRA regardless of the `Rgba<u8>` wrapper, so
+/// the bytes are passed through unchanged. Going through `ImageSource::Custom` would put
+/// the upload on GPUI's asset loader: the first frame would paint no image and the texture
+/// would only appear a frame or two later. A `RenderImage` is uploaded synchronously by the
+/// first paint instead.
 pub fn preview_image(width: u32, height: u32, bgra: Arc<Vec<u8>>) -> Option<Arc<RenderImage>> {
-    let rgba: Vec<u8> = bgra
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|p| [p[2], p[1], p[0], p[3]])
-        .collect();
-    let frame = ImageBuffer::<Rgba<u8>, _>::from_raw(width, height, rgba)?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if bgra.len() != expected {
+        return None;
+    }
+    // Reuse the capture buffer when this is its only owner; the cache keeps an Arc of
+    // the same pixels, so only then is a copy needed.
+    let pixels = Arc::try_unwrap(bgra).unwrap_or_else(|bgra| (*bgra).clone());
+    let frame = ImageBuffer::<Rgba<u8>, _>::from_raw(width, height, pixels)?;
     Some(Arc::new(RenderImage::new(vec![Frame::new(frame)])))
 }
 
@@ -625,5 +633,25 @@ mod tests {
         let out = fit(u32::MAX, u32::MAX, Vec::new(), 8);
         assert_eq!(out.dimensions(), (8, 8));
         assert!(out.pixels().all(|p| p.0 == [0, 0, 0, 0]));
+    }
+    #[test]
+    fn preview_image_keeps_bgra_byte_order() {
+        let bgra = vec![10u8, 20, 30, 255, 200, 100, 50, 128, 40, 60, 80, 255, 1, 2, 3, 4];
+        let image = preview_image(2, 2, Arc::new(bgra.clone())).unwrap();
+        assert_eq!(image.size(0).width.0, 2);
+        assert_eq!(image.size(0).height.0, 2);
+        assert_eq!(image.as_bytes(0), Some(bgra.as_slice()));
+        assert_eq!(image.as_bytes(1), None);
+    }
+
+    #[test]
+    fn preview_image_rejects_mismatched_bounds() {
+        // Shorter and longer buffers than width * height * 4 are both rejected.
+        assert!(preview_image(2, 2, Arc::new(vec![0; 15])).is_none());
+        assert!(preview_image(2, 2, Arc::new(vec![0; 17])).is_none());
+        // Zero sides and dimensions whose byte size overflows usize are rejected.
+        assert!(preview_image(0, 2, Arc::new(Vec::new())).is_none());
+        assert!(preview_image(2, 0, Arc::new(Vec::new())).is_none());
+        assert!(preview_image(u32::MAX, u32::MAX, Arc::new(vec![0; 16])).is_none());
     }
 }

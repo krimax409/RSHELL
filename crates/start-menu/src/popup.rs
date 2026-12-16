@@ -6,7 +6,7 @@
 //! right, numbered rows ("01"), and the hovered row framed in a 1 px accent border with
 //! its number in accent.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{
@@ -134,17 +134,165 @@ impl Menu {
     }
 }
 
-thread_local! {
-    /// Open menus (submenus included). The compositor ends a grab only on a click into
-    /// another client, so clicks on the bar itself close them through `close_all`.
-    static OPEN: RefCell<Vec<AnyWindowHandle>> = const { RefCell::new(Vec::new()) };
+/// Called once a root menu popup has actually opened, and once it has gone away.
+pub type Notify = Rc<dyn Fn(&mut App)>;
+
+#[derive(Clone)]
+struct RootHooks {
+    opened: Notify,
+    closed: Notify,
 }
 
-/// Closes every open menu.
+/// Bookkeeping for one popup open request. `hold(true)` is issued before
+/// `open_window`; `release` returns it exactly once whether the window opens,
+/// fails, or is cancelled in flight.
+#[derive(Clone)]
+struct Release {
+    hold: Hold,
+    released: Rc<Cell<bool>>,
+}
+
+impl Release {
+    fn new(hold: Hold, cx: &mut App) -> Self {
+        let released = Rc::new(Cell::new(false));
+        hold(true, cx);
+        Self { hold, released }
+    }
+
+    fn release(&self, cx: &mut App) {
+        if !self.released.replace(true) {
+            (self.hold)(false, cx);
+        }
+    }
+}
+
+struct PendingEntry {
+    id: u64,
+    parent: Option<u64>,
+    release: Release,
+}
+
+struct OpenEntry {
+    id: u64,
+    handle: AnyWindowHandle,
+    parent: Option<u64>,
+    root: Option<RootHooks>,
+    release: Release,
+}
+
+struct PopupState {
+    generation: u64,
+    next_id: u64,
+    open: Vec<OpenEntry>,
+    pending: Vec<PendingEntry>,
+}
+
+impl PopupState {
+    fn new() -> Self {
+        Self { generation: 0, next_id: 0, open: Vec::new(), pending: Vec::new() }
+    }
+}
+
+thread_local! {
+    /// In-flight and open menus (submenus included), plus a generation bumped by
+    /// `close_all` so delayed `open_window` completions can close stale windows.
+    static POPUPS: RefCell<PopupState> = RefCell::new(PopupState::new());
+}
+
+/// Closes every open menu and cancels every in-flight popup request.
 pub fn close_all(cx: &mut App) {
-    let open = OPEN.with(|o| std::mem::take(&mut *o.borrow_mut()));
-    for handle in open {
-        let _ = handle.update(cx, |_, window, _| window.remove_window());
+    let (open, pending) = POPUPS.with(|state| {
+        let mut state = state.borrow_mut();
+        state.generation = state.generation.wrapping_add(1);
+        (std::mem::take(&mut state.open), std::mem::take(&mut state.pending))
+    });
+    for pending in pending {
+        pending.release.release(cx);
+    }
+    for entry in open {
+        entry.release.release(cx);
+        if let Some(root) = &entry.root {
+            (root.closed)(cx);
+        }
+        let _ = entry.handle.update(cx, |_, window, _| window.remove_window());
+    }
+}
+
+/// Closes descendants of `parent_id` while leaving the parent menu open. Used when a
+/// submenu opens (closing siblings/old submenus) and when a menu closes its children.
+fn close_descendants(parent_id: u64, cx: &mut App) {
+    let (open, pending) = POPUPS.with(|state| {
+        let mut state = state.borrow_mut();
+        let mut ids = vec![parent_id];
+        loop {
+            let mut grew = false;
+            for entry in &state.open {
+                if let Some(parent) = entry.parent
+                    && ids.contains(&parent)
+                    && !ids.contains(&entry.id)
+                {
+                    ids.push(entry.id);
+                    grew = true;
+                }
+            }
+            for entry in &state.pending {
+                if let Some(parent) = entry.parent
+                    && ids.contains(&parent)
+                    && !ids.contains(&entry.id)
+                {
+                    ids.push(entry.id);
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        let mut removed_open = Vec::new();
+        let mut kept_open = Vec::new();
+        for entry in std::mem::take(&mut state.open) {
+            if entry.id != parent_id && ids.contains(&entry.id) {
+                removed_open.push(entry);
+            } else {
+                kept_open.push(entry);
+            }
+        }
+        state.open = kept_open;
+        let mut removed_pending = Vec::new();
+        let mut kept_pending = Vec::new();
+        for entry in std::mem::take(&mut state.pending) {
+            if entry.id != parent_id && ids.contains(&entry.id) {
+                removed_pending.push(entry);
+            } else {
+                kept_pending.push(entry);
+            }
+        }
+        state.pending = kept_pending;
+        (removed_open, removed_pending)
+    });
+    for pending in pending {
+        pending.release.release(cx);
+    }
+    for entry in open {
+        entry.release.release(cx);
+        if let Some(root) = &entry.root {
+            (root.closed)(cx);
+        }
+        let _ = entry.handle.update(cx, |_, window, _| window.remove_window());
+    }
+}
+
+/// Called when a popup window is released. Releases its hold exactly once and invokes
+/// the root-menu closed hook only for a root popup that was actually opened.
+fn finish_released(popup_id: u64, release: &Release, cx: &mut App) {
+    let entry = POPUPS.with(|state| {
+        let mut state = state.borrow_mut();
+        let pos = state.open.iter().position(|e| e.id == popup_id)?;
+        Some(state.open.remove(pos))
+    });
+    release.release(cx);
+    if let Some(root) = entry.and_then(|e| e.root) {
+        (root.closed)(cx);
     }
 }
 
@@ -155,7 +303,46 @@ pub type Hold = Rc<dyn Fn(bool, &mut App)>;
 /// Opens `menu` above `anchor` (in the parent window's coordinates).
 pub fn open_menu(parent: AnyWindowHandle, anchor: Bounds<Pixels>, menu: Menu, hold: Hold, cx: &mut App) {
     close_all(cx);
-    open_menu_at(parent, anchor, PopupAnchor::Top, PopupGravity::Top, point(px(0.), px(-6.)), menu, hold, cx);
+    open_menu_at(
+        parent,
+        anchor,
+        PopupAnchor::Top,
+        PopupGravity::Top,
+        point(px(0.), px(-6.)),
+        menu,
+        hold,
+        None,
+        None,
+        cx,
+    );
+}
+
+/// Opens a root menu with lifecycle hooks: `opened` runs only after the popup window
+/// actually exists, `closed` only if it was opened and now goes away. Nested submenus
+/// share `hold` but never call `closed`.
+#[allow(clippy::too_many_arguments)]
+pub fn open_root_menu(
+    parent: AnyWindowHandle,
+    anchor: Bounds<Pixels>,
+    menu: Menu,
+    hold: Hold,
+    opened: Notify,
+    closed: Notify,
+    cx: &mut App,
+) {
+    close_all(cx);
+    open_menu_at(
+        parent,
+        anchor,
+        PopupAnchor::Top,
+        PopupGravity::Top,
+        point(px(0.), px(-6.)),
+        menu,
+        hold,
+        Some(RootHooks { opened, closed }),
+        None,
+        cx,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -167,6 +354,8 @@ fn open_menu_at(
     offset: gpui::Point<Pixels>,
     menu: Menu,
     hold: Hold,
+    root: Option<RootHooks>,
+    parent_popup: Option<u64>,
     cx: &mut App,
 ) {
     let size = menu.size();
@@ -192,14 +381,61 @@ fn open_menu_at(
         is_resizable: false,
         ..Default::default()
     };
-    hold(true, cx);
-    let hold_for_view = hold.clone();
-    let task = cx.open_window(options, move |window, cx| cx.new(|cx| MenuView::new(menu, hold_for_view, window, cx)));
+    let release = Release::new(hold.clone(), cx);
+    let (popup_id, generation) = POPUPS.with(|state| {
+        let mut state = state.borrow_mut();
+        state.next_id = state.next_id.wrapping_add(1);
+        let popup_id = state.next_id;
+        let generation = state.generation;
+        state.pending.push(PendingEntry { id: popup_id, parent: parent_popup, release: release.clone() });
+        (popup_id, generation)
+    });
+    let hold_for_view = hold;
+    let release_for_view = release.clone();
+    let task = cx.open_window(options, move |window, cx| {
+        cx.new(|cx| MenuView::new(menu, hold_for_view, release_for_view, popup_id, window, cx))
+    });
     cx.spawn(async move |cx| match task.await {
-        Ok(handle) => OPEN.with(|o| o.borrow_mut().push(handle.into())),
+        Ok(handle) => {
+            cx.update(|cx| {
+                let fresh = POPUPS.with(|state| {
+                    let mut state = state.borrow_mut();
+                    if state.generation != generation {
+                        return false;
+                    }
+                    let Some(pos) = state.pending.iter().position(|p| p.id == popup_id) else {
+                        return false;
+                    };
+                    state.pending.remove(pos);
+                    true
+                });
+                if !fresh {
+                    release.release(cx);
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    return;
+                }
+                POPUPS.with(|state| {
+                    state.borrow_mut().open.push(OpenEntry {
+                        id: popup_id,
+                        handle: handle.into(),
+                        parent: parent_popup,
+                        root: root.clone(),
+                        release: release.clone(),
+                    });
+                });
+                if let Some(root) = root {
+                    (root.opened)(cx);
+                }
+            });
+        }
         Err(err) => {
-            eprintln!("start-menu: cannot open a popup: {err:#}");
-            cx.update(|cx| hold(false, cx));
+            cx.update(|cx| {
+                POPUPS.with(|state| {
+                    state.borrow_mut().pending.retain(|p| p.id != popup_id);
+                });
+                release.release(cx);
+                eprintln!("start-menu: cannot open a popup: {err:#}");
+            });
         }
     })
     .detach();
@@ -210,25 +446,31 @@ pub struct MenuView {
     hovered: Option<usize>,
     focus: FocusHandle,
     hold: Hold,
+    popup_id: u64,
 }
 
 impl MenuView {
-    fn new(menu: Menu, hold: Hold, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        menu: Menu,
+        hold: Hold,
+        release: Release,
+        popup_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let release = hold.clone();
-        let me = window.window_handle();
-        cx.on_release(move |_, cx| {
-            OPEN.with(|o| o.borrow_mut().retain(|h| *h != me));
-            release(false, cx)
-        })
-        .detach();
-        Self { menu, hovered: None, focus, hold }
+        cx.on_release(move |_, cx| finish_released(popup_id, &release, cx))
+            .detach();
+        Self { menu, hovered: None, focus, hold, popup_id }
     }
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Entry::Item { enabled: true, action, submenu, .. }) = self.menu.entries.get(index).cloned() else { return };
+        self.hovered = None;
         if let Some(submenu) = submenu {
+            let parent_id = self.popup_id;
+            close_descendants(parent_id, cx);
             let width = window.viewport_size().width;
             let top = self.menu.entry_top(index);
             let rect = Bounds { origin: point(px(0.), px(top)), size: Size::new(width, px(ROW_H)) };
@@ -240,16 +482,22 @@ impl MenuView {
                 point(px(2.), px(-(HEADER_H + PAD))),
                 submenu(),
                 self.hold.clone(),
+                None,
+                Some(parent_id),
                 cx,
             );
+            cx.notify();
             return;
         }
+        close_descendants(self.popup_id, cx);
         window.remove_window();
         action(window, cx);
     }
 
     fn activate_secondary(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Entry::Item { enabled: true, secondary: Some(action), .. }) = self.menu.entries.get(index).cloned() else { return };
+        self.hovered = None;
+        close_descendants(self.popup_id, cx);
         window.remove_window();
         action(window, cx);
     }
@@ -271,7 +519,11 @@ impl MenuView {
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev.keystroke.key.as_str() {
-            "escape" => window.remove_window(),
+            "escape" => {
+                self.hovered = None;
+                close_descendants(self.popup_id, cx);
+                window.remove_window();
+            }
             "down" => self.step(1),
             "up" => self.step(-1),
             "enter" | "space" | "right" => {
@@ -366,8 +618,13 @@ impl Render for MenuView {
                         .children(check_el)
                         .children(submenu.is_some().then(|| svg().path(assets::CHEVRON_RIGHT).size(px(12.)).text_color(theme::ink2())))
                         .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
-                            if *hovered && view.hovered != Some(i) {
-                                view.hovered = Some(i);
+                            if *hovered {
+                                if view.hovered != Some(i) {
+                                    view.hovered = Some(i);
+                                    cx.notify();
+                                }
+                            } else if view.hovered == Some(i) {
+                                view.hovered = None;
                                 cx.notify();
                             }
                         }))

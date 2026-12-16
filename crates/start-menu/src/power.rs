@@ -1,44 +1,86 @@
 //! Power state for deciding whether window previews may run live.
 //!
-//! TLP is not queried directly: on this machine it runs only on the laptop, and the
-//! sysfs state is enough to tell "on battery" from "on AC". No UPower/TLP command, no
-//! extra process, and previews can react to a charger being unplugged.
+//! The sysfs state is enough to tell "on battery" from "on AC" without UPower or TLP.
 use std::path::Path;
 
 const SYSFS: &str = "/sys/class/power_supply";
 
-/// True when the machine has a battery and currently runs from it (or has no AC data).
+/// True when the machine has a battery and currently runs from it.
 pub fn on_battery() -> bool {
-    on_battery_in(Path::new(SYSFS))
+    power_state_from(Path::new(SYSFS))
 }
 
-/// Pure backend, with the sysfs root injectable for tests.
-fn on_battery_in(root: &Path) -> bool {
+/// Pure backend with an injectable sysfs root.
+///
+/// Entries are aggregated independently of read_dir order. A single external source
+/// with online=1 means AC. A laptop is on battery only when its external sources are
+/// known and all offline, or when a discharging battery has no external source at all.
+/// Unknown or unreadable entries are treated conservatively as AC/desktop.
+pub(crate) fn power_state_from(root: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(root) else {
-        // A desktop has no power_supply directory at all.
         return false;
     };
-    let mut battery = false;
-    let mut ac: Option<bool> = None;
+    let mut has_battery = false;
+    let mut battery_discharging = false;
+    let mut external_present = false;
+    let mut external_offline = false;
+    let mut external_online = false;
+    let mut uncertain = false;
+
     for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let name = file_name.to_string_lossy();
-        if name.starts_with("BAT") {
-            battery = true;
-            if let Some("Discharging") = read_trim(&entry.path().join("status")).as_deref() {
-                return true;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let kind = read_trim(&path.join("type")).map(|t| t.to_ascii_lowercase());
+        let is_battery = match kind.as_deref() {
+            Some("battery") => true,
+            Some(_) => false,
+            None => name.starts_with("bat"),
+        };
+        if is_battery {
+            has_battery = true;
+            if read_trim(&path.join("status")).as_deref() == Some("Discharging") {
+                battery_discharging = true;
             }
-        } else if (name.starts_with("AC") || name.starts_with("ADP"))
-            && let Some(online) = read_trim(&entry.path().join("online"))
-        {
-            ac = Some(online == "1");
+            continue;
+        }
+        let known_external = match kind.as_deref() {
+            Some(t) => matches!(
+                t,
+                "ac" | "adp" | "mains" | "usb" | "usb_c" | "usb_pd"
+                    | "ucsi_source" | "ucsi-source" | "cros"
+            ),
+            None => is_external_name(&name),
+        };
+        if !known_external {
+            uncertain = true;
+            continue;
+        }
+        external_present = true;
+        match read_trim(&path.join("online")).as_deref() {
+            Some("1") => external_online = true,
+            Some("0") => external_offline = true,
+            _ => uncertain = true,
         }
     }
-    if !battery {
+
+    if external_online {
         return false;
     }
-    // A battery with no AC reading is ambiguous; choose the conservative static mode.
-    ac != Some(true)
+    if !has_battery || uncertain {
+        return false;
+    }
+    if external_present {
+        return external_offline;
+    }
+    battery_discharging
+}
+
+fn is_external_name(name: &str) -> bool {
+    name.starts_with("ac")
+        || name.starts_with("adp")
+        || name.starts_with("usb")
+        || name.starts_with("ucsi")
+        || name.starts_with("cros")
 }
 
 fn read_trim(path: &Path) -> Option<String> {
@@ -49,53 +91,134 @@ fn read_trim(path: &Path) -> Option<String> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn fixture(name: &str, files: &[(&str, &str)]) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("rshell-power-{name}-{}", std::process::id()));
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    fn fixture(files: &[(&str, &str)]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "rshell-power-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        for (relative, content) in files {
-            let path = root.join(relative);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).unwrap();
-            }
-            std::fs::write(path, content).unwrap();
+        std::fs::create_dir_all(&root).expect("create fixture");
+        for (rel, body) in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).expect("parent");
+            std::fs::write(&path, body).expect("write fixture");
         }
         root
     }
 
+    fn cleanup(root: &Path) {
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn desktop_without_battery_is_not_on_battery() {
-        let root = fixture("desktop", &[]);
-        assert!(!on_battery_in(&root));
-        std::fs::remove_dir_all(root).unwrap();
+        let root = fixture(&[("AC/type", "Mains\n"), ("AC/online", "1\n")]);
+        assert!(!power_state_from(&root));
+        cleanup(&root);
     }
 
     #[test]
-    fn discharging_battery_is_on_battery() {
-        let root = fixture("discharging", &[("BAT0/status", "Discharging\n")]);
-        assert!(on_battery_in(&root));
-        std::fs::remove_dir_all(root).unwrap();
+    fn discharging_battery_without_ac_is_on_battery() {
+        let root = fixture(&[("BAT0/type", "Battery\n"), ("BAT0/status", "Discharging\n")]);
+        assert!(power_state_from(&root));
+        cleanup(&root);
     }
 
     #[test]
-    fn charging_battery_on_ac_is_live_capable() {
-        let root = fixture("charging", &[("BAT0/status", "Charging\n"), ("AC/online", "1\n")]);
-        assert!(!on_battery_in(&root));
-        std::fs::remove_dir_all(root).unwrap();
+    fn charging_on_ac_is_not_on_battery() {
+        let root = fixture(&[
+            ("BAT0/type", "Battery\n"),
+            ("BAT0/status", "Charging\n"),
+            ("ADP1/type", "Mains\n"),
+            ("ADP1/online", "1\n"),
+        ]);
+        assert!(!power_state_from(&root));
+        cleanup(&root);
     }
 
     #[test]
-    fn unplugged_charger_wins_over_charging_status() {
-        let root = fixture("unplugged", &[("BAT0/status", "Full\n"), ("AC/online", "0\n")]);
-        assert!(on_battery_in(&root));
-        std::fs::remove_dir_all(root).unwrap();
+    fn unplugged_external_source_wins_over_battery_status() {
+        let root = fixture(&[
+            ("BAT0/type", "Battery\n"),
+            ("BAT0/status", "Charging\n"),
+            ("ADP1/type", "Mains\n"),
+            ("ADP1/online", "0\n"),
+        ]);
+        assert!(power_state_from(&root));
+        cleanup(&root);
     }
 
     #[test]
-    fn battery_without_ac_is_conservatively_static() {
-        let root = fixture("no-ac", &[("BAT0/status", "Unknown\n")]);
-        assert!(on_battery_in(&root));
-        std::fs::remove_dir_all(root).unwrap();
+    fn any_online_source_aggregates_independently_of_order() {
+        for pair in [("AC/online", "1\n"), ("ADP/online", "1\n")] {
+            let mut files = vec![
+                ("BAT0/type", "Battery\n"),
+                ("BAT0/status", "Discharging\n"),
+                ("USB_C/type", "USB_C\n"),
+                ("USB_C/online", "1\n"),
+                ("AC/type", "Mains\n"),
+                ("ADP/type", "Mains\n"),
+            ];
+            files.push((pair.0, pair.1));
+            let root = fixture(&files);
+            assert!(!power_state_from(&root));
+            cleanup(&root);
+        }
+    }
+
+    #[test]
+    fn usb_and_cros_sources_are_recognized() {
+        for kind in ["USB", "USB_C", "USB_PD", "ucsi_source", "CROS"] {
+            let type_file = "EXT/type";
+            let root = fixture(&[
+                ("BAT0/type", "Battery\n"),
+                ("BAT0/status", "Discharging\n"),
+                (type_file, &format!("{kind}\n")),
+                ("EXT/online", "1\n"),
+            ]);
+            assert!(!power_state_from(&root));
+            cleanup(&root);
+        }
+    }
+
+    #[test]
+    fn uncertain_entries_do_not_claim_battery() {
+        let root = fixture(&[
+            ("BAT0/type", "Battery\n"),
+            ("BAT0/status", "Discharging\n"),
+            ("AC/type", "Mains\n"),
+        ]);
+        assert!(!power_state_from(&root));
+        cleanup(&root);
+
+        let root = fixture(&[
+            ("BAT0/type", "Battery\n"),
+            ("BAT0/status", "Discharging\n"),
+            ("AC/type", "Mains\n"),
+            ("AC/online", "1\n"),
+            ("MYSTERY/type", "Other\n"),
+        ]);
+        assert!(!power_state_from(&root));
+        cleanup(&root);
+    }
+
+    #[test]
+    fn battery_without_external_confirmation_is_not_on_battery() {
+        let root = fixture(&[("BAT0/type", "Battery\n"), ("BAT0/status", "Charging\n")]);
+        assert!(!power_state_from(&root));
+        cleanup(&root);
+    }
+
+    #[test]
+    fn empty_and_missing_root_are_not_on_battery() {
+        let root = fixture(&[]);
+        assert!(!power_state_from(&root));
+        cleanup(&root);
+        assert!(!power_state_from(Path::new("/nonexistent-rshell-power-sysfs")));
     }
 }

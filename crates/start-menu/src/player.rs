@@ -38,15 +38,13 @@ impl State {
         self.can_next = boolean(changed, "CanGoNext").unwrap_or(self.can_next);
         self.can_previous = boolean(changed, "CanGoPrevious").unwrap_or(self.can_previous);
 
+        // Metadata is a complete replacement property, not a patch: fields omitted by a
+        // new track must be cleared instead of keeping the previous track's values.
         let Some(metadata) = changed.get("Metadata") else { return };
         let Ok(cloned) = metadata.try_clone() else { return };
         let Ok(metadata) = HashMap::<String, OwnedValue>::try_from(cloned) else { return };
-        if let Some(title) = metadata.get("xesam:title").and_then(text) {
-            self.title = title.to_string();
-        }
-        if let Some(artist) = metadata.get("xesam:artist").and_then(artists) {
-            self.artist = artist;
-        }
+        self.title = metadata.get("xesam:title").and_then(text).unwrap_or_default().to_string();
+        self.artist = metadata.get("xesam:artist").and_then(artists).unwrap_or_default();
     }
 }
 
@@ -66,21 +64,40 @@ fn artists(value: &OwnedValue) -> Option<String> {
 
 pub struct Player {
     conn: zbus::Connection,
+    properties: zbus::Proxy<'static>,
 }
 
 impl Player {
-    /// Connects, reads the current state and returns both. None means there is no Spotify
-    /// on the session bus, so the card simply has no player strip.
-    pub async fn connect() -> Option<(Self, State)> {
+    /// Opens the session bus and binds the properties proxy. None means there is no
+    /// session bus.
+    pub async fn new() -> Option<Self> {
         let conn = zbus::Connection::session().await.ok()?;
-        let player = Self { conn };
+        let properties = zbus::Proxy::new_owned(conn.clone(), DEST, PATH, PROPS).await.ok()?;
+        Some(Self { conn, properties })
+    }
+
+    /// Subscribes to PropertiesChanged on the already-bound proxy. Call this BEFORE
+    /// taking a snapshot, so changes that happen while GetAll is in flight are queued in
+    /// the stream instead of being lost.
+    pub async fn subscribe(&self) -> Option<zbus::proxy::SignalStream<'static>> {
+        self.properties.receive_signal("PropertiesChanged").await.ok()
+    }
+
+    /// Connects, subscribes first, and only then reads the current state. The returned
+    /// stream must be consumed after this call: any signal emitted between subscribing
+    /// and the snapshot (or after it) is buffered and reconciled by applying it on top of
+    /// the snapshot. None means there is no Spotify on the session bus, so the card
+    /// simply has no player strip.
+    pub async fn connect() -> Option<(Self, State, zbus::proxy::SignalStream<'static>)> {
+        let player = Self::new().await?;
+        let changed = player.subscribe().await?;
         let state = player.state().await?;
-        Some((player, state))
+        Some((player, state, changed))
     }
 
     pub async fn state(&self) -> Option<State> {
-        let properties = self.properties().await?;
-        let all: HashMap<String, OwnedValue> = properties
+        let all: HashMap<String, OwnedValue> = self
+            .properties
             .call_method("GetAll", &(PLAYER,))
             .await
             .ok()?
@@ -90,15 +107,6 @@ impl Player {
         let mut state = State::default();
         state.apply(&all);
         Some(state)
-    }
-
-    /// PropertiesChanged for the player interface. The stream keeps its own connection.
-    pub async fn changed(&self) -> Option<zbus::proxy::SignalStream<'static>> {
-        self.properties().await?.receive_signal("PropertiesChanged").await.ok()
-    }
-
-    async fn properties(&self) -> Option<zbus::Proxy<'static>> {
-        zbus::Proxy::new_owned(self.conn.clone(), DEST, PATH, PROPS).await.ok()
     }
 
     pub fn connection(&self) -> &zbus::Connection {
@@ -114,6 +122,22 @@ pub enum Command {
 }
 
 impl Command {
+    /// Whether the player currently advertises this command as available. The UI uses
+    /// the same check for the disabled look and for gating clicks.
+    pub fn available(self, state: &State) -> bool {
+        match self {
+            Self::PlayPause => {
+                if state.playing {
+                    state.can_pause
+                } else {
+                    state.can_play
+                }
+            }
+            Self::Next => state.can_next,
+            Self::Previous => state.can_previous,
+        }
+    }
+
     fn method(self) -> &'static str {
         match self {
             Self::PlayPause => "PlayPause",
@@ -147,6 +171,10 @@ mod tests {
         OwnedValue::try_from(zbus::zvariant::Value::from(values)).unwrap()
     }
 
+    fn metadata(values: &[(&str, OwnedValue)]) -> OwnedValue {
+        OwnedValue::from(properties(values))
+    }
+
     #[test]
     fn applies_status_controls_and_metadata() {
         let mut state = State::default();
@@ -173,5 +201,70 @@ mod tests {
         state.apply(&properties(&[("PlaybackStatus", string("Paused"))]));
         assert!(!state.playing);
         assert_eq!(state.title, "rage is love");
+    }
+
+    #[test]
+    fn shortened_metadata_clears_omitted_fields() {
+        let mut state = State::default();
+        state.apply(&properties(&[(
+            "Metadata",
+            metadata(&[
+                ("xesam:title", string("rage is love")),
+                ("xesam:artist", strings(&["Kill Eva"])),
+            ]),
+        )]));
+        assert_eq!(state.title, "rage is love");
+        assert_eq!(state.artist, "Kill Eva");
+
+        // A stream or advert may omit the artist entirely: the old artist must go.
+        state.apply(&properties(&[(
+            "Metadata",
+            metadata(&[("xesam:title", string("Advert"))]),
+        )]));
+        assert_eq!(state.title, "Advert");
+        assert_eq!(state.artist, "");
+
+        // An empty Metadata map clears everything that was shown before.
+        state.apply(&properties(&[("Metadata", metadata(&[]))]));
+        assert_eq!(state.title, "");
+        assert_eq!(state.artist, "");
+
+        // Other properties in the same signal still apply normally.
+        state.apply(&properties(&[
+            ("PlaybackStatus", string("Playing")),
+            ("Metadata", metadata(&[("xesam:artist", strings(&["A", "B"]))])),
+        ]));
+        assert!(state.playing);
+        assert_eq!(state.title, "");
+        assert_eq!(state.artist, "A, B");
+    }
+
+    #[test]
+    fn commands_follow_capabilities() {
+        let mut state = State::default();
+        assert!(!Command::Next.available(&state));
+        assert!(!Command::Previous.available(&state));
+        assert!(!Command::PlayPause.available(&state));
+
+        state.can_next = true;
+        state.can_previous = true;
+        assert!(Command::Next.available(&state));
+        assert!(Command::Previous.available(&state));
+
+        // Paused: PlayPause needs CanPlay, not CanPause.
+        state.playing = false;
+        state.can_pause = true;
+        state.can_play = false;
+        assert!(!Command::PlayPause.available(&state));
+        state.can_play = true;
+        state.can_pause = false;
+        assert!(Command::PlayPause.available(&state));
+
+        // Playing: PlayPause needs CanPause, not CanPlay.
+        state.playing = true;
+        assert!(!Command::PlayPause.available(&state));
+        state.can_pause = true;
+        state.can_play = false;
+        assert!(Command::PlayPause.available(&state));
     }
 }

@@ -25,28 +25,100 @@ import sys
 import threading
 import time
 
-sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
-if not sig.startswith("agent-fake"):
-    sys.exit("refusing: HYPRLAND_INSTANCE_SIGNATURE must start with agent-fake")
-root = os.path.join(os.environ["XDG_RUNTIME_DIR"], "hypr", sig)
-os.makedirs(root, exist_ok=True)
+SIGNATURE_RE = re.compile(r"agent-fake-[A-Za-z0-9_-]+")
 
-with open(sys.argv[1]) as f:
-    state = json.load(f)
+
+def validate_signature(sig):
+    if not isinstance(sig, str) or SIGNATURE_RE.fullmatch(sig) is None:
+        raise ValueError("HYPRLAND_INSTANCE_SIGNATURE must match agent-fake-[A-Za-z0-9_-]+")
+    if "/" in sig or "\\" in sig or ".." in sig or sig.startswith("."):
+        raise ValueError("HYPRLAND_INSTANCE_SIGNATURE must be one safe path component")
+    return sig
+
+
+def is_within(path, base):
+    """Return True when canonical path is a strict descendant of canonical base."""
+    path = os.path.realpath(path)
+    base = os.path.realpath(base)
+    try:
+        return os.path.commonpath([path, base]) == base and path != base
+    except ValueError:
+        return False
+
+
+def resolve_instance(runtime_dir, sig):
+    """Validate signature and return normalized paths contained in the runtime base."""
+    validate_signature(sig)
+    if not runtime_dir or not os.path.isabs(runtime_dir):
+        raise ValueError("XDG_RUNTIME_DIR must be an absolute path")
+    runtime_real = os.path.realpath(runtime_dir)
+    base = os.path.realpath(os.path.join(runtime_dir, "hypr"))
+    if not is_within(base, runtime_real):
+        raise ValueError("hypr runtime directory escapes XDG_RUNTIME_DIR")
+    root = os.path.realpath(os.path.join(base, sig))
+    if not is_within(root, base):
+        raise ValueError("instance root escapes hypr runtime directory")
+    sockets = {
+        ".socket.sock": os.path.join(root, ".socket.sock"),
+        ".socket2.sock": os.path.join(root, ".socket2.sock"),
+    }
+    for path in sockets.values():
+        if not is_within(path, root):
+            raise ValueError("socket path escapes instance root")
+    return base, root, sockets
+
+
+def safe_rmtree(root, base, owns_root):
+    """Remove root only when it was created by us and remains inside base."""
+    if not owns_root or os.path.islink(root):
+        return False
+    resolved = os.path.realpath(root)
+    if not is_within(resolved, base):
+        return False
+    shutil.rmtree(resolved, ignore_errors=True)
+    return True
+
+
+root = base = None
+sockets = {}
+owns_root = False
 lock = threading.Lock()
 listeners = []
-# When a benchmark fixture supplies a schedule, its driver starts the same burst
-# after warm-up on every cycle. Ordinary headless fixtures keep their startup events.
-schedule = state.get("events")
-initial = copy.deepcopy(state) if schedule is not None else None
+schedule = None
+initial = None
+state = {}
 batch = {"running": False, "sent": 0, "snapshot_after_burst": False}
 
 
 def cleanup(*_):
-    shutil.rmtree(root, ignore_errors=True)
-    os._exit(0)
+    try:
+        if owns_root:
+            safe_rmtree(root, base, owns_root)
+        else:
+            for path in sockets.values():
+                if root and is_within(path, root):
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+    finally:
+        os._exit(0)
 
 
+runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "")
+sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+try:
+    base, root, sockets = resolve_instance(runtime_dir, sig)
+    if os.path.exists(root):
+        raise ValueError(f"instance root already exists: {root}")
+    with open(sys.argv[1]) as f:
+        state = json.load(f)
+except (ValueError, OSError, json.JSONDecodeError) as err:
+    sys.exit(f"refusing: {err}")
+os.makedirs(root)
+owns_root = True
+schedule = state.get("events")
+initial = copy.deepcopy(state) if schedule is not None else None
 signal.signal(signal.SIGTERM, cleanup)
 signal.signal(signal.SIGINT, cleanup)
 

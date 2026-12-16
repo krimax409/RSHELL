@@ -176,20 +176,11 @@ impl BarConfig {
         Self::save_key("autohide", serde_json::Value::Bool(autohide));
     }
 
-    /// Writes one key back, keeping the others in the file.
+    /// Writes one key back atomically, keeping the others (including unknown keys).
     fn save_key(key: &str, new: serde_json::Value) {
         let path = config_path();
-        let mut value: serde_json::Value = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .filter(|v: &serde_json::Value| v.is_object())
-            .unwrap_or_else(|| serde_json::json!({}));
-        value[key] = new;
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(text) = serde_json::to_string_pretty(&value) {
-            let _ = std::fs::write(&path, text + "\n");
+        if let Err(err) = crate::state::update_json_key(&path, key, new) {
+            eprintln!("start-menu: cannot save {}: {err}", path.display());
         }
     }
 }
@@ -241,6 +232,7 @@ fn noctalia(args: &[&str]) {
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     std::thread::spawn(move || {
         let _ = std::process::Command::new("noctalia")
+            .env_remove("LD_LIBRARY_PATH")
             .arg("msg")
             .args(&args)
             .stdin(std::process::Stdio::null())
@@ -252,6 +244,7 @@ fn noctalia(args: &[&str]) {
 
 fn noctalia_dnd() -> Option<bool> {
     let out = std::process::Command::new("noctalia")
+        .env_remove("LD_LIBRARY_PATH")
         .args(["msg", "notification-dnd-status"])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -291,6 +284,14 @@ fn app_for_class(catalog: &ui::Catalog, class: &str) -> Option<usize> {
         .or_else(|| apps.iter().position(|a| a.name.eq_ignore_ascii_case(class)))
 }
 
+/// A tray menu request waiting for its GetLayout reply.
+struct TrayMenuPending {
+    request_id: u64,
+    key: String,
+    parent: gpui::AnyWindowHandle,
+    anchor: Bounds<Pixels>,
+}
+
 /// The daemon-wide bar state.
 pub struct Bars {
     shell: Entity<Shell>,
@@ -320,8 +321,10 @@ pub struct Bars {
     holds: usize,
     tray: Vec<TrayItem>,
     tray_tx: Option<futures::channel::mpsc::UnboundedSender<TrayCmd>>,
+    /// Monotonic request id for tray menu requests (OpenMenu and Activate fallback).
+    tray_request_id: u64,
     /// The tray menu asked for, with where to open it.
-    tray_menu: Option<(String, gpui::AnyWindowHandle, Bounds<Pixels>)>,
+    tray_menu: Option<TrayMenuPending>,
     /// The overflow drawer of hidden tray icons is open.
     drawer_open: bool,
     /// Window thumbnails, on its own Wayland connection.
@@ -426,6 +429,7 @@ pub fn start(shell: &Entity<Shell>, cx: &mut App) {
             holds: 0,
             tray: Vec::new(),
             tray_tx: None,
+            tray_request_id: 0,
             tray_menu: None,
             drawer_open: false,
             capture: crate::capture::Capture::start(),
@@ -479,6 +483,28 @@ fn refresh_dnd(bars: &Entity<Bars>, cx: &mut App) {
                     cx.notify();
                 }
             });
+        }
+    })
+    .detach();
+}
+
+/// After a toggle command, poll the local Noctalia state a few times and commit only a
+/// confirmed answer instead of optimistically flipping the indicator.
+fn refresh_dnd_after_toggle(bars: &Entity<Bars>, cx: &mut App) {
+    let bars = bars.downgrade();
+    cx.spawn(async move |cx| {
+        for _ in 0..6 {
+            let task = cx.background_spawn(async { noctalia_dnd() });
+            if let Some(dnd) = task.await {
+                let _ = bars.update(cx, |b, cx| {
+                    if b.dnd != dnd {
+                        b.dnd = dnd;
+                        cx.notify();
+                    }
+                });
+                return;
+            }
+            cx.background_executor().timer(Duration::from_millis(150)).await;
         }
     })
     .detach();
@@ -565,7 +591,12 @@ fn forget_icon(icon: &TrayIcon, cx: &mut App) {
 }
 
 /// Builds a popup menu from a DBusMenu level; submenus open as nested popups.
-fn tray_entries(key: &str, nodes: &[tray::MenuNode], tx: &futures::channel::mpsc::UnboundedSender<TrayCmd>) -> Vec<Entry> {
+fn tray_entries(
+    key: &str,
+    request_id: u64,
+    nodes: &[tray::MenuNode],
+    tx: &futures::channel::mpsc::UnboundedSender<TrayCmd>,
+) -> Vec<Entry> {
     let mut entries = Vec::new();
     for node in nodes.iter().filter(|n| n.visible) {
         if node.separator {
@@ -576,7 +607,7 @@ fn tray_entries(key: &str, nodes: &[tray::MenuNode], tx: &futures::channel::mpsc
         }
         let (k, id, t) = (key.to_string(), node.id, tx.clone());
         let mut entry = Entry::item(node.label.clone(), move |_, _| {
-            let _ = t.unbounded_send(TrayCmd::MenuClicked { key: k.clone(), id });
+            let _ = t.unbounded_send(TrayCmd::MenuClicked { request_id, key: k.clone(), id });
         })
         .enabled(node.enabled)
         .with_check(node.toggle.map(|(_, on)| on));
@@ -589,7 +620,7 @@ fn tray_entries(key: &str, nodes: &[tray::MenuNode], tx: &futures::channel::mpsc
                 *submenu = Some(std::rc::Rc::new(move || popup::Menu {
                     title: truncate(&title, 18),
                     tag: format!("{:02}", children.iter().filter(|c| c.visible && !c.separator).count()),
-                    entries: tray_entries(&k, &children, &t),
+                    entries: tray_entries(&k, request_id, &children, &t),
                 }));
             }
         }
@@ -630,16 +661,15 @@ fn follow_tray(bars: &Entity<Bars>, cx: &mut App) {
                     }
                     cx.notify();
                 }
-                TrayEvent::Menu { key, root } => {
+                TrayEvent::Menu { request_id, key, root } => {
                     // Leave a newer request alone: replies can arrive out of order, and the
-                    // stale one must not consume the pending (key, anchor) of the newer one.
-                    let Some((want, _, _)) = b.tray_menu.as_ref() else { return };
-                    if want != &key {
+                    // stale one must not consume the pending request of the newer one.
+                    let Some(pending) = b.tray_menu.as_ref() else { return };
+                    if pending.request_id != request_id || pending.key.as_str() != key.as_str() {
                         return;
                     }
-                    let Some((_, parent, anchor)) = b.tray_menu.take() else { return };
                     let Some(tx) = b.tray_tx.clone() else { return };
-                    let mut entries = tray_entries(&key, &root.children, &tx);
+                    let mut entries = tray_entries(&key, request_id, &root.children, &tx);
                     // Ours, after the app's own entries: hide the icon or bring it back.
                     if let Some(item) = b.tray.iter().find(|i| i.key == key) {
                         let (id, hidden, model) = (tray_id(item), b.is_tray_hidden(item), cx.entity());
@@ -653,20 +683,49 @@ fn follow_tray(bars: &Entity<Bars>, cx: &mut App) {
                         );
                     }
                     if entries.is_empty() {
+                        if b.tray_menu.as_ref().is_some_and(|p| p.request_id == request_id && p.key.as_str() == key.as_str()) {
+                            b.tray_menu = None;
+                        }
                         return;
                     }
                     let title = b.tray.iter().find(|i| i.key == key).map(tray_name).unwrap_or_default();
                     let menu = popup::Menu { title: "Tray".into(), tag: truncate(&title, 18), entries };
                     let model = cx.entity();
+                    let bars = cx.weak_entity();
+                    let defer_key = key.clone();
                     cx.defer(move |cx| {
+                        // Re-check after the defer hop: the Start menu may have opened, a
+                        // newer tray request may have replaced this one, or it may have
+                        // been cleared while the reply was in flight.
+                        let Some((key, parent, anchor, request_id)) = bars
+                            .update(cx, |b, _| {
+                                if b.menu_open {
+                                    return None;
+                                }
+                                let pending = b.tray_menu.as_ref()?;
+                                if pending.request_id != request_id || pending.key.as_str() != defer_key.as_str() {
+                                    return None;
+                                }
+                                let pending = b.tray_menu.take()?;
+                                Some((pending.key, pending.parent, pending.anchor, pending.request_id))
+                            })
+                            .ok()
+                            .flatten()
+                        else {
+                            return;
+                        };
                         let keep_up = hold(&model);
-                        let closed: popup::Hold = std::rc::Rc::new(move |on, cx| {
-                            keep_up(on, cx);
-                            if !on {
-                                let _ = tx.unbounded_send(TrayCmd::MenuClosed { key: key.clone() });
-                            }
+                        let opened_tx = tx.clone();
+                        let opened_key = key.clone();
+                        let opened: popup::Notify = std::rc::Rc::new(move |_cx| {
+                            let _ = opened_tx.unbounded_send(TrayCmd::MenuOpened { request_id, key: opened_key.clone() });
                         });
-                        popup::open_menu(parent, anchor, menu, closed, cx)
+                        let closed_tx = tx;
+                        let closed_key = key;
+                        let closed: popup::Notify = std::rc::Rc::new(move |_cx| {
+                            let _ = closed_tx.unbounded_send(TrayCmd::MenuClosed { request_id, key: closed_key.clone() });
+                        });
+                        popup::open_root_menu(parent, anchor, menu, keep_up, opened, closed, cx);
                     });
                 }
             });
@@ -822,10 +881,17 @@ impl Bars {
         }
     }
 
+    /// Next request id for a tray menu request (or an Activate that may fall back to one).
+    fn next_tray_request_id(&mut self) -> u64 {
+        self.tray_request_id += 1;
+        self.tray_request_id
+    }
+
     /// Asks an item for its menu; it opens at `anchor` in `parent` when the reply comes.
     fn request_tray_menu(&mut self, key: &str, parent: gpui::AnyWindowHandle, anchor: Bounds<Pixels>) {
-        self.tray_menu = Some((key.to_string(), parent, anchor));
-        self.send_tray(TrayCmd::OpenMenu { key: key.to_string() });
+        let request_id = self.next_tray_request_id();
+        self.tray_menu = Some(TrayMenuPending { request_id, key: key.to_string(), parent, anchor });
+        self.send_tray(TrayCmd::OpenMenu { request_id, key: key.to_string() });
     }
 
     /// A left click: `Activate`, or the menu for an `ItemIsMenu` item. The backend answers
@@ -834,8 +900,9 @@ impl Bars {
         if is_menu {
             self.request_tray_menu(key, parent, anchor);
         } else {
-            self.send_tray(TrayCmd::Activate { key: key.to_string(), x: 0, y: 0 });
-            self.tray_menu = Some((key.to_string(), parent, anchor));
+            let request_id = self.next_tray_request_id();
+            self.tray_menu = Some(TrayMenuPending { request_id, key: key.to_string(), parent, anchor });
+            self.send_tray(TrayCmd::Activate { request_id, key: key.to_string(), x: 0, y: 0 });
         }
     }
 
@@ -1053,9 +1120,21 @@ impl BarView {
     fn new(model: Entity<Bars>, origin: (f32, f32), window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&model, |view: &mut BarView, model: Entity<Bars>, cx| {
             // The Start menu opens above the bar: a tooltip left over from hovering a
-            // task would stay on screen.
-            if model.read(cx).menu_open {
+            // task would stay on screen. A fullscreen window or a vanished task closes
+            // the preview card and stops its live stream.
+            let (menu_open, invalid) = {
+                let m = model.read(cx);
+                let snap = &m.snap;
+                let fullscreen = view.monitor(snap).is_some_and(|monitor| snap.fullscreen_on(monitor));
+                let address_gone = view.preview_address.as_deref().is_some_and(|address| {
+                    !snap.clients.iter().any(|c| c.address.as_str() == address)
+                });
+                (m.menu_open, m.menu_open || fullscreen || address_gone)
+            };
+            if menu_open {
                 view.close_tip(cx);
+            }
+            if invalid {
                 view.close_preview(cx);
             }
             cx.notify();
@@ -1173,6 +1252,17 @@ impl BarView {
         let Some(address) = next_window(&addresses, &active, direction) else { return };
         self.close_tip(cx);
         self.close_preview(cx);
+        // Rapid wheel events arrive before the 25 ms snapshot refresh. Move the local
+        // active window to the chosen target right away so the next notch advances from
+        // there instead of selecting the same target again; the next snapshot reconciles.
+        self.model.update(cx, |b, cx| {
+            let mut snap = (*b.snap).clone();
+            if snap.active_window != address {
+                snap.active_window = address.clone();
+                b.snap = Arc::new(snap);
+                cx.notify();
+            }
+        });
         hypr::focus_window(&address);
     }
 
@@ -1250,6 +1340,8 @@ impl BarView {
             ids.push(active);
         }
         ids.sort_unstable();
+        let workspace_ids = ids.clone();
+        let active_workspace = active;
         let mut row = div().flex().flex_none().items_center().gap(px(2.));
         for id in ids {
             let is_active = id == active;
@@ -1270,11 +1362,13 @@ impl BarView {
         }
         let _ = cx;
         row.id("workspaces")
-            .on_scroll(|ev: &ScrollEvent, _, cx: &mut App| {
+            .on_scroll(move |ev: &ScrollEvent, _, cx: &mut App| {
                 cx.stop_propagation();
                 let dy = f32::from(ev.delta.pixel_delta(px(16.)).y);
-                if dy.abs() > 0.5 {
-                    hypr::focus_workspace_relative(if dy < 0. { 1 } else { -1 });
+                if dy.abs() > 0.5
+                    && let Some(target) = next_monitor_workspace(&workspace_ids, active_workspace, if dy < 0. { 1 } else { -1 })
+                {
+                    hypr::focus_workspace(target);
                 }
             })
             .into_any_element()
@@ -1590,7 +1684,10 @@ impl BarView {
                     view.tray_menu(&k2, window, cx);
                 }))
                 .on_mouse_down(MouseButton::Middle, cx.listener(move |view, _, _, cx| {
-                    view.tray_cmd(TrayCmd::SecondaryActivate { key: k3.clone(), x: 0, y: 0 }, cx);
+                    view.model.update(cx, |b, _| {
+                        let request_id = b.next_tray_request_id();
+                        b.send_tray(TrayCmd::SecondaryActivate { request_id, key: k3.clone(), x: 0, y: 0 });
+                    });
                 }))
                 .on_scroll(cx.listener(move |view, ev: &ScrollEvent, _, cx| {
                     cx.stop_propagation();
@@ -1701,10 +1798,7 @@ impl BarView {
             .on_mouse_down(MouseButton::Right, move |_, _, cx| {
                 cx.stop_propagation();
                 noctalia(&["notification-dnd-toggle"]);
-                toggle.update(cx, |b, cx| {
-                    b.dnd = !b.dnd;
-                    cx.notify();
-                });
+                refresh_dnd_after_toggle(&toggle, cx);
             })
             .into_any_element()
     }
@@ -1732,10 +1826,32 @@ impl BarView {
 /// Whether Hyprland paints the window on this output. A window scrolled fully off the
 /// monitor has no buffer, so a capture of it would only time out.
 fn window_on_monitor(client: &hypr::Client, monitor: &hypr::Monitor) -> bool {
-    client.at[0] < monitor.x + monitor.width
-        && client.at[0] + client.size[0] > monitor.x
-        && client.at[1] < monitor.y + monitor.height
-        && client.at[1] + client.size[1] > monitor.y
+    // Hyprland reports monitor width/height in physical pixels while client at/size use
+    // layout logical units; divide the monitor box by its scale before intersecting.
+    let scale = if monitor.scale.is_finite() && monitor.scale > 0. { monitor.scale } else { 1. };
+    let x0 = monitor.x as f32;
+    let y0 = monitor.y as f32;
+    let x1 = x0 + monitor.width as f32 / scale;
+    let y1 = y0 + monitor.height as f32 / scale;
+    let left = client.at[0] as f32;
+    let top = client.at[1] as f32;
+    let right = left + client.size[0] as f32;
+    let bottom = top + client.size[1] as f32;
+    left < x1 && right > x0 && top < y1 && bottom > y0
+}
+
+/// The next/previous workspace tab on this bar's monitor, wrapping inside that monitor.
+fn next_monitor_workspace(ids: &[i64], active: i64, direction: i32) -> Option<i64> {
+    if ids.is_empty() {
+        return None;
+    }
+    if ids.len() == 1 {
+        return ids.first().copied();
+    }
+    let index = ids.iter().position(|id| *id == active).unwrap_or(0) as i32;
+    let len = ids.len() as i32;
+    let next = (index + direction).rem_euclid(len) as usize;
+    ids.get(next).copied()
 }
 
 /// The next window in taskbar order, wrapping around. `None` when there is nothing to
@@ -1982,6 +2098,25 @@ impl BarView {
         }
     }
 
+    fn preview_allowed(&self, address: Option<&str>, cx: &App) -> bool {
+        let model = self.model.read(cx);
+        let snap = &model.snap;
+        if model.menu_open || model.holds > 0 {
+            return false;
+        }
+        if let Some(monitor) = self.monitor(snap)
+            && snap.fullscreen_on(monitor)
+        {
+            return false;
+        }
+        if let Some(address) = address
+            && !snap.clients.iter().any(|c| c.address.as_str() == address)
+        {
+            return false;
+        }
+        true
+    }
+
     /// Starts the live stream for a visible window. Returns the feed the card consumes;
     /// the stream itself stays with the bar so it can be stopped when the card closes.
     fn start_live(
@@ -1991,17 +2126,20 @@ impl BarView {
         max: (u32, u32),
         poll: bool,
         cx: &mut Context<Self>,
-    ) -> Option<Feed> {
+    ) -> Option<(Feed, u64)> {
         self.stop_live();
+        if stable_id.is_empty() || !self.preview_allowed(Some(address), cx) {
+            return None;
+        }
         let live = {
             let model = self.model.read(cx);
-            if stable_id.is_empty() || !model.config.live_previews() {
+            if !model.config.live_previews() {
                 return None;
             }
             model.capture.live(stable_id, max, 30, poll)
         };
         let mut live = live?;
-        let feed = live.take_feed();
+        let feed = live.take_feed()?;
         if std::env::var_os("START_MENU_DEBUG").is_some() {
             eprintln!("preview: live {stable_id} start (poll {poll})");
         }
@@ -2010,7 +2148,13 @@ impl BarView {
         self.live_gen += 1;
         let generation = self.live_gen;
         self.watch_live_power(generation, cx);
-        feed
+        Some((feed, generation))
+    }
+
+    fn stop_live_if(&mut self, generation: Option<u64>) {
+        if generation.is_some_and(|g| self.live_gen == g) {
+            self.stop_live();
+        }
     }
 
     /// Stops the stream if the charger disappears or `live_preview` stops allowing it.
@@ -2023,7 +2167,8 @@ impl BarView {
                         if view.live_gen != generation || view.live.is_none() {
                             return true;
                         }
-                        !view.model.read(cx).config.live_previews()
+                        !view.preview_allowed(view.preview_address.as_deref(), cx)
+                            || !view.model.read(cx).config.live_previews()
                     })
                     .unwrap_or(true);
                 if !stop {
@@ -2054,15 +2199,18 @@ impl BarView {
         self.close_tip(cx);
         if !hovered {
             self.preview_held = false;
+            if self.preview.is_none() {
+                self.preview_gen += 1;
+                self.stop_live();
+            }
             self.schedule_preview_close(cx);
             return;
         }
-        if self.model.read(cx).holds > 0 {
+        if self.model.read(cx).holds > 0 || !self.preview_allowed(Some(address), cx) {
             return;
         }
         // Moving from the card back to its icon keeps the card: just cancel a pending close.
         if self.preview.is_some() && self.preview_address.as_deref() == Some(address) {
-            self.preview_gen += 1;
             self.preview_held = true;
             return;
         }
@@ -2102,10 +2250,13 @@ impl BarView {
         // already has frames, so there is no static phase after it appears. The scrolling
         // layout keeps most windows off the output, so gate this on the capture policy
         // (`offscreen_preview`, with the Hyprland patch), not on the window's position.
-        let live_feed = if want_shot {
-            self.start_live(address, &stable_id, max, !visible, cx)
+        let (live_feed, live_generation) = if want_shot {
+            match self.start_live(address, &stable_id, max, !visible, cx) {
+                Some((feed, generation)) => (Some(feed), Some(generation)),
+                None => (None, None),
+            }
         } else {
-            None
+            (None, None)
         };
         let live_thumb = live_feed.as_ref().and_then(|feed| feed.latest.snapshot());
         let shot = if live_feed.is_some() {
@@ -2141,6 +2292,8 @@ impl BarView {
             "CAPTURING"
         };
         let cache_id = stable_id.clone();
+        let live_latest = live_feed.as_ref().map(|feed| feed.latest.clone());
+        let fallback_id = stable_id.clone();
 
         let data = preview::Data {
             address: address.to_string(),
@@ -2221,19 +2374,11 @@ impl BarView {
             let Some(task) = this
                 .update(cx, |view, cx| {
                     if view.preview_gen != generation || view.preview_held {
-                        if view.live_address.as_deref() == Some(address.as_str()) {
-                            view.stop_live();
-                        }
+                        view.stop_live_if(live_generation);
                         return None;
                     }
-                    let blocked = {
-                        let model = view.model.read(cx);
-                        model.holds > 0 || model.menu_open
-                    };
-                    if blocked {
-                        if view.live_address.as_deref() == Some(address.as_str()) {
-                            view.stop_live();
-                        }
+                    if !view.preview_allowed(Some(address.as_str()), cx) {
+                        view.stop_live_if(live_generation);
                         return None;
                     }
                     Some(cx.open_window(options, move |_, cx| {
@@ -2246,19 +2391,11 @@ impl BarView {
                 return;
             };
             let Ok(handle) = task.await else {
-                let _ = this.update(cx, |view, _| {
-                    if view.live_address.as_deref() == Some(address.as_str()) {
-                        view.stop_live();
-                    }
-                });
+                let _ = this.update(cx, |view, _| view.stop_live_if(live_generation));
                 return;
             };
             let Ok(card) = handle.entity(cx) else {
-                let _ = this.update(cx, |view, _| {
-                    if view.live_address.as_deref() == Some(address.as_str()) {
-                        view.stop_live();
-                    }
-                });
+                let _ = this.update(cx, |view, _| view.stop_live_if(live_generation));
                 return;
             };
             let stored = card.clone();
@@ -2276,15 +2413,72 @@ impl BarView {
                 .ok()
                 .flatten();
             if let Some(handle) = orphan {
-                let _ = this.update(cx, |view, _| {
-                    if view.live_address.as_deref() == Some(address.as_str()) {
-                        view.stop_live();
-                    }
-                });
+                let _ = this.update(cx, |view, _| view.stop_live_if(live_generation));
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
                 return;
             }
-            let Some(shot) = shot else { return };
+            let Some(shot) = shot else {
+                let Some(latest) = live_latest else {
+                    if !had_cached {
+                        card.update(cx, |card, cx| card.set_note("NO PREVIEW", cx));
+                    }
+                    return;
+                };
+                let wait_until = Instant::now() + Duration::from_millis(1200);
+                loop {
+                    if latest.snapshot().is_some() {
+                        return;
+                    }
+                    if latest.error().is_some() || Instant::now() >= wait_until {
+                        break;
+                    }
+                    cx.background_executor().timer(Duration::from_millis(50)).await;
+                }
+                let fallback = this
+                    .update(cx, |view, cx| {
+                        if view.preview_gen != generation
+                            || view.preview_address.as_deref() != Some(address.as_str())
+                        {
+                            return None;
+                        }
+                        if fallback_id.is_empty() {
+                            return None;
+                        }
+                        view.model.read(cx).capture.request(&fallback_id, max)
+                    })
+                    .ok()
+                    .flatten();
+                match fallback {
+                    Some(shot) => match shot.await {
+                        Ok(Ok(thumb)) => {
+                            let _ = this.update(cx, |view, _| view.cache_preview(cache_id, thumb.clone()));
+                            if !had_cached {
+                                card.update(cx, |card, cx| {
+                                    card.set_thumbnail(thumb, scale, cx);
+                                    card.clear_badge(cx);
+                                });
+                            }
+                        }
+                        Ok(Err(error)) => {
+                            eprintln!("preview: fallback capture failed: {error}");
+                            if !had_cached {
+                                card.update(cx, |card, cx| card.set_note("NO PREVIEW", cx));
+                            }
+                        }
+                        Err(_) => {
+                            if !had_cached {
+                                card.update(cx, |card, cx| card.set_note("NO PREVIEW", cx));
+                            }
+                        }
+                    },
+                    None => {
+                        if !had_cached {
+                            card.update(cx, |card, cx| card.set_note("NO PREVIEW", cx));
+                        }
+                    }
+                }
+                return;
+            };
             match shot.await {
                 Ok(Ok(thumb)) => {
                     let _ = this.update(cx, |view, _| view.cache_preview(cache_id, thumb.clone()));
@@ -2434,6 +2628,22 @@ mod tests {
         assert!(window_on_monitor(&client, &monitor));
         client.at = [-900, 0];
         assert!(!window_on_monitor(&client, &monitor));
+
+        // A 2x monitor reports physical 3840x2160 but layout coordinates are 1920x1080.
+        let scaled = hypr::Monitor { x: 0, y: 0, width: 3840, height: 2160, scale: 2.0, ..Default::default() };
+        let client = hypr::Client { at: [2000, 0], size: [800, 600], ..Default::default() };
+        assert!(!window_on_monitor(&client, &scaled));
+        let client = hypr::Client { at: [1500, 0], size: [500, 600], ..Default::default() };
+        assert!(window_on_monitor(&client, &scaled));
+    }
+
+    #[test]
+    fn workspace_scroll_stays_on_this_monitor() {
+        assert_eq!(next_monitor_workspace(&[1, 2, 3], 1, 1), Some(2));
+        assert_eq!(next_monitor_workspace(&[1, 2, 3], 3, 1), Some(1));
+        assert_eq!(next_monitor_workspace(&[1, 2, 3], 1, -1), Some(3));
+        assert_eq!(next_monitor_workspace(&[5], 5, 1), Some(5));
+        assert_eq!(next_monitor_workspace(&[], 0, 1), None);
     }
 
     #[test]

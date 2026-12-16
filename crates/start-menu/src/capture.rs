@@ -60,6 +60,28 @@ const FRAME_TIMEOUT: Duration = Duration::from_millis(260);
 const MAX_CAPTURE_SIDE: u32 = 16384;
 const MAX_CAPTURE_BYTES: usize = 128 * 1024 * 1024;
 const BGRA_BYTES_PER_PIXEL: u32 = 4;
+/// wl_shm format codes: XRGB8888 has no usable alpha, ARGB8888 is premultiplied.
+const SHM_FORMAT_ARGB8888: u32 = 0;
+const SHM_FORMAT_XRGB8888: u32 = 1;
+
+/// Converts one captured BGRA pixel to straight-alpha BGRA. XRGB8888's fourth byte is
+/// unused and becomes opaque; ARGB8888 is premultiplied, so the color channels are
+/// unpremultiplied while its alpha is preserved.
+#[inline]
+fn straighten_pixel(pixel: &mut [u8], format: u32) {
+    if format == SHM_FORMAT_ARGB8888 {
+        let alpha = pixel[3] as u32;
+        if alpha == 0 {
+            pixel[..3].fill(0);
+        } else if alpha != 255 {
+            for channel in &mut pixel[..3] {
+                *channel = (((*channel as u32) * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
+        }
+    } else {
+        pixel[3] = 255;
+    }
+}
 
 /// Validates a BGRA capture geometry and returns `(stride, len)` using checked arithmetic.
 /// Zero, oversized or overflowing dimensions are rejected before any memfd/ftruncate/mmap
@@ -105,6 +127,7 @@ struct Request {
 #[derive(Default)]
 pub struct Latest {
     frame: Mutex<Option<Thumbnail>>,
+    error: Mutex<Option<String>>,
     version: AtomicU64,
 }
 
@@ -119,6 +142,16 @@ impl Latest {
 
     fn publish(&self, frame: Thumbnail) {
         *self.frame.lock().unwrap() = Some(frame);
+        *self.error.lock().unwrap() = None;
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.error.lock().unwrap().clone()
+    }
+
+    fn fail(&self, message: String) {
+        *self.error.lock().unwrap() = Some(message);
         self.version.fetch_add(1, Ordering::Release);
     }
 }
@@ -157,34 +190,24 @@ impl Drop for Live {
 /// protocol, and requests then fail at once instead of waiting for a tooltip timeout.
 pub struct Capture {
     tx: std::sync::mpsc::Sender<Request>,
-    available: Arc<AtomicBool>,
 }
 
 impl Capture {
     pub fn start() -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
-        let available = Arc::new(AtomicBool::new(false));
-        let worker_available = available.clone();
         let _ = std::thread::Builder::new()
             .name("rshell-preview-capture".into())
-            .spawn(move || worker(rx, worker_available));
-        Self { tx, available }
+            .spawn(move || worker(rx));
+        Self { tx }
     }
 
-    pub fn available(&self) -> bool {
-        self.available.load(Ordering::Relaxed)
-    }
-
-    /// Asks for stable_id scaled into max device pixels. None means the worker is
-    /// not running (no Wayland, the thread failed, or the daemon is shutting down).
+    /// Asks for stable_id scaled into max device pixels. On a compositor without the
+    /// protocol this resolves to an error; initialization is retried on later requests.
     pub fn request(
         &self,
         stable_id: &str,
         max: (u32, u32),
     ) -> Option<oneshot::Receiver<Result<Thumbnail, String>>> {
-        if !self.available() {
-            return None;
-        }
         let (reply, result) = oneshot::channel();
         let request = Request { stable_id: stable_id.to_string(), max, reply };
         self.tx.send(request).ok()?;
@@ -194,9 +217,6 @@ impl Capture {
     /// Starts a live capture stream for `stable_id`. One stream at a time is enough:
     /// the bar owns it while the pointer rests on a taskbar icon.
     pub fn live(&self, stable_id: &str, max: (u32, u32), fps: u32, poll: bool) -> Option<Live> {
-        if !self.available() {
-            return None;
-        }
         let latest = Arc::new(Latest::default());
         let (wake, wake_rx) = mpsc::channel(1);
         let stop = Arc::new(AtomicBool::new(false));
@@ -217,21 +237,22 @@ fn debug() -> bool {
     std::env::var_os("START_MENU_DEBUG").is_some()
 }
 
-fn worker(rx: std::sync::mpsc::Receiver<Request>, available: Arc<AtomicBool>) {
-    let mut ctx = match Ctx::new() {
-        Ok(ctx) => ctx,
-        Err(err) => {
-            if debug() {
-                eprintln!("preview: capture unavailable: {err}");
-            }
-            while let Ok(request) = rx.recv() {
-                let _ = request.reply.send(Err(err.clone()));
-            }
-            return;
-        }
-    };
-    available.store(true, Ordering::Relaxed);
+fn worker(rx: std::sync::mpsc::Receiver<Request>) {
+    let mut ctx: Option<Ctx> = None;
     while let Ok(request) = rx.recv() {
+        if ctx.is_none() {
+            match Ctx::new() {
+                Ok(new_ctx) => ctx = Some(new_ctx),
+                Err(err) => {
+                    if debug() {
+                        eprintln!("preview: capture unavailable: {err}");
+                    }
+                    let _ = request.reply.send(Err(err));
+                    continue;
+                }
+            }
+        }
+        let Some(ctx) = ctx.as_mut() else { continue };
         let result = ctx.capture(&request);
         if debug() {
             match &result {
@@ -241,7 +262,6 @@ fn worker(rx: std::sync::mpsc::Receiver<Request>, available: Arc<AtomicBool>) {
         }
         let _ = request.reply.send(result);
     }
-    available.store(false, Ordering::Relaxed);
 }
 
 #[derive(Default)]
@@ -404,6 +424,7 @@ struct FrameBuffer {
     pool: wl_shm_pool::WlShmPool,
     buffer: wl_buffer::WlBuffer,
     mapped: Mapped,
+    format: u32,
 }
 
 impl FrameBuffer {
@@ -482,10 +503,10 @@ impl Ctx {
             source.destroy();
             return Err(err);
         }
-        let format = if self.state.formats.contains(&1) {
-            1u32
-        } else if self.state.formats.contains(&0) {
-            0u32
+        let format = if self.state.formats.contains(&SHM_FORMAT_XRGB8888) {
+            SHM_FORMAT_XRGB8888
+        } else if self.state.formats.contains(&SHM_FORMAT_ARGB8888) {
+            SHM_FORMAT_ARGB8888
         } else {
             session.destroy();
             source.destroy();
@@ -542,7 +563,7 @@ impl Ctx {
             &qh,
             (),
         );
-        Ok(FrameBuffer { pool, buffer, mapped })
+        Ok(FrameBuffer { pool, buffer, mapped, format: session.format })
     }
 
     /// Captures one frame into the already attached buffer and waits for `ready`.
@@ -620,7 +641,7 @@ impl Ctx {
         }
         let mut bytes = buffer.bytes().to_vec();
         for pixel in bytes.as_chunks_mut::<4>().0 {
-            pixel[3] = 255;
+            straighten_pixel(pixel, buffer.format);
         }
         let (width, height) = (session.width, session.height);
         drop(buffer);
@@ -645,6 +666,8 @@ fn live_worker(
             if debug() {
                 eprintln!("preview: live capture unavailable: {err}");
             }
+            latest.fail(err);
+            let _ = wake.try_send(());
             return;
         }
     };
@@ -653,10 +676,18 @@ fn live_worker(
     } else {
         stream_frames(&mut ctx, &stable_id, max, fps, &latest, &mut wake, &stop)
     };
-    if debug() {
-        match result {
-            Ok(()) => eprintln!("preview: live {stable_id} worker stopped"),
-            Err(err) => eprintln!("preview: live {stable_id}: {err}"),
+    match result {
+        Ok(()) => {
+            if debug() {
+                eprintln!("preview: live {stable_id} worker stopped");
+            }
+        }
+        Err(err) => {
+            if debug() {
+                eprintln!("preview: live {stable_id}: {err}");
+            }
+            latest.fail(err);
+            let _ =wake.try_send(());
         }
     }
 }
@@ -753,7 +784,7 @@ fn publish_frame(
     latest: &Latest,
     wake: &mut mpsc::Sender<()>,
 ) -> Result<(), String> {
-    let Some(thumb) = thumbnail_from_bgra(width, height, buffer.bytes(), max) else {
+    let Some(thumb) = thumbnail_from_bgra(width, height, buffer.bytes(), buffer.format, max) else {
         return Err("cannot scale captured frame".into());
     };
     latest.publish(thumb);
@@ -770,32 +801,50 @@ fn pace(started: Instant, interval: Duration, stop: &AtomicBool) {
         std::thread::sleep(Duration::from_millis(2));
     }
 }
-/// Scales an in-memory BGRA frame without copying the full source into a Vec.
-fn thumbnail_from_bgra(width: u32, height: u32, bytes: &[u8], max: (u32, u32)) -> Option<Thumbnail> {
-    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(BGRA_BYTES_PER_PIXEL as usize)?;
+/// Scales a captured frame into `max` and returns straight-alpha BGRA. `format` is the
+/// wl_shm format of `bytes`: XRGB8888 gets opaque alpha, ARGB8888 is unpremultiplied.
+fn thumbnail_from_bgra(
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+    format: u32,
+    max: (u32, u32),
+) -> Option<Thumbnail> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(BGRA_BYTES_PER_PIXEL as usize)?;
     if width == 0 || height == 0 || bytes.len() < expected {
         return None;
     }
+    let source = &bytes[..expected];
     let scale = (max.0 as f32 / width as f32)
         .min(max.1 as f32 / height as f32)
         .min(1.);
     if scale >= 0.999 {
-        let mut bgra = bytes.to_vec();
+        let mut bgra = source.to_vec();
         for pixel in bgra.as_chunks_mut::<4>().0 {
-            pixel[3] = 255;
+            straighten_pixel(pixel, format);
         }
         return Some(Thumbnail { width, height, bgra: Arc::new(bgra) });
     }
     let out_width = ((width as f32 * scale).round() as u32).max(1);
     let out_height = ((height as f32 * scale).round() as u32).max(1);
-    // The buffer is BGRA, but resize treats channels independently; call it RGBA and
-    // swap the channels on the small output afterwards.
-    let image = ImageBuffer::<Rgba<u8>, _>::from_raw(width, height, bytes)?;
+    // The image crate has no BGRA buffer type: convert straight BGRA to RGBA, resize
+    // channels independently (their order stays the same), then swap back to BGRA.
+    let mut rgba = Vec::with_capacity(expected);
+    for pixel in source.as_chunks::<4>().0 {
+        let mut p = *pixel;
+        straighten_pixel(&mut p, format);
+        rgba.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
+    }
+    let image = ImageBuffer::<Rgba<u8>, _>::from_raw(width, height, rgba)?;
     let out = image::imageops::resize(&image, out_width, out_height, FilterType::Triangle);
     let mut bgra = out.into_raw();
     for pixel in bgra.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
-        pixel[3] = 255;
+        if format != SHM_FORMAT_ARGB8888 {
+            pixel[3] = 255;
+        }
     }
     Some(Thumbnail { width: out_width, height: out_height, bgra: Arc::new(bgra) })
 }
@@ -862,20 +911,20 @@ mod tests {
     #[test]
     fn thumbnail_fills_alpha_and_keeps_bgra_order() {
         let bytes = [10, 20, 30, 0, 40, 50, 60, 0];
-        let thumb = thumbnail_from_bgra(2, 1, &bytes, (2, 1)).unwrap();
+        let thumb = thumbnail_from_bgra(2, 1, &bytes, SHM_FORMAT_XRGB8888, (2, 1)).unwrap();
         assert_eq!((thumb.width, thumb.height), (2, 1));
-        // Without a resize the pixels are already BGRA; only the alpha is normalized.
+        // Without a resize the BGRA order is preserved; XRGB alpha becomes opaque.
         assert_eq!(&*thumb.bgra, &[10, 20, 30, 255, 40, 50, 60, 255]);
     }
 
     #[test]
     fn thumbnail_downscales_with_triangle_and_restores_bgra() {
         let bytes = [10u8, 20, 30, 0].repeat(8 * 4);
-        let thumb = thumbnail_from_bgra(8, 4, &bytes, (4, 4)).unwrap();
+        let thumb = thumbnail_from_bgra(8, 4, &bytes, SHM_FORMAT_XRGB8888, (4, 4)).unwrap();
         assert_eq!((thumb.width, thumb.height), (4, 2));
         assert_eq!(thumb.bgra.len(), 4 * 2 * 4);
         // resize works on RGBA, so the small output has its red and blue swapped back.
-        assert_eq!(&thumb.bgra[..4], &[30, 20, 10, 255]);
+        assert_eq!(&thumb.bgra[..4], &[10, 20, 30, 255]);
     }
 
     #[test]

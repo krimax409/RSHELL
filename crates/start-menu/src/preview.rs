@@ -134,6 +134,14 @@ impl Preview {
                         continue;
                     }
                     seen = version;
+                    if feed.latest.error().is_some() {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.shot.is_none() {
+                                this.set_note("NO PREVIEW", cx);
+                            }
+                        });
+                        break;
+                    }
                     let Some(thumb) = feed.latest.snapshot() else { continue };
                     let _ = this.update(cx, |this, cx| this.set_thumbnail(thumb, live_scale, cx));
                 }
@@ -173,6 +181,8 @@ impl Preview {
         }
         self.shot = make_shot(thumb, scale);
         self.note.clear();
+        // A live capture is a fresh frame: any last-seen badge no longer applies.
+        self.badge = None;
         cx.notify();
     }
 
@@ -193,20 +203,18 @@ impl Preview {
             return;
         }
         self._task = Some(cx.spawn(async move |this, cx| {
-            let Some((player, state)) = player::Player::connect().await else {
+            let Some((player, state, mut changed)) = player::Player::connect().await else {
                 let _ = this.update(cx, |this, cx| {
                     this.player_failed = true;
                     cx.notify();
                 });
                 return;
             };
-            let changed = player.changed().await;
             let _ = this.update(cx, |this, cx| {
                 this.player = Some(player);
                 this.state = Some(state);
                 cx.notify();
             });
-            let Some(mut changed) = changed else { return };
             while let Some(message) = changed.next().await {
                 let Ok((interface, properties, _)) =
                     message.body().deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
@@ -256,7 +264,11 @@ impl Preview {
             .when(!enabled, |this| this.opacity(0.35))
             .when(enabled, |this| this.cursor_pointer().hover(|style| style.bg(theme::hover())))
             .child(svg().path(glyph).size(px(14.)).text_color(theme::ink()))
-            .on_click(cx.listener(move |_, _, _, cx| {
+            .on_click(cx.listener(move |this, _, _, cx| {
+                // Re-check availability in the handler: state may have changed since render.
+                if !this.state.as_ref().is_some_and(|state| command.available(state)) {
+                    return;
+                }
                 if let Some(connection) = connection.clone() {
                     cx.spawn(async move |_, _| player::send(&connection, command).await).detach();
                 }
