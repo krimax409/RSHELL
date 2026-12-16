@@ -161,6 +161,17 @@ const READ_RETRY: Duration = Duration::from_secs(10);
 const MAX_PIXMAP_SIDE: u32 = 1024;
 /// A malicious or buggy GetLayout(-1) reply must not overflow the stack.
 const MAX_MENU_DEPTH: usize = 32;
+/// Overall node budget for one GetLayout reply (hidden nodes included).
+const MAX_MENU_NODES: usize = 512;
+/// Maximum children of a single menu node.
+const MAX_MENU_CHILDREN: usize = 128;
+/// Maximum stored menu label length in bytes (truncated on a char boundary).
+const MAX_MENU_LABEL_BYTES: usize = 512;
+/// Bounds for the icon lookup cache: item-controlled icon names and theme paths must not
+/// make it grow without limit.
+const MAX_ICON_CACHE_ENTRIES: usize = 256;
+const MAX_ICON_CACHE_NAME_BYTES: usize = 512;
+const MAX_ICON_CACHE_THEME_PATH_BYTES: usize = 2048;
 
 // ---------------------------------------------------------------------------------------------
 // Public worker
@@ -175,6 +186,9 @@ struct Backend {
     events: UnboundedSender<TrayEvent>,
     conn: Option<Connection>,
     signals: Option<SignalStream>,
+    /// Unique bus name that currently owns `WATCHER_NAME`. Watcher signals from any other
+    /// sender (for example a peer spoofing the watcher interface) are ignored.
+    watcher_owner: Option<String>,
     host_name: String,
     /// Bumped on every (re)connect; stale read results are ignored.
     generation: u64,
@@ -236,6 +250,7 @@ impl Backend {
             events,
             conn: None,
             signals: None,
+            watcher_owner: None,
             host_name: format!("org.kde.StatusNotifierHost-{}-1", std::process::id()),
             generation: 0,
             order: Vec::new(),
@@ -284,6 +299,7 @@ impl Backend {
         self.generation += 1;
         self.conn = None;
         self.signals = None;
+        self.watcher_owner = None;
         self.host_registered = false;
         self.reads.clear();
         self.in_flight.clear();
@@ -329,7 +345,9 @@ impl Backend {
             Some(Ok(conn)) => {
                 match with_timeout(WATCHER_TIMEOUT, signal_stream(&conn)).await {
                     Some(Ok(stream)) => {
+                        let watcher_owner = fetch_watcher_owner(&conn).await;
                         self.generation += 1;
+                        self.watcher_owner = watcher_owner;
                         self.conn = Some(conn);
                         self.signals = Some(stream);
                         self.host_registered = false;
@@ -353,6 +371,9 @@ impl Backend {
         let Some(conn) = self.conn.clone() else {
             return;
         };
+
+        // Refresh who owns the watcher name before trusting any further watcher signals.
+        self.watcher_owner = fetch_watcher_owner(&conn).await;
 
         if !self.host_registered {
             // The name is per process id, so a failure means something is wrong with the bus;
@@ -569,22 +590,40 @@ impl Backend {
                 }
             }
             (WATCHER_IFACE | WATCHER_IFACE_FALLBACK, "StatusNotifierItemRegistered") => {
+                if !is_watcher_owner(
+                    header.sender().as_ref().map(|sender| sender.as_str()),
+                    self.watcher_owner.as_deref(),
+                ) {
+                    return;
+                }
                 if let Ok(key) = msg.body().deserialize::<String>() {
                     self.add_key(key);
                 }
             }
             (WATCHER_IFACE | WATCHER_IFACE_FALLBACK, "StatusNotifierItemUnregistered") => {
+                if !is_watcher_owner(
+                    header.sender().as_ref().map(|sender| sender.as_str()),
+                    self.watcher_owner.as_deref(),
+                ) {
+                    return;
+                }
                 if let Ok(key) = msg.body().deserialize::<String>() {
                     self.remove_key(&key);
                 }
             }
             (SNI_IFACE | SNI_IFACE_FALLBACK, member) if is_item_signal(member) => {
+                // A signal is only trustworthy from an item we already know. An unknown
+                // sender must not touch the icon cache or trigger reads.
+                let Some(sender) = header.sender() else {
+                    return;
+                };
+                if !is_known_item_sender(sender.as_str(), &self.entries) {
+                    return;
+                }
                 if is_icon_signal(member) {
                     forget_cached_icons();
                 }
-                if let Some(sender) = header.sender() {
-                    self.request_owner_reads(sender.as_str());
-                }
+                self.request_owner_reads(sender.as_str());
             }
             _ => {}
         }
@@ -593,6 +632,7 @@ impl Backend {
     fn on_name_owner_changed(&mut self, name: String, new_owner: String) {
         if name == WATCHER_NAME {
             if new_owner.is_empty() {
+                self.watcher_owner = None;
                 // The watcher restarts from an empty registry.
                 self.retry_at = Some(Instant::now() + RETRY_DELAY);
                 if self.order.is_empty() {
@@ -601,6 +641,7 @@ impl Backend {
                     self.clear_items();
                 }
             } else {
+                self.watcher_owner = Some(new_owner);
                 self.retry_at = Some(Instant::now());
             }
             return;
@@ -980,6 +1021,21 @@ fn is_icon_signal(member: &str) -> bool {
     matches!(member, "NewIcon" | "NewAttentionIcon" | "NewIconThemePath")
 }
 
+/// Watcher signals are trusted only from the connection that currently owns the watcher
+/// name. While the owner is unknown, watcher signals are ignored; state is recovered through
+/// registration and `GetAll`.
+fn is_watcher_owner(sender: Option<&str>, watcher_owner: Option<&str>) -> bool {
+    matches!((sender, watcher_owner), (Some(sender), Some(owner)) if sender == owner)
+}
+
+/// A tray item signal is trusted only when its sender is the owner (or bus name) of an
+/// already known entry.
+fn is_known_item_sender(sender: &str, entries: &HashMap<String, Entry>) -> bool {
+    entries
+        .values()
+        .any(|entry| entry.owner == sender || entry.bus == sender)
+}
+
 async fn register_host(conn: &Connection, host: &str) -> zbus::Result<Vec<String>> {
     call(
         conn,
@@ -1020,6 +1076,14 @@ async fn name_owner(conn: &Connection, bus: &str) -> zbus::Result<String> {
     )
     .await?;
     reply.body().deserialize::<String>()
+}
+
+/// Current unique owner of the watcher name, or `None` when it is absent/unreachable.
+async fn fetch_watcher_owner(conn: &Connection) -> Option<String> {
+    match with_timeout(WATCHER_TIMEOUT, name_owner(conn, WATCHER_NAME)).await {
+        Some(Ok(owner)) => Some(owner),
+        _ => None,
+    }
 }
 
 async fn read_item(conn: Connection, key: String, generation: u64) -> ReadOutcome {
@@ -1157,17 +1221,25 @@ fn split_service(key: &str) -> Option<(String, String)> {
 }
 
 /// Removes GUI mnemonics: `_File` -> `File`, `a__b` -> `a_b`, a lone `_` disappears.
+/// The result is bounded to `MAX_MENU_LABEL_BYTES`, cut on a char boundary, so a hostile
+/// label cannot allocate or store an unbounded string.
 fn strip_mnemonics(label: &str) -> String {
-    let mut out = String::with_capacity(label.len());
+    let mut out = String::with_capacity(label.len().min(MAX_MENU_LABEL_BYTES));
     let mut chars = label.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '_' {
             if chars.peek() == Some(&'_') {
                 chars.next();
-                out.push('_');
+                if out.len().saturating_add(1) <= MAX_MENU_LABEL_BYTES {
+                    out.push('_');
+                } else {
+                    break;
+                }
             }
-        } else {
+        } else if out.len().saturating_add(ch.len_utf8()) <= MAX_MENU_LABEL_BYTES {
             out.push(ch);
+        } else {
+            break;
         }
     }
     out
@@ -1329,11 +1401,21 @@ fn cached_icon(
     theme_path: Option<&str>,
     resolve: impl FnOnce() -> Option<PathBuf>,
 ) -> Option<PathBuf> {
+    // Item-controlled strings outside these bounds are resolved every time instead of
+    // being retained in the cache.
+    let cacheable = name.len() <= MAX_ICON_CACHE_NAME_BYTES
+        && theme_path.is_none_or(|path| path.len() <= MAX_ICON_CACHE_THEME_PATH_BYTES);
+    if !cacheable {
+        return resolve();
+    }
     let key = (name.to_string(), theme_path.map(str::to_string));
     if let Some(path) = cache.get(&key) {
         return path.clone();
     }
     let path = resolve();
+    if cache.len() >= MAX_ICON_CACHE_ENTRIES {
+        cache.clear();
+    }
     cache.insert(key, path.clone());
     path
 }
@@ -1561,10 +1643,6 @@ fn prop<'a>(props: &'a HashMap<String, OwnedValue>, name: &str) -> Option<&'a Va
 }
 
 fn parse_layout_wire(MenuLayoutWire(_revision, node): MenuLayoutWire) -> MenuNode {
-    parse_layout_node(node)
-}
-
-fn parse_layout_node(node: MenuNodeWire) -> MenuNode {
     let MenuNodeWire(id, props, children) = node;
     parse_layout_parts(id, &props, children, 0)
 }
@@ -1578,12 +1656,68 @@ fn parse_layout_child(child: OwnedValue) -> Option<MenuNodeTuple> {
     }
 }
 
+/// Node budget shared by the whole tree of one GetLayout reply.
+struct MenuBudget {
+    nodes: usize,
+    exceeded: bool,
+}
+
+impl MenuBudget {
+    fn new() -> Self {
+        Self {
+            nodes: 0,
+            exceeded: false,
+        }
+    }
+
+    /// Reserve one node; returns false once the overall node budget is used up.
+    fn take_node(&mut self) -> bool {
+        self.nodes += 1;
+        if self.nodes > MAX_MENU_NODES {
+            self.exceeded = true;
+            false
+        } else {
+            true
+        }
+    }
+
+    fn fail(&mut self) {
+        self.exceeded = true;
+    }
+}
+
+/// Parse one menu tree. If the reply exceeds the node/children budget, the whole tree is
+/// rejected as an empty root instead of producing a partial oversized menu.
 fn parse_layout_parts(
     id: i32,
     props: &HashMap<String, OwnedValue>,
     children: Vec<OwnedValue>,
     depth: usize,
 ) -> MenuNode {
+    let mut budget = MenuBudget::new();
+    let root = parse_layout_parts_inner(id, props, children, depth, &mut budget);
+    if budget.exceeded {
+        empty_menu_root()
+    } else {
+        root
+    }
+}
+
+fn parse_layout_parts_inner(
+    id: i32,
+    props: &HashMap<String, OwnedValue>,
+    children: Vec<OwnedValue>,
+    depth: usize,
+    budget: &mut MenuBudget,
+) -> MenuNode {
+    if !budget.take_node() {
+        return empty_menu_root();
+    }
+    if children.len() > MAX_MENU_CHILDREN {
+        budget.fail();
+        return empty_menu_root();
+    }
+
     let mut node = empty_menu_root();
     node.id = id;
 
@@ -1615,11 +1749,19 @@ fn parse_layout_parts(
             .unwrap_or(TrayIcon::None);
     }
 
-    if depth < MAX_MENU_DEPTH {
+    if depth < MAX_MENU_DEPTH && !budget.exceeded {
         for child in children {
+            if budget.exceeded {
+                break;
+            }
             if let Some((id, props, children)) = parse_layout_child(child) {
-                node.children
-                    .push(parse_layout_parts(id, &props, children, depth + 1));
+                node.children.push(parse_layout_parts_inner(
+                    id,
+                    &props,
+                    children,
+                    depth + 1,
+                    budget,
+                ));
             }
         }
     }
@@ -1815,9 +1957,13 @@ mod tests {
         };
         let (tx, _rx) = unbounded();
         let mut backend = Backend::new(tx);
+        // The sender must be the owner of a known entry for its signal to be trusted.
+        backend.entries.insert("k".into(), test_entry("k"));
         let signal = |member: &str| {
             Message::signal("/StatusNotifierItem", SNI_IFACE, member)
                 .expect("static signal")
+                .sender(":1.9")
+                .expect("valid sender")
                 .build(&(":1.9",))
                 .expect("signal body")
         };
@@ -1865,49 +2011,80 @@ mod tests {
     fn tracks_watcher_signals() {
         let (tx, _rx) = unbounded();
         let mut backend = Backend::new(tx);
+        backend.watcher_owner = Some(":1.2".into());
 
-        let registered = Message::signal(
+        let watcher_signal = |interface: &str, member: &str, key: &str| {
+            Message::signal(WATCHER_PATH, interface, member)
+                .unwrap()
+                .sender(":1.2")
+                .unwrap()
+                .build(&(key,))
+                .unwrap()
+        };
+
+        // A peer other than the watcher owner cannot add or remove items.
+        let spoofed = Message::signal(
             WATCHER_PATH,
             WATCHER_IFACE,
             "StatusNotifierItemRegistered",
         )
         .unwrap()
-        .build(&(":1.9/StatusNotifierItem",))
-        .unwrap();
-        backend.handle_signal(registered);
-        assert_eq!(backend.order, vec![":1.9/StatusNotifierItem"]);
-
-        let unregistered = Message::signal(
-            WATCHER_PATH,
-            WATCHER_IFACE,
-            "StatusNotifierItemUnregistered",
-        )
+        .sender(":1.3")
         .unwrap()
         .build(&(":1.9/StatusNotifierItem",))
         .unwrap();
-        backend.handle_signal(unregistered);
+        backend.handle_signal(spoofed);
+        assert!(backend.order.is_empty());
+
+        // Without a known watcher owner nothing is accepted either.
+        backend.watcher_owner = None;
+        backend.handle_signal(watcher_signal(
+            WATCHER_IFACE,
+            "StatusNotifierItemRegistered",
+            ":1.9/StatusNotifierItem",
+        ));
+        assert!(backend.order.is_empty());
+        backend.watcher_owner = Some(":1.2".into());
+
+        backend.handle_signal(watcher_signal(
+            WATCHER_IFACE,
+            "StatusNotifierItemRegistered",
+            ":1.9/StatusNotifierItem",
+        ));
+        assert_eq!(backend.order, vec![":1.9/StatusNotifierItem"]);
+
+        backend.handle_signal(watcher_signal(
+            WATCHER_IFACE,
+            "StatusNotifierItemUnregistered",
+            ":1.9/StatusNotifierItem",
+        ));
         assert!(backend.order.is_empty());
 
         // The freedesktop watcher interface name is accepted too.
-        let alt = Message::signal(
-            WATCHER_PATH,
+        backend.handle_signal(watcher_signal(
             WATCHER_IFACE_FALLBACK,
             "StatusNotifierItemRegistered",
-        )
-        .unwrap()
-        .build(&(":1.10/StatusNotifierItem",))
-        .unwrap();
-        backend.handle_signal(alt);
+            ":1.10/StatusNotifierItem",
+        ));
         assert_eq!(backend.order, vec![":1.10/StatusNotifierItem"]);
 
-        // The watcher restarting drops the whole registry and schedules a retry.
+        // The watcher restarting drops the whole registry, forgets its owner and retries.
         let vanished = Message::signal(DBUS_PATH, DBUS_NAME, "NameOwnerChanged")
             .unwrap()
             .build(&(WATCHER_NAME, ":1.9", ""))
             .unwrap();
         backend.handle_signal(vanished);
         assert!(backend.order.is_empty());
+        assert!(backend.watcher_owner.is_none());
         assert!(backend.retry_at.is_some());
+
+        // A new watcher owner is picked up from NameOwnerChanged.
+        let restarted = Message::signal(DBUS_PATH, DBUS_NAME, "NameOwnerChanged")
+            .unwrap()
+            .build(&(WATCHER_NAME, ":1.9", ":1.2"))
+            .unwrap();
+        backend.handle_signal(restarted);
+        assert_eq!(backend.watcher_owner.as_deref(), Some(":1.2"));
     }
 
     fn test_entry(key: &str) -> Entry {
@@ -2040,5 +2217,101 @@ mod tests {
         );
         assert!(!menu.children[3].enabled);
         assert!(!menu.children[3].visible);
+    }
+
+    #[test]
+    fn trusts_only_current_watcher_and_known_items() {
+        assert!(is_watcher_owner(Some(":1.2"), Some(":1.2")));
+        assert!(!is_watcher_owner(Some(":1.3"), Some(":1.2")));
+        assert!(!is_watcher_owner(None, Some(":1.2")));
+        assert!(!is_watcher_owner(Some(":1.2"), None));
+
+        let mut entries = HashMap::new();
+        let mut entry = test_entry("k");
+        entry.bus = ":1.20".into();
+        entry.owner = ":1.21".into();
+        entries.insert("k".to_string(), entry);
+        assert!(is_known_item_sender(":1.20", &entries));
+        assert!(is_known_item_sender(":1.21", &entries));
+        assert!(!is_known_item_sender(":1.22", &entries));
+        assert!(!is_known_item_sender(WATCHER_NAME, &entries));
+    }
+
+    #[test]
+    fn bounds_icon_cache_size_and_keys() {
+        let mut cache = HashMap::new();
+        for i in 0..MAX_ICON_CACHE_ENTRIES + 32 {
+            let name = format!("icon-{i}");
+            let path = cached_icon(&mut cache, &name, None, || {
+                Some(PathBuf::from("/usr/share/icons/icon.png"))
+            });
+            assert!(path.is_some());
+            assert!(cache.len() <= MAX_ICON_CACHE_ENTRIES);
+        }
+
+        let mut resolved = 0;
+        let long_name = "n".repeat(MAX_ICON_CACHE_NAME_BYTES + 1);
+        for _ in 0..2 {
+            let path = cached_icon(&mut cache, &long_name, None, || {
+                resolved += 1;
+                Some(PathBuf::from("/tmp/long.png"))
+            });
+            assert_eq!(path, Some(PathBuf::from("/tmp/long.png")));
+        }
+        assert_eq!(resolved, 2, "oversized names must not be cached");
+
+        let long_theme = "t".repeat(MAX_ICON_CACHE_THEME_PATH_BYTES + 1);
+        let before = cache.len();
+        for _ in 0..2 {
+            let path = cached_icon(&mut cache, "icon", Some(&long_theme), || {
+                resolved += 1;
+                None
+            });
+            assert_eq!(path, None);
+        }
+        assert_eq!(resolved, 4, "oversized theme paths must not be cached");
+        assert_eq!(cache.len(), before);
+    }
+
+    #[test]
+    fn bounds_menu_layout_budget_and_labels() {
+        let empty = HashMap::<String, OwnedValue>::new();
+
+        // Long labels are truncated safely on a char boundary.
+        let long = "é".repeat(MAX_MENU_LABEL_BYTES);
+        let label_props = props(&[("label", Value::from(long))]);
+        let node = parse_layout_parts(0, &label_props, Vec::new(), 0);
+        assert!(node.label.len() <= MAX_MENU_LABEL_BYTES);
+        assert!(!node.label.is_empty());
+        assert!(node.label.chars().all(|ch| ch == 'é'));
+        assert_eq!(node.label.len() % 'é'.len_utf8(), 0);
+
+        // A tree over the overall node budget (hidden nodes included) is rejected as a
+        // whole instead of returning a partial huge menu.
+        let hidden = props(&[("visible", Value::from(false))]);
+        let branch_children: Vec<Value<'static>> = (0..100)
+            .map(|_| node_value(9, &hidden, Vec::new()))
+            .collect();
+        let branches: Vec<OwnedValue> = (0..6)
+            .map(|_| variant(node_value(8, &empty, branch_children.clone())))
+            .collect();
+        let root_props = props(&[("label", Value::from("Root"))]);
+        let root = parse_layout_wire(MenuLayoutWire(0, MenuNodeWire(0, root_props, branches)));
+        assert!(root.children.is_empty());
+        assert!(root.label.is_empty());
+        assert_eq!(root.id, 0);
+
+        // One node with too many children is rejected too.
+        let many: Vec<OwnedValue> = (0..MAX_MENU_CHILDREN + 1)
+            .map(|_| variant(node_value(9, &empty, Vec::new())))
+            .collect();
+        let root = parse_layout_parts(
+            0,
+            &props(&[("label", Value::from("Root"))]),
+            many,
+            0,
+        );
+        assert!(root.children.is_empty());
+        assert!(root.label.is_empty());
     }
 }

@@ -25,6 +25,21 @@ use crate::player;
 use crate::raster;
 use crate::theme::{self, MONO};
 
+/// Longest window class shown in the card header; longer classes are truncated to fit.
+const MAX_CLASS_CHARS: usize = 24;
+
+/// Shrinks a window class for the header to at most [`MAX_CLASS_CHARS`] characters, with
+/// `…` at a character boundary.
+fn class_label(class: &str) -> String {
+    if class.chars().count() <= MAX_CLASS_CHARS {
+        class.to_string()
+    } else {
+        let mut out: String = class.chars().take(MAX_CLASS_CHARS - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
 /// Card width. The picture is one pixel narrower on each side: the card has a 1 px frame.
 pub const WIDTH: f32 = 360.;
 pub const IMAGE_W: f32 = 358.;
@@ -422,7 +437,7 @@ impl Render for Preview {
                     .bg(theme::paper())
                     .child(theme::tracked("WINDOW", 9.5, 1.4, FontWeight::SEMIBOLD, theme::on_paper()))
                     .child(
-                        theme::tracked(&self.data.class, 9.5, 1., FontWeight::MEDIUM, theme::on_paper())
+                        theme::tracked(&class_label(&self.data.class), 9.5, 1., FontWeight::MEDIUM, theme::on_paper())
                             .min_w_0()
                             .overflow_hidden()
                             .whitespace_nowrap(),
@@ -469,5 +484,30 @@ impl Render for Preview {
                     .child(close),
             )
             .children(self.data.player.then(|| self.player_strip(cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn class_label_keeps_short_and_unicode_names() {
+        assert_eq!(class_label("Firefox"), "Firefox");
+        let short = "Приложение";
+        assert_eq!(class_label(short), short);
+        assert_eq!(class_label("org.gnome.Nautilus"), "org.gnome.Nautilus");
+    }
+
+    #[test]
+    fn class_label_truncates_long_names_on_char_boundary() {
+        let long = "VeryLongWindowClass.αβγδεζηθικλμνξοπρστυφχψω";
+        let label = class_label(long);
+        assert_eq!(label.chars().count(), MAX_CLASS_CHARS);
+        assert!(label.ends_with('…'));
+        let expected: String = long.chars().take(MAX_CLASS_CHARS - 1).chain(std::iter::once('…')).collect();
+        assert_eq!(label, expected);
+        let prefix = &label[..label.len() - '…'.len_utf8()];
+        assert!(long.starts_with(prefix));
     }
 }

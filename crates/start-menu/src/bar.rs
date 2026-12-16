@@ -892,7 +892,7 @@ impl Bars {
                 }
             }
             let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-            let found = crate::icons::resolve(&refs);
+            let found = crate::icons::resolve_themed(&refs);
             missing
                 .into_iter()
                 .map(|class| {

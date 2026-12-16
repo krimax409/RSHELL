@@ -1,9 +1,22 @@
 //! Installed applications: XDG `.desktop` entries, their icons, and launching.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Directory traversal bounds, applied across the whole [`load_apps`] scan.
+/// 16 levels covers Nix profile symlink farms (typically 2-4 hops) and nested
+/// applications directories while keeping pathological trees bounded.
+const MAX_SCAN_DEPTH: usize = 16;
+/// Ordinary systems ship at most a few hundred entries; 4096 leaves ample room
+/// for large package sets without letting a huge tree grow the file vector.
+const MAX_DESKTOP_FILES: usize = 4096;
+/// A .desktop entry is normally well under 16 KiB; 1 MiB is generous for
+/// legitimate localized entries while preventing large-file memory blowups.
+const MAX_DESKTOP_FILE_SIZE: u64 = 1024 * 1024;
 
 #[derive(Clone, Debug, Default)]
 pub struct AppEntry {
@@ -74,10 +87,13 @@ pub fn load_apps() -> Vec<AppEntry> {
 
     let mut seen = HashSet::new();
     let mut apps = Vec::new();
+    // Shared across every XDG data dir so symlinked or repeated trees are
+    // never walked twice and the total number of candidates stays bounded.
+    let mut visited = HashSet::new();
     for dir in data_dirs() {
         let root = dir.join("applications");
         let mut files = Vec::new();
-        collect_desktop_files(&root, &mut files);
+        collect_desktop_files(&root, 0, &mut visited, &mut files);
         files.sort();
         for file in files {
             let Ok(rel) = file.strip_prefix(&root) else { continue };
@@ -88,7 +104,7 @@ pub fn load_apps() -> Vec<AppEntry> {
             if !seen.insert(id.clone()) {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&file) else { continue };
+            let Some(text) = read_desktop_file(&file) else { continue };
             if let Some(app) = parse_entry(&id, &file, &text, &locales, &desktops, &path_dirs) {
                 apps.push(app);
             }
@@ -103,17 +119,48 @@ pub fn load_apps() -> Vec<AppEntry> {
     apps
 }
 
-fn collect_desktop_files(dir: &Path, out: &mut Vec<PathBuf>) {
+/// Recursively collects `.desktop` paths under `dir`. Symlinks are followed
+/// (Nix profiles are symlink farms), but each directory is entered at most
+/// once per scan via its `(dev, ino)` identity, so symlink cycles terminate.
+/// Metadata/read_dir errors (broken links, ELOOP, permissions) skip the entry.
+fn collect_desktop_files(
+    dir: &Path,
+    depth: usize,
+    visited: &mut HashSet<(u64, u64)>,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > MAX_SCAN_DEPTH || out.len() >= MAX_DESKTOP_FILES {
+        return;
+    }
+    let Ok(meta) = std::fs::metadata(dir) else { return };
+    if !meta.is_dir() || !visited.insert((meta.dev(), meta.ino())) {
+        return;
+    }
     let Ok(read) = std::fs::read_dir(dir) else { return };
     for entry in read.flatten() {
+        if out.len() >= MAX_DESKTOP_FILES {
+            return;
+        }
         let path = entry.path();
-        // Follow symlinks: Nix profiles are symlink farms.
-        if path.is_dir() {
-            collect_desktop_files(&path, out);
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        if meta.is_dir() {
+            collect_desktop_files(&path, depth + 1, visited, out);
         } else if path.extension().is_some_and(|e| e == "desktop") {
             out.push(path);
         }
     }
+}
+
+/// Reads a `.desktop` file with a hard byte cap; files over the limit are
+/// skipped instead of pulling unbounded data into memory.
+fn read_desktop_file(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_DESKTOP_FILE_SIZE + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > MAX_DESKTOP_FILE_SIZE {
+        return None;
+    }
+    String::from_utf8(buf).ok()
 }
 
 fn unescape_value(value: &str) -> String {
@@ -412,6 +459,108 @@ pub fn launch(app: &AppEntry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
+
+    /// Minimal unique temp directory that removes itself (including symlinks)
+    /// on drop, so tests never touch global environment variables.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let n = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default();
+            let dir = std::env::temp_dir().join(format!(
+                "rshell-apps-test-{label}-{}-{n}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_desktop(path: &Path, name: &str) {
+        let text = format!("[Desktop Entry]\nType=Application\nName={name}\nExec=true\n");
+        fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn scan_follows_symlinks_without_cycles_or_duplicates() {
+        let tmp = TempDir::new("scan");
+        let root = tmp.0.join("applications");
+        let real = root.join("real");
+        fs::create_dir_all(&real).unwrap();
+        write_desktop(&real.join("demo.desktop"), "Demo");
+
+        // Repeated symlink to the same directory: must only be walked once.
+        symlink(&real, root.join("alias")).unwrap();
+        symlink(&real, root.join("alias2")).unwrap();
+        // Direct self/parent cycle: metadata resolves to an already visited dir.
+        symlink(&root, root.join("cycle")).unwrap();
+        symlink("..", real.join("up")).unwrap();
+        // Mutual symlink loop: metadata fails with ELOOP and is skipped.
+        symlink("b", root.join("a")).unwrap();
+        symlink("a", root.join("b")).unwrap();
+
+        let mut visited = HashSet::new();
+        let mut files = Vec::new();
+        collect_desktop_files(&root, 0, &mut visited, &mut files);
+
+        assert_eq!(files.len(), 1, "unexpected files: {files:?}");
+        assert_eq!(files[0].file_name().unwrap(), "demo.desktop");
+        let text = read_desktop_file(&files[0]).expect("valid desktop file");
+        let app = parse_entry("demo", &files[0], &text, &[], &[], &[]).unwrap();
+        assert_eq!(app.name, "Demo");
+    }
+
+    #[test]
+    fn oversized_desktop_file_is_skipped() {
+        let tmp = TempDir::new("oversize");
+        let small = tmp.0.join("small.desktop");
+        write_desktop(&small, "Small");
+        assert!(read_desktop_file(&small).is_some());
+
+        let big = tmp.0.join("big.desktop");
+        let mut bytes = b"[Desktop Entry]\nType=Application\nName=Big\nExec=true\n#".to_vec();
+        bytes.resize(MAX_DESKTOP_FILE_SIZE as usize + 1, b'x');
+        fs::write(&big, bytes).unwrap();
+        assert!(read_desktop_file(&big).is_none());
+
+        // Exactly at the cap is still accepted.
+        let edge = tmp.0.join("edge.desktop");
+        let mut bytes = b"[Desktop Entry]\nType=Application\nName=Edge\nExec=true\n#".to_vec();
+        bytes.resize(MAX_DESKTOP_FILE_SIZE as usize, b'x');
+        fs::write(&edge, bytes).unwrap();
+        assert!(read_desktop_file(&edge).is_some());
+    }
+
+    #[test]
+    fn scan_respects_depth_limit() {
+        let tmp = TempDir::new("depth");
+        let mut dir = tmp.0.clone();
+        for _ in 0..=MAX_SCAN_DEPTH {
+            dir = dir.join("d");
+            fs::create_dir_all(&dir).unwrap();
+        }
+        // Placed one level beyond the allowed depth: must not be collected.
+        write_desktop(&dir.join("deep.desktop"), "Deep");
+        let mut visited = HashSet::new();
+        let mut files = Vec::new();
+        collect_desktop_files(&tmp.0, 0, &mut visited, &mut files);
+        assert!(files.is_empty(), "unexpected files: {files:?}");
+    }
 
     #[test]
     fn exec_field_codes_and_quotes() {

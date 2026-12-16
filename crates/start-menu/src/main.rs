@@ -88,7 +88,10 @@ fn main() {
 
     let (tx, mut rx) = futures::channel::mpsc::unbounded();
     if let Err(err) = ipc::listen(tx) {
-        eprintln!("start-menu: cannot listen on {}: {err}", ipc::socket_path().display());
+        match ipc::socket_path() {
+            Ok(path) => eprintln!("start-menu: cannot listen on {}: {err}", path.display()),
+            Err(path_err) => eprintln!("start-menu: cannot listen on IPC socket: {path_err}"),
+        }
         std::process::exit(1);
     }
 

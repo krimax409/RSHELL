@@ -123,18 +123,39 @@ fn walk(dir: &Path, depth: u32, wanted: &HashSet<&str>, rank: u32, found: &mut H
     }
 }
 
-/// Resolves icon names (or absolute paths) to PNG/SVG files.
+/// Whether a name can be looked up as a plain themed icon name: no absolute path and no
+/// directory separators, so an untrusted window class cannot point the lookup at a file.
+fn is_themed_name(name: &str) -> bool {
+    !Path::new(name).is_absolute() && !name.contains('/') && !name.contains('\\')
+}
+
+/// Resolves icon names (or absolute paths) to PNG/SVG files. Absolute paths are used by
+/// `.desktop` `Icon=` entries; callers taking untrusted names should use
+/// [`resolve_themed`] instead.
 pub fn resolve(names: &[&str]) -> HashMap<String, PathBuf> {
+    resolve_with(names, true)
+}
+
+/// Resolves only themed icon names, never absolute or path-like ones. Window classes come
+/// from the compositor and are not trusted to name a file on disk.
+pub fn resolve_themed(names: &[&str]) -> HashMap<String, PathBuf> {
+    resolve_with(names, false)
+}
+
+fn resolve_with(names: &[&str], allow_absolute: bool) -> HashMap<String, PathBuf> {
     let mut out = HashMap::new();
     let mut wanted = HashSet::new();
     for &name in names {
         let p = Path::new(name);
         if p.is_absolute() {
+            if !allow_absolute {
+                continue;
+            }
             let ok = p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "png" | "svg" | "jpg" | "jpeg" | "webp"));
             if ok && p.exists() {
                 out.insert(name.to_string(), p.to_path_buf());
             }
-        } else {
+        } else if allow_absolute || is_themed_name(name) {
             wanted.insert(name);
         }
     }
@@ -153,4 +174,48 @@ pub fn resolve(names: &[&str]) -> HashMap<String, PathBuf> {
     }
     out.extend(found.into_iter().map(|(name, (_, _, path))| (name, path)));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_icon() -> PathBuf {
+        let unique = format!(
+            "rshell-icons-test-{}-{}.png",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        );
+        let path = std::env::temp_dir().join(unique);
+        std::fs::write(&path, b"test").unwrap();
+        path
+    }
+
+    #[test]
+    fn resolve_keeps_absolute_icon_paths() {
+        let path = temp_icon();
+        let name = path.to_str().unwrap();
+        let found = resolve(&[name]);
+        assert_eq!(found.get(name), Some(&path));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn resolve_themed_ignores_absolute_and_path_like_names() {
+        let path = temp_icon();
+        let name = path.to_str().unwrap();
+        assert!(resolve_themed(&[name]).is_empty());
+        assert!(resolve_themed(&["../SomeClass.png", "sub/icon.png"]).is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn themed_name_filter_accepts_plain_names() {
+        assert!(is_themed_name("firefox"));
+        assert!(is_themed_name("org.gnome.Nautilus"));
+        assert!(!is_themed_name("/usr/share/icons/foo.png"));
+        assert!(!is_themed_name("foo/bar"));
+        assert!(!is_themed_name("..\\foo.png"));
+    }
 }

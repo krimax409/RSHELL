@@ -6,23 +6,47 @@
 //! never drift from what Hyprland actually has.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use futures::channel::mpsc::UnboundedSender;
 use serde::Deserialize;
 
-fn socket_dir() -> Option<PathBuf> {
-    let sig = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|| "/tmp".into());
-    Some(runtime.join("hypr").join(sig))
+use crate::ipc::{check_private_dir, connect_socket, runtime_dir};
+
+/// Rejects a Hyprland instance signature that is not a single safe path component.
+fn validate_instance_signature(sig: &str) -> std::io::Result<()> {
+    if sig.is_empty() {
+        return Err(std::io::Error::other("HYPRLAND_INSTANCE_SIGNATURE is empty"));
+    }
+    if sig.len() > 128 || sig == "." || sig == ".." || sig.contains('/') || sig.contains('\0') {
+        return Err(std::io::Error::other(
+            "HYPRLAND_INSTANCE_SIGNATURE is not a safe path component",
+        ));
+    }
+    Ok(())
+}
+
+/// The private Hyprland socket directory `$XDG_RUNTIME_DIR/hypr/<signature>`. Fails closed
+/// instead of falling back to `/tmp`; the directory must be owned by the current user and
+/// not writable by group or other.
+fn socket_dir() -> std::io::Result<PathBuf> {
+    let runtime = runtime_dir()?;
+    let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").map_err(|_| {
+        std::io::Error::other(
+            "not running under Hyprland: HYPRLAND_INSTANCE_SIGNATURE is not set or not valid UTF-8",
+        )
+    })?;
+    validate_instance_signature(&sig)?;
+    let dir = runtime.join("hypr").join(sig);
+    check_private_dir(&dir)?;
+    Ok(dir)
 }
 
 /// Sends one request (e.g. `j/clients`) and returns the whole reply.
 pub fn request(cmd: &str) -> std::io::Result<String> {
-    let dir = socket_dir().ok_or_else(|| std::io::Error::other("not running under Hyprland"))?;
-    let mut stream = UnixStream::connect(dir.join(".socket.sock"))?;
+    let dir = socket_dir()?;
+    let mut stream = connect_socket(&dir.join(".socket.sock"))?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.write_all(cmd.as_bytes())?;
     let mut out = String::new();
@@ -342,9 +366,15 @@ pub fn parse_event(line: &str) -> Option<Event> {
 
 /// Follows the event socket on a thread, reconnecting if Hyprland restarts its socket.
 pub fn watch(tx: UnboundedSender<Event>) {
-    let Some(dir) = socket_dir() else { return };
+    let dir = match socket_dir() {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!("hypr: cannot watch events: {err}");
+            return;
+        }
+    };
     let _ = std::thread::Builder::new().name("hypr-events".into()).spawn(move || loop {
-        if let Ok(stream) = UnixStream::connect(dir.join(".socket2.sock")) {
+        if let Ok(stream) = connect_socket(&dir.join(".socket2.sock")) {
             for line in BufReader::new(stream).lines() {
                 let Ok(line) = line else { break };
                 if let Some(event) = parse_event(&line)
@@ -391,6 +421,15 @@ mod tests {
     #[test]
     fn lua_quoting() {
         assert_eq!(lua_str(r#"a"b\c"#), r#""a\"b\\c""#);
+    }
+
+    #[test]
+    fn instance_signature_is_a_single_path_component() {
+        assert!(validate_instance_signature("_1770000000_1234").is_ok());
+        assert!(validate_instance_signature("agent-fake-a").is_ok());
+        for bad in ["", ".", "..", "../x", "a/b", "a\0b", &"x".repeat(129)] {
+            assert!(validate_instance_signature(bad).is_err(), "accepted {bad:?}");
+        }
     }
 
     #[test]

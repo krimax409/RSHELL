@@ -20,6 +20,9 @@ use crate::theme::{self, MONO};
 
 const ROW_H: f32 = 30.;
 const SEP_H: f32 = 9.;
+/// Upper bound for a popup menu's height. Longer menus are clipped by the sheet's
+/// `overflow_hidden` instead of ordering an arbitrarily tall surface.
+const MAX_MENU_HEIGHT: f32 = 720.;
 const HEADER_H: f32 = 26.;
 const PAD: f32 = 4.;
 /// Geist Mono advance at 12 px, for sizing the popup before it is laid out.
@@ -120,7 +123,8 @@ impl Menu {
             .unwrap_or(0)
             .max(self.title.chars().count() + self.tag.chars().count() + 4);
         let width = (longest as f32 * CHAR_W + 96.).clamp(220., 460.);
-        let height = HEADER_H + PAD * 2. + self.entries.iter().map(Entry::height).sum::<f32>();
+        let height = (HEADER_H + PAD * 2. + self.entries.iter().map(Entry::height).sum::<f32>())
+            .min(MAX_MENU_HEIGHT);
         Size::new(px(width.round()), px(height.round()))
     }
 
@@ -438,5 +442,55 @@ impl Render for Tip {
                     .child(div().size(px(5.)).bg(theme::accent()))
                     .child(theme::tracked(&self.tag, 9., 1.2, FontWeight::MEDIUM, theme::ink3())),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(label: &str) -> Entry {
+        Entry::Item {
+            label: label.to_string(),
+            enabled: true,
+            check: None,
+            glyph: Glyph::None,
+            action: Rc::new(|_: &mut Window, _: &mut App| {}),
+            submenu: None,
+            secondary: None,
+        }
+    }
+
+    #[test]
+    fn caps_menu_height() {
+        // Many rows and separators cannot order a popup taller than the cap.
+        let entries = (0..400)
+            .map(|i| {
+                if i % 3 == 0 {
+                    Entry::Separator
+                } else {
+                    item(&format!("row {i}"))
+                }
+            })
+            .collect();
+        let menu = Menu {
+            title: "WINDOW".into(),
+            tag: "APP".into(),
+            entries,
+        };
+        let size = menu.size();
+        assert_eq!(size.height.as_f32(), MAX_MENU_HEIGHT);
+        assert!(size.width.as_f32() <= 460.);
+
+        // Ordinary menus keep their natural height.
+        let normal = Menu {
+            title: "WINDOW".into(),
+            tag: "APP".into(),
+            entries: vec![item("one"), item("two")],
+        };
+        let size = normal.size();
+        let expected = (HEADER_H + PAD * 2. + ROW_H * 2.).round();
+        assert_eq!(size.height.as_f32(), expected);
+        assert!(size.height.as_f32() < MAX_MENU_HEIGHT);
     }
 }

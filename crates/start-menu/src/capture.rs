@@ -52,6 +52,41 @@ use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_captu
 const CONSTRAINTS_TIMEOUT: Duration = Duration::from_millis(120);
 const FRAME_TIMEOUT: Duration = Duration::from_millis(260);
 
+/// Capture geometry comes from the compositor, so every buffer calculation treats it as
+/// untrusted input. 16384 px per side covers ordinary and tiled displays (4K is 3840,
+/// 5K is 5120, 8K is 7680 wide) while keeping width/height/stride far inside wire i32
+/// fields and preventing absurd allocations. The byte cap is 128 MiB of BGRA (4 bytes per
+/// pixel): a 4K surface is ~32 MiB and a 5K surface is ~59 MiB, so normal windows fit.
+const MAX_CAPTURE_SIDE: u32 = 16384;
+const MAX_CAPTURE_BYTES: usize = 128 * 1024 * 1024;
+const BGRA_BYTES_PER_PIXEL: u32 = 4;
+
+/// Validates a BGRA capture geometry and returns `(stride, len)` using checked arithmetic.
+/// Zero, oversized or overflowing dimensions are rejected before any memfd/ftruncate/mmap
+/// or protocol calls are made.
+fn checked_buffer_size(width: u32, height: u32) -> Result<(u32, usize), String> {
+    if width == 0 || height == 0 {
+        return Err(format!("invalid capture size {width}x{height}: dimensions must be nonzero"));
+    }
+    if width > MAX_CAPTURE_SIDE || height > MAX_CAPTURE_SIDE {
+        return Err(format!(
+            "capture size {width}x{height} exceeds side limit {MAX_CAPTURE_SIDE}"
+        ));
+    }
+    let stride = width
+        .checked_mul(BGRA_BYTES_PER_PIXEL)
+        .ok_or_else(|| format!("capture size {width}x{height}: stride overflow"))?;
+    let len = (stride as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| format!("capture size {width}x{height}: buffer length overflow"))?;
+    if len > MAX_CAPTURE_BYTES {
+        return Err(format!(
+            "capture size {width}x{height}: {len} bytes exceeds limit {MAX_CAPTURE_BYTES}"
+        ));
+    }
+    Ok((stride, len))
+}
+
 #[derive(Clone, Debug)]
 pub struct Thumbnail {
     pub width: u32,
@@ -442,6 +477,11 @@ impl Ctx {
             source.destroy();
             return Err("capture source has no size".into());
         }
+        if let Err(err) = checked_buffer_size(width, height) {
+            session.destroy();
+            source.destroy();
+            return Err(err);
+        }
         let format = if self.state.formats.contains(&1) {
             1u32
         } else if self.state.formats.contains(&0) {
@@ -457,15 +497,24 @@ impl Ctx {
     fn buffer(&mut self, session: &CaptureSession, name: &str) -> Result<FrameBuffer, String> {
         let wl_format = wl_shm::Format::try_from(session.format)
             .map_err(|_| format!("unsupported shm format {}", session.format))?;
-        let stride = session.width * 4;
-        let len = stride as usize * session.height as usize;
+        let (stride, len) = checked_buffer_size(session.width, session.height)?;
+        let width_i32 = i32::try_from(session.width)
+            .map_err(|_| format!("capture width {} does not fit i32", session.width))?;
+        let height_i32 = i32::try_from(session.height)
+            .map_err(|_| format!("capture height {} does not fit i32", session.height))?;
+        let stride_i32 = i32::try_from(stride)
+            .map_err(|_| format!("capture stride {stride} does not fit i32"))?;
+        let len_i32 = i32::try_from(len)
+            .map_err(|_| format!("capture buffer length {len} does not fit i32"))?;
+        let len_i64 = i64::try_from(len)
+            .map_err(|_| format!("capture buffer length {len} does not fit i64"))?;
         let name = CString::new(name).map_err(|e| e.to_string())?;
         let raw_fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
         if raw_fd < 0 {
             return Err(format!("memfd_create: {}", std::io::Error::last_os_error()));
         }
         let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-        if unsafe { libc::ftruncate(fd.as_raw_fd(), len as i64) } != 0 {
+        if unsafe { libc::ftruncate(fd.as_raw_fd(), len_i64) } != 0 {
             return Err(format!("ftruncate: {}", std::io::Error::last_os_error()));
         }
         let raw_ptr = unsafe {
@@ -483,12 +532,12 @@ impl Ctx {
         }
         let mapped = Mapped { ptr: raw_ptr.cast(), len };
         let qh = self.queue.handle();
-        let pool = self.shm.create_pool(fd.as_fd(), len as i32, &qh, ());
+        let pool = self.shm.create_pool(fd.as_fd(), len_i32, &qh, ());
         let buffer = pool.create_buffer(
             0,
-            session.width as i32,
-            session.height as i32,
-            stride as i32,
+            width_i32,
+            height_i32,
+            stride_i32,
             wl_format,
             &qh,
             (),
@@ -507,12 +556,17 @@ impl Ctx {
         if self.state.stopped {
             return Err("capture session stopped".into());
         }
+        checked_buffer_size(session.width, session.height)?;
+        let width_i32 = i32::try_from(session.width)
+            .map_err(|_| format!("capture width {} does not fit i32", session.width))?;
+        let height_i32 = i32::try_from(session.height)
+            .map_err(|_| format!("capture height {} does not fit i32", session.height))?;
         self.state.ready = false;
         self.state.failed = None;
         let qh = self.queue.handle();
         let frame = session.session.create_frame(&qh, ());
         frame.attach_buffer(&buffer.buffer);
-        frame.damage_buffer(0, 0, session.width as i32, session.height as i32);
+        frame.damage_buffer(0, 0, width_i32, height_i32);
         frame.capture();
         if let Err(err) = self.conn.flush() {
             frame.destroy();
@@ -718,6 +772,10 @@ fn pace(started: Instant, interval: Duration, stop: &AtomicBool) {
 }
 /// Scales an in-memory BGRA frame without copying the full source into a Vec.
 fn thumbnail_from_bgra(width: u32, height: u32, bytes: &[u8], max: (u32, u32)) -> Option<Thumbnail> {
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(BGRA_BYTES_PER_PIXEL as usize)?;
+    if width == 0 || height == 0 || bytes.len() < expected {
+        return None;
+    }
     let scale = (max.0 as f32 / width as f32)
         .min(max.1 as f32 / height as f32)
         .min(1.);
@@ -777,6 +835,29 @@ fn shrink(width: u32, height: u32, bytes: Vec<u8>, max: (u32, u32)) -> Thumbnail
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn checked_buffer_size_accepts_4k_and_boundary() {
+        let (stride, len) = checked_buffer_size(3840, 2160).unwrap();
+        assert_eq!(stride, 3840 * 4);
+        assert_eq!(len, 3840 * 2160 * 4);
+        let (stride, len) = checked_buffer_size(5120, 2880).unwrap();
+        assert_eq!(stride, 5120 * 4);
+        assert_eq!(len, 5120 * 2880 * 4);
+        let (_stride, len) = checked_buffer_size(8192, 4096).unwrap();
+        assert_eq!(len, MAX_CAPTURE_BYTES);
+    }
+
+    #[test]
+    fn checked_buffer_size_rejects_zero_and_oversized() {
+        assert!(checked_buffer_size(0, 100).is_err());
+        assert!(checked_buffer_size(100, 0).is_err());
+        assert!(checked_buffer_size(MAX_CAPTURE_SIDE + 1, 1).is_err());
+        assert!(checked_buffer_size(1, MAX_CAPTURE_SIDE + 1).is_err());
+        assert!(checked_buffer_size(u32::MAX, u32::MAX).is_err());
+        assert!(checked_buffer_size(16384, 16384).is_err());
+        assert!(checked_buffer_size(16384, 8192).is_err());
+    }
 
     #[test]
     fn thumbnail_fills_alpha_and_keeps_bgra_order() {

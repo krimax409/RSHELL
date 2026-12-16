@@ -15,14 +15,26 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
 use std::hash::{Hash, Hasher};
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{App, Asset, ImageCacheError, ImageSource, RenderImage, Window};
 use image::imageops::{self, FilterType};
-use image::{Frame, ImageBuffer, Rgba, RgbaImage};
+use image::{Frame, ImageBuffer, ImageFormat, ImageReader, Limits, Rgba, RgbaImage};
 use resvg::{tiny_skia, usvg};
+
+/// Largest icon file read from disk. Icons are small; anything bigger is refused rather
+/// than read into memory.
+const MAX_ICON_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Largest accepted side and pixel count of a raster icon. The pixel cap also bounds
+/// `fit`'s premultiplied f32 working buffer.
+const MAX_IMAGE_DIMENSION: u32 = 4096;
+const MAX_IMAGE_PIXELS: u64 = 4 * 1024 * 1024;
+/// Decoder allocation budget, including the output image buffer.
+const MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
 
 /// Where the pixels come from.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -85,7 +97,14 @@ thread_local! {
 fn rasterize(origin: &Origin, size: u32) -> Result<Arc<RenderImage>, ImageCacheError> {
     let bgra = match origin {
         Origin::File(path) => load_file(path, size)?,
-        Origin::Pixmap(p) => fit(p.width, p.height, p.bgra.as_ref().clone(), size),
+        Origin::Pixmap(p) => {
+            // Check before cloning the pixel buffer; `fit` checks again on its own.
+            if checked_pixel_count(p.width, p.height).is_none() {
+                RgbaImage::new(size, size)
+            } else {
+                fit(p.width, p.height, p.bgra.as_ref().clone(), size)
+            }
+        }
     };
     Ok(Arc::new(RenderImage::new(vec![Frame::new(bgra)])))
 }
@@ -130,7 +149,7 @@ fn ready_source(origin: Origin, logical: f32) -> ImageSource {
     }))
 }
 
-/// An image file (PNG, SVG, …) drawn `logical` px square.
+/// An image file (PNG, JPEG or SVG) drawn `logical` px square.
 pub fn file(path: impl Into<PathBuf>, logical: f32) -> ImageSource {
     source(Origin::File(path.into()), logical)
 }
@@ -172,21 +191,167 @@ fn forget(matches: impl Fn(&Origin) -> bool, cx: &mut App) {
     }
 }
 
+fn io_error(kind: std::io::ErrorKind, message: &'static str) -> ImageCacheError {
+    ImageCacheError::Io(Arc::new(std::io::Error::new(kind, message)))
+}
+
+fn read_file_bounded(path: &Path) -> Result<Vec<u8>, ImageCacheError> {
+    let metadata = std::fs::metadata(path).map_err(|e| ImageCacheError::Io(Arc::new(e)))?;
+    if !metadata.is_file() {
+        return Err(io_error(
+            std::io::ErrorKind::InvalidInput,
+            "icon path is not a regular file",
+        ));
+    }
+    if metadata.len() > MAX_ICON_FILE_BYTES {
+        return Err(io_error(
+            std::io::ErrorKind::InvalidData,
+            "icon file exceeds the size limit",
+        ));
+    }
+    let file = File::open(path).map_err(|e| ImageCacheError::Io(Arc::new(e)))?;
+    let opened = file.metadata().map_err(|e| ImageCacheError::Io(Arc::new(e)))?;
+    if !opened.is_file() {
+        return Err(io_error(
+            std::io::ErrorKind::InvalidInput,
+            "icon path is not a regular file",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(opened.len().min(MAX_ICON_FILE_BYTES) as usize);
+    let mut limited = file.take(MAX_ICON_FILE_BYTES + 1);
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|e| ImageCacheError::Io(Arc::new(e)))?;
+    if bytes.len() as u64 > MAX_ICON_FILE_BYTES {
+        return Err(io_error(
+            std::io::ErrorKind::InvalidData,
+            "icon file exceeds the size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// SVGZ is gzip-compressed SVG. Its decompression is unbounded, so it is refused before
+/// usvg; ordinary UTF-8 SVG is unaffected.
+fn is_svgz(path: &Path, bytes: &[u8]) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svgz"))
+        || bytes.starts_with(&[0x1f, 0x8b])
+}
+
+fn svg_options() -> usvg::Options<'static> {
+    // No base directory, and arbitrary `xlink:href` strings are ignored: only embedded
+    // raster data URLs are resolved. External files/URLs and nested SVG/SVGZ data are
+    // never parsed (nested gzip SVG would bypass the top-level SVGZ decompression guard).
+    usvg::Options {
+        resources_dir: None,
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: Box::new(
+                |mime: &str, data: Arc<Vec<u8>>, _: &usvg::Options| match mime {
+                    "image/png" => Some(usvg::ImageKind::PNG(data)),
+                    "image/jpg" | "image/jpeg" => Some(usvg::ImageKind::JPEG(data)),
+                    "image/gif" => Some(usvg::ImageKind::GIF(data)),
+                    "image/webp" => Some(usvg::ImageKind::WEBP(data)),
+                    _ => None,
+                },
+            ),
+            resolve_string: Box::new(|_: &str, _: &usvg::Options| None),
+        },
+        ..Default::default()
+    }
+}
+
 fn load_file(path: &Path, size: u32) -> Result<RgbaImage, ImageCacheError> {
-    let bytes = std::fs::read(path).map_err(|e| ImageCacheError::Io(Arc::new(e)))?;
+    let bytes = read_file_bounded(path)?;
     let is_svg = path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"));
     if is_svg {
-        let options = usvg::Options { resources_dir: path.parent().map(Path::to_path_buf), ..Default::default() };
+        if is_svgz(path, &bytes) {
+            return Err(ImageCacheError::Asset("SVGZ/gzip icons are not supported".into()));
+        }
+        let options = svg_options();
         let tree = usvg::Tree::from_data(&bytes, &options).map_err(|e| ImageCacheError::Usvg(Arc::new(e)))?;
         return render_svg(&tree, size).ok_or_else(|| ImageCacheError::Asset("empty svg".into()));
     }
-    let mut rgba = image::load_from_memory(&bytes).map_err(|e| ImageCacheError::Image(Arc::new(e)))?.into_rgba8();
-    swap_red_blue(&mut rgba);
+    let mut reader = ImageReader::new(Cursor::new(bytes.as_slice()))
+        .with_guessed_format()
+        .map_err(|e| ImageCacheError::Io(Arc::new(e)))?;
+    let format = reader.format();
+    if !supported_raster_format(format) {
+        return Err(ImageCacheError::Asset("unsupported image format".into()));
+    }
+    if format == Some(ImageFormat::Png) {
+        validate_png_chunks(bytes.as_slice()).map_err(|e| ImageCacheError::Asset(e.into()))?;
+    }
+    reader.limits(icon_limits());
+    let mut rgba = reader.decode().map_err(|e| ImageCacheError::Image(Arc::new(e)))?.into_rgba8();
     let (width, height) = rgba.dimensions();
+    if !decoded_dimensions_within_limits(width, height) {
+        return Err(ImageCacheError::Asset("image exceeds the dimension limits".into()));
+    }
+    swap_red_blue(&mut rgba);
     Ok(fit(width, height, rgba.into_raw(), size))
+}
+
+fn checked_pixel_count(width: u32, height: u32) -> Option<u64> {
+    (width as u64)
+        .checked_mul(height as u64)
+        .filter(|&pixels| pixels > 0 && pixels <= MAX_IMAGE_PIXELS)
+}
+
+fn decoded_dimensions_within_limits(width: u32, height: u32) -> bool {
+    width <= MAX_IMAGE_DIMENSION
+        && height <= MAX_IMAGE_DIMENSION
+        && checked_pixel_count(width, height).is_some()
+}
+
+fn icon_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    limits
+}
+
+fn supported_raster_format(format: Option<ImageFormat>) -> bool {
+    matches!(format, Some(ImageFormat::Png | ImageFormat::Jpeg))
+}
+
+/// Minimal pre-flight PNG chunk walk: every declared chunk must fit inside the buffer and
+/// PLTE must have a whole number of RGB triplets. png 0.18.1 panics on a PLTE length that
+/// is not a multiple of 3, so reject it before handing the bytes to the decoder.
+fn validate_png_chunks(bytes: &[u8]) -> Result<(), &'static str> {
+    const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    if !bytes.starts_with(&PNG_SIGNATURE) {
+        return Err("invalid PNG signature");
+    }
+    let mut pos = PNG_SIGNATURE.len();
+    loop {
+        if bytes.len() - pos < 12 {
+            if pos == bytes.len() {
+                return Err("PNG has no IEND chunk");
+            }
+            return Err("truncated PNG chunk header");
+        }
+        let length = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[pos + 4..pos + 8];
+        let Some(end) = pos.checked_add(12).and_then(|end| end.checked_add(length)) else {
+            return Err("PNG chunk length overflows");
+        };
+        if end > bytes.len() {
+            return Err("PNG chunk extends past the end of the file");
+        }
+        if kind == b"PLTE".as_slice() && (length == 0 || length > 768 || !length.is_multiple_of(3)) {
+            return Err("invalid PNG PLTE length");
+        }
+        pos = end;
+        if kind == b"IEND".as_slice() {
+            return Ok(());
+        }
+    }
 }
 
 /// Renders the SVG straight into a `size` square, aspect kept and centred, as BGRA.
@@ -219,7 +384,12 @@ fn swap_red_blue(image: &mut RgbaImage) {
 /// Resamples straight-alpha 4-channel pixels (alpha last; the colour order is kept) into a
 /// `size` square, aspect kept and centred. Filtering runs on premultiplied floats: on
 /// straight alpha the colour of transparent pixels (often black) bleeds into the edges.
+/// Oversized source dimensions yield an empty (transparent) `size` square, just like
+/// malformed input, before any f32 working buffer is allocated.
 pub fn fit(width: u32, height: u32, pixels: Vec<u8>, size: u32) -> RgbaImage {
+    if checked_pixel_count(width, height).is_none() {
+        return RgbaImage::new(size, size);
+    }
     let Some(src) = RgbaImage::from_raw(width, height, pixels) else {
         return RgbaImage::new(size, size);
     };
@@ -335,11 +505,125 @@ mod tests {
     #[test]
     fn renders_svg_at_target_size() {
         let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><rect x="0" y="0" width="64" height="128" fill="#ff0000"/></svg>"##;
-        let tree = usvg::Tree::from_data(svg, &usvg::Options::default()).unwrap();
+        let tree = usvg::Tree::from_data(svg, &svg_options()).unwrap();
         let out = render_svg(&tree, 16).unwrap();
         assert_eq!(out.dimensions(), (16, 16));
         // Left half red (stored as BGRA), right half clear.
         assert_eq!(out.get_pixel(3, 8).0, [0, 0, 255, 255]);
         assert_eq!(out.get_pixel(12, 8).0[3], 0);
+    }
+
+    #[test]
+    fn gzip_and_svgz_are_detected() {
+        assert!(is_svgz(Path::new("icon.svgz"), b"<svg/>"));
+        assert!(is_svgz(Path::new("icon.SVGZ"), b"<svg/>"));
+        assert!(is_svgz(Path::new("icon.svg"), &[0x1f, 0x8b, 0x08]));
+        assert!(!is_svgz(Path::new("icon.svg"), b"<svg/>"));
+        assert!(!is_svgz(Path::new("icon.svg"), &[0x1f]));
+    }
+
+    #[test]
+    fn svg_options_ignore_external_hrefs() {
+        let options = svg_options();
+        assert!(options.resources_dir.is_none());
+        assert!((options.image_href_resolver.resolve_string)("/etc/passwd", &options).is_none());
+        assert!(
+            (options.image_href_resolver.resolve_string)("https://example.com/icon.png", &options)
+                .is_none()
+        );
+        assert!(
+            (options.image_href_resolver.resolve_data)("image/png", Arc::new(Vec::new()), &options)
+                .is_some()
+        );
+        for mime in ["image/svg+xml", "text/plain"] {
+            assert!(
+                (options.image_href_resolver.resolve_data)(mime, Arc::new(Vec::new()), &options)
+                    .is_none(),
+                "nested SVG data must not recurse (mime {mime})"
+            );
+        }
+    }
+
+    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&[0, 0, 0, 0]); // CRCs are not validated.
+        out
+    }
+
+    fn png_with_chunks(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        for (kind, data) in chunks {
+            out.extend_from_slice(&png_chunk(kind, data));
+        }
+        out
+    }
+
+    #[test]
+    fn png_chunks_are_checked_before_decoding() {
+        let ihdr = [0u8; 13];
+        let plte_ok = [0u8; 3];
+        let plte_bad = [0u8; 4];
+        let empty: [u8; 0] = [];
+        let valid = png_with_chunks(&[(b"IHDR", &ihdr), (b"PLTE", &plte_ok), (b"IEND", &empty)]);
+        assert!(validate_png_chunks(&valid).is_ok());
+
+        let bad_plte = png_with_chunks(&[(b"IHDR", &ihdr), (b"PLTE", &plte_bad), (b"IEND", &empty)]);
+        assert!(validate_png_chunks(&bad_plte).is_err());
+
+        let zero_plte = png_with_chunks(&[(b"PLTE", &empty), (b"IEND", &empty)]);
+        assert!(validate_png_chunks(&zero_plte).is_err());
+
+        let missing_iend = png_with_chunks(&[(b"IHDR", &ihdr)]);
+        assert!(validate_png_chunks(&missing_iend).is_err());
+
+        let mut truncated = valid.clone();
+        truncated.truncate(valid.len() - 5);
+        assert!(validate_png_chunks(&truncated).is_err());
+
+        let mut truncated_header = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        truncated_header.extend_from_slice(&[0, 0, 0, 13, b'I', b'H']);
+        assert!(validate_png_chunks(&truncated_header).is_err());
+
+        let mut oversized_chunk = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        oversized_chunk.extend_from_slice(&u32::MAX.to_be_bytes());
+        oversized_chunk.extend_from_slice(b"IDAT");
+        oversized_chunk.extend_from_slice(&[0; 4]);
+        assert!(validate_png_chunks(&oversized_chunk).is_err());
+
+        assert!(validate_png_chunks(b"not a png").is_err());
+    }
+
+    #[test]
+    fn raster_dimension_limits_are_enforced() {
+        assert_eq!(checked_pixel_count(4096, 1024), Some(MAX_IMAGE_PIXELS));
+        assert_eq!(checked_pixel_count(4096, 1025), None);
+        assert_eq!(checked_pixel_count(u32::MAX, u32::MAX), None);
+        assert_eq!(checked_pixel_count(0, 16), None);
+        assert!(decoded_dimensions_within_limits(4096, 1024));
+        assert!(!decoded_dimensions_within_limits(4096, 1025));
+        assert!(!decoded_dimensions_within_limits(4097, 1));
+        assert!(!decoded_dimensions_within_limits(0, 1));
+    }
+
+    #[test]
+    fn only_png_and_jpeg_rasters_are_allowed() {
+        assert!(supported_raster_format(Some(ImageFormat::Png)));
+        assert!(supported_raster_format(Some(ImageFormat::Jpeg)));
+        assert!(!supported_raster_format(Some(ImageFormat::Ico)));
+        assert!(!supported_raster_format(Some(ImageFormat::Gif)));
+        assert!(!supported_raster_format(None));
+    }
+
+    #[test]
+    fn oversized_pixmap_fits_to_empty_image() {
+        let out = fit(4096, 1025, Vec::new(), 16);
+        assert_eq!(out.dimensions(), (16, 16));
+        assert!(out.pixels().all(|p| p.0 == [0, 0, 0, 0]));
+        let out = fit(u32::MAX, u32::MAX, Vec::new(), 8);
+        assert_eq!(out.dimensions(), (8, 8));
+        assert!(out.pixels().all(|p| p.0 == [0, 0, 0, 0]));
     }
 }
