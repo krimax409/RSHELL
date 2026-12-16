@@ -7,13 +7,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, DragMoveEvent, Entity,
     FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
     ScrollHandle, SharedString, Size, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowHandle, WindowKind, WindowOptions, anchored, deferred, div, ease_out_quint,
+    WindowBounds, WindowHandle, WindowKind, WindowOptions, anchored, deferred, div,
     img, layer_shell::*, point, prelude::*, px, rgba, svg,
 };
 
@@ -27,12 +27,6 @@ use crate::theme;
 const PANEL_W: f32 = 640.;
 const PANEL_H: f32 = 720.;
 const GAP_ABOVE_BAR: f32 = 12.;
-/// Opened by Super+D dozens of times a day, so it stays under 200 ms.
-const OPEN_ANIMATION: Duration = Duration::from_millis(180);
-/// Kept short: the surface still holds the keyboard until it is removed.
-const CLOSE_ANIMATION: Duration = Duration::from_millis(120);
-/// How far the panel sits below its place when hidden.
-const SLIDE: f32 = 18.;
 const GRID_COLS: usize = 6;
 const PIN_ROWS: usize = 2;
 /// A 32 px icon and two 14 px label lines under 12 px of air: 12 + 32 + 6 + 28.
@@ -326,11 +320,11 @@ pub fn reload_catalog(shell: &Entity<Shell>, then_show: bool, cx: &mut App) {
     .detach();
 }
 
-/// The menu window, if any, and whether it is playing its close animation.
-fn current(shell: &Entity<Shell>, cx: &mut App) -> Option<(WindowHandle<Menu>, bool)> {
+/// The live menu window, if any. Clears a handle whose surface is already gone.
+fn current(shell: &Entity<Shell>, cx: &mut App) -> Option<WindowHandle<Menu>> {
     let handle = shell.read(cx).menu?;
-    match handle.update(cx, |menu, _, _| menu.closing) {
-        Ok(closing) => Some((handle, closing)),
+    match handle.update(cx, |_, _, _| ()) {
+        Ok(()) => Some(handle),
         Err(_) => {
             shell.update(cx, |s, _| {
                 s.menu = None;
@@ -356,7 +350,7 @@ pub fn hide(shell: &Entity<Shell>, cx: &mut App) {
         s.visibility.set_desired(false);
         s.visibility.opening.is_some()
     });
-    if let Some((handle, false)) = current(shell, cx) {
+    if let Some(handle) = current(shell, cx) {
         let _ = handle.update(cx, |menu, window, cx| menu.close(window, cx));
     }
     // If the window has not appeared yet, release the bar hold at once; the late
@@ -367,23 +361,11 @@ pub fn hide(shell: &Entity<Shell>, cx: &mut App) {
 }
 
 pub fn show(shell: &Entity<Shell>, cx: &mut App) {
-    match current(shell, cx) {
-        Some((_, false)) => {
-            shell.update(cx, |s, _| {
-                s.visibility.set_desired(true);
-            });
-            return;
-        }
-        // Shown again while closing: turn the same panel around from where it is.
-        Some((handle, true)) => {
-            shell.update(cx, |s, _| {
-                s.visibility.set_desired(true);
-                s.reload_config();
-            });
-            let _ = handle.update(cx, |menu, window, cx| menu.reopen(window, cx));
-            return;
-        }
-        None => {}
+    if current(shell, cx).is_some() {
+        shell.update(cx, |s, _| {
+            s.visibility.set_desired(true);
+        });
+        return;
     }
     let was_desired = shell.read(cx).visibility.desired;
     let started = shell.update(cx, |s, _| {
@@ -421,8 +403,6 @@ pub fn show(shell: &Entity<Shell>, cx: &mut App) {
             layer: Layer::Overlay,
             anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
             keyboard_interactivity: KeyboardInteractivity::Exclusive,
-            // An auto-hiding bar reserves no space: keep it uncovered and clickable.
-            margin: Some((px(0.), px(0.), px(crate::bar::menu_margin()), px(0.))),
             ..Default::default()
         }),
         focus: true,
@@ -782,35 +762,6 @@ impl PowerAction {
     }
 }
 
-/// The panel's visibility, 0 hidden to 1 shown, easing from `from` to `to`. Retargeting
-/// starts from the current value, so closing mid-open (or reopening mid-close) never jumps.
-struct Fade {
-    from: f32,
-    to: f32,
-    /// Set on the first frame drawn, so the window's creation time is not part of it.
-    start: Option<Instant>,
-    duration: Duration,
-}
-
-impl Fade {
-    fn value(&self, now: Instant) -> f32 {
-        let Some(start) = self.start else { return self.from };
-        if self.duration.is_zero() {
-            return self.to;
-        }
-        let t = (now.saturating_duration_since(start).as_secs_f32() / self.duration.as_secs_f32()).min(1.);
-        self.from + (self.to - self.from) * ease_out_quint()(t)
-    }
-
-    fn running(&self, now: Instant) -> bool {
-        self.start.is_none_or(|start| now < start + self.duration)
-    }
-}
-
-fn motion_off(cx: &App) -> bool {
-    cx.reduce_motion() || std::env::var_os("START_MENU_NO_ANIM").is_some()
-}
-
 pub struct Menu {
     shell: Entity<Shell>,
     focus: FocusHandle,
@@ -828,10 +779,8 @@ pub struct Menu {
     /// The right-clicked app's stable id and the flyout position.
     context_menu: Option<(String, Point<Pixels>)>,
     was_active: bool,
+    /// Set once the window has been removed.
     closing: bool,
-    fade: Fade,
-    /// Bumped on every close and reopen, so a stale close timer does nothing.
-    fade_gen: u64,
     /// The open folder, identified by its stable [`PinView`] folder key.
     open_folder: Option<String>,
     /// Keyboard selection inside the open folder, by stable app id.
@@ -864,13 +813,6 @@ impl Menu {
         cx.observe(&shell, |menu, _, cx| {
             menu.refresh_results(cx);
             cx.notify();
-        })
-        .detach();
-        // GPUI Fast's retained mode can keep the last in-flight animation frame (panel at
-        // partial opacity) when nothing else invalidates the view; repaint once it ends.
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(OPEN_ANIMATION + Duration::from_millis(40)).await;
-            let _ = this.update(cx, |_, cx| cx.notify());
         })
         .detach();
         // Development aid for screenshots: START_MENU_PREVIEW=power|context|folder|search.
@@ -923,13 +865,7 @@ impl Menu {
             pins_expanded: false,
             was_active: false,
             closing: false,
-            fade: Fade {
-                from: 0.,
-                to: 1.,
-                start: None,
-                duration: if motion_off(cx) { Duration::ZERO } else { OPEN_ANIMATION },
-            },
-            fade_gen: 0,
+
             open_folder: preview_folder_key,
             folder_sel: preview_folder_sel,
             renaming: None,
@@ -944,21 +880,9 @@ impl Menu {
         self.shell.read(cx).catalog.clone()
     }
 
-    /// Eases the panel toward `to`. The duration is scaled by the distance left, so a
-    /// reversal mid-way takes only as long as the way back.
-    fn fade_to(&mut self, to: f32, full: Duration, cx: &mut Context<Self>) -> Duration {
-        let now = Instant::now();
-        let from = self.fade.value(now);
-        let duration = if motion_off(cx) { Duration::ZERO } else { full.mul_f32((to - from).abs()) };
-        self.fade = Fade { from, to, start: Some(now), duration };
-        self.fade_gen += 1;
-        cx.notify();
-        duration
-    }
-
-    /// Fades the panel out, then destroys the surface. Pointer input passes through at
-    /// once; the keyboard stays with the surface until it is gone (the layer-shell
-    /// interactivity cannot be changed from GPUI), and keys are ignored meanwhile.
+    /// Destroys the surface at once. The menu has no open or close animation: it is
+    /// opened by a keyboard shortcut dozens of times a day, and animation there reads
+    /// as delay.
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.closing {
             return;
@@ -970,21 +894,8 @@ impl Menu {
             s.visibility.set_desired(false);
         });
         self.closing = true;
-        window.set_input_region(Some(&[]));
         crate::bar::menu_state_changed(false, cx);
-        let duration = self.fade_to(0., CLOSE_ANIMATION, cx);
-        let generation = self.fade_gen;
-        cx.spawn_in(window, async move |this, cx| {
-            if !duration.is_zero() {
-                cx.background_executor().timer(duration).await;
-            }
-            let _ = this.update_in(cx, |menu, window, cx| {
-                if menu.closing && menu.fade_gen == generation {
-                    menu.remove(window, cx);
-                }
-            });
-        })
-        .detach();
+        self.remove(window, cx);
     }
 
     fn remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1004,20 +915,6 @@ impl Menu {
         });
     }
 
-    /// Cancels a close in progress: the panel comes back from wherever it faded to.
-    fn reopen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.closing {
-            return;
-        }
-        self.closing = false;
-        self.shell.update(cx, |s, _| {
-            s.visibility.set_desired(true);
-        });
-        window.set_input_region(None);
-        crate::bar::menu_state_changed(true, cx);
-        window.focus(&self.focus, cx);
-        self.fade_to(1., OPEN_ANIMATION, cx);
-    }
 
     fn refresh_results(&mut self, cx: &mut Context<Self>) {
         let catalog = self.catalog(cx);
@@ -2544,7 +2441,6 @@ impl Menu {
         &mut self,
         app_id: &str,
         position: Point<Pixels>,
-        shown: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let catalog = self.catalog(cx);
@@ -2556,7 +2452,7 @@ impl Menu {
         let name = app.name.clone();
         deferred(
             anchored().position(position).snap_to_window().child(
-                div().min_w(sp(268.)).opacity(shown).child(
+                div().min_w(sp(268.)).child(
                     Self::flyout()
                         .on_mouse_down_out(cx.listener(|menu, _, _, cx| {
                             menu.context_menu = None;
@@ -2589,12 +2485,7 @@ impl Menu {
 
 impl Render for Menu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let now = Instant::now();
-        self.fade.start.get_or_insert(now);
-        let shown = self.fade.value(now);
-        if self.fade.running(now) {
-            window.request_animation_frame();
-        }
+
         // Text without an explicit size and line heights follow the same zoom.
         window.set_rem_size(sp(16.));
 
@@ -2618,7 +2509,7 @@ impl Render for Menu {
         let context = self
             .context_menu
             .clone()
-            .map(|(id, position)| self.render_context_menu(&id, position, shown, cx));
+            .map(|(id, position)| self.render_context_menu(&id, position, cx));
 
         let panel = div()
             .relative()
@@ -2650,11 +2541,7 @@ impl Render for Menu {
             .child(theme::crosshair(sp(11.), sp(11.), theme::rule_strong()))
             .child(theme::crosshair(sp(PANEL_W - 11.), sp(11.), theme::rule_strong()))
             .child(theme::crosshair(sp(11.), sp(PANEL_H - 11.), theme::rule_strong()))
-            .child(theme::crosshair(sp(PANEL_W - 11.), sp(PANEL_H - 11.), theme::rule_strong()))
-            // The panel slides up and fades in (180 ms); closing runs the same path back
-            // down in 120 ms. Both decelerate, so the close is mostly gone in ~40 ms.
-            .opacity(shown)
-            .top(sp((1. - shown) * SLIDE));
+            .child(theme::crosshair(sp(PANEL_W - 11.), sp(PANEL_H - 11.), theme::rule_strong()));
 
         div()
             .id("root")
@@ -2675,7 +2562,10 @@ impl Render for Menu {
             .flex_col()
             .items_center()
             .justify_end()
-            .pb(sp(GAP_ABOVE_BAR))
+            // The bar's height is panel padding when auto-hide removes its exclusive
+            // zone; a layer-shell bottom margin makes Hyprland center the full-anchored
+            // overlay vertically instead, pushing the panel down into the bar.
+            .pb(sp(GAP_ABOVE_BAR) + px(crate::bar::menu_margin()))
             .font_family(theme::MONO)
             .text_color(text1())
             .child(panel)

@@ -6,7 +6,7 @@
 //!
 //! Auto-hide: the surface keeps its 40 px but reserves no space, and while hidden its
 //! input region is only the bottom `HOT_EDGE` px, so clicks pass through to windows.
-//! Pushing the pointer into the edge slides the bar up over the windows; it slides back
+//! Pushing the pointer into the edge brings the bar up over the windows; it hides back
 //! once the pointer leaves and nothing holds it (the Start menu, a popup). While a real
 //! fullscreen window is focused on the output (a game, a video), auto-hide is suspended
 //! and the bar stays on screen: there is no edge to hit, so it must not leave.
@@ -24,7 +24,7 @@ use gpui::{
     ImageSource, MouseButton, Pixels, MouseDownEvent, Render, ScrollEvent, SharedString, Size,
     popup::{PopupAnchor, PopupConstraintAdjustment, PopupGravity, PopupOptions},
     Subscription, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
-    WindowOptions, div, ease_out_quint, img, layer_shell::*, point, prelude::*, px, svg,
+    WindowOptions, div, img, layer_shell::*, point, prelude::*, px, svg,
 };
 
 use crate::assets;
@@ -47,10 +47,6 @@ const REVEAL_DWELL: Duration = Duration::from_millis(80);
 const HIDE_DELAY: Duration = Duration::from_millis(450);
 /// How long a keyboard focus jump keeps an auto-hidden bar on screen.
 const PEEK_DURATION: Duration = Duration::from_millis(1600);
-/// Slide in: a drawer, decelerating.
-const SHOW_ANIMATION: Duration = Duration::from_millis(200);
-/// Slide out, faster than in: the user is already looking elsewhere.
-const HIDE_ANIMATION: Duration = Duration::from_millis(150);
 const TIP_DELAY: Duration = Duration::from_millis(500);
 const TIP_WARM: Duration = Duration::from_millis(800);
 /// The pointer rests on a taskbar icon this long before its preview card opens.
@@ -993,43 +989,6 @@ impl Bars {
     }
 }
 
-/// Eases a 0..1 value toward a target, retargeting from wherever it is.
-struct Slide {
-    from: f32,
-    to: f32,
-    start: Instant,
-    duration: Duration,
-}
-
-impl Slide {
-    fn at(v: f32) -> Self {
-        Self { from: v, to: v, start: Instant::now(), duration: Duration::ZERO }
-    }
-
-    fn value(&self, now: Instant) -> f32 {
-        if self.duration.is_zero() {
-            return self.to;
-        }
-        let t = (now.saturating_duration_since(self.start).as_secs_f32() / self.duration.as_secs_f32()).min(1.);
-        self.from + (self.to - self.from) * ease_out_quint()(t)
-    }
-
-    fn running(&self, now: Instant) -> bool {
-        now < self.start + self.duration
-    }
-
-    fn retarget(&mut self, to: f32, full: Duration, instant: bool) {
-        if to == self.to {
-            return;
-        }
-        let now = Instant::now();
-        let from = self.value(now);
-        // A reversal mid-way only takes as long as the way back.
-        let duration = if instant { Duration::ZERO } else { full.mul_f32((to - from).abs()) };
-        *self = Self { from, to, start: now, duration };
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Input {
     Full,
@@ -1052,22 +1011,24 @@ impl Input {
     }
 }
 
-/// How much of the bar is on screen: 1 — fully, 0 — tucked below the bottom edge. A
-/// permanent bar and a focused fullscreen window keep it up; otherwise auto-hide waits
-/// for the pointer edge or something holding it (the Start menu, a popup, a card).
-fn slide_target(autohide: bool, fullscreen: bool, armed: bool, held: bool) -> f32 {
-    if fullscreen || !autohide || armed || held {
-        1.
-    } else {
-        0.
-    }
+/// Whether the bar is on screen. A permanent bar and a focused fullscreen window keep
+/// it up; otherwise auto-hide waits for the pointer edge or something holding it (the
+/// Start menu, a popup, a card).
+fn bar_shown(autohide: bool, fullscreen: bool, armed: bool, held: bool) -> bool {
+    fullscreen || !autohide || armed || held
+}
+
+/// The panel's top edge relative to the surface: 0 on screen, `BAR_H` tucked below.
+fn bar_offset(shown: bool) -> f32 {
+    if shown { 0. } else { BAR_H }
 }
 
 pub struct BarView {
     model: Entity<Bars>,
     /// The output's top-left in the global layout, to find the Hyprland monitor.
     origin: (f32, f32),
-    shown: Slide,
+    /// Whether the panel is on screen, not tucked below the bottom edge.
+    shown: bool,
     hovered: bool,
     /// Bumped on every hover change, so stale dwell and hide timers do nothing.
     hover_gen: u64,
@@ -1112,10 +1073,6 @@ struct CachedPreview {
     at: Instant,
 }
 
-fn motion_off(cx: &App) -> bool {
-    cx.reduce_motion() || std::env::var_os("START_MENU_NO_ANIM").is_some()
-}
-
 impl BarView {
     fn new(model: Entity<Bars>, origin: (f32, f32), window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&model, |view: &mut BarView, model: Entity<Bars>, cx| {
@@ -1144,7 +1101,7 @@ impl BarView {
         let mut view = Self {
             model,
             origin,
-            shown: Slide::at(if autohide { 0. } else { 1. }),
+            shown: !autohide,
             hovered: false,
             hover_gen: 0,
             armed: false,
@@ -1276,7 +1233,7 @@ impl BarView {
         let delay = if hovered { REVEAL_DWELL } else { HIDE_DELAY };
         if !hovered {
             // Leaving cancels a pending reveal at once; hiding waits for HIDE_DELAY.
-            if self.shown.to == 0. {
+            if !self.shown {
                 self.armed = false;
             }
         }
@@ -1293,7 +1250,7 @@ impl BarView {
         cx.notify();
     }
 
-    /// Updates the slide target and the input region for the current state.
+    /// Updates the bar visibility and the input region for the current state.
     fn settle(&mut self, fullscreen: bool, held: bool, window: &mut Window, cx: &mut Context<Self>) {
         let config = &self.model.read(cx).config;
         let autohide = config.autohide;
@@ -1301,15 +1258,13 @@ impl BarView {
             window.set_exclusive_zone(px(if autohide { 0. } else { BAR_H }));
             self.zone = Some(autohide);
         }
-        let want = slide_target(autohide, fullscreen, self.armed, held);
-        if std::env::var_os("START_MENU_DEBUG").is_some() && want != self.shown.to {
+        let want = bar_shown(autohide, fullscreen, self.armed, held);
+        if std::env::var_os("START_MENU_DEBUG").is_some() && want != self.shown {
             eprintln!("bar: shown -> {want} (autohide {autohide}, fullscreen {fullscreen}, armed {}, hovered {}, held {held})", self.armed, self.hovered);
         }
-        let instant = motion_off(cx);
-        let full = if want > 0.5 { SHOW_ANIMATION } else { HIDE_ANIMATION };
-        self.shown.retarget(want, full, instant);
+        self.shown = want;
 
-        let input = if want > 0.5 { Input::Full } else { Input::Edge };
+        let input = if want { Input::Full } else { Input::Edge };
         let size = window.viewport_size();
         if self.input != Some((input, size)) {
             // An oversized layer can cover the entire output. Reassert the bar height
@@ -1916,11 +1871,7 @@ impl Render for BarView {
         let fullscreen = monitor.as_ref().is_some_and(|m| snap.active_fullscreen_on(m));
         self.settle(fullscreen, held, window, cx);
 
-        let now = Instant::now();
-        let shown = self.shown.value(now);
-        if self.shown.running(now) {
-            window.request_animation_frame();
-        }
+        let shown = self.shown;
         let width = window.viewport_size().width;
         let monitor = monitor.as_ref();
 
@@ -1968,7 +1919,7 @@ impl Render for BarView {
             .left_0()
             .w(width)
             .h(px(BAR_H))
-            .top(px((1. - shown) * BAR_H))
+            .top(px(bar_offset(shown)))
             .bg(theme::ground(opacity))
             .border_t_1()
             .border_color(theme::rule())
@@ -2048,7 +1999,7 @@ impl BarView {
         let warm = self.tip_closed.is_some_and(|t| t.elapsed() < TIP_WARM);
         let delay = if warm { Duration::ZERO } else { TIP_DELAY };
         let x = window.mouse_position().x;
-        let anchor = Bounds { origin: point(x, px((1. - self.shown.value(Instant::now())) * BAR_H)), size: Size::new(px(1.), px(1.)) };
+        let anchor = Bounds { origin: point(x, px(bar_offset(self.shown))), size: Size::new(px(1.), px(1.)) };
         let parent = window.window_handle();
         let generation = self.tip_gen;
         cx.spawn(async move |this, cx| {
@@ -2312,13 +2263,12 @@ impl BarView {
 
         let generation = self.preview_gen;
         let address = address.to_string();
-        let shown = self.shown.value(Instant::now());
         // The card is centred on the anchor rect, so the rect itself sits under the pointer.
         let half = preview::WIDTH / 2.;
         let viewport = f32::from(window.viewport_size().width);
         let x = f32::from(window.mouse_position().x).clamp(half + 8., (viewport - half - 8.).max(half + 8.));
         let anchor = Bounds {
-            origin: point(px(x), px((1. - shown) * BAR_H)),
+            origin: point(px(x), px(bar_offset(self.shown))),
             size: Size::new(px(1.), px(1.)),
         };
         let parent = window.window_handle();
@@ -2580,13 +2530,13 @@ mod tests {
     #[test]
     fn fullscreen_keeps_an_auto_hidden_bar_up() {
         // A focused fullscreen window suspends auto-hide: no edge to hit, the bar stays.
-        assert_eq!(slide_target(true, true, false, false), 1.);
+        assert!(bar_shown(true, true, false, false));
         // Outside fullscreen, auto-hide still tucks the bar away until the pointer edge.
-        assert_eq!(slide_target(true, false, false, false), 0.);
-        assert_eq!(slide_target(true, false, true, false), 1.);
-        assert_eq!(slide_target(true, false, false, true), 1.);
+        assert!(!bar_shown(true, false, false, false));
+        assert!(bar_shown(true, false, true, false));
+        assert!(bar_shown(true, false, false, true));
         // A permanent bar ignores the flags entirely.
-        assert_eq!(slide_target(false, false, false, false), 1.);
+        assert!(bar_shown(false, false, false, false));
     }
 
     #[test]
