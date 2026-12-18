@@ -1,0 +1,50 @@
+name: RSHELL SNI source-memory experiment
+on:
+  push:
+    branches: ["research/sni-memory/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Paired tray sizes on one VM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev libwayland-dev \
+            libxkbcommon-dev libxcb1-dev libegl1 libvulkan1 mesa-vulkan-drivers \
+            vulkan-tools sway grim dbus-daemon fonts-dejavu-core
+      - name: Build stock release and test-only fixtures
+        run: |
+          test -z "$(git diff --name-only 0e35fd1aed27c971c3fc1c995447fdadfe9fc35c HEAD -- crates ':!crates/start-menu/examples/gridlines_tray.rs' .cargo Cargo.toml Cargo.lock rust-toolchain.toml)"
+          cargo build --locked --release -p start-menu --bin start-menu
+          cargo build --locked --release -p start-menu --example vkeyboard --example gridlines_tray
+          python3 -B scripts/bench_github.py --preflight
+      - name: Compare 32px and 1024px sources at identical 16px paint
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          python3 -B scripts/bench_sni_memory.py --binary target/release/start-menu \
+            --keyboard target/release/examples/vkeyboard --tray target/release/examples/gridlines_tray \
+            --pairs 4 --out .rshell-sni-memory
+      - name: Preserve frames, raw maps and summaries
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: rshell-sni-memory-${{ github.run_attempt }}
+          path: .rshell-sni-memory/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 30
