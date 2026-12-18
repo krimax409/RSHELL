@@ -58,6 +58,9 @@ def parser():
         p.add_argument("--build", action="store_true", help="build RSHELL and its examples first")
         if action == "run":
             p.add_argument("command", nargs=argparse.REMAINDER, help="command after --; default: bash")
+        else:
+            p.add_argument("--check-compact-workspace", action="store_true",
+                           help="check the visible workspace and search hint on 720x540 bar-worst")
     modes.add_parser("status", help="print the lab display and size")
     p = modes.add_parser("menu", help="send a normal RSHELL command inside the lab")
     p.add_argument("command", choices=("show", "hide", "toggle", "peek", "reload", "tray-dump"))
@@ -95,12 +98,16 @@ def launch(args):
             raise RuntimeError(f"missing executable {target}; add --build")
     if args.action == "smoke" and args.fixture == "bar-fullscreen" and args.bar.get("autohide"):
         raise RuntimeError("smoke expects the bar to auto-hide; use run for the fullscreen fixture")
+    if (args.action == "smoke" and args.check_compact_workspace and
+            (args.size != (720, 540) or args.fixture != "bar-worst")):
+        raise RuntimeError("--check-compact-workspace needs 720x540 and the bar-worst fixture")
     artifacts = args.artifacts.resolve() if args.artifacts else None
     with open_lab(binary, size=args.size, fixture=args.fixture, bar=args.bar, menu=args.menu,
                   pointer=pointer, keyboard=keyboard, tray=tray, tray_count=args.tray_count,
                   artifacts=artifacts) as lab:
         if args.action == "smoke":
-            smoke(lab, autohide=args.bar.get("autohide") is True, tray_count=args.tray_count)
+            smoke(lab, autohide=args.bar.get("autohide") is True, tray_count=args.tray_count,
+                  check_compact_workspace=args.check_compact_workspace)
         else:
             arguments = args.command[1:] if args.command[:1] == ["--"] else args.command
             if not arguments:

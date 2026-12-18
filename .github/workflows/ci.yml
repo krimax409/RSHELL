@@ -1,7 +1,7 @@
 name: RSHELL checks
 on:
   push:
-    branches: [main]
+    branches: [main, "bench/**"]
   pull_request:
 permissions:
   contents: read
@@ -72,7 +72,8 @@ jobs:
           test -f "$VK_DRIVER_FILES"
           scripts/ui-lab smoke --artifacts .ui-artifacts/standard
           scripts/ui-lab smoke --size 720x540 --fixture bar-worst --tray-count 8 \
-            --bar '{"autohide":true}' --menu '{"scale":1.25}' --artifacts .ui-artifacts/compact
+            --bar '{"autohide":true}' --menu '{"scale":1.25}' --check-compact-workspace \
+            --artifacts .ui-artifacts/compact
       - name: Save synthetic UI screenshots and logs
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0

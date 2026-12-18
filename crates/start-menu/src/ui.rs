@@ -1647,7 +1647,7 @@ impl Menu {
                 .flex()
                 .items_center()
                 .children(caret)
-                .child(div().ml(sp(2.)).text_color(text3()).child("Поиск приложений"))
+                .child(div().ml(sp(2.)).text_color(text2()).child("Поиск приложений"))
                 .into_any_element()
         } else {
             div()
@@ -1679,7 +1679,7 @@ impl Menu {
                     .justify_center()
                     .border_r_1()
                     .border_color(stroke())
-                    .child(tracked("FIND", 9., 1.2, gpui::FontWeight::MEDIUM, text3())),
+                    .child(tracked("FIND", 9., 1.2, gpui::FontWeight::MEDIUM, text2())),
             )
             .child(div().w(sp(12.)).flex_none())
             .child(div().text_size(sp(13.)).text_color(accent()).child(">"))
