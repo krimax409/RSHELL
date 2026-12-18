@@ -5,3 +5,4 @@
 /benchmarks/artifacts/
 /scripts/__pycache__/
 /.ui-artifacts/
+.rshell-bench/

@@ -156,7 +156,7 @@ def reply(cmd):
     with lock:
         if schedule is not None:
             if cmd == "bench/status":
-                return json.dumps(batch)
+                return json.dumps({**batch, "listeners": len(listeners)})
             if cmd == "bench/reset" and not batch["running"]:
                 state.update(copy.deepcopy(initial))
                 batch.update(sent=0, snapshot_after_burst=False)
