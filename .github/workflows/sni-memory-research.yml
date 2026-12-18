@@ -32,7 +32,7 @@ jobs:
           cargo build --locked --release -p start-menu --bin start-menu
           cargo build --locked --release -p start-menu --example vkeyboard --example gridlines_tray
           python3 -B scripts/bench_github.py --preflight
-      - name: Compare 32px and 1024px sources at identical 16px paint
+      - name: Compare 32px and 512px sources at identical 16px paint
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -f "$VK_DRIVER_FILES"

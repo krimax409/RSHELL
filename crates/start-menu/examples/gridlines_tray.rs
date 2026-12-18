@@ -106,8 +106,8 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     }
     let research_side = match std::env::var("RSHELL_RESEARCH_SNI_SIZE") {
         Err(std::env::VarError::NotPresent) => None,
-        Ok(side) if stand_alone && matches!(side.as_str(), "32" | "1024") => Some(side.parse()?),
-        _ => return Err("RSHELL_RESEARCH_SNI_SIZE accepts 32 or 1024 in private --serve mode".into()),
+        Ok(side) if stand_alone && matches!(side.as_str(), "32" | "512") => Some(side.parse()?),
+        _ => return Err("RSHELL_RESEARCH_SNI_SIZE accepts 32 or 512 in private --serve mode".into()),
     };
     let mut builder = Builder::session()?.name(BUS)?;
     let mut keys = Vec::new();

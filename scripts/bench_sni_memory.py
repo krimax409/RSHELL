@@ -48,14 +48,21 @@ def icon_digest(rows, colors):
 
 
 def wait_icons(lab, colors, png, timeout=18):
+    last_rows = None
     def capture():
+        nonlocal last_rows
         p = lab.run("grim", "-g", TRAY_REGION, "-", capture_output=True, timeout=4)
-        rows = decode_png(p.stdout)
-        digest = icon_digest(rows, colors)
+        last_rows = decode_png(p.stdout)
+        digest = icon_digest(last_rows, colors)
         if digest:
-            write_png(png, rows)
+            write_png(png, last_rows)
         return digest
-    return lab.wait("eight visible SNI markers", capture, timeout=timeout)
+    try:
+        return lab.wait("eight visible SNI markers", capture, timeout=timeout)
+    except RuntimeError:
+        if last_rows is not None:
+            write_png(png.with_name(png.stem + "-failed.png"), last_rows)
+        raise
 
 
 def save_memory(group, pid, directory, label):
@@ -139,14 +146,14 @@ def main():
     bench.write_json(args.out / "metadata.json", {
         "machine": machine, "binary_sha256": bench.file_digest(args.binary),
         "scope": "one stock RSHELL binary; 8 synthetic pixmaps; no VRAM; headless Sway",
-        "source_pixel_bytes_delta": 8 * (1024**2 - 32**2) * 4,
+        "source_pixel_bytes_delta": 8 * (512**2 - 32**2) * 4,
         "settled_after_visible_s": 2,
     })
     pairs = []
     reference = None
     for i in range(args.pairs):
         trials = {}
-        for side in ((32, 1024) if i % 2 == 0 else (1024, 32)):
+        for side in ((32, 512) if i % 2 == 0 else (512, 32)):
             print(f"pair {i+1}: {side}px", flush=True)
             root = args.out / f"pair-{i+1}-{side}"
             row = one(args, root, side)
@@ -163,10 +170,10 @@ def main():
         summary[phase] = {}
         for key in ("pss_kib", "rss_kib"):
             low = [p[32][phase]["sample"][key] for p in pairs]
-            high = [p[1024][phase]["sample"][key] for p in pairs]
+            high = [p[512][phase]["sample"][key] for p in pairs]
             summary[phase][key] = {"32": bench.numeric_summary(low),
-                                   "1024": bench.numeric_summary(high),
-                                   "paired_1024_minus_32": bench.numeric_summary(
+                                   "512": bench.numeric_summary(high),
+                                   "paired_512_minus_32": bench.numeric_summary(
                                        [h - l for h, l in zip(high, low)])}
     bench.write_json(args.out / "summary.json", summary)
     print(json.dumps(summary, indent=2))
