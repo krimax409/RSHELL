@@ -22,3 +22,7 @@ a separate crate.
 - The first packed atlas page in each texture kind/source pool is 512² pixels,
   with the original 1024² on overflow. Oversize dedicated textures, sampling
   and antialiasing are unchanged.
+
+The explicit Vulkan-preferred RSHELL mode probes Vulkan separately before the
+ordinary dual-backend initialization. Its initial device blocks are 4 MiB and
+can grow to 16 MiB. The ordinary path and fallback use upstream memory hints.

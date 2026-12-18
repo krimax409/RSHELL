@@ -469,11 +469,9 @@ impl WgpuRenderer {
                 wgpu::Backends::VULKAN,
             );
             let surface = create_surface(&instance, handle)?;
-            let context = if reject_software {
-                WgpuContext::new_rejecting_software(instance, &surface, config, compositor_gpu)?
-            } else {
-                WgpuContext::new(instance, &surface, config, compositor_gpu)?
-            };
+            let context = WgpuContext::new_compact_vulkan(
+                instance, &surface, config, compositor_gpu, reject_software,
+            )?;
             anyhow::Ok((surface, context))
         };
         match attempt() {

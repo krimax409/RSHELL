@@ -141,7 +141,9 @@ impl WgpuContext {
         config: &WgpuSurfaceConfig,
         compositor_gpu: Option<CompositorGpuHint>,
     ) -> anyhow::Result<Self> {
-        Self::new_with_options(instance, surface, config, compositor_gpu, false)
+        Self::new_with_options(
+            instance, surface, config, compositor_gpu, false, wgpu::MemoryHints::MemoryUsage,
+        )
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -151,7 +153,32 @@ impl WgpuContext {
         config: &WgpuSurfaceConfig,
         compositor_gpu: Option<CompositorGpuHint>,
     ) -> anyhow::Result<Self> {
-        Self::new_with_options(instance, surface, config, compositor_gpu, true)
+        Self::new_with_options(
+            instance, surface, config, compositor_gpu, true, wgpu::MemoryHints::MemoryUsage,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn new_compact_vulkan(
+        instance: wgpu::Instance,
+        surface: &wgpu::Surface<'_>,
+        config: &WgpuSurfaceConfig,
+        compositor_gpu: Option<CompositorGpuHint>,
+        reject_software: bool,
+    ) -> anyhow::Result<Self> {
+        const MIB: u64 = 1024 * 1024;
+        // The pinned Vulkan HAL normally grows 8..64 MiB blocks under
+        // MemoryUsage. Smaller blocks only change pooling, not resource limits.
+        Self::new_with_options(
+            instance,
+            surface,
+            config,
+            compositor_gpu,
+            reject_software,
+            wgpu::MemoryHints::Manual {
+                suballocated_device_memory_block_size: 4 * MIB..16 * MIB,
+            },
+        )
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -161,6 +188,7 @@ impl WgpuContext {
         config: &WgpuSurfaceConfig,
         compositor_gpu: Option<CompositorGpuHint>,
         reject_software: bool,
+        memory_hints: wgpu::MemoryHints,
     ) -> anyhow::Result<Self> {
         let device_id_filter = Self::device_id_filter();
 
@@ -174,6 +202,7 @@ impl WgpuContext {
                 config,
                 compositor_gpu.as_ref(),
                 reject_software,
+                memory_hints,
             ))?;
 
         Ok(Self::from_native_adapter_and_device(
@@ -443,8 +472,16 @@ impl WgpuContext {
         Ok(PreparedWebGraphics { context, surface })
     }
 
+    #[cfg(any(target_family = "wasm", test, feature = "bench-support", feature = "test-support"))]
     pub(crate) async fn create_device(
         adapter: &wgpu::Adapter,
+    ) -> anyhow::Result<(wgpu::Device, wgpu::Queue, bool, TextureFormat)> {
+        Self::create_device_with_hints(adapter, wgpu::MemoryHints::MemoryUsage).await
+    }
+
+    async fn create_device_with_hints(
+        adapter: &wgpu::Adapter,
+        memory_hints: wgpu::MemoryHints,
     ) -> anyhow::Result<(wgpu::Device, wgpu::Queue, bool, TextureFormat)> {
         let dual_source_blending = adapter
             .features()
@@ -481,7 +518,7 @@ impl WgpuContext {
                 label: Some("gpui_device"),
                 required_features,
                 required_limits,
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                memory_hints,
                 trace: wgpu::Trace::Off,
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
             })
@@ -543,6 +580,7 @@ impl WgpuContext {
         config: &WgpuSurfaceConfig,
         compositor_gpu: Option<&CompositorGpuHint>,
         reject_software: bool,
+        memory_hints: wgpu::MemoryHints,
     ) -> anyhow::Result<(
         wgpu::Adapter,
         wgpu::Device,
@@ -591,7 +629,9 @@ impl WgpuContext {
 
             log::info!("Testing adapter: {} ({:?})...", info.name, info.backend);
 
-            match Self::try_adapter_with_surface(&adapter, surface, config).await {
+            match Self::try_adapter_with_surface(&adapter, surface, config, memory_hints.clone())
+                .await
+            {
                 Ok((device, queue, dual_source_blending, color_atlas_texture_format)) => {
                     log::info!(
                         "Selected GPU (passed configuration test): {} ({:?})",
@@ -680,6 +720,7 @@ impl WgpuContext {
         adapter: &wgpu::Adapter,
         surface: &wgpu::Surface<'_>,
         config: &WgpuSurfaceConfig,
+        memory_hints: wgpu::MemoryHints,
     ) -> anyhow::Result<(wgpu::Device, wgpu::Queue, bool, TextureFormat)> {
         let caps = surface.get_capabilities(adapter);
         if caps.formats.is_empty() {
@@ -690,7 +731,7 @@ impl WgpuContext {
         }
 
         let (device, queue, dual_source_blending, color_atlas_texture_format) =
-            Self::create_device(adapter).await?;
+            Self::create_device_with_hints(adapter, memory_hints).await?;
         // Test with the configuration the renderer will use, so that it doesn't need to
         // configure the surface a second time.
         let (surface_config, _, _) =
