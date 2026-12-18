@@ -125,18 +125,20 @@ pub(super) fn resize(
     let mut filtered_row = vec![[0.0_f32; 4]; width];
     for (y, out) in output.chunks_exact_mut(out_stride).enumerate() {
         let first = y_axis.weights(y, &mut weights);
-        filtered_row.fill([0.; 4]);
-        // Visit source rows in the same order as image::resize for each
-        // pixel, but accumulate a whole row at a time for contiguous access.
-        for (&weight, row) in weights
-            .iter()
-            .zip(source[first * stride..].chunks_exact(stride))
-        {
-            for (dst, src) in filtered_row.iter_mut().zip(row.as_chunks::<4>().0) {
+        let window = source[first * stride..(first + weights.len()) * stride]
+            .as_chunks::<4>()
+            .0;
+        // Keep four channel sums local for the full vertical tap span, then
+        // write the pixel once. Repeatedly rewriting a full 4K accumulator
+        // row was noticeably slower for wide kernels such as Lanczos3.
+        for (x, dst) in filtered_row.iter_mut().enumerate() {
+            let mut value = [0.0_f32; 4];
+            for (&weight, src) in weights.iter().zip(window[x..].iter().step_by(width)) {
                 for channel in 0..4 {
-                    dst[channel] += src[channel] as f32 * weight;
+                    value[channel] += src[channel] as f32 * weight;
                 }
             }
+            *dst = value;
         }
 
         for (dst, span) in out.as_chunks_mut::<4>().0.iter_mut().zip(&spans) {

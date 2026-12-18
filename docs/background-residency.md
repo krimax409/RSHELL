@@ -7,7 +7,8 @@ Changes do not alter the default GPU policy or introduce renderer sleep.
   handlers, but does not build the clipped panel's children.
 - Capture preview downsampling keeps the Triangle (live) and Lanczos3
   (still) filter, premultiplication and rounding. The intermediate storage
-  is one float row plus filter taps instead of a float image. At a 3840×2160
+  is one float row plus filter taps instead of a float image. Each vertical
+  pixel accumulates all taps before writing its four channels. At a 3840×2160
   source and 358×202 target, the old intermediate alone was about 11.84 MiB
   and the new float row is about 60 KiB. This is a buffer-size calculation,
   not a measurement of total process memory or capture buffers.
