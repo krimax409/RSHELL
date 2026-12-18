@@ -1,0 +1,349 @@
+diff --git a/crates/start-menu/src/bar.rs b/crates/start-menu/src/bar.rs
+index e3f3a75..807098f 100644
+--- a/crates/start-menu/src/bar.rs
++++ b/crates/start-menu/src/bar.rs
+@@ -466,7 +466,9 @@ pub fn reload_config(cx: &mut App) {
+
+ /// Starts the bars on every output and everything that feeds them.
+ pub fn start(shell: &Entity<Shell>, cx: &mut App) {
++    crate::startup_probe("bar.fonts.begin");
+     theme::load_fonts(cx);
++    crate::startup_probe("bar.fonts.end");
+     let config = BarConfig::load();
+     MENU_MARGIN.store((if config.autohide { BAR_H } else { 0. }).to_bits(), Ordering::Relaxed);
+     let shell = shell.clone();
+@@ -624,8 +626,12 @@ fn follow_hyprland(bars: &Entity<Bars>, cx: &mut App) {
+                 }
+             }
+             first = false;
+-            let snap = cx.background_spawn(async { Snapshot::try_take() }).await;
++            let snap = cx.background_spawn(async {
++                let _profile = crate::scope_probe("hypr.snapshot.fetch_parse");
++                Snapshot::try_take()
++            }).await;
+             let alive = weak.update(cx, |b, cx| {
++                let _profile = crate::scope_probe("hypr.snapshot.apply");
+                 if layers && let Some(bars) = global_bars(cx) {
+                     refresh_dnd(&bars, cx);
+                 }
+@@ -856,7 +862,9 @@ fn tray_name(item: &TrayItem) -> String {
+
+ /// Opens a bar on every output that has none and closes bars of removed outputs.
+ fn sync_windows(bars: &Entity<Bars>, cx: &mut App) {
++    crate::startup_probe("bar.displays.begin");
+     let displays = cx.displays();
++    crate::startup_probe("bar.displays.end");
+     let ids: Vec<DisplayId> = displays.iter().map(|d| d.id()).collect();
+     let stale: Vec<WindowHandle<BarView>> = bars.update(cx, |b, cx| {
+         let (keep, stale): (Vec<_>, Vec<_>) = b.windows.drain(..).partition(|(id, _)| ids.contains(id));
+@@ -900,12 +908,23 @@ fn sync_windows(bars: &Entity<Bars>, cx: &mut App) {
+             ..Default::default()
+         };
+         let model = bars.clone();
++        crate::startup_probe("bar.open.begin");
+         let task = cx.open_window(options, move |window, cx| {
++            if let Some(gpu) = window.gpu_specs() {
++                eprintln!("RSHELL-BENCH-GPU: {}", serde_json::json!({
++                    "device": gpu.device_name,
++                    "driver": gpu.driver_name,
++                    "info": gpu.driver_info,
++                    "software": gpu.is_software_emulated,
++                }));
++            }
++            crate::startup_probe("bar.view.construct");
+             cx.new(|cx| BarView::new(model, id, window, cx))
+         });
+         let bars = bars.clone();
+         cx.spawn(async move |cx| {
+             let result = task.await;
++            crate::startup_probe("bar.open.done");
+             bars.update(cx, |b, cx| {
+                 b.opening_windows.retain(|pending| *pending != id);
+                 match result {
+@@ -1993,6 +2012,7 @@ fn vrule() -> gpui::Div {
+
+ impl Render for BarView {
+     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++        let _profile = crate::scope_probe("bar.view.build");
+         let scale = window.scale_factor().max(0.1);
+         if (self.scale - scale).abs() > 0.01 {
+             self.scale = scale;
+diff --git a/crates/start-menu/src/main.rs b/crates/start-menu/src/main.rs
+index 210ae35..abd2382 100644
+--- a/crates/start-menu/src/main.rs
++++ b/crates/start-menu/src/main.rs
+@@ -89,7 +89,49 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
+     Ok(cli)
+ }
+
++// Temporary startup timing probe. Applied only to a separate diagnostic build.
++fn startup_profile_enabled() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| std::env::var_os("RSHELL_STARTUP_PROBE").is_some())
++}
++
++fn startup_probe(stage: &str) {
++    if startup_profile_enabled() {
++        let unix_ns = std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .unwrap_or_default()
++            .as_nanos();
++        eprintln!("RSHELL-PHASE: {unix_ns} {stage}");
++    }
++}
++
++struct ProfileScope {
++    label: &'static str,
++    start: Option<std::time::Instant>,
++}
++
++fn scope_probe(label: &'static str) -> ProfileScope {
++    ProfileScope {
++        label,
++        start: startup_profile_enabled().then(std::time::Instant::now),
++    }
++}
++
++impl Drop for ProfileScope {
++    fn drop(&mut self) {
++        if let Some(start) = self.start {
++            let duration_ns = start.elapsed().as_nanos();
++            let unix_ns = std::time::SystemTime::now()
++                .duration_since(std::time::UNIX_EPOCH)
++                .unwrap_or_default()
++                .as_nanos();
++            eprintln!("RSHELL-SPAN: {unix_ns} {duration_ns} {}", self.label);
++        }
++    }
++}
++
+ fn main() {
++    startup_probe("main.enter");
+     let args: Vec<String> = std::env::args().skip(1).collect();
+     let cli = match parse_args(&args) {
+         Ok(cli) => cli,
+@@ -159,6 +201,7 @@ fn main() {
+     let show_now = matches!(command, Some(Command::Toggle | Command::Show));
+
+     let (tx, mut rx) = futures::channel::mpsc::unbounded();
++    startup_probe("ipc.bind.begin");
+     if let Err(err) = ipc::listen(tx) {
+         if err.kind() == std::io::ErrorKind::WouldBlock
+             && let Some(cmd) = retry_cmd
+@@ -173,12 +216,17 @@ fn main() {
+         std::process::exit(1);
+     }
+
++    startup_probe("ipc.bind.end");
++    startup_probe("gpui.init.begin");
+     gpui_platform::application()
+         .with_assets(assets::Assets)
+         // A daemon: closing the menu's last window must not end the process.
+         .with_quit_mode(gpui::QuitMode::Explicit)
+         .run(move |cx| {
++            startup_probe("gpui.app.ready");
++            startup_probe("shell.state.begin");
+             let shell = cx.new(|_| ui::Shell::new());
++            startup_probe("shell.state.end");
+             ui::reload_catalog(&shell, show_now, cx);
+             if !no_bar {
+                 bar::start(&shell, cx);
+diff --git a/crates/start-menu/src/ui.rs b/crates/start-menu/src/ui.rs
+index 55d8552..e01f9a9 100644
+--- a/crates/start-menu/src/ui.rs
++++ b/crates/start-menu/src/ui.rs
+@@ -305,7 +305,10 @@ pub fn reload_catalog(shell: &Entity<Shell>, then_show: bool, cx: &mut App) {
+     let shell = shell.clone();
+     let task = cx.background_spawn(async move {
+         let t = std::time::Instant::now();
+-        let catalog = Catalog::load();
++        let catalog = {
++            let _profile = crate::scope_probe("catalog.load");
++            Catalog::load()
++        };
+         if std::env::var_os("START_MENU_DEBUG").is_some() {
+             eprintln!("catalog: {} apps in {:?}", catalog.apps.len(), t.elapsed());
+         }
+@@ -2605,6 +2608,11 @@ impl Menu {
+
+ impl Render for Menu {
+     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++        let _profile = crate::scope_probe(if self.query.is_empty() {
++            "menu.home.build"
++        } else {
++            "menu.search.build"
++        });
+         let viewport = window.viewport_size();
+         let bar_margin = px(crate::bar::menu_margin());
+         let requested = f32::from_bits(CONFIGURED_SCALE.load(Ordering::Relaxed));
+diff --git a/crates/third-party/gpui-fast-wgpu/src/wgpu_renderer.rs b/crates/third-party/gpui-fast-wgpu/src/wgpu_renderer.rs
+index f7505f9..c77bc5b 100644
+--- a/crates/third-party/gpui-fast-wgpu/src/wgpu_renderer.rs
++++ b/crates/third-party/gpui-fast-wgpu/src/wgpu_renderer.rs
+@@ -18,6 +18,47 @@ use std::ops::Range;
+ use std::rc::Rc;
+ use std::sync::{Arc, Weak};
+
++// Temporary startup timing probe. Applied only to a separate diagnostic build.
++fn startup_profile_enabled() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| std::env::var_os("RSHELL_STARTUP_PROBE").is_some())
++}
++
++fn startup_probe(stage: &str) {
++    if startup_profile_enabled() {
++        let unix_ns = std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .unwrap_or_default()
++            .as_nanos();
++        eprintln!("RSHELL-PHASE: {unix_ns} {stage}");
++    }
++}
++
++struct ProfileScope {
++    label: &'static str,
++    start: Option<std::time::Instant>,
++}
++
++fn scope_probe(label: &'static str) -> ProfileScope {
++    ProfileScope {
++        label,
++        start: startup_profile_enabled().then(std::time::Instant::now),
++    }
++}
++
++impl Drop for ProfileScope {
++    fn drop(&mut self) {
++        if let Some(start) = self.start {
++            let duration_ns = start.elapsed().as_nanos();
++            let unix_ns = std::time::SystemTime::now()
++                .duration_since(std::time::UNIX_EPOCH)
++                .unwrap_or_default()
++                .as_nanos();
++            eprintln!("RSHELL-SPAN: {unix_ns} {duration_ns} {}", self.label);
++        }
++    }
++}
++
+ const INITIAL_INSTANCE_DATA_SIZE: u64 = 256 * 1024;
+ const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
+
+@@ -237,6 +278,7 @@ impl PipelineCache {
+             return pipelines;
+         }
+         self.pipelines.retain(|_, entry| entry.strong_count() != 0);
++        startup_probe("wgpu.pipelines.build.begin");
+         let pipelines = Arc::new(WgpuRendererCore::create_pipelines(
+             device,
+             layouts,
+@@ -245,6 +287,7 @@ impl PipelineCache {
+             dual_source_blending,
+             uses_texture_instance_data,
+         ));
++        startup_probe("wgpu.pipelines.build.end");
+         self.pipelines.insert(key, Arc::downgrade(&pipelines));
+         pipelines
+     }
+@@ -367,11 +410,14 @@ impl WgpuRenderer {
+         #[cfg(target_os = "linux")]
+         let empty_slot = gpu_context.borrow().is_none();
+         #[cfg(target_os = "linux")]
++        startup_probe("wgpu.preferred.check.begin");
++        #[cfg(target_os = "linux")]
+         if empty_slot
+             && let Some((surface, context)) = Self::try_vulkan_preferred(
+                 window, window_handle.as_raw(), &config, compositor_gpu, false,
+             )
+         {
++            startup_probe("wgpu.preferred.setup.end");
+             let atlas = Arc::new(WgpuAtlas::from_context(&context));
+             match Self::new_internal(
+                 Some(gpu_context.clone()),
+@@ -399,6 +445,7 @@ impl WgpuRenderer {
+             raw_window_handle: window_handle.as_raw(),
+         };
+
++        startup_probe("wgpu.default.setup.begin");
+         // Use the existing context's instance if available, otherwise create a new one.
+         // The surface must be created with the same instance that will be used for
+         // adapter selection, otherwise wgpu will panic.
+@@ -433,6 +480,7 @@ impl WgpuRenderer {
+             )?),
+         };
+
++        startup_probe("wgpu.default.setup.end");
+         let atlas = Arc::new(WgpuAtlas::from_context(context));
+
+         Self::new_internal(
+@@ -631,7 +679,9 @@ impl WgpuRenderer {
+         let max_texture_size = context.device.limits().max_texture_dimension_2d;
+         #[cfg(not(target_family = "wasm"))]
+         crate::fast::dynamic_textures::init(context);
++        startup_probe("wgpu.core.begin");
+         let core = WgpuRendererCore::new(context, atlas.clone(), surface_format, alpha_mode);
++        startup_probe("wgpu.core.end");
+
+         Ok(Self {
+             context: gpu_context,
+@@ -1220,6 +1270,7 @@ impl WgpuRenderer {
+     }
+
+     pub fn draw(&mut self, scene: &Scene) -> bool {
++        let _profile = scope_probe("wgpu.surface.draw");
+         #[cfg(target_family = "wasm")]
+         if self.device_lost() {
+             if matches!(self.state, RendererState::Ready { .. }) {
+@@ -1263,6 +1314,13 @@ impl WgpuRenderer {
+             self.failed_frame_count = 0;
+         }
+
++        use std::sync::atomic::{AtomicBool, Ordering};
++        static FIRST_DRAW: AtomicBool = AtomicBool::new(true);
++        static FIRST_PRESENT: AtomicBool = AtomicBool::new(true);
++        if FIRST_DRAW.swap(false, Ordering::Relaxed) {
++            startup_probe("wgpu.first_acquire.begin");
++        }
++        let first_present = FIRST_PRESENT.load(Ordering::Relaxed);
+         let frame = match surface.get_current_texture() {
+             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
+             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+@@ -1284,6 +1342,10 @@ impl WgpuRenderer {
+             }
+         };
+
++        if first_present {
++            startup_probe("wgpu.acquire.ok");
++        }
++
+         // The acquired texture is the authority on frame dimensions; the surface
+         // configuration is only a request.
+         let size = Size {
+@@ -1293,14 +1355,25 @@ impl WgpuRenderer {
+         let frame_view = frame
+             .texture
+             .create_view(&wgpu::TextureViewDescriptor::default());
+-        if let Err(error) =
++        let encoded = {
++            let _profile = scope_probe("wgpu.encode_submit");
+             core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT, None)
+-        {
++        };
++        if let Err(error) = encoded {
+             log::error!("{error:#}");
+             return false;
+         }
+
+-        core.resources.queue.present(frame);
++        if first_present {
++            startup_probe("wgpu.encode.ok");
++        }
++        {
++            let _profile = scope_probe("wgpu.present_call");
++            core.resources.queue.present(frame);
++        }
++        if FIRST_PRESENT.swap(false, Ordering::Relaxed) {
++            startup_probe("wgpu.first_present.requested");
++        }
+         #[cfg(not(target_family = "wasm"))]
+         if core.atlas.take_dropped_textures() {
+             core.atlas.schedule_reclaim_poll();

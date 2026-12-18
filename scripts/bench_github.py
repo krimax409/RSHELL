@@ -165,7 +165,7 @@ def timed_read(fd):
     return os.read(fd, 1024)
 
 
-def gated_launch(lab, group, membership):
+def gated_launch(lab, group, membership, *, observer=None):
     gate_read, gate_write = os.pipe()
     ready_read, ready_write = os.pipe()
     result_read, result_write = os.pipe()
@@ -192,6 +192,8 @@ def gated_launch(lab, group, membership):
         baseline = bench_proc.sample(group, daemon.pid)
         if baseline["cpu_usage_usec"] is None:
             raise RuntimeError("cannot read CPU accounting before exec")
+        if observer is not None:
+            observer.snapshot("pre_exec", group, daemon.pid)
         release_ns = monotonic()
         os.write(gate_write, b"1")
         close(gate_write)
@@ -550,7 +552,7 @@ def check_missing_vulkan(args, binary, artifacts):
     return {"rendered": True, "selected_adapters": drivers, "timed": False}
 
 
-def run_trial(args, binary, cache_mode, pair_number, role, position, evidence):
+def run_trial(args, binary, cache_mode, pair_number, role, position, evidence, *, observer=None):
     # Opening a new session also resets the app's HOME/XDG directories.
     with daemon_group() as (group, membership), open_lab(
         binary, size=SIZE, fixture="bar-worst", pointer=args.pointer,
@@ -559,8 +561,10 @@ def run_trial(args, binary, cache_mode, pair_number, role, position, evidence):
     ) as lab:
         lab.env.pop("START_MENU_DEBUG", None)
         configure_gpu_policy(lab.env, args.gpu_policy)
+        if observer is not None:
+            observer.configure(lab.env)
         cache = condition_executable(binary, cache_mode)
-        daemon, before_exec, boot = gated_launch(lab, group, membership)
+        daemon, before_exec, boot = gated_launch(lab, group, membership, observer=observer)
         before_exec["mark"] = "startup:start"
         before_exec["launcher_only"] = True
         sampler = Samples(group, daemon.pid, args.renderer)
@@ -572,19 +576,31 @@ def run_trial(args, binary, cache_mode, pair_number, role, position, evidence):
                 ipc = pool.submit(observe_ipc, lab)
                 boot["bar"] = first_frame(lab, "first-bar", BAR, color_plate, boot["exec_observed_ns"])
                 boot["ipc_observed_ns"] = ipc.result()
+            if observer is not None:
+                phases["startup_bar"] = before_exec, sampler.sample("startup_bar:end")
+                observer.snapshot("first_bar", group, daemon.pid, maps=True)
+                first_show_start = sampler.sample("first_menu:start")
             show_ns = monotonic()
             require_ack(lab.ipc, "show")
             boot["first_menu"] = first_frame(lab, "first-menu", MENU_BADGE, color_plate,
                                             show_ns, monotonic())
-            phases["startup"] = before_exec, sampler.sample("startup:end")
+            first_show_end = sampler.sample("startup:end")
+            phases["startup"] = before_exec, first_show_end
+            if observer is not None:
+                phases["first_menu"] = first_show_start, first_show_end
+                observer.snapshot("first_menu", group, daemon.pid, maps=True)
             if pair_number == 1:
                 lab.capture(lab.directory / "first-menu.png")
             user_action(lab, "hide")
 
             def phase(name, action):
+                if observer is not None:
+                    observer.snapshot(f"{name}:start", group, daemon.pid)
                 start = sampler.sample(f"{name}:start")
                 value = action()
                 phases[name] = start, sampler.sample(f"{name}:end")
+                if observer is not None:
+                    observer.snapshot(f"{name}:end", group, daemon.pid, maps=name == "idle")
                 return value
 
             phase("idle", lambda: time.sleep(args.idle_s))

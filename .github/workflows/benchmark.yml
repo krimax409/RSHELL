@@ -1,7 +1,7 @@
 name: RSHELL paired benchmark
 on:
   push:
-    branches: ["bench/**"]
+    branches: ["bench/**", "!bench/profile/**"]
     paths:
       - ".github/workflows/benchmark.yml"
       - ".cargo/**"

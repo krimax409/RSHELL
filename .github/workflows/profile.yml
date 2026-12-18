@@ -1,0 +1,66 @@
+name: RSHELL bottleneck diagnostics
+on:
+  push:
+    branches: ["bench/profile/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rshell-profile-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  diagnose:
+    name: CPU, memory, first frames and Lavapipe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: System build and headless dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev libwayland-dev \
+            libxkbcommon-dev libxcb1-dev libegl1 libvulkan1 mesa-vulkan-drivers \
+            vulkan-tools sway grim dbus-daemon fonts-dejavu-core
+      - name: Validate probes and Linux accounting
+        run: |
+          python3 -B scripts/test_profile_github.py
+          python3 -B scripts/test_bench_github.py
+          python3 -B scripts/bench_github.py --preflight
+          git apply --check scripts/fixtures/profile-startup.patch
+      - name: Build a separate release-mode diagnostic executable
+        run: |
+          source_dir="$RUNNER_TEMP/rshell-profile-source"
+          git worktree add --detach "$source_dir" "$GITHUB_SHA"
+          git -C "$source_dir" apply "$GITHUB_WORKSPACE/scripts/fixtures/profile-startup.patch"
+          cd "$source_dir"
+          cargo build --locked --release --target-dir "$RUNNER_TEMP/rshell-profile-target" \
+            -p start-menu --bin start-menu
+          cargo build --locked --release --target-dir "$RUNNER_TEMP/rshell-profile-target" \
+            -p start-menu --example vpointer --example vkeyboard --example gridlines_tray
+      - name: Profile diagnostic scenarios
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          export XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/rshell-profile.XXXXXX")"
+          trap 'rmdir "$XDG_RUNTIME_DIR" 2>/dev/null || true' EXIT
+          targets="$RUNNER_TEMP/rshell-profile-target/release"
+          sleep 3
+          python3 -B scripts/profile_github.py --binary "$targets/start-menu" \
+            --pointer "$targets/examples/vpointer" --keyboard "$targets/examples/vkeyboard" \
+            --tray "$targets/examples/gridlines_tray" --out .rshell-profile
+      - name: Upload diagnostics and raw data
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: rshell-profile-${{ github.run_attempt }}
+          path: .rshell-profile/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 30
