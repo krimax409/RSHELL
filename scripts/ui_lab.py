@@ -98,7 +98,7 @@ def lab_env(directory, runtime):
     return env
 
 
-def make_fixtures(directory, width, height, fixture, bar, menu):
+def make_fixtures(directory, width, height, fixture, bar, menu, *, extra_apps=None, events=None):
     apps = directory / "data/applications"
     apps.mkdir(parents=True)
     colors = {"telegram": "#08f582", "notes": "#a8a0ed", "terminal": "#68b9e8"}
@@ -108,8 +108,10 @@ def make_fixtures(directory, width, height, fixture, bar, menu):
                         f'<rect x="{i}" width="{32 - 2*i}" height="32" fill="{color}"/></svg>')
         (apps / f"sample-{name}.desktop").write_text(
             f"[Desktop Entry]\nType=Application\nName={name.title()}\nExec=/bin/true\nIcon={icon}\n")
-    if fixture == "bar-worst":
-        for i in range(48):
+    if extra_apps is None:
+        extra_apps = 48 if fixture == "bar-worst" else 0
+    if extra_apps:
+        for i in range(extra_apps):
             (apps / f"sample-extra-{i}.desktop").write_text(
                 f"[Desktop Entry]\nType=Application\nName=Sample application {i:02}\nExec=/bin/true\n")
     state = directory / "state/rshell"
@@ -125,6 +127,8 @@ def make_fixtures(directory, width, height, fixture, bar, menu):
     (config / "start-menu.json").write_text(json.dumps({"user_name": "RSHELL LAB", **menu}))
     contents = json.loads((ROOT / "scripts/fixtures" / f"{fixture}.json").read_text())
     contents["monitors"][0].update(width=width, height=height)
+    if events is not None:
+        contents["events"] = events
     mock = directory / "hypr.json"
     mock.write_text(json.dumps(contents))
     return mock
@@ -155,10 +159,12 @@ class Lab:
         self.binary, self.size = binary, size
         self.services = {}
 
-    def spawn(self, name, *command):
+    def spawn(self, name, *command, pass_fds=()):
+        if name in self.services:
+            raise RuntimeError(f"duplicate lab service: {name}")
         log = self.stack.enter_context((self.directory / f"{name}.log").open("w"))
         proc = subprocess.Popen(command, env=self.env, stdout=log, stderr=subprocess.STDOUT,
-                                start_new_session=True)
+                                start_new_session=True, pass_fds=pass_fds)
         self.stack.callback(stop_group, proc)
         self.services[name] = proc
         return proc
@@ -189,7 +195,8 @@ class Lab:
 
 @contextmanager
 def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=None,
-             pointer, keyboard, tray=None, tray_count=4, artifacts=None):
+             pointer, keyboard, tray=None, tray_count=4, artifacts=None,
+             defer_daemon=False, extra_apps=None, events=None):
     if os.getuid() == 0:
         raise RuntimeError("run as a regular user; sway will not run as root")
     for tool in (binary, "sway", "grim", "dbus-daemon", pointer, keyboard, tray):
@@ -210,7 +217,8 @@ def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=N
                                    "Linux host or the GitHub Actions runner") from err
             env = lab_env(directory, runtime)
             width, height = size
-            mock = make_fixtures(directory, width, height, fixture, bar or {}, menu or {})
+            mock = make_fixtures(directory, width, height, fixture, bar or {}, menu or {},
+                                 extra_apps=extra_apps, events=events)
             bus = directory / "dbus.conf"
             bus.write_text(f"""<busconfig>
   <type>session</type>
@@ -252,16 +260,18 @@ def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=N
                     lab.spawn("tray", tray, str(tray_count), "--serve")
                     # All registry updates happen on the private bus. The StatusNotifier
                     # proxy in RSHELL also discovers the watcher arriving after startup.
-                lab.spawn("daemon", binary, "daemon")
                 lab.ipc = runtime / f"rshell-start-menu-{display}.sock"
-                lab.wait("RSHELL IPC", lambda: is_socket(lab.ipc) and subprocess.run(
-                    [binary, "reload"], env=env, timeout=4, capture_output=True).returncode == 0)
+                if not defer_daemon:
+                    lab.spawn("daemon", binary, "daemon")
+                    lab.wait("RSHELL IPC", lambda: is_socket(lab.ipc) and subprocess.run(
+                        [binary, "reload"], env=env, timeout=4, capture_output=True).returncode == 0)
                 env["RSHELL_LAB_DIR"] = str(directory)
                 (directory / "session.json").write_text(json.dumps({
                     "binary": str(binary), "size": size, "display": display, "sway_socket": sway_ipc,
                 }))
                 yield lab
-                lab.shutdown()
+                if "daemon" in lab.services:
+                    lab.shutdown()
         except (OSError, RuntimeError, subprocess.SubprocessError, AssertionError):
             for name in LOGS:
                 log = directory / f"{name}.log"

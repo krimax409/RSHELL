@@ -12,6 +12,7 @@
 //! and the bar stays on screen: there is no edge to hit, so it must not leave.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -68,6 +69,9 @@ const TASK_W: f32 = 44.;
 const ICON: f32 = 22.;
 const TRAY_ICON: f32 = 16.;
 const TRAY_CELL: f32 = 28.;
+const WORKSPACE_GAP: f32 = 2.;
+const WORKSPACE_MORE: f32 = 16.;
+const STATUS_MIN_ROOM: f32 = 130.;
 
 /// Compact outputs reduce the middle group before the two flanks run out of
 /// room. A single cell remains enough for the window drawer.
@@ -83,12 +87,59 @@ fn task_slots(width: f32) -> usize {
     }
 }
 
-fn tray_slots(width: f32, task_count: usize, layout_count: usize) -> usize {
+fn bar_side_width(width: f32, task_count: usize) -> f32 {
     let center = 46. + TASK_W * task_count.min(task_slots(width)) as f32;
-    let side = (width - center) * 0.5;
+    ((width - center) * 0.5).max(0.)
+}
+
+fn tray_slots(width: f32, task_count: usize, layout_count: usize) -> usize {
+    let side = bar_side_width(width, task_count);
     // Leave room for the clock, spacing/padding, notifications and layouts.
     let controls = if width < 500. { 124. } else { 196. + 38. * layout_count as f32 };
     (((side - controls) / TRAY_CELL).floor().max(1.)) as usize
+}
+
+fn workspace_tab_width(id: i64) -> f32 {
+    // Match the explicit tab box below, including enough room for tracked digits.
+    14. + format!("{id:02}").len() as f32 * 8.
+}
+
+struct WorkspaceLayout {
+    visible: Range<usize>,
+    overflow: bool,
+    width: f32,
+}
+
+/// Fit a contiguous set of complete tabs around the active workspace. A more
+/// button replaces each hidden run, not a crop through the last tab.
+fn workspace_layout(ids: &[i64], active: i64, available: f32) -> WorkspaceLayout {
+    if ids.is_empty() || available <= 0. {
+        return WorkspaceLayout { visible: 0..0, overflow: false, width: 0. };
+    }
+    let pivot = ids.binary_search(&active).unwrap_or(0);
+    let mut bounds = pivot..pivot + 1;
+    let mut tabs = workspace_tab_width(ids[pivot]).min(available);
+    let more = |range: &Range<usize>| {
+        (usize::from(range.start > 0) + usize::from(range.end < ids.len())) as f32
+            * (WORKSPACE_MORE + WORKSPACE_GAP)
+    };
+    let overflow = tabs + more(&bounds) <= available;
+    let cost = |range: &Range<usize>, tabs: f32| tabs + if overflow { more(range) } else { 0. };
+    loop {
+        let left = bounds.start.checked_sub(1);
+        let right = (bounds.end < ids.len()).then_some(bounds.end);
+        let prefer_left = pivot - bounds.start < bounds.end - pivot;
+        let candidates = if prefer_left { [left, right] } else { [right, left] };
+        let next = candidates.into_iter().flatten().find_map(|index| {
+            let extended = bounds.start.min(index)..bounds.end.max(index + 1);
+            let width = tabs + WORKSPACE_GAP + workspace_tab_width(ids[index]);
+            (cost(&extended, width) <= available).then_some((extended, width))
+        });
+        let Some((extended, width)) = next else { break };
+        bounds = extended;
+        tabs = width;
+    }
+    WorkspaceLayout { width: cost(&bounds, tabs), visible: bounds, overflow }
 }
 
 fn inline_tray_count(active: usize, configured_hidden: usize, slots: usize) -> usize {
@@ -1323,7 +1374,7 @@ impl BarView {
 
     // ---------- pieces ----------
 
-    fn workspaces(&self, snap: &Snapshot, monitor: Option<&hypr::Monitor>, cx: &mut Context<Self>) -> AnyElement {
+    fn workspaces(&self, snap: &Snapshot, monitor: Option<&hypr::Monitor>, available: f32) -> (AnyElement, f32) {
         let active = monitor.map(|m| m.active_workspace.id).unwrap_or(0);
         let mut ids: Vec<i64> = snap
             .workspaces
@@ -1335,19 +1386,42 @@ impl BarView {
             ids.push(active);
         }
         ids.sort_unstable();
-        let workspace_ids = ids.clone();
-        let active_workspace = active;
-        let mut row = div().flex().flex_none().items_center().gap(px(2.));
-        for id in ids {
+        ids.dedup();
+        let layout = workspace_layout(&ids, active, available);
+        let more = |element: &'static str, target: i64| {
+            div()
+                .id(element)
+                .w(px(WORKSPACE_MORE))
+                .h(px(22.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.))
+                .text_color(theme::ink2())
+                .hover(|style| style.bg(theme::hover()).text_color(theme::ink()))
+                .child("…")
+                .on_click(move |_, _, _| hypr::focus_workspace(target))
+        };
+        let mut row = div().flex().flex_none().items_center().gap(px(WORKSPACE_GAP));
+        if layout.overflow && let Some(index) = layout.visible.start.checked_sub(1) {
+            row = row.child(more("workspaces-before", ids[index]));
+        }
+        for &id in &ids[layout.visible.clone()] {
             let is_active = id == active;
             let tab = div()
                 .id(SharedString::from(format!("ws-{id}")))
                 .relative()
                 .h(px(22.))
-                .px(px(7.))
+                .w(px(workspace_tab_width(id).min(available)))
                 .flex()
+                .flex_none()
                 .items_center()
-                .child(theme::tracked(&format!("{id:02}"), 11., 1., FontWeight::MEDIUM, if is_active { theme::on_paper() } else { theme::ink2() }))
+                .justify_center()
+                .child(div().min_w_0().overflow_hidden().child(theme::tracked(
+                    &format!("{id:02}"), 11., 1., FontWeight::MEDIUM,
+                    if is_active { theme::on_paper() } else { theme::ink2() },
+                )))
                 .on_click(move |_, _, _| hypr::focus_workspace(id));
             row = row.child(if is_active {
                 tab.bg(theme::paper()).child(theme::marker(5.))
@@ -1355,18 +1429,21 @@ impl BarView {
                 tab.hover(|s| s.bg(theme::hover())).active(|s| s.bg(theme::press()))
             });
         }
-        let _ = cx;
-        row.id("workspaces")
+        if layout.overflow && let Some(&next) = ids.get(layout.visible.end) {
+            row = row.child(more("workspaces-after", next));
+        }
+        let strip = row.id("workspaces")
             .on_scroll(move |ev: &ScrollEvent, _, cx: &mut App| {
                 cx.stop_propagation();
                 let dy = f32::from(ev.delta.pixel_delta(px(16.)).y);
                 if dy.abs() > 0.5
-                    && let Some(target) = next_monitor_workspace(&workspace_ids, active_workspace, if dy < 0. { 1 } else { -1 })
+                    && let Some(target) = next_monitor_workspace(&ids, active, if dy < 0. { 1 } else { -1 })
                 {
                     hypr::focus_workspace(target);
                 }
             })
-            .into_any_element()
+            .into_any_element();
+        (strip, layout.width)
     }
 
     fn status(&self, snap: &Snapshot, monitor: Option<&hypr::Monitor>, cx: &App) -> AnyElement {
@@ -1945,6 +2022,9 @@ impl Render for BarView {
         let tasks = snap.clients.iter().filter(|client| task_on_bar(client, monitor)).count();
         let layouts = if compact { 1 } else { snap.layouts.len().max(1) };
         let tray_capacity = tray_slots(width_px, tasks, layouts);
+        // Keep a few pixels for the active tab marker, which protrudes from its box.
+        let left_room = (bar_side_width(width_px, tasks) - SIDE_PAD - 4.).max(0.);
+        let (workspaces, workspace_width) = self.workspaces(&snap, monitor, left_room);
 
         let left = div()
             .flex_1()
@@ -1955,8 +2035,9 @@ impl Render for BarView {
             .items_center()
             .gap(px(14.))
             .overflow_hidden()
-            .child(self.workspaces(&snap, monitor, cx))
-            .when(!minimal, |d| d.child(vrule()).child(self.status(&snap, monitor, cx)));
+            .child(workspaces)
+            .when(!minimal && left_room - workspace_width >= STATUS_MIN_ROOM,
+                |d| d.child(vrule()).child(self.status(&snap, monitor, cx)));
         let center = div()
             .flex_none()
             .h_full()
@@ -2586,6 +2667,28 @@ impl BarView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_workspace_strip_keeps_the_active_tab_and_never_partially_clips() {
+        let ids: Vec<_> = (1..=11).chain([99]).collect();
+        for width in [480., 720., 1152.] {
+            let room = bar_side_width(width, 31) - SIDE_PAD - 4.;
+            for active in [1, 5, 99] {
+                let layout = workspace_layout(&ids, active, room);
+                let visible = &ids[layout.visible.clone()];
+                assert!(visible.contains(&active));
+                assert!(layout.width <= room);
+                assert!(visible.iter().map(|&id| workspace_tab_width(id)).sum::<f32>() <= room);
+            }
+        }
+        let narrow = workspace_layout(&ids, 99, 283.);
+        assert!(narrow.overflow);
+        assert!(narrow.visible.start > 0);
+        assert_eq!(narrow.visible.end, ids.len());
+        assert_eq!(workspace_layout(&ids, 99, 1000.).visible, 0..ids.len());
+        assert_eq!(workspace_layout(&[], 99, 150.).visible, 0..0);
+    }
+
 
     #[test]
     fn bar_input_is_limited_to_configured_bar() {

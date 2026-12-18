@@ -49,8 +49,11 @@ RED, BLUE, AMBER, CYAN, GREEN, MAGENTA = (255, 60, 60), (70, 150, 255), (255, 17
 
 def read_png(path):
     with open(path, 'rb') as image:
-        data = image.read()
-    assert data[:8] == b'\x89PNG\r\n\x1a\n', f'{path}: not a PNG'
+        return decode_png(image.read(), label=str(path))
+
+
+def decode_png(data, *, label="frame"):
+    assert data[:8] == b'\x89PNG\r\n\x1a\n', f'{label}: not a PNG'
     pos, idat = 8, bytearray()
     while pos < len(data):
         n, kind = struct.unpack('>I4s', data[pos:pos + 8])

@@ -1,0 +1,89 @@
+name: RSHELL paired benchmark
+on:
+  push:
+    branches: ["bench/**"]
+  workflow_dispatch:
+    inputs:
+      pairs:
+        description: Paired repeats per executable-cache policy
+        type: number
+        default: 8
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rshell-benchmark-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    name: Main vs candidate (one hosted VM)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      BENCH_PAIRS: ${{ inputs.pairs || 8 }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: System build and headless dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev libwayland-dev \
+            libxkbcommon-dev libxcb1-dev libegl1 libvulkan1 mesa-vulkan-drivers \
+            vulkan-tools sway grim dbus-daemon fonts-dejavu-core
+      - name: Check measurement helpers and runner accounting
+        run: |
+          python3 -B scripts/test_bench_proc.py
+          python3 -B scripts/test_bench_gpu.py
+          python3 -B scripts/test_bench_github.py
+          python3 -B scripts/bench_github.py --preflight
+      - name: Resolve main and candidate revisions
+        id: revisions
+        run: |
+          git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+          base="$(git rev-parse refs/remotes/origin/main)"
+          candidate="$(git rev-parse HEAD)"
+          test "$candidate" = "$GITHUB_SHA"
+          test "$base" != "$candidate"
+          printf 'base=%s\ncandidate=%s\n' "$base" "$candidate" >> "$GITHUB_OUTPUT"
+          git worktree add --detach "$RUNNER_TEMP/rshell-baseline" "$base"
+      - name: Build both release binaries before timing
+        run: |
+          cargo build --locked --release --manifest-path "$RUNNER_TEMP/rshell-baseline/Cargo.toml" \
+            --target-dir "$RUNNER_TEMP/rshell-base-target" -p start-menu --bin start-menu
+          cargo build --locked --release --target-dir "$RUNNER_TEMP/rshell-candidate-target" \
+            -p start-menu --bin start-menu
+          # Select test-only targets separately so their feature union does not
+          # influence which dependency features are used to build the app.
+          cargo build --locked --release --target-dir "$RUNNER_TEMP/rshell-candidate-target" \
+            -p start-menu --example vpointer --example vkeyboard --example gridlines_tray
+      - name: Measure alternating A/B on this VM
+        env:
+          BASE_SHA: ${{ steps.revisions.outputs.base }}
+          CANDIDATE_SHA: ${{ steps.revisions.outputs.candidate }}
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          export XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/rshell-vulkan.XXXXXX")"
+          trap 'rmdir "$XDG_RUNTIME_DIR" 2>/dev/null || true' EXIT
+          helpers="$RUNNER_TEMP/rshell-candidate-target/release/examples"
+          sleep 3
+          python3 -B scripts/bench_github.py --pairs "$BENCH_PAIRS" \
+            --base "$RUNNER_TEMP/rshell-base-target/release/start-menu" --base-sha "$BASE_SHA" \
+            --candidate "$RUNNER_TEMP/rshell-candidate-target/release/start-menu" --candidate-sha "$CANDIDATE_SHA" \
+            --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --tray "$helpers/gridlines_tray" \
+            --renderer software-lavapipe --out .rshell-bench
+      - name: Save raw data, paired results and sample frames
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: rshell-benchmark-${{ github.run_attempt }}
+          path: .rshell-bench/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 30
