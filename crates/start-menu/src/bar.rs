@@ -1113,7 +1113,7 @@ fn bar_shown(autohide: bool, fullscreen: bool, armed: bool, held: bool) -> bool 
     fullscreen || !autohide || armed || held
 }
 
-/// The panel's top edge relative to the surface: 0 on screen, `BAR_H` tucked below.
+/// Anchor position for things attached to the bar even while it is tucked away.
 fn bar_offset(shown: bool) -> f32 {
     if shown { 0. } else { BAR_H }
 }
@@ -2002,8 +2002,6 @@ impl Render for BarView {
         }
         let model = self.model.read(cx);
         let snap = model.snap.clone();
-        let clock = model.clock.clone();
-        let opacity = model.config.opacity;
         let menu_open = model.menu_open;
         let held = menu_open
             || model.holds > 0
@@ -2013,7 +2011,34 @@ impl Render for BarView {
         let fullscreen = monitor.as_ref().is_some_and(|m| snap.active_fullscreen_on(m));
         self.settle(fullscreen, held, window, cx);
 
-        let shown = self.shown;
+        let root = div()
+            .id("bar")
+            .capture_any_mouse_down(cx.listener(|view, _, _, cx| {
+                view.drawer_was_open = view.model.read(cx).drawer_open;
+                popup::close_all(cx);
+            }))
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .font_family(MONO)
+            .text_color(theme::ink())
+            // GPUI starts with the pointer at (0, 0), inside the bar, and reports a hover
+            // before any pointer ever entered; only real motion counts as arriving.
+            .on_mouse_move(cx.listener(|view, _, _, cx| view.on_hover(true, cx)))
+            .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                if !*hovered {
+                    view.on_hover(false, cx);
+                }
+            }));
+        // A hidden layer still needs its edge hitbox and a transparent frame.
+        // Its old child was fully clipped; skip building the controls until shown.
+        if !self.shown {
+            return root;
+        }
+
+        let model = self.model.read(cx);
+        let clock = model.clock.clone();
+        let opacity = model.config.opacity;
         let width = window.viewport_size().width;
         let monitor = monitor.as_ref();
         let width_px = f32::from(width);
@@ -2074,7 +2099,7 @@ impl Render for BarView {
             .left_0()
             .w(width)
             .h(px(BAR_H))
-            .top(px(bar_offset(shown)))
+            .top_0()
             .bg(theme::ground(opacity))
             .border_t_1()
             .border_color(theme::rule())
@@ -2096,26 +2121,7 @@ impl Render for BarView {
                 }
             }));
 
-        div()
-            .id("bar")
-            .capture_any_mouse_down(cx.listener(|view, _, _, cx| {
-                view.drawer_was_open = view.model.read(cx).drawer_open;
-                popup::close_all(cx);
-            }))
-            .size_full()
-            .relative()
-            .overflow_hidden()
-            .font_family(MONO)
-            .text_color(theme::ink())
-            // GPUI starts with the pointer at (0, 0), inside the bar, and reports a hover
-            // before any pointer ever entered; only real motion counts as arriving.
-            .on_mouse_move(cx.listener(|view, _, _, cx| view.on_hover(true, cx)))
-            .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
-                if !*hovered {
-                    view.on_hover(false, cx);
-                }
-            }))
-            .child(panel)
+        root.child(panel)
     }
 }
 
