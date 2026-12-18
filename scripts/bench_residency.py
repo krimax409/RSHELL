@@ -26,8 +26,18 @@ def prepare(lab, scenario, started):
     bar_visible = lambda: bench.first_frame(lab, "bar visible", bench.BAR, bench.color_plate, started)
     if scenario == "hidden-autohide":
         width, height = lab.size
-        pointer_command(lab.directory / "pointer.pipe", ("abs", str(width // 2), str(height - 1)))
-        bar_visible()
+        side = 0
+
+        def reveal():
+            nonlocal side
+            # IPC can be ready before Wayland has mapped the 2px hit area.
+            # Retry motion only in this untimed warm-up, not in the timed reveal.
+            side ^= 1
+            pointer_command(lab.directory / "pointer.pipe",
+                            ("abs", str(width // 2 + side * 4), str(height - 1)))
+            return bench.color_plate(bench.frame_at(lab, bench.BAR)[2])
+
+        lab.wait("bar revealed by edge input", reveal)
         pointer_command(lab.directory / "pointer.pipe", ("abs", "20", "20"))
     elif scenario == "visible-bar":
         bar_visible()
