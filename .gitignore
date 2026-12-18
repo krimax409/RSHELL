@@ -4,3 +4,4 @@
 .audit/
 /benchmarks/artifacts/
 /scripts/__pycache__/
+/.ui-artifacts/

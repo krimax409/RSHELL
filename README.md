@@ -97,6 +97,13 @@ cargo run -p start-menu
 cargo test --locked --workspace --all-targets
 ```
 
+Для проверки интерфейса без запуска на вашем рабочем столе:
+
+```sh
+nix develop .#ui -c scripts/ui-lab smoke --build --artifacts .ui-artifacts/local
+```
+
+[Ручной UI-стенд: клавиши, указатель, фикстуры и скриншоты](docs/ui-lab.md).
 Подробнее о [проверках на отдельном экране и ревью](docs/review.md). Для обычного
 `nix build` не требуется менять конфигурацию NixOS или останавливать текущую службу.
 

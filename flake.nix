@@ -67,22 +67,43 @@
     {
       packages.${system}.default = start-menu;
 
-      devShells.${system}.default = pkgs.mkShell {
-        nativeBuildInputs = [
-          toolchain
-          pkgs.pkg-config
-          pkgs.clang
-          pkgs.mold
-        ];
-        buildInputs =
-          runtimeLibs
-          ++ (with pkgs; [
-            openssl
-            zstd
-            libxcb
-          ]);
-        LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath runtimeLibs;
-        RUST_BACKTRACE = "1";
-      };
+      devShells.${system} =
+        let
+          devInputs = {
+            nativeBuildInputs = [
+              toolchain
+              pkgs.pkg-config
+              pkgs.clang
+              pkgs.mold
+            ];
+            buildInputs =
+              runtimeLibs
+              ++ (with pkgs; [
+                openssl
+                zstd
+                libxcb
+              ]);
+            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath runtimeLibs;
+            RUST_BACKTRACE = "1";
+          };
+        in
+        {
+          default = pkgs.mkShell devInputs;
+
+          # A developer-only shell. The production package gets no compositor,
+          # input helpers or test-only libs.
+          ui = pkgs.mkShell (devInputs // {
+            nativeBuildInputs = devInputs.nativeBuildInputs ++ (with pkgs; [
+              python3
+              sway
+              grim
+              dbus
+            ]);
+            RSHELL_LAB_MESA_DIR = "${pkgs.mesa}";
+            RSHELL_LAB_FONTCONFIG_FILE = pkgs.makeFontsConf {
+              fontDirectories = [ pkgs.dejavu_fonts ];
+            };
+          });
+        };
     };
 }

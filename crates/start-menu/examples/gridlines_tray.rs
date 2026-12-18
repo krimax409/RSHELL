@@ -87,7 +87,12 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     if count > NAMES.len() {
         return Err("item count exceeds fixture size".into());
     }
-    let program = args.next().ok_or("missing daemon command")?;
+    let program = args.next().ok_or("missing daemon command or --serve")?;
+    let remaining: Vec<_> = args.collect();
+    let stand_alone = program == "--serve";
+    if stand_alone && !remaining.is_empty() {
+        return Err("--serve takes no additional arguments".into());
+    }
     let mut builder = Builder::session()?.name(BUS)?;
     let mut keys = Vec::new();
     // Keep the trailing item when going from one to eight icons: it should not move.
@@ -97,7 +102,12 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         keys.push(format!("{BUS}{path}"));
     }
     let _service = builder.serve_at("/StatusNotifierWatcher", Watcher(keys))?.build().await?;
-    if !Command::new(program).args(args).status()?.success() {
+    if stand_alone {
+        // The lab starts and checks the daemon separately, so no child is needed.
+        std::future::pending::<()>().await;
+        return Ok(());
+    }
+    if !Command::new(program).args(remaining).status()?.success() {
         return Err("test daemon exited unsuccessfully".into());
     }
     Ok(())

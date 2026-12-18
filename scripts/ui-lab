@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Run or drive a private headless RSHELL session. Never use your desktop socket."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+from ui_lab import LOGS, ROOT, checked_session, is_socket, open_lab, pointer_command
+from ui_smoke import smoke
+
+BUILD = ["cargo", "build", "--locked", "-p", "start-menu", "--bin", "start-menu",
+         "--example", "vpointer", "--example", "vkeyboard", "--example", "gridlines_tray"]
+
+
+def size_arg(raw):
+    match = re.fullmatch(r"(\d{3,4})x(\d{3,4})", raw)
+    if not match:
+        raise argparse.ArgumentTypeError("use WIDTHxHEIGHT, e.g. 720x540")
+    width, height = map(int, match.groups())
+    if not 480 <= width <= 3840 or not 360 <= height <= 2160:
+        raise argparse.ArgumentTypeError("supported sizes: 480x360 to 3840x2160")
+    return width, height
+
+
+def json_object(raw):
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as err:
+        raise argparse.ArgumentTypeError(f"invalid JSON: {err.msg}") from err
+    if not isinstance(data, dict):
+        raise argparse.ArgumentTypeError("expected a JSON object")
+    return data
+
+
+def parser():
+    cli = argparse.ArgumentParser(description=__doc__)
+    modes = cli.add_subparsers(dest="action", required=True)
+    for action, help_text in (("run", "start a session and run a shell or command"),
+                              ("smoke", "assert rendering and input, then exit")):
+        p = modes.add_parser(action, help=help_text)
+        p.add_argument("--size", type=size_arg, default=(1152, 800))
+        p.add_argument("--fixture", choices=("bar-normal", "bar-worst", "bar-fullscreen"),
+                       default="bar-normal")
+        p.add_argument("--bar", type=json_object, default={}, metavar="JSON")
+        p.add_argument("--menu", type=json_object, default={}, metavar="JSON")
+        p.add_argument("--artifacts", type=Path, metavar="DIRECTORY", help="keep PNGs and service logs")
+        p.add_argument("--bin", type=Path, help="override the RSHELL binary")
+        p.add_argument("--pointer", type=Path, help="override the vpointer example")
+        p.add_argument("--tray-count", type=int, choices=range(9), default=4,
+                       help="number of mock tray items (default: 4; 0 disables the fixture)")
+        p.add_argument("--build", action="store_true", help="build RSHELL and its examples first")
+        if action == "run":
+            p.add_argument("command", nargs=argparse.REMAINDER, help="command after --; default: bash")
+    modes.add_parser("status", help="print the lab display and size")
+    p = modes.add_parser("menu", help="send a normal RSHELL command inside the lab")
+    p.add_argument("command", choices=("show", "hide", "toggle", "peek", "reload", "tray-dump"))
+    p = modes.add_parser("ptr", help="move, click, scroll or drag inside the lab")
+    p.add_argument("event", choices=("abs", "click", "down", "up", "scroll"))
+    p.add_argument("arguments", nargs="+")
+    p = modes.add_parser("key", help="send keysym names such as Escape, Down or Return")
+    p.add_argument("keys", nargs="+")
+    p = modes.add_parser("type", help="type text in the lab")
+    p.add_argument("text")
+    p = modes.add_parser("shot", help="save a PNG screenshot of the lab")
+    p.add_argument("output", type=Path)
+    p.add_argument("--region", help="optional grim region: 'X,Y WIDTHxHEIGHT'")
+    p = modes.add_parser("logs", help="print private lab service logs")
+    p.add_argument("service", nargs="?", choices=LOGS, default="daemon")
+    return cli
+
+
+def target_debug():
+    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
+    # Cargo runs from ROOT; a relative target directory should resolve there too.
+    return (ROOT / target).resolve() / "debug"
+
+
+def launch(args):
+    build = target_debug()
+    if args.build:
+        subprocess.run(BUILD, cwd=ROOT, check=True)
+    binary = (args.bin or build / "start-menu").resolve()
+    pointer = (args.pointer or build / "examples/vpointer").resolve()
+    keyboard = (build / "examples/vkeyboard").resolve()
+    tray = (build / "examples/gridlines_tray").resolve() if args.tray_count else None
+    for target in (binary, pointer, keyboard, tray):
+        if target is not None and not os.access(target, os.X_OK):
+            raise RuntimeError(f"missing executable {target}; add --build")
+    if args.action == "smoke" and args.fixture == "bar-fullscreen" and args.bar.get("autohide"):
+        raise RuntimeError("smoke expects the bar to auto-hide; use run for the fullscreen fixture")
+    artifacts = args.artifacts.resolve() if args.artifacts else None
+    with open_lab(binary, size=args.size, fixture=args.fixture, bar=args.bar, menu=args.menu,
+                  pointer=pointer, keyboard=keyboard, tray=tray, tray_count=args.tray_count,
+                  artifacts=artifacts) as lab:
+        if args.action == "smoke":
+            smoke(lab, autohide=args.bar.get("autohide") is True, tray_count=args.tray_count)
+        else:
+            arguments = args.command[1:] if args.command[:1] == ["--"] else args.command
+            if not arguments:
+                if not sys.stdin.isatty():
+                    raise RuntimeError("pass a command after --, or start the lab in a terminal")
+                arguments = ["bash", "--noprofile", "--norc", "-i"]
+                lab.env["PS1"] = "rshell-ui> "
+                print("Private lab ready. Try ui-lab menu show, ui-lab shot /tmp/rshell.png, exit.",
+                      flush=True)
+            return subprocess.run(arguments, env=lab.env).returncode
+    print(f"RSHELL UI smoke passed ({args.size[0]}×{args.size[1]}): bar, menu, keyboard and CLI")
+    return 0
+
+
+def control(args):
+    directory, session = checked_session()
+    if args.action == "status":
+        print(f"RSHELL UI lab: {session['size'][0]}x{session['size'][1]}, {session['display']}")
+    elif args.action == "menu":
+        if args.command == "tray-dump":
+            subprocess.run([session["binary"], args.command], check=True, timeout=6)
+        else:
+            # Unlike the normal binary, the lab's control must never start a
+            # second, unsupervised daemon when the tested one stops responding.
+            target = directory / "r" / f"rshell-start-menu-{session['display']}.sock"
+            with socket.socket(socket.AF_UNIX) as control_socket:
+                control_socket.settimeout(3)
+                control_socket.connect(str(target))
+                control_socket.sendall((args.command + "\n").encode())
+                with control_socket.makefile("rb") as stream:
+                    if stream.readline(16) != b"ok\n":
+                        raise RuntimeError(f"the lab daemon did not acknowledge {args.command}")
+    elif args.action == "ptr":
+        numbers = all(re.fullmatch(r"-?\d{1,5}", s) for s in args.arguments)
+        ok = (args.event == "abs" and len(args.arguments) == 2 and numbers
+              and min(map(int, args.arguments)) >= 0 or
+              args.event == "scroll" and len(args.arguments) == 1 and numbers or
+              args.event in ("click", "down", "up") and len(args.arguments) == 1
+              and args.arguments[0] in ("left", "right", "middle"))
+        if not ok:
+            raise RuntimeError("use ptr abs X Y, click/down/up left|right|middle, or scroll DY (120 = 1 notch)")
+        pointer_command(directory / "pointer.pipe", [args.event, *args.arguments])
+    elif args.action in ("key", "type"):
+        request = {"keys": args.keys} if args.action == "key" else {"text": args.text}
+        target = directory / "keyboard.sock"
+        if not is_socket(target):
+            raise RuntimeError("the private virtual keyboard is unavailable")
+        with socket.socket(socket.AF_UNIX) as keyboard_socket:
+            keyboard_socket.settimeout(4)
+            keyboard_socket.connect(str(target))
+            keyboard_socket.sendall((json.dumps(request, ensure_ascii=False) + "\n").encode())
+            with keyboard_socket.makefile("rb") as stream:
+                reply = stream.readline(256).decode(errors="replace").strip()
+            if reply != "ok":
+                raise RuntimeError(reply or "the virtual keyboard did not acknowledge input")
+    elif args.action == "shot":
+        subprocess.run(["grim", *([] if args.region is None else ["-g", args.region]), args.output],
+                       check=True, timeout=6)
+    elif args.action == "logs":
+        print((directory / f"{args.service}.log").read_text(errors="replace")[-12000:], end="")
+    return 0
+
+
+def interrupt(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupt)
+    signal.signal(signal.SIGHUP, interrupt)
+    try:
+        args = parser().parse_args()
+        sys.exit(launch(args) if args.action in ("run", "smoke") else control(args))
+    except (OSError, RuntimeError, subprocess.SubprocessError, AssertionError, KeyboardInterrupt) as err:
+        print(f"ui-lab: {err or type(err).__name__}", file=sys.stderr)
+        sys.exit(1)
