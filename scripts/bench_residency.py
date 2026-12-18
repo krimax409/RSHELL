@@ -83,12 +83,17 @@ def hidden_replay(lab, group, pid):
     return bench.phase_metrics(start, end, sampler.raw)
 
 
+def replay_events(scenario, pause):
+    return bench.EVENTS if scenario == "hidden-autohide" and pause == 1 else None
+
+
 def run(args, binary, pair, role):
     with bench.daemon_group() as (group, membership), open_lab(
         binary, size=bench.SIZE, fixture="bar-worst", pointer=args.pointer,
         keyboard=args.keyboard, tray=args.tray, tray_count=8,
         bar={"autohide": args.scenario == "hidden-autohide"}, defer_daemon=True,
         extra_apps=237, artifacts=args.out / "frames" / role / f"pair-{pair:02}",
+        events=replay_events(args.scenario, args.pause),
     ) as lab:
         bench.configure_gpu_policy(lab.env, args.gpu_policy)
         lab.env.pop("START_MENU_DEBUG", None)
