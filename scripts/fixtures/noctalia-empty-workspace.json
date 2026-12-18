@@ -1,0 +1,37 @@
+{
+  "monitors": [
+    {
+      "id": 0,
+      "name": "HEADLESS-1",
+      "x": 0,
+      "y": 0,
+      "width": 2560,
+      "height": 1440,
+      "scale": 1,
+      "focused": true,
+      "activeWorkspace": {
+        "id": 1,
+        "name": "1"
+      },
+      "specialWorkspace": {
+        "id": 0,
+        "name": ""
+      }
+    }
+  ],
+  "workspaces": [
+    {
+      "id": 1,
+      "name": "1",
+      "monitor": "HEADLESS-1",
+      "windows": 0
+    }
+  ],
+  "clients": [],
+  "activewindow": "",
+  "keymap": "English (US)",
+  "layouts": [
+    "us"
+  ],
+  "urgent": []
+}
