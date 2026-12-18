@@ -1637,57 +1637,49 @@ impl Menu {
             .into_any_element()
     }
 
-    /// A terminal command line, not a Windows search pill: a FIND cell, a prompt glyph,
-    /// the query and the number of matches on the right.
+    /// The search field takes the same 54 logical pixels as the original.
+    /// This keeps the home and result panels at their existing positions.
     fn render_search_box(&self, cx: &App) -> AnyElement {
-        // One caret at a time: while a folder is renamed, it blinks there.
-        let caret = self.renaming.is_none().then(|| self.caret.clone());
-        let text: AnyElement = if self.query.is_empty() {
-            div()
-                .flex()
-                .items_center()
-                .children(caret)
-                .child(div().ml(sp(2.)).text_color(text2()).child("Поиск приложений"))
-                .into_any_element()
-        } else {
-            div()
-                .flex()
-                .items_center()
-                .min_w_0()
-                .child(div().text_color(text1()).whitespace_nowrap().child(self.query.clone()))
-                .children(caret)
-                .into_any_element()
-        };
-        let count = if self.query.is_empty() { self.catalog(cx).apps.len() } else { self.results.len() };
+        let empty = self.query.is_empty();
+        let label: SharedString = if empty { "Поиск приложений".into() } else { self.query.clone().into() };
+        let count = if empty { self.catalog(cx).apps.len() } else { self.results.len() };
+
         div()
             .mx(sp(32.))
-            .mt(sp(16.))
-            .h(sp(38.))
+            .mt(sp(8.))
+            .h(sp(46.))
+            .px(sp(11.))
             .flex()
             .flex_none()
             .items_center()
-            .bg(rgba(0x0000002e))
+            .gap(sp(11.))
+            .bg(rgba(0x0000003a))
             .border_1()
-            .border_color(theme::rule_strong())
+            .border_color(accent())
+            .child(svg().path(assets::SEARCH).size(sp(19.)).flex_none().text_color(accent()))
             .child(
                 div()
-                    .w(sp(70.))
-                    .h_full()
-                    .flex_none()
+                    .min_w_0()
+                    .flex_1()
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .border_r_1()
-                    .border_color(stroke())
-                    .child(tracked("FIND", 9., 1.2, gpui::FontWeight::MEDIUM, text2())),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(sp(15.))
+                            .text_color(if empty { text2() } else { text1() })
+                            .child(label),
+                    )
+                    // While a folder is renamed, its title owns the caret.
+                    .when(self.renaming.is_none(), |d| d.child(self.caret.clone())),
             )
-            .child(div().w(sp(12.)).flex_none())
-            .child(div().text_size(sp(13.)).text_color(accent()).child(">"))
-            .child(div().ml(sp(7.)).flex_1().min_w_0().text_size(sp(13.)).child(text))
-            .child(div().pr(sp(12.)).child(tracked(&format!("{count:02}"), 8., 1.2, gpui::FontWeight::NORMAL, text3())))
+            .child(
+                tracked(&format!("{count:02}"), 9., 1.1, gpui::FontWeight::NORMAL, text2())
+                    .flex_none(),
+            )
             .into_any_element()
     }
-
 
 
     fn pill_button(
