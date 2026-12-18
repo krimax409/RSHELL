@@ -1,7 +1,9 @@
 name: RSHELL residency diagnostics
 on:
   push:
-    branches: ["bench/residency/**"]
+    # The full release experiment needs deliberate opt-in; ordinary review
+    # updates keep their regular Rust/Wayland checks without restarting it.
+    branches: ["bench/residency/official/**"]
   workflow_dispatch:
 
 permissions:

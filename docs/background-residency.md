@@ -15,9 +15,10 @@ Changes do not alter the default GPU policy or introduce renderer sleep.
 - When the foreground menu or live preview takes over, let the already
   submitted warm shot finish, but do not queue the rest of the batch.
 
-A push on `bench/residency/*` runs the full paired acceptance suite, a
-synthetic 4K BGRA probe and residency cells for normal bar, verified hidden
-bar, untouched `--no-bar`, and `--no-bar` after closing a first menu.
+Push a dedicated `bench/residency/official/*` measurement branch to run the
+full paired suite, synthetic 4K BGRA probe, and residency cells for normal bar,
+verified hidden bar, untouched `--no-bar`, and `--no-bar` after closing a
+first menu. This does not restart the long matrix on every draft PR update.
 The residency report measures the same runner within each cell, interleaves
 A/B, and records requested and observed pause (1/10/60/300 s). The 300 s
 cell has two pairs; its nearest-rank p95 is the observed maximum. A separate
@@ -26,7 +27,8 @@ The standard full comparison covers the original default/opt-in policies,
 stable-pixel comparison, sustained load, and the GL fallback.
 
 The preset Ubuntu Sway/pixman fixture does not exercise live Hyprland window
-capture: Sway 1.9 predates ext-image-copy-capture support added in [Sway 1.11](https://github.com/swaywm/sway/releases/tag/1.11). The synthetic resize probe
-uses the same deterministic input, checks output hashes and reports wall time and RAM,
-not preview transport/capture or VRAM. Keep native GPU and real capture tests
-separate from these software results.
+capture. Sway 1.11 added output capture; the separate proof uses
+[Sway 1.12 and its per-window source](https://github.com/swaywm/sway/blob/1.12/sway/server.c).
+The synthetic resize probe checks hashes and reports wall time and RAM,
+not preview transport or VRAM. Keep native GPU measurements separate from
+both software tests.
