@@ -69,6 +69,33 @@ const ICON: f32 = 22.;
 const TRAY_ICON: f32 = 16.;
 const TRAY_CELL: f32 = 28.;
 
+/// Compact outputs reduce the middle group before the two flanks run out of
+/// room. A single cell remains enough for the window drawer.
+fn task_slots(width: f32) -> usize {
+    if width < 750. {
+        1
+    } else if width < 930. {
+        2
+    } else if width < 1100. {
+        3
+    } else {
+        (((width - 1300.) / TASK_W).floor().max(4.)) as usize
+    }
+}
+
+fn tray_slots(width: f32, task_count: usize, layout_count: usize) -> usize {
+    let center = 46. + TASK_W * task_count.min(task_slots(width)) as f32;
+    let side = (width - center) * 0.5;
+    // Leave room for the clock, spacing/padding, notifications and layouts.
+    let controls = if width < 500. { 124. } else { 196. + 38. * layout_count as f32 };
+    (((side - controls) / TRAY_CELL).floor().max(1.)) as usize
+}
+
+fn inline_tray_count(active: usize, configured_hidden: usize, slots: usize) -> usize {
+    let needs_drawer = configured_hidden > 0 || active > slots;
+    active.saturating_sub(configured_hidden).min(slots.saturating_sub(usize::from(needs_drawer)))
+}
+
 /// Space the Start menu overlay leaves free at the bottom, as `f32` bits. With a fixed bar
 /// the exclusive zone already does it; an auto-hiding bar reserves nothing, so the menu
 /// takes a bottom margin instead and the bar under it stays clickable.
@@ -305,6 +332,7 @@ pub struct Bars {
     names: HashMap<String, String>,
     icons_pending: HashSet<String>,
     windows: Vec<(DisplayId, WindowHandle<BarView>)>,
+    opening_windows: Vec<DisplayId>,
     /// Bumped when `seconds` changes, so an old tick loop sleeping until the next minute
     /// exits and a new one starts at once.
     clock_gen: u64,
@@ -418,6 +446,7 @@ pub fn start(shell: &Entity<Shell>, cx: &mut App) {
             names: HashMap::new(),
             icons_pending: HashSet::new(),
             windows: Vec::new(),
+            opening_windows: Vec::new(),
             clock_gen: 0,
             menu_open: false,
             peek_until: None,
@@ -544,11 +573,12 @@ fn follow_hyprland(bars: &Entity<Bars>, cx: &mut App) {
                 }
             }
             first = false;
-            let snap = cx.background_spawn(async { Snapshot::take() }).await;
+            let snap = cx.background_spawn(async { Snapshot::try_take() }).await;
             let alive = weak.update(cx, |b, cx| {
                 if layers && let Some(bars) = global_bars(cx) {
                     refresh_dnd(&bars, cx);
                 }
+                let Some(snap) = snap else { return };
                 if b.snap.active_window != snap.active_window {
                     // A click into a window: menus go, like anywhere else.
                     popup::close_all(cx);
@@ -777,22 +807,27 @@ fn tray_name(item: &TrayItem) -> String {
 fn sync_windows(bars: &Entity<Bars>, cx: &mut App) {
     let displays = cx.displays();
     let ids: Vec<DisplayId> = displays.iter().map(|d| d.id()).collect();
-    let stale: Vec<WindowHandle<BarView>> = bars.update(cx, |b, _| {
+    let stale: Vec<WindowHandle<BarView>> = bars.update(cx, |b, cx| {
         let (keep, stale): (Vec<_>, Vec<_>) = b.windows.drain(..).partition(|(id, _)| ids.contains(id));
         b.windows = keep;
+        // A position-only layout change also needs to refresh existing bars.
+        cx.notify();
         stale.into_iter().map(|(_, w)| w).collect()
     });
     for w in stale {
         let _ = w.update(cx, |_, window, _| window.remove_window());
     }
-    let open: Vec<DisplayId> = bars.read(cx).windows.iter().map(|(id, _)| *id).collect();
+    let open: Vec<DisplayId> = {
+        let bars = bars.read(cx);
+        bars.windows.iter().map(|(id, _)| *id).chain(bars.opening_windows.iter().copied()).collect()
+    };
     let autohide = bars.read(cx).config.autohide;
     for display in displays {
         let id = display.id();
         if open.contains(&id) {
             continue;
         }
-        let origin = display.bounds().origin;
+        bars.update(cx, |b, _| b.opening_windows.push(id));
         let options = WindowOptions {
             titlebar: None,
             // Width 0 with left and right anchors: the compositor makes it output-wide.
@@ -815,14 +850,23 @@ fn sync_windows(bars: &Entity<Bars>, cx: &mut App) {
         };
         let model = bars.clone();
         let task = cx.open_window(options, move |window, cx| {
-            cx.new(|cx| BarView::new(model, (f32::from(origin.x), f32::from(origin.y)), window, cx))
+            cx.new(|cx| BarView::new(model, id, window, cx))
         });
         let bars = bars.clone();
-        cx.spawn(async move |cx| match task.await {
-            Ok(handle) => {
-                bars.update(cx, |b, _| b.windows.push((id, handle)));
-            }
-            Err(err) => eprintln!("start-menu: cannot open the bar: {err:#}"),
+        cx.spawn(async move |cx| {
+            let result = task.await;
+            bars.update(cx, |b, cx| {
+                b.opening_windows.retain(|pending| *pending != id);
+                match result {
+                    Ok(handle) if cx.displays().iter().any(|d| d.id() == id) => {
+                        b.windows.push((id, handle));
+                    }
+                    Ok(handle) => {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    }
+                    Err(err) => eprintln!("start-menu: cannot open the bar: {err:#}"),
+                }
+            });
         })
         .detach();
     }
@@ -1025,8 +1069,9 @@ fn bar_offset(shown: bool) -> f32 {
 
 pub struct BarView {
     model: Entity<Bars>,
-    /// The output's top-left in the global layout, to find the Hyprland monitor.
-    origin: (f32, f32),
+    display_id: DisplayId,
+    /// A short-lived wheel target, independent of Hyprland’s authoritative snapshot.
+    wheel_target: Option<(String, Instant)>,
     /// Whether the panel is on screen, not tucked below the bottom edge.
     shown: bool,
     hovered: bool,
@@ -1074,7 +1119,7 @@ struct CachedPreview {
 }
 
 impl BarView {
-    fn new(model: Entity<Bars>, origin: (f32, f32), window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(model: Entity<Bars>, display_id: DisplayId, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&model, |view: &mut BarView, model: Entity<Bars>, cx| {
             // The Start menu opens above the bar: a tooltip left over from hovering a
             // task would stay on screen. A fullscreen window or a vanished task closes
@@ -1082,13 +1127,14 @@ impl BarView {
             let (menu_open, invalid) = {
                 let m = model.read(cx);
                 let snap = &m.snap;
-                let fullscreen = view.monitor(snap).is_some_and(|monitor| snap.fullscreen_on(monitor));
+                let monitor = view.monitor(snap, cx);
+                let fullscreen = monitor.is_some_and(|monitor| snap.fullscreen_on(monitor));
                 let address_gone = view.preview_address.as_deref().is_some_and(|address| {
-                    !snap.clients.iter().any(|c| c.address.as_str() == address)
+                    !snap.clients.iter().any(|c| c.address.as_str() == address && task_on_bar(c, monitor))
                 });
                 (m.menu_open, m.menu_open || fullscreen || address_gone)
             };
-            if menu_open {
+            if menu_open || invalid {
                 view.close_tip(cx);
             }
             if invalid {
@@ -1100,7 +1146,8 @@ impl BarView {
         let autohide = model.read(cx).config.autohide;
         let mut view = Self {
             model,
-            origin,
+            display_id,
+            wheel_target: None,
             shown: !autohide,
             hovered: false,
             hover_gen: 0,
@@ -1145,7 +1192,7 @@ impl BarView {
                         return None;
                     }
                     let snap = &model.snap;
-                    let monitor = view.monitor(snap)?;
+                    let monitor = view.monitor(snap, cx)?;
                     if snap.fullscreen_on(monitor) {
                         return None;
                     }
@@ -1186,10 +1233,11 @@ impl BarView {
         .detach();
     }
 
-    fn monitor<'a>(&self, snap: &'a Snapshot) -> Option<&'a hypr::Monitor> {
+    fn monitor<'a>(&self, snap: &'a Snapshot, cx: &App) -> Option<&'a hypr::Monitor> {
+        let origin = cx.displays().into_iter().find(|display| display.id() == self.display_id)?.bounds().origin;
         snap.monitors
             .iter()
-            .find(|m| (m.x as f32 - self.origin.0).abs() < 1. && (m.y as f32 - self.origin.1).abs() < 1.)
+            .find(|m| (m.x as f32 - f32::from(origin.x)).abs() < 1. && (m.y as f32 - f32::from(origin.y)).abs() < 1.)
             .or_else(|| (snap.monitors.len() == 1).then(|| &snap.monitors[0]))
     }
     /// Scrolls through the windows of this output's active workspace, wrapping at the ends.
@@ -1197,29 +1245,21 @@ impl BarView {
         let addresses: Vec<String> = {
             let model = self.model.read(cx);
             let snap = &model.snap;
-            let monitor = self.monitor(snap);
-            let workspace = monitor.map(|m| m.active_workspace.id);
+            let monitor = self.monitor(snap, cx);
             snap.clients
                 .iter()
-                .filter(|c| monitor.is_none_or(|m| c.monitor == m.id) && workspace.is_none_or(|w| c.workspace.id == w))
+                .filter(|c| task_on_bar(c, monitor))
                 .map(|c| c.address.clone())
                 .collect()
         };
-        let active = self.model.read(cx).snap.active_window.clone();
-        let Some(address) = next_window(&addresses, &active, direction) else { return };
+        let active = &self.model.read(cx).snap.active_window;
+        let active = self.wheel_target.as_ref()
+            .filter(|(address, deadline)| *deadline > Instant::now() && addresses.contains(address))
+            .map_or(active.as_str(), |(address, _)| address.as_str());
+        let Some(address) = next_window(&addresses, active, direction) else { return };
         self.close_tip(cx);
         self.close_preview(cx);
-        // Rapid wheel events arrive before the 25 ms snapshot refresh. Move the local
-        // active window to the chosen target right away so the next notch advances from
-        // there instead of selecting the same target again; the next snapshot reconciles.
-        self.model.update(cx, |b, cx| {
-            let mut snap = (*b.snap).clone();
-            if snap.active_window != address {
-                snap.active_window = address.clone();
-                b.snap = Arc::new(snap);
-                cx.notify();
-            }
-        });
+        self.wheel_target = Some((address.clone(), Instant::now() + Duration::from_millis(150)));
         hypr::focus_window(&address);
     }
 
@@ -1388,18 +1428,17 @@ impl BarView {
         let model = self.model.read(cx);
         let mut row = div().flex().flex_none().items_center();
         // Like Windows: the windows of the workspace shown on this output.
-        let shown = monitor.map(|m| m.active_workspace.id);
         let clients = snap
             .clients
             .iter()
-            .filter(|c| monitor.is_none_or(|m| c.monitor == m.id) && shown.is_none_or(|w| c.workspace.id == w));
+            .filter(|c| task_on_bar(c, monitor));
         let clients: Vec<&hypr::Client> = clients.collect();
         // The middle may take what the sides leave (about 650 px each); the rest of the
         // windows go behind a "+N" cell.
-        let fit = (((width - 1300.) / TASK_W).floor().max(4.)) as usize;
+        let fit = task_slots(width);
         let (visible, hidden) = if clients.len() > fit { clients.split_at(fit - 1) } else { (&clients[..], &[][..]) };
         let hidden: Vec<String> = hidden.iter().map(|c| c.address.clone()).collect();
-        for (i, client) in visible.iter().enumerate() {
+        for client in visible {
             let class = if client.class.is_empty() { client.initial_class.clone() } else { client.class.clone() };
             let active = client.address == snap.active_window;
             let urgent = model.urgent.contains(&client.address);
@@ -1425,7 +1464,7 @@ impl BarView {
             let launch_model = self.model.clone();
             let launch_class = class.clone();
             let mut cell = div()
-                .id(("task", i))
+                .id(SharedString::from(format!("task-{}", client.address)))
                 .relative()
                 .flex_none()
                 .w(px(TASK_W))
@@ -1453,7 +1492,7 @@ impl BarView {
             if active {
                 cell = cell.bg(theme::hover()).children(theme::brackets(theme::ink(), 5., 4.));
             } else {
-                let group = SharedString::from(format!("task-{i}"));
+                let group = SharedString::from(format!("task-{}", client.address));
                 cell = cell
                     .group(group.clone())
                     .hover(|s| s.bg(theme::hover()))
@@ -1471,6 +1510,7 @@ impl BarView {
         }
         if !hidden.is_empty() {
             let urgent = hidden.iter().any(|a| model.urgent.contains(a));
+            let active = hidden.contains(&snap.active_window);
             let count = hidden.len();
             row = row.child(
                 div()
@@ -1484,7 +1524,8 @@ impl BarView {
                     .justify_center()
                     .hover(|s| s.bg(theme::hover()))
                     .active(|s| s.bg(theme::press()))
-                    .child(theme::tracked(&format!("+{count}"), 11., 0.6, FontWeight::SEMIBOLD, if urgent { theme::accent() } else { theme::ink2() }))
+                    .when(active, |cell| cell.bg(theme::hover()).children(theme::brackets(theme::ink(), 5., 4.)))
+                    .child(theme::tracked(&format!("+{count}"), 11., 0.6, FontWeight::SEMIBOLD, if urgent || active { theme::accent() } else { theme::ink2() }))
                     .on_click(cx.listener(move |view, _, window, cx| view.more_menu(&hidden, window, cx))),
             );
         }
@@ -1535,10 +1576,14 @@ impl BarView {
         popup::open_menu(window.window_handle(), anchor, menu, hold(&self.model), cx);
     }
 
-    fn layouts(&self, snap: &Snapshot) -> AnyElement {
+    fn layouts(&self, snap: &Snapshot, compact: bool) -> AnyElement {
         let current = hypr::keymap_label(&snap.keymap);
         let mut codes: Vec<String> = snap.layouts.iter().map(|c| hypr::layout_code_label(c)).collect();
-        if codes.is_empty() && !current.is_empty() {
+        if compact && !current.is_empty() {
+            codes = vec![current.clone()];
+        } else if compact {
+            codes.truncate(1);
+        } else if codes.is_empty() && !current.is_empty() {
             codes.push(current.clone());
         }
         let mut row = div()
@@ -1571,11 +1616,27 @@ impl BarView {
         row.into_any_element()
     }
 
-    fn tray(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn tray_parts(model: &Bars, slots: usize) -> (Vec<&TrayItem>, Vec<&TrayItem>) {
+        let active = model.tray.iter().filter(|item| item.status != tray::Status::Passive);
+        let all = active.clone().count();
+        let hidden = active.clone().filter(|item| model.is_tray_hidden(item)).count();
+        let capacity = inline_tray_count(all, hidden, slots);
+        let mut visible = Vec::new();
+        let mut drawer = Vec::new();
+        for item in active {
+            if model.is_tray_hidden(item) || visible.len() >= capacity {
+                drawer.push(item);
+            } else {
+                visible.push(item);
+            }
+        }
+        (visible, drawer)
+    }
+
+    fn tray(&self, slots: usize, cx: &mut Context<Self>) -> AnyElement {
         let model = self.model.read(cx);
         let mut row = div().flex().flex_none().items_center();
-        let shown = |it: &TrayItem| it.status != tray::Status::Passive;
-        let hidden: Vec<&TrayItem> = model.tray.iter().filter(|it| shown(it) && model.is_tray_hidden(it)).collect();
+        let (visible, hidden) = Self::tray_parts(model, slots);
         // The drawer's chevron goes right of the icons on the bar.
         let chevron = (!hidden.is_empty()).then(|| {
             let attention = hidden.iter().any(|it| it.status == tray::Status::NeedsAttention);
@@ -1593,11 +1654,11 @@ impl BarView {
                 .active(|s| s.bg(theme::press()))
                 .child(svg().path(assets::CHEVRON_UP).size(px(12.)).text_color(theme::ink2()))
                 .children(attention.then(|| div().absolute().bottom(px(6.)).left(px((TRAY_CELL - 4.) / 2.)).size(px(4.)).bg(theme::accent())))
-                .on_click(cx.listener(|view, _, window, cx| {
+                .on_click(cx.listener(move |view, _, window, cx| {
                     // A click on the chevron while the drawer is open only closes it
                     // (the bar's capture handler already did).
                     if !std::mem::take(&mut view.drawer_was_open) {
-                        view.tray_drawer(window, cx);
+                        view.tray_drawer(slots, window, cx);
                     }
                 }))
                 .on_hover(cx.listener(move |view, hovered: &bool, window, cx| {
@@ -1607,7 +1668,7 @@ impl BarView {
                     }
                 }))
         });
-        for (i, item) in model.tray.iter().enumerate().filter(|(_, it)| shown(it) && !model.is_tray_hidden(it)) {
+        for item in visible {
             let icon: AnyElement = match tray_image(&item.icon, TRAY_ICON) {
                 Some(src) => img(src).size(px(TRAY_ICON)).flex_none().into_any_element(),
                 None => theme::tracked(&monogram(&tray_name(item)), 8., 0.4, FontWeight::SEMIBOLD, theme::ink2()).into_any_element(),
@@ -1616,7 +1677,7 @@ impl BarView {
             let (k1, k2, k3, k4, k5) = (item.key.clone(), item.key.clone(), item.key.clone(), item.key.clone(), item.key.clone());
             let is_menu = item.item_is_menu;
             let cell = div()
-                .id(("tray", i))
+                .id(SharedString::from(format!("tray-{}", item.key)))
                 .relative()
                 .flex_none()
                 .w(px(TRAY_CELL))
@@ -1686,15 +1747,14 @@ impl BarView {
     /// The overflow drawer: hidden tray icons as menu rows above the chevron. A row's
     /// left click acts like a click on the icon; its right click opens the item's menu
     /// (with "Show on the bar") in the drawer's place.
-    fn tray_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn tray_drawer(&mut self, slots: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.close_tip(cx);
         let (parent, anchor) = pointer_anchor(window);
         let model = self.model.clone();
         let b = model.read(cx);
-        let entries: Vec<Entry> = b
-            .tray
-            .iter()
-            .filter(|it| it.status != tray::Status::Passive && b.is_tray_hidden(it))
+        let (_, drawer) = Self::tray_parts(b, slots);
+        let entries: Vec<Entry> = drawer
+            .into_iter()
             .map(|it| {
                 let glyph = tray_image(&it.icon, popup::GLYPH).map(Glyph::Image).unwrap_or(Glyph::None);
                 let (k1, k2, m1, m2, is_menu) = (it.key.clone(), it.key.clone(), model.downgrade(), model.downgrade(), it.item_is_menu);
@@ -1710,7 +1770,7 @@ impl BarView {
         if entries.is_empty() {
             return;
         }
-        let menu = popup::Menu { title: "Hidden icons".into(), tag: format!("{:02}", entries.len()), entries };
+        let menu = popup::Menu { title: "Tray overflow".into(), tag: format!("{:02}", entries.len()), entries };
         let base = hold(&model);
         let weak = model.downgrade();
         let hold: popup::Hold = std::rc::Rc::new(move |on, cx| {
@@ -1776,6 +1836,11 @@ impl BarView {
             .on_click(|_, _, _| noctalia(&["panel-toggle", "control-center", "calendar"]))
             .into_any_element()
     }
+}
+
+/// Keep the rendered task list, wheel navigation, and hover cards on the same workspace.
+fn task_on_bar(client: &hypr::Client, monitor: Option<&hypr::Monitor>) -> bool {
+    monitor.is_none_or(|m| client.monitor == m.id && client.workspace.id == m.active_workspace.id)
 }
 
 /// Whether Hyprland paints the window on this output. A window scrolled fully off the
@@ -1867,13 +1932,19 @@ impl Render for BarView {
             || model.holds > 0
             || self.preview.is_some()
             || model.peek_until.is_some_and(|until| until > Instant::now());
-        let monitor = self.monitor(&snap).cloned();
+        let monitor = self.monitor(&snap, cx).cloned();
         let fullscreen = monitor.as_ref().is_some_and(|m| snap.active_fullscreen_on(m));
         self.settle(fullscreen, held, window, cx);
 
         let shown = self.shown;
         let width = window.viewport_size().width;
         let monitor = monitor.as_ref();
+        let width_px = f32::from(width);
+        let compact = width_px < 960.;
+        let minimal = width_px < 500.;
+        let tasks = snap.clients.iter().filter(|client| task_on_bar(client, monitor)).count();
+        let layouts = if compact { 1 } else { snap.layouts.len().max(1) };
+        let tray_capacity = tray_slots(width_px, tasks, layouts);
 
         let left = div()
             .flex_1()
@@ -1885,8 +1956,7 @@ impl Render for BarView {
             .gap(px(14.))
             .overflow_hidden()
             .child(self.workspaces(&snap, monitor, cx))
-            .child(vrule())
-            .child(self.status(&snap, monitor, cx));
+            .when(!minimal, |d| d.child(vrule()).child(self.status(&snap, monitor, cx)));
         let center = div()
             .flex_none()
             .h_full()
@@ -1894,7 +1964,7 @@ impl Render for BarView {
             .items_center()
             .gap(px(6.))
             .child(self.start_button(menu_open, cx))
-            .child(self.tasks(&snap, monitor, f32::from(width), cx));
+            .child(self.tasks(&snap, monitor, width_px, cx));
         let right = div()
             .flex_1()
             .min_w_0()
@@ -1904,15 +1974,19 @@ impl Render for BarView {
             .items_center()
             .justify_end()
             .gap(px(4.))
-            .child(self.tray(cx))
-            .child(div().w(px(6.)))
-            .child(self.layouts(&snap))
-            .child(div().w(px(6.)))
-            .child(self.bell(cx))
+            .child(self.tray(tray_capacity, cx))
+            .when(!minimal, |d| {
+                d.child(div().w(px(6.)))
+                    .child(self.layouts(&snap, compact))
+                    .child(div().w(px(6.)))
+                    .child(self.bell(cx))
+            })
             .child(self.clock(&clock))
-            .child(Self::icon_button("panel", assets::BAR_PANEL, theme::ink2()).on_click(|_, _, _| {
-                noctalia(&["panel-toggle", "control-center", "home"]);
-            }));
+            .when(!minimal, |d| {
+                d.child(Self::icon_button("panel", assets::BAR_PANEL, theme::ink2()).on_click(|_, _, _| {
+                    noctalia(&["panel-toggle", "control-center", "home"]);
+                }))
+            });
 
         let panel = div()
             .absolute()
@@ -1981,6 +2055,7 @@ impl BarView {
             })
             .with_check(Some(config.seconds)),
             Entry::Separator,
+            Entry::item("Next keyboard layout", |_, _| hypr::next_layout()),
             Entry::item("Control center", |_, _| noctalia(&["panel-toggle", "control-center", "home"])).with_glyph(Glyph::Svg(assets::BAR_PANEL)),
             Entry::item("Notifications", |_, _| noctalia(&["panel-toggle", "control-center", "notifications"])).with_glyph(Glyph::Svg(assets::BAR_BELL)),
         ];
@@ -2055,13 +2130,12 @@ impl BarView {
         if model.menu_open || model.holds > 0 {
             return false;
         }
-        if let Some(monitor) = self.monitor(snap)
-            && snap.fullscreen_on(monitor)
-        {
+        let monitor = self.monitor(snap, cx);
+        if monitor.is_some_and(|m| snap.fullscreen_on(m)) {
             return false;
         }
         if let Some(address) = address
-            && !snap.clients.iter().any(|c| c.address.as_str() == address)
+            && !snap.clients.iter().any(|c| c.address.as_str() == address && task_on_bar(c, monitor))
         {
             return false;
         }
@@ -2173,7 +2247,7 @@ impl BarView {
             let Some(client) = model.snap.clients.iter().find(|c| c.address == address) else { return };
             let class = if client.class.is_empty() { client.initial_class.clone() } else { client.class.clone() };
             let title = if client.title.trim().is_empty() { model.name(&class).to_string() } else { client.title.clone() };
-            let monitor = self.monitor(&model.snap);
+            let monitor = self.monitor(&model.snap, cx);
             // Hyprland only paints a window whose box intersects its output. A window
             // scrolled off the scrolling layout has no buffer, so do not ask for it.
             let visible = monitor.is_some_and(|m| window_on_monitor(client, m));
@@ -2565,6 +2639,37 @@ mod tests {
         assert_eq!(next_window(&windows, "missing", -1).as_deref(), Some("c"));
         assert_eq!(next_window(&windows[..1], "a", 1), None);
         assert_eq!(next_window(&[], "a", 1), None);
+    }
+
+    #[test]
+    fn compact_bar_keeps_a_drawer_and_wide_bar_keeps_room_for_tasks() {
+        assert_eq!(task_slots(680.), 1);
+        assert!(task_slots(2560.) > 20);
+        assert_eq!(tray_slots(680., 5, 1), 2);
+        assert_eq!(inline_tray_count(6, 0, 2), 1);
+        assert_eq!(inline_tray_count(6, 5, 2), 1);
+        assert_eq!(inline_tray_count(6, 2, 1), 0);
+        assert_eq!(inline_tray_count(6, 0, 6), 6);
+    }
+
+    #[test]
+    fn tasks_follow_the_active_workspace_of_their_own_output() {
+        let monitor = hypr::Monitor {
+            id: 1,
+            active_workspace: hypr::WorkspaceRef { id: 4, ..Default::default() },
+            ..Default::default()
+        };
+        let mut client = hypr::Client {
+            monitor: 1,
+            workspace: hypr::WorkspaceRef { id: 4, ..Default::default() },
+            ..Default::default()
+        };
+        assert!(task_on_bar(&client, Some(&monitor)));
+        client.workspace.id = 5;
+        assert!(!task_on_bar(&client, Some(&monitor)));
+        client.workspace.id = 4;
+        client.monitor = 2;
+        assert!(!task_on_bar(&client, Some(&monitor)));
     }
 
     #[test]

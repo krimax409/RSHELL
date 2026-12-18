@@ -29,6 +29,10 @@ pub(crate) fn power_state_from(root: &Path) -> bool {
 
     for entry in entries.flatten() {
         let path = entry.path();
+        // Device-scoped supplies (e.g. Bluetooth peripherals) do not power the PC.
+        if read_trim(&path.join("scope")).as_deref() == Some("Device") {
+            continue;
+        }
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
         let kind = read_trim(&path.join("type")).map(|t| t.to_ascii_lowercase());
         let is_battery = match kind.as_deref() {
@@ -37,6 +41,10 @@ pub(crate) fn power_state_from(root: &Path) -> bool {
             None => name.starts_with("bat"),
         };
         if is_battery {
+            // A system battery bay can exist without a battery installed.
+            if read_trim(&path.join("present")).as_deref() == Some("0") {
+                continue;
+            }
             has_battery = true;
             if read_trim(&path.join("status")).as_deref() == Some("Discharging") {
                 battery_discharging = true;
@@ -113,6 +121,21 @@ mod tests {
 
     fn cleanup(root: &Path) {
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn peripheral_and_absent_batteries_do_not_count_as_system_batteries() {
+        let root = fixture(&[
+            ("BAT0/type", "Battery\n"),
+            ("BAT0/present", "0\n"),
+            ("gamepad/type", "Battery\n"),
+            ("gamepad/scope", "Device\n"),
+            ("gamepad/status", "Discharging\n"),
+            ("AC/type", "Mains\n"),
+            ("AC/online", "0\n"),
+        ]);
+        assert!(!power_state_from(&root));
+        cleanup(&root);
     }
 
     #[test]

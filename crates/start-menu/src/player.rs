@@ -5,6 +5,10 @@
 //! The connection is opened only when a Spotify preview opens; no Spotify, no strip.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::time::Duration;
+
+use futures::future::{Either, select};
 
 use zbus::zvariant::OwnedValue;
 
@@ -12,6 +16,17 @@ const DEST: &str = "org.mpris.MediaPlayer2.spotify";
 const PATH: &str = "/org/mpris/MediaPlayer2";
 const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
 const PROPS: &str = "org.freedesktop.DBus.Properties";
+
+const BUS_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn within<T>(timeout: Duration, operation: impl Future<Output = T>) -> Option<T> {
+    let timer = async_io::Timer::after(timeout);
+    futures::pin_mut!(operation, timer);
+    match select(operation, timer).await {
+        Either::Left((result, _)) => Some(result),
+        Either::Right(_) => None,
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
@@ -89,10 +104,14 @@ impl Player {
     /// the snapshot. None means there is no Spotify on the session bus, so the card
     /// simply has no player strip.
     pub async fn connect() -> Option<(Self, State, zbus::proxy::SignalStream<'static>)> {
-        let player = Self::new().await?;
-        let changed = player.subscribe().await?;
-        let state = player.state().await?;
-        Some((player, state, changed))
+        within(BUS_TIMEOUT, async {
+            let player = Self::new().await?;
+            let changed = player.subscribe().await?;
+            let state = player.state().await?;
+            Some((player, state, changed))
+        })
+        .await
+        .flatten()
     }
 
     pub async fn state(&self) -> Option<State> {
@@ -150,8 +169,11 @@ impl Command {
 /// Fire-and-forget: the next PropertiesChanged updates the card. A failed command only
 /// means Spotify went away, and the strip stops changing.
 pub async fn send(conn: &zbus::Connection, command: Command) {
-    let Ok(player) = zbus::Proxy::new(conn, DEST, PATH, PLAYER).await else { return };
-    let _ = player.call_method(command.method(), &()).await;
+    let _ = within(BUS_TIMEOUT, async {
+        let Ok(player) = zbus::Proxy::new(conn, DEST, PATH, PLAYER).await else { return };
+        let _ = player.call_method(command.method(), &()).await;
+    })
+    .await;
 }
 
 #[cfg(test)]
@@ -173,6 +195,19 @@ mod tests {
 
     fn metadata(values: &[(&str, OwnedValue)]) -> OwnedValue {
         OwnedValue::from(properties(values))
+    }
+
+    #[test]
+    fn bus_timeout_can_cancel_and_does_not_discard_ready_results() {
+        use futures::{executor::block_on, future};
+        assert_eq!(
+            block_on(within(Duration::from_secs(1), future::ready(7))),
+            Some(7)
+        );
+        assert_eq!(
+            block_on(within(Duration::from_millis(5), future::pending::<()>())),
+            None
+        );
     }
 
     #[test]

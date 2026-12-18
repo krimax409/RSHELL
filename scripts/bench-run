@@ -63,7 +63,7 @@ def dump(path, value):
 
 def git_info(source):
     paths = ("--", ".", ":(exclude)benchmarks/results.jsonl", ":(exclude)benchmarks/artifacts/**")
-    porcelain = run("git", "status", "--porcelain", "-z", "--untracked-files=no", "--no-renames",
+    porcelain = run("git", "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames",
                     *paths, cwd=source).stdout
     diff = run("git", "diff", "--binary", "HEAD", *paths, cwd=source).stdout
     rows = [os.fsdecode(row) for row in porcelain.split(b"\0") if row]
@@ -317,7 +317,10 @@ class Stand:
         self.keyboard = None
 
     def ipc(self, command=None):
-        unix_request(self.daemon_socket, f"{command}\n" if command else None)
+        reply = unix_request(self.daemon_socket, f"{command}\n" if command else None,
+                             reply=command is not None)
+        if command is not None and reply != "ok\n":
+            raise RuntimeError(f"daemon did not acknowledge {command}: {reply!r}")
 
     def hypr(self, command):
         return unix_request(self.hypr_socket, command, reply=True)

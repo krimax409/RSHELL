@@ -4,14 +4,14 @@
 use futures::channel::mpsc::UnboundedSender;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Maximum IPC request line, including the trailing newline.
 const MAX_LINE_BYTES: usize = 64;
@@ -223,39 +223,92 @@ pub(crate) fn daemon_lock_held() -> bool {
         .unwrap_or(false)
 }
 
-/// Sends cmd to a running daemon and waits for its acknowledgement.
-pub fn send(cmd: Command) -> bool {
-    let Ok(path) = socket_path() else { return false };
-    let Ok(mut stream) = connect_socket(&path) else { return false };
-    let _ = stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
-    let _ = stream.set_read_timeout(Some(ACK_READ_TIMEOUT));
-    if stream
-        .write_all(format!("{}\n", cmd.as_str()).as_bytes())
-        .and_then(|_| stream.flush())
-        .is_err()
-    {
-        return false;
-    }
-    let mut ack = String::new();
-    let mut reader = BufReader::new((&stream).take(16));
-    reader.read_line(&mut ack).is_ok() && ack.trim() == "ok"
+/// Distinguishes a daemon that is not listening yet from an uncertain delivery.
+#[derive(Debug)]
+pub enum SendError {
+    NotListening(io::Error),
+    Unacknowledged(io::Error),
 }
 
-fn handle_client(stream: UnixStream, tx: &UnboundedSender<Command>) {
-    let _ = stream.set_read_timeout(Some(SERVER_READ_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(SERVER_WRITE_TIMEOUT));
-    let Ok(read_half) = stream.try_clone() else { return };
-    let mut reader = BufReader::new(read_half.take(MAX_LINE_BYTES as u64 + 1));
-    let mut line = String::new();
-    if reader.read_line(&mut line).is_err() || line.len() > MAX_LINE_BYTES {
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotListening(err) => write!(f, "cannot connect: {err}"),
+            Self::Unacknowledged(err) => write!(f, "no acknowledgement: {err}"),
+        }
+    }
+}
+
+fn read_line(stream: &mut UnixStream, limit: usize, timeout: Duration) -> io::Result<String> {
+    let deadline = Instant::now() + timeout;
+    let mut line = Vec::new();
+    let mut chunk = [0; MAX_LINE_BYTES];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "incomplete IPC line"));
+        }
+        stream.set_read_timeout(Some(left))?;
+        let n = match stream.read(&mut chunk) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete IPC line"));
+        }
+        let end = chunk[..n].iter().position(|&b| b == b'\n');
+        let used = end.map_or(n, |i| i + 1);
+        if line.len() + used > limit {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "IPC line exceeds limit"));
+        }
+        line.extend_from_slice(&chunk[..used]);
+        if end.is_some() {
+            return String::from_utf8(line).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
+        }
+    }
+}
+
+/// Sends a command only once. An ACK acknowledges enqueueing, not completion.
+pub fn send(cmd: Command) -> Result<(), SendError> {
+    fn exchange(mut stream: UnixStream, cmd: Command) -> io::Result<()> {
+        stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT))?;
+        stream.write_all(format!("{}\n", cmd.as_str()).as_bytes())?;
+        if read_line(&mut stream, 16, ACK_READ_TIMEOUT)?.as_bytes() == ACK {
+            Ok(())
+        } else {
+            Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected IPC acknowledgement"))
+        }
+    }
+    let stream = socket_path().and_then(|path| connect_socket(&path)).map_err(SendError::NotListening)?;
+    exchange(stream, cmd).map_err(SendError::Unacknowledged)
+}
+
+/// Requests made while the daemon is binding should wait briefly without replaying
+/// a command that the daemon might already have accepted.
+pub fn send_wait(cmd: Command, timeout: Duration) -> Result<(), SendError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match send(cmd) {
+            Err(SendError::NotListening(err))
+                if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused)
+                    && daemon_lock_held() && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn handle_client(mut stream: UnixStream, tx: &UnboundedSender<Command>) {
+    if stream.set_write_timeout(Some(SERVER_WRITE_TIMEOUT)).is_err() {
         return;
     }
+    let Ok(line) = read_line(&mut stream, MAX_LINE_BYTES, SERVER_READ_TIMEOUT) else { return };
     let Some(cmd) = Command::parse(&line) else { return };
-    if tx.unbounded_send(cmd).is_err() {
-        return;
+    if tx.unbounded_send(cmd).is_ok() {
+        let _ = stream.write_all(ACK);
     }
-    let mut writer = stream;
-    let _ = writer.write_all(ACK).and_then(|_| writer.flush());
 }
 
 /// Binds the socket (replacing a stale one) and forwards commands from a listener thread.
@@ -344,6 +397,16 @@ mod tests {
 
     fn set_mode(path: &Path, mode: u32) {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    #[test]
+    fn client_receives_ack_when_command_is_queued() {
+        let (mut client, daemon) = UnixStream::pair().expect("socket pair");
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        client.write_all(b"show\n").expect("write command");
+        handle_client(daemon, &tx);
+        assert_eq!(rx.try_recv().expect("queued command"), Command::Show);
+        assert_eq!(read_line(&mut client, 16, ACK_READ_TIMEOUT).expect("ack").as_bytes(), ACK);
     }
 
     #[test]

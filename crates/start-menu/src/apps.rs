@@ -37,37 +37,56 @@ pub struct AppEntry {
     pub wm_class: Option<String>,
 }
 
-fn data_dirs() -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    let mut dirs = vec![
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".local/share")),
-    ];
-    let system = std::env::var("XDG_DATA_DIRS")
-        .ok()
-        .filter(|v| !v.is_empty())
+pub(crate) fn xdg_home(key: &str, fallback: &str) -> Option<PathBuf> {
+    std::env::var_os(key).map(PathBuf::from).filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute())
+                .map(|home| home.join(fallback))
+        })
+}
+
+pub(crate) fn system_data_dirs() -> Vec<PathBuf> {
+    let value = std::env::var_os("XDG_DATA_DIRS")
+        .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    dirs.extend(system.split(':').filter(|s| !s.is_empty()).map(PathBuf::from));
+    std::env::split_paths(&value).filter(|dir| dir.is_absolute()).collect()
+}
+
+fn data_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<_> = xdg_home("XDG_DATA_HOME", ".local/share").into_iter().collect();
+    dirs.extend(system_data_dirs());
     let mut seen = HashSet::new();
     dirs.retain(|d| seen.insert(d.clone()));
     dirs
 }
 
-/// Locale suffixes to try for localized keys, most specific first (`ru_RU`, `ru`).
+/// Locale suffixes to try for localized keys, most specific first.
 fn locale_keys() -> Vec<String> {
     let raw = ["LC_ALL", "LC_MESSAGES", "LANG"]
         .iter()
         .filter_map(|k| std::env::var(k).ok())
         .find(|v| !v.is_empty())
         .unwrap_or_default();
-    let base = raw.split(['.', '@']).next().unwrap_or("");
+    locale_candidates(&raw)
+}
+
+fn locale_candidates(raw: &str) -> Vec<String> {
+    let (main, modifier) = raw.split_once('@').unwrap_or((raw, ""));
+    let base = main.split('.').next().unwrap_or("");
+    if matches!(base, "" | "C" | "POSIX") {
+        return Vec::new();
+    }
+    let lang = base.split_once('_').map_or(base, |(lang, _)| lang);
     let mut keys = Vec::new();
-    if !base.is_empty() && base != "C" && base != "POSIX" {
-        keys.push(base.to_string());
-        if let Some((lang, _)) = base.split_once('_') {
-            keys.push(lang.to_string());
+    if !modifier.is_empty() {
+        keys.push(format!("{base}@{modifier}"));
+    }
+    keys.push(base.to_string());
+    if lang != base {
+        if !modifier.is_empty() {
+            keys.push(format!("{lang}@{modifier}"));
         }
+        keys.push(lang.to_string());
     }
     keys
 }
@@ -90,17 +109,19 @@ pub fn load_apps() -> Vec<AppEntry> {
     // Shared across every XDG data dir so symlinked or repeated trees are
     // never walked twice and the total number of candidates stays bounded.
     let mut visited = HashSet::new();
+    let mut remaining = MAX_DESKTOP_FILES;
     for dir in data_dirs() {
+        if remaining == 0 { break; }
         let root = dir.join("applications");
         let mut files = Vec::new();
-        collect_desktop_files(&root, 0, &mut visited, &mut files);
+        collect_desktop_files(&root, 0, &mut visited, &mut files, &mut remaining);
         files.sort();
         for file in files {
             let Ok(rel) = file.strip_prefix(&root) else { continue };
-            let id = rel
-                .to_string_lossy()
-                .trim_end_matches(".desktop")
-                .replace('/', "-");
+            let Some(name) = rel.to_str().and_then(|path| path.strip_suffix(".desktop")) else {
+                continue;
+            };
+            let id = name.replace('/', "-");
             if !seen.insert(id.clone()) {
                 continue;
             }
@@ -128,8 +149,9 @@ fn collect_desktop_files(
     depth: usize,
     visited: &mut HashSet<(u64, u64)>,
     out: &mut Vec<PathBuf>,
+    remaining: &mut usize,
 ) {
-    if depth > MAX_SCAN_DEPTH || out.len() >= MAX_DESKTOP_FILES {
+    if depth > MAX_SCAN_DEPTH || *remaining == 0 {
         return;
     }
     let Ok(meta) = std::fs::metadata(dir) else { return };
@@ -138,14 +160,15 @@ fn collect_desktop_files(
     }
     let Ok(read) = std::fs::read_dir(dir) else { return };
     for entry in read.flatten() {
-        if out.len() >= MAX_DESKTOP_FILES {
+        if *remaining == 0 {
             return;
         }
         let path = entry.path();
         let Ok(meta) = std::fs::metadata(&path) else { continue };
         if meta.is_dir() {
-            collect_desktop_files(&path, depth + 1, visited, out);
-        } else if path.extension().is_some_and(|e| e == "desktop") {
+            collect_desktop_files(&path, depth + 1, visited, out, remaining);
+        } else if meta.is_file() && path.extension().is_some_and(|e| e == "desktop") {
+            *remaining -= 1;
             out.push(path);
         }
     }
@@ -154,7 +177,12 @@ fn collect_desktop_files(
 /// Reads a `.desktop` file with a hard byte cap; files over the limit are
 /// skipped instead of pulling unbounded data into memory.
 fn read_desktop_file(path: &Path) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_DESKTOP_FILE_SIZE {
+        return None;
+    }
     let mut buf = Vec::new();
     file.take(MAX_DESKTOP_FILE_SIZE + 1).read_to_end(&mut buf).ok()?;
     if buf.len() as u64 > MAX_DESKTOP_FILE_SIZE {
@@ -188,12 +216,32 @@ fn unescape_value(value: &str) -> String {
 }
 
 fn split_list(value: &str) -> Vec<String> {
-    value
-        .split(';')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .collect()
+    let mut list = Vec::new();
+    let mut item = String::new();
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ';' => {
+                if !item.trim().is_empty() {
+                    list.push(unescape_value(item.trim()));
+                }
+                item.clear();
+            }
+            '\\' => match chars.next() {
+                Some(';') => item.push(';'),
+                Some(other) => {
+                    item.push('\\');
+                    item.push(other);
+                }
+                None => item.push('\\'),
+            },
+            _ => item.push(c),
+        }
+    }
+    if !item.trim().is_empty() {
+        list.push(unescape_value(item.trim()));
+    }
+    list
 }
 
 fn parse_entry(
@@ -224,17 +272,13 @@ fn parse_entry(
     }
 
     let get = |key: &str| fields.get(key).map(|v| unescape_value(v));
-    let localized = |key: &str| {
+    let localized_raw = |key: &str| {
         locales
             .iter()
-            .find_map(|l| {
-                fields
-                    .get(format!("{key}[{l}]").as_str())
-                    .map(|v| unescape_value(v))
-                    .filter(|v| !v.is_empty())
-            })
-            .or_else(|| get(key).filter(|v| !v.is_empty()))
+            .find_map(|l| fields.get(format!("{key}[{l}]").as_str()).copied().filter(|v| !v.is_empty()))
+            .or_else(|| fields.get(key).copied().filter(|v| !v.is_empty()))
     };
+    let localized = |key: &str| localized_raw(key).map(unescape_value);
     let is_true = |key: &str| fields.get(key).is_some_and(|v| *v == "true");
 
     if fields.get("Type").copied() != Some("Application") || is_true("NoDisplay") || is_true("Hidden") {
@@ -258,7 +302,7 @@ fn parse_entry(
     let name = localized("Name").unwrap_or_else(|| id.to_string());
     let icon = get("Icon").filter(|s| !s.is_empty());
     let exec = parse_exec(&get("Exec")?, &name, icon.as_deref(), file);
-    if exec.is_empty() {
+    if exec.first().is_none_or(|program| program.is_empty()) {
         return None;
     }
     Some(AppEntry {
@@ -266,8 +310,8 @@ fn parse_entry(
         name,
         generic_name: localized("GenericName"),
         comment: localized("Comment"),
-        keywords: localized("Keywords").map(|v| split_list(&v)).unwrap_or_default(),
-        categories: get("Categories").map(|v| split_list(&v)).unwrap_or_default(),
+        keywords: localized_raw("Keywords").map(split_list).unwrap_or_default(),
+        categories: fields.get("Categories").map(|v| split_list(v)).unwrap_or_default(),
         icon,
         icon_path: None,
         exec,
@@ -279,10 +323,13 @@ fn parse_entry(
 
 fn program_exists(program: &str, path_dirs: &[PathBuf]) -> bool {
     let p = Path::new(program);
+    let executable = |path: &Path| {
+        std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
+    };
     if p.is_absolute() {
-        return p.exists();
+        return executable(p);
     }
-    path_dirs.iter().any(|d| d.join(program).exists())
+    !program.is_empty() && path_dirs.iter().any(|d| executable(&d.join(program)))
 }
 
 /// Splits an `Exec` value into argv and expands field codes (Desktop Entry spec, "The Exec key").
@@ -317,6 +364,9 @@ pub fn parse_exec(exec: &str, name: &str, icon: Option<&str>, file: &Path) -> Ve
             cur.push(c);
             in_token = true;
         }
+    }
+    if quoted {
+        return Vec::new();
     }
     if in_token {
         tokens.push(cur);
@@ -528,7 +578,8 @@ mod tests {
 
         let mut visited = HashSet::new();
         let mut files = Vec::new();
-        collect_desktop_files(&root, 0, &mut visited, &mut files);
+        let mut remaining = MAX_DESKTOP_FILES;
+        collect_desktop_files(&root, 0, &mut visited, &mut files, &mut remaining);
 
         assert_eq!(files.len(), 1, "unexpected files: {files:?}");
         assert_eq!(files[0].file_name().unwrap(), "demo.desktop");
@@ -570,8 +621,55 @@ mod tests {
         write_desktop(&dir.join("deep.desktop"), "Deep");
         let mut visited = HashSet::new();
         let mut files = Vec::new();
-        collect_desktop_files(&tmp.0, 0, &mut visited, &mut files);
+        let mut remaining = MAX_DESKTOP_FILES;
+        collect_desktop_files(&tmp.0, 0, &mut visited, &mut files, &mut remaining);
         assert!(files.is_empty(), "unexpected files: {files:?}");
+    }
+
+    #[test]
+    fn scan_respects_one_budget_for_multiple_roots() {
+        let first = TempDir::new("first-root");
+        let second = TempDir::new("second-root");
+        write_desktop(&first.0.join("first.desktop"), "First");
+        write_desktop(&second.0.join("second.desktop"), "Second");
+        let mut visited = HashSet::new();
+        let mut remaining = 1;
+        let mut first_files = Vec::new();
+        collect_desktop_files(&first.0, 0, &mut visited, &mut first_files, &mut remaining);
+        let mut second_files = Vec::new();
+        collect_desktop_files(&second.0, 0, &mut visited, &mut second_files, &mut remaining);
+        assert_eq!(first_files.len(), 1);
+        assert!(second_files.is_empty());
+    }
+
+    #[test]
+    fn list_preserves_escaped_semicolons_and_spaces() {
+        assert_eq!(split_list(r"one\;two;three\sfour;"), ["one;two", "three four"]);
+    }
+
+    #[test]
+    fn try_exec_requires_an_executable_regular_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = TempDir::new("tryexec");
+        let file = tmp.0.join("program");
+        fs::write(&file, "").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!program_exists("program", std::slice::from_ref(&tmp.0)));
+        assert!(!program_exists(tmp.0.to_str().unwrap(), &[]));
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(program_exists("program", std::slice::from_ref(&tmp.0)));
+    }
+
+    #[test]
+    fn locale_keeps_modifier_after_removing_encoding() {
+        assert_eq!(locale_candidates("sr_RS.UTF-8@latin"), ["sr_RS@latin", "sr_RS", "sr@latin", "sr"]);
+        assert_eq!(locale_candidates("be@latin"), ["be@latin", "be"]);
+        assert!(locale_candidates("C.UTF-8").is_empty());
+    }
+
+    #[test]
+    fn exec_rejects_an_unclosed_quote() {
+        assert!(parse_exec("kitty \"unfinished", "", None, Path::new("x.desktop")).is_empty());
     }
 
     #[test]

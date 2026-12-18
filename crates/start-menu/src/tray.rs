@@ -517,6 +517,11 @@ impl Backend {
             }
         }
 
+        let visible_order_changed = self
+            .order
+            .iter()
+            .filter(|key| self.entries.contains_key(*key))
+            .ne(order.iter().filter(|key| self.entries.contains_key(*key)));
         let removed: Vec<String> = self
             .order
             .iter()
@@ -527,7 +532,7 @@ impl Backend {
         for key in &removed {
             self.forget(key);
         }
-        if !removed.is_empty() {
+        if visible_order_changed {
             self.emit();
         }
 
@@ -2252,6 +2257,23 @@ mod tests {
             owner: ":1.9".into(),
             menu: None,
         }
+    }
+
+    #[test]
+    fn resync_publishes_reordered_cached_items() {
+        let (tx, mut rx) = unbounded();
+        let mut backend = Backend::new(tx);
+        backend.order = vec!["a".into(), "b".into()];
+        backend.entries.insert("a".into(), test_entry("a"));
+        backend.entries.insert("b".into(), test_entry("b"));
+
+        backend.sync_keys(vec!["b".into(), "a".into(), "b".into()]);
+        let event = rx.try_recv().ok();
+        let Some(TrayEvent::Items(items)) = event else { panic!("missing tray snapshot") };
+        assert_eq!(
+            items.iter().map(|item| item.key.as_str()).collect::<Vec<_>>(),
+            ["b", "a"]
+        );
     }
 
     #[test]

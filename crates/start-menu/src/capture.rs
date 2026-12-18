@@ -186,15 +186,15 @@ impl Drop for Live {
     }
 }
 
-/// A handle to the capture worker. available stays false on a compositor without the
-/// protocol, and requests then fail at once instead of waiting for a tooltip timeout.
+/// A handle to the one-shot capture worker. Back-pressure keeps stale preview
+/// requests from queuing indefinitely when the compositor is slow.
 pub struct Capture {
-    tx: std::sync::mpsc::Sender<Request>,
+    tx: std::sync::mpsc::SyncSender<Request>,
 }
 
 impl Capture {
     pub fn start() -> Self {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
         let _ = std::thread::Builder::new()
             .name("rshell-preview-capture".into())
             .spawn(move || worker(rx));
@@ -210,7 +210,7 @@ impl Capture {
     ) -> Option<oneshot::Receiver<Result<Thumbnail, String>>> {
         let (reply, result) = oneshot::channel();
         let request = Request { stable_id: stable_id.to_string(), max, reply };
-        self.tx.send(request).ok()?;
+        self.tx.try_send(request).ok()?;
         Some(result)
     }
 
@@ -240,6 +240,9 @@ fn debug() -> bool {
 fn worker(rx: std::sync::mpsc::Receiver<Request>) {
     let mut ctx: Option<Ctx> = None;
     while let Ok(request) = rx.recv() {
+        if request.reply.is_canceled() {
+            continue;
+        }
         if ctx.is_none() {
             match Ctx::new() {
                 Ok(new_ctx) => ctx = Some(new_ctx),
@@ -639,14 +642,14 @@ impl Ctx {
             session.destroy();
             return Err(err);
         }
-        let mut bytes = buffer.bytes().to_vec();
-        for pixel in bytes.as_chunks_mut::<4>().0 {
-            straighten_pixel(pixel, buffer.format);
-        }
-        let (width, height) = (session.width, session.height);
+        let result = thumbnail_with_filter(
+            session.width, session.height, buffer.bytes(), buffer.format, request.max,
+            FilterType::Lanczos3,
+        )
+        .ok_or_else(|| "cannot scale captured frame".into());
         drop(buffer);
         session.destroy();
-        Ok(shrink(width, height, bytes, request.max))
+        result
     }
 }
 
@@ -810,74 +813,40 @@ fn thumbnail_from_bgra(
     format: u32,
     max: (u32, u32),
 ) -> Option<Thumbnail> {
-    let expected = (width as usize)
-        .checked_mul(height as usize)?
-        .checked_mul(BGRA_BYTES_PER_PIXEL as usize)?;
-    if width == 0 || height == 0 || bytes.len() < expected {
-        return None;
-    }
-    let source = &bytes[..expected];
-    let scale = (max.0 as f32 / width as f32)
-        .min(max.1 as f32 / height as f32)
-        .min(1.);
-    if scale >= 0.999 {
-        let mut bgra = source.to_vec();
-        for pixel in bgra.as_chunks_mut::<4>().0 {
-            straighten_pixel(pixel, format);
-        }
-        return Some(Thumbnail { width, height, bgra: Arc::new(bgra) });
-    }
-    let out_width = ((width as f32 * scale).round() as u32).max(1);
-    let out_height = ((height as f32 * scale).round() as u32).max(1);
-    // The image crate has no BGRA buffer type: convert straight BGRA to RGBA, resize
-    // channels independently (their order stays the same), then swap back to BGRA.
-    let mut rgba = Vec::with_capacity(expected);
-    for pixel in source.as_chunks::<4>().0 {
-        let mut p = *pixel;
-        straighten_pixel(&mut p, format);
-        rgba.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
-    }
-    let image = ImageBuffer::<Rgba<u8>, _>::from_raw(width, height, rgba)?;
-    let out = image::imageops::resize(&image, out_width, out_height, FilterType::Triangle);
-    let mut bgra = out.into_raw();
-    for pixel in bgra.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-        if format != SHM_FORMAT_ARGB8888 {
-            pixel[3] = 255;
-        }
-    }
-    Some(Thumbnail { width: out_width, height: out_height, bgra: Arc::new(bgra) })
+    thumbnail_with_filter(width, height, bytes, format, max, FilterType::Triangle)
 }
 
-/// Lanczos-shrinks a straight-alpha BGRA frame into max, never enlarging it.
-fn shrink(width: u32, height: u32, bytes: Vec<u8>, max: (u32, u32)) -> Thumbnail {
-    let scale = (max.0 as f32 / width as f32)
-        .min(max.1 as f32 / height as f32)
-        .min(1.);
-    if scale >= 0.999 {
-        return Thumbnail { width, height, bgra: Arc::new(bytes) };
+fn thumbnail_with_filter(
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+    format: u32,
+    max: (u32, u32),
+    filter: FilterType,
+) -> Option<Thumbnail> {
+    let (_, expected) = checked_buffer_size(width, height).ok()?;
+    if max.0 == 0 || max.1 == 0 {
+        return None;
     }
-    let out_width = ((width as f32 * scale).round() as u32).max(1);
-    let out_height = ((height as f32 * scale).round() as u32).max(1);
-    // The image crate has no BGRA buffer type, so resize through RGBA and swap back.
-    let rgba: Vec<u8> = bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|p| [p[2], p[1], p[0], p[3]])
-        .collect();
-    let Some(image) = ImageBuffer::<Rgba<u8>, _>::from_raw(width, height, rgba) else {
-        return Thumbnail { width: 1, height: 1, bgra: Arc::new(vec![0, 0, 0, 0]) };
+    let source = bytes.get(..expected)?;
+    let scale = (max.0 as f64 / width as f64)
+        .min(max.1 as f64 / height as f64)
+        .min(1.0);
+    let out_width = ((width as f64 * scale).round() as u32).clamp(1, max.0);
+    let out_height = ((height as f64 * scale).round() as u32).clamp(1, max.1);
+    let mut bgra = if (out_width, out_height) == (width, height) {
+        source.to_vec()
+    } else {
+        // resize only samples channels; their order is immaterial. Keep Wayland's
+        // premultiplied samples while filtering to avoid dark transparent edges,
+        // then straighten only the small output, not the entire capture.
+        let image = ImageBuffer::<Rgba<u8>, _>::from_raw(width, height, source)?;
+        image::imageops::resize(&image, out_width, out_height, filter).into_raw()
     };
-    let out = image::imageops::resize(&image, out_width, out_height, FilterType::Lanczos3);
-    let bgra: Vec<u8> = out
-        .into_raw()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|p| [p[2], p[1], p[0], p[3]])
-        .collect();
-    Thumbnail { width: out_width, height: out_height, bgra: Arc::new(bgra) }
+    for pixel in bgra.as_chunks_mut::<4>().0 {
+        straighten_pixel(pixel, format);
+    }
+    Some(Thumbnail { width: out_width, height: out_height, bgra: Arc::new(bgra) })
 }
 
 #[cfg(test)]
@@ -928,11 +897,18 @@ mod tests {
     }
 
     #[test]
-    fn shrink_keeps_aspect_and_never_enlarges() {
-        let small = shrink(8, 4, vec![0x40; 8 * 4 * 4], (40, 40));
-        assert_eq!((small.width, small.height), (8, 4));
-        let big = shrink(800, 400, vec![0x40; 800 * 400 * 4], (36, 20));
-        assert_eq!((big.width, big.height), (36, 18));
-        assert_eq!(big.bgra.len(), 36 * 18 * 4);
+    fn resize_preserves_alpha_weighted_color() {
+        let bytes = [0, 0, 255, 255, 0, 0, 0, 0];
+        let thumb = thumbnail_from_bgra(2, 1, &bytes, SHM_FORMAT_ARGB8888, (1, 1)).unwrap();
+        assert_eq!(&thumb.bgra[..3], &[0, 0, 255]);
+        assert!((126..=129).contains(&thumb.bgra[3]));
+    }
+
+    #[test]
+    fn thumbnail_respects_one_pixel_limit_difference_and_zero_targets() {
+        let bytes = vec![0; 2048 * 4];
+        let thumb = thumbnail_from_bgra(2048, 1, &bytes, SHM_FORMAT_XRGB8888, (2047, 1)).unwrap();
+        assert_eq!((thumb.width, thumb.height), (2047, 1));
+        assert!(thumbnail_from_bgra(2048, 1, &bytes, SHM_FORMAT_XRGB8888, (0, 1)).is_none());
     }
 }

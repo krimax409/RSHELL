@@ -123,7 +123,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
-/// Moves an unreadable or corrupt file aside to a unique `*.corrupt-*` sibling and logs
+/// Moves a corrupt file aside to a unique `*.corrupt-*` sibling and logs
 /// it. Returns `Ok(None)` if the file vanished on its own.
 pub(crate) fn backup_corrupt(path: &Path, reason: &str) -> io::Result<Option<PathBuf>> {
     let backup = sibling_file(path, &format!(".corrupt-{}", unique_suffix()));
@@ -149,8 +149,8 @@ pub(crate) fn backup_corrupt(path: &Path, reason: &str) -> io::Result<Option<Pat
 
 /// Read-modify-write one top-level key of a JSON object file, preserving every other key
 /// (including unknown ones). Serialized within this process by a global mutex. A missing
-/// file starts from an empty object; an existing but unreadable/invalid/non-object file is
-/// backed up as `*.corrupt-*` rather than silently overwritten. Errors are returned.
+/// file starts from an empty object. Invalid data is backed up as `*.corrupt-*`;
+/// an I/O failure leaves the existing file alone.
 pub(crate) fn update_json_key(path: &Path, key: &str, new_value: serde_json::Value) -> io::Result<()> {
     let _guard = JSON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut map = match fs::read_to_string(path) {
@@ -166,10 +166,11 @@ pub(crate) fn update_json_key(path: &Path, key: &str, new_value: serde_json::Val
             }
         },
         Err(err) if err.kind() == io::ErrorKind::NotFound => serde_json::Map::new(),
-        Err(err) => {
-            backup_corrupt(path, &format!("cannot read: {err}"))?;
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+            backup_corrupt(path, "invalid UTF-8")?;
             serde_json::Map::new()
         }
+        Err(err) => return Err(err),
     };
     map.insert(key.to_string(), new_value);
     let mut text = serde_json::to_string_pretty(&serde_json::Value::Object(map))
@@ -179,6 +180,9 @@ pub(crate) fn update_json_key(path: &Path, key: &str, new_value: serde_json::Val
 }
 
 fn write_state(path: &Path, state: &State) -> io::Result<()> {
+    // Refuse to replace a file we could not read or that belongs to a newer
+    // release. Also check here: the on-disk file can change after startup.
+    let _ = read_state_file(path)?;
     let mut text = serde_json::to_string_pretty(state).map_err(io::Error::other)?;
     text.push('\n');
     write_atomic(path, text.as_bytes())
@@ -194,6 +198,7 @@ struct WriterState {
     pending: Option<State>,
     writing: bool,
     started: bool,
+    last_save_ok: bool,
 }
 
 /// Single background writer: coalesces rapid saves to the latest snapshot and writes it
@@ -207,7 +212,12 @@ impl StateWriter {
         Self {
             shared: Arc::new(WriterShared {
                 path,
-                state: Mutex::new(WriterState { pending: None, writing: false, started: false }),
+                state: Mutex::new(WriterState {
+                    pending: None,
+                    writing: false,
+                    started: false,
+                    last_save_ok: true,
+                }),
                 cond: Condvar::new(),
             }),
         }
@@ -236,10 +246,12 @@ impl StateWriter {
                 }
             }
         };
-        if let Some(state) = fallback
-            && let Err(err) = write_state(&self.shared.path, &state)
-        {
-            eprintln!("start-menu: cannot save {}: {err}", self.shared.path.display());
+        if let Some(state) = fallback {
+            let result = write_state(&self.shared.path, &state);
+            if let Err(err) = &result {
+                eprintln!("start-menu: cannot save {}: {err}", self.shared.path.display());
+            }
+            self.shared.state.lock().unwrap_or_else(|e| e.into_inner()).last_save_ok = result.is_ok();
         }
         self.shared.cond.notify_all();
     }
@@ -247,16 +259,13 @@ impl StateWriter {
     fn flush(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut inner = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !inner.started {
-            return true;
-        }
         loop {
             if inner.pending.is_none() && !inner.writing {
-                return true;
+                return inner.last_save_ok;
             }
             let now = Instant::now();
             if now >= deadline {
-                return inner.pending.is_none() && !inner.writing;
+                return inner.pending.is_none() && !inner.writing && inner.last_save_ok;
             }
             let remaining = deadline.saturating_duration_since(now);
             let (guard, _) = self
@@ -279,10 +288,12 @@ fn writer_loop(shared: Arc<WriterShared>) {
             inner.writing = true;
             inner.pending.take().expect("pending is Some")
         };
-        if let Err(err) = write_state(&shared.path, &state) {
+        let result = write_state(&shared.path, &state);
+        if let Err(err) = &result {
             eprintln!("start-menu: cannot save {}: {err}", shared.path.display());
         }
         let mut inner = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        inner.last_save_ok = result.is_ok();
         inner.writing = false;
         shared.cond.notify_all();
     }
@@ -294,11 +305,8 @@ fn writer() -> &'static StateWriter {
 }
 
 fn state_home() -> PathBuf {
-    std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state")
-        })
+    crate::apps::xdg_home("XDG_STATE_HOME", ".local/state")
+        .unwrap_or_else(|| PathBuf::from(".local/state"))
 }
 
 fn path() -> PathBuf {
@@ -317,34 +325,49 @@ fn default_state() -> State {
     }
 }
 
-/// Reads one state file; a present but unreadable, invalid or unsupported-version file is
-/// moved to a `.corrupt-*` backup and logged. A missing file is not backed up.
-fn read_state_file(path: &Path) -> Option<State> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
-        Err(err) => {
-            let _ = backup_corrupt(path, &format!("cannot read: {err}"));
-            return None;
-        }
+/// Corrupt data is recoverable after a backup. A read/backup error or unsupported
+/// newer format must never authorize overwriting this path.
+fn read_state_file(path: &Path) -> io::Result<Option<State>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
     };
-    match serde_json::from_str::<State>(&text) {
-        Ok(state) if matches!(state.version, 2 | VERSION) => Some(state),
+    #[derive(Deserialize)]
+    struct StateVersion {
+        version: u32,
+    }
+    if let Ok(format) = serde_json::from_slice::<StateVersion>(&bytes)
+        && format.version > VERSION
+    {
+        return Err(io::Error::other(format!(
+            "version {} was written by a newer RSHELL", format.version,
+        )));
+    }
+    match serde_json::from_slice::<State>(&bytes) {
+        Ok(state) if matches!(state.version, 2 | VERSION) => Ok(Some(state)),
         Ok(state) => {
-            let _ = backup_corrupt(path, &format!("unsupported version {}", state.version));
-            None
+            backup_corrupt(path, &format!("unsupported version {}", state.version))?;
+            Ok(None)
         }
         Err(err) => {
-            let _ = backup_corrupt(path, &format!("invalid JSON: {err}"));
-            None
+            backup_corrupt(path, &format!("invalid JSON: {err}"))?;
+            Ok(None)
         }
     }
 }
 
 fn load_from(primary: &Path, legacy: &Path) -> State {
-    let mut state = read_state_file(primary)
-        .or_else(|| read_state_file(legacy))
-        .unwrap_or_else(default_state);
+    fn load(path: &Path) -> Option<State> {
+        match read_state_file(path) {
+            Ok(state) => state,
+            Err(err) => {
+                eprintln!("start-menu: cannot read {}: {err}", path.display());
+                None
+            }
+        }
+    }
+    let mut state = load(primary).or_else(|| load(legacy)).unwrap_or_else(default_state);
     state.version = VERSION;
     state.normalize();
     dedup(&mut state.recent);
@@ -362,9 +385,7 @@ impl State {
         writer().save(self.clone());
     }
 
-    /// Waits until all pending saves are on disk (or `timeout` elapses). Returns `true`
-    /// when nothing is pending and no write is in progress; `true` if the writer has not
-    /// been started yet.
+    /// Waits for queued writes. Returns false on timeout or a failed latest write.
     pub fn flush(timeout: Duration) -> bool {
         writer().flush(timeout)
     }
@@ -762,6 +783,29 @@ mod tests {
     }
 
     #[test]
+    fn refuses_to_overwrite_a_newer_format_on_downgrade() {
+        let dir = TempDir::new("future-version");
+        let path = dir.path().join("start-menu.json");
+        let future = br#"{"version":4,"pinned":[{"future":{"id":"first"}}]}"#;
+        fs::write(&path, future).unwrap();
+        let writer = StateWriter::new(path.clone());
+        writer.save(default_state());
+        assert!(!writer.flush(Duration::from_secs(2)));
+        assert_eq!(fs::read(&path).unwrap(), future);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn read_failure_does_not_move_existing_directory() {
+        let dir = TempDir::new("read-failure");
+        let primary = dir.path().join("start-menu.json");
+        fs::create_dir(&primary).unwrap();
+        assert!(read_state_file(&primary).is_err());
+        assert!(primary.is_dir());
+        assert!(corrupt_backups(dir.path(), "start-menu.json").is_empty());
+    }
+
+    #[test]
     fn load_backs_up_corrupt_state_and_falls_back_to_default() {
         let dir = TempDir::new("corrupt");
         let primary_dir = dir.path().join("rshell");
@@ -785,14 +829,14 @@ mod tests {
         assert_eq!(fs::read_to_string(&backups[0]).unwrap(), "{not json");
         assert!(!primary.exists());
 
-        // An unsupported version is backed up too.
-        fs::write(&primary, r#"{"version":99,"pinned":["x"]}"#).unwrap();
+        // An obsolete older format can be backed up and migrated.
+        fs::write(&primary, r#"{"version":1,"pinned":["x"]}"#).unwrap();
         let loaded = load_from(&primary, &legacy);
         assert_eq!(loaded.version, VERSION);
         assert_eq!(loaded.pinned.len(), DEFAULT_PINS.len());
         let backups = corrupt_backups(&primary_dir, "start-menu.json");
         assert_eq!(backups.len(), 2);
-        assert!(backups.iter().any(|p| fs::read_to_string(p).unwrap() == r#"{"version":99,"pinned":["x"]}"#));
+        assert!(backups.iter().any(|p| fs::read_to_string(p).unwrap() == r#"{"version":1,"pinned":["x"]}"#));
         assert!(!primary.exists());
 
         // A corrupt primary falls back to a valid legacy file.

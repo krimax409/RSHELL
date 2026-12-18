@@ -2,3 +2,5 @@
 /result
 .gridlines/
 .audit/
+/benchmarks/artifacts/
+/scripts/__pycache__/
