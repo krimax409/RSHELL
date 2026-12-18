@@ -128,7 +128,7 @@ fn workspace_layout(ids: &[i64], active: i64, available: f32) -> WorkspaceLayout
     loop {
         let left = bounds.start.checked_sub(1);
         let right = (bounds.end < ids.len()).then_some(bounds.end);
-        let prefer_left = pivot - bounds.start <= bounds.end - pivot - 1;
+        let prefer_left = pivot - bounds.start < bounds.end - pivot;
         let candidates = if prefer_left { [left, right] } else { [right, left] };
         let next = candidates.into_iter().flatten().find_map(|index| {
             let extended = bounds.start.min(index)..bounds.end.max(index + 1);
