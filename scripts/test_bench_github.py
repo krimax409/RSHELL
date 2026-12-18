@@ -6,8 +6,8 @@ import unittest
 from unittest.mock import patch
 
 from bench_github import (ACTIONS, CACHE_MODES, compare, condition_executable, first_frame,
-                          configure_gpu_policy, numeric_summary, overlay_present_rows,
-                          phase_metrics, pixel_difference, trial_order)
+                          configure_gpu_policy, numeric_summary, phase_metrics, pixel_difference,
+                          probe_adapters, trial_order)
 
 
 class BenchmarkTests(unittest.TestCase):
@@ -19,11 +19,15 @@ class BenchmarkTests(unittest.TestCase):
         configure_gpu_policy(env, "vulkan-preferred")
         self.assertEqual(env["RSHELL_GPU_POLICY"], "vulkan-preferred")
 
-    def test_overlay_proof_distinguishes_frames_from_metadata(self):
-        self.assertEqual(overlay_present_rows([
-            "frame_timing,fps", "0,0", "nan,5", "inf,5", "33,12", "17,23,",
-        ]), 2)
-        self.assertEqual(overlay_present_rows([".log heading", "0,0", ""]), 0)
+    def test_gpu_probe_requires_the_selected_driver(self):
+        vk = 'RSHELL-BENCH-GPU: {"software":true,"driver":"llvmpipe","device":"llvmpipe (LLVM)"}'
+        gl = 'RSHELL-BENCH-GPU: {"software":true,"driver":"","device":"llvmpipe (LLVM)"}'
+        self.assertEqual(len(probe_adapters("catalog update\n" + vk, "llvmpipe")), 1)
+        self.assertEqual(len(probe_adapters(gl, "")), 1)
+        with self.assertRaises(RuntimeError):
+            probe_adapters(gl, "llvmpipe")
+        with self.assertRaises(RuntimeError):
+            probe_adapters("library mapped; no selected driver", "llvmpipe")
 
     def test_paired_repeats_switch_role_and_policy_order(self):
         plan = list(trial_order(2))

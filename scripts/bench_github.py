@@ -443,44 +443,84 @@ def configure_gpu_policy(lab_env, policy):
         lab_env["RSHELL_GPU_POLICY"] = policy
 
 
-def overlay_present_rows(lines):
-    """Count numeric rows written by Mesa's Vulkan presentation statistics."""
-    count = 0
-    for line in lines:
-        try:
-            values = [float(field) for field in line.strip().rstrip(",").split(",")]
-        except ValueError:
-            continue
-        if all(math.isfinite(value) and value >= 0 for value in values) and any(values):
-            count += 1
-    return count
+GPU_PROBE_PREFIX = "RSHELL-BENCH-GPU: "
+BAR_OPEN = "        let task = cx.open_window(options, move |window, cx| {\n"
+GPU_LOG = """            if let Some(gpu) = window.gpu_specs() {
+                eprintln!("RSHELL-BENCH-GPU: {}", serde_json::json!({
+                    "device": gpu.device_name,
+                    "driver": gpu.driver_name,
+                    "info": gpu.driver_info,
+                    "software": gpu.is_software_emulated,
+                }));
+            }
+"""
+
+
+def probe_adapters(log, expected_driver):
+    rows = [json.loads(line[len(GPU_PROBE_PREFIX):])
+            for line in log.splitlines() if line.startswith(GPU_PROBE_PREFIX)]
+    if not rows or any(not row["software"] or row["driver"].lower() != expected_driver
+                       or not row["device"].lower().startswith("llvmpipe") for row in rows):
+        raise RuntimeError(f"expected software adapter {expected_driver!r}, observed {rows!r}")
+    return rows
+
+
+def build_gpu_probe(source, measured, revision, archive, role):
+    """Build an instrumentation-only copy after timing; put both inputs back."""
+    actual = command_text("git", "-C", str(source), "rev-parse", "HEAD")
+    if actual != revision or command_text(
+            "git", "-C", str(source), "status", "--porcelain", "--",
+            "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "crates") != "":
+        raise RuntimeError(f"cannot verify clean source of the {role} GPU probe")
+    bar = source / "crates/start-menu/src/bar.rs"
+    original = bar.read_bytes()
+    marker = BAR_OPEN.encode()
+    if original.count(marker) != 1:
+        raise RuntimeError(f"cannot identify the bar window of the {role} GPU probe")
+    destination = archive / role
+    destination.mkdir()
+    backup = destination / "measured"
+    probe = destination / "start-menu"
+    target_dir = measured.parent.parent
+    shutil.copy2(measured, backup)
+    digest = file_digest(backup)
+    try:
+        # Change only a post-construction observation in the private CI checkout.
+        bar.write_bytes(original.replace(marker, marker + GPU_LOG.encode(), 1))
+        subprocess.run(["cargo", "build", "--locked", "--release", "--manifest-path",
+                        source / "Cargo.toml", "--target-dir", target_dir,
+                        "-p", "start-menu", "--bin", "start-menu"], check=True, timeout=360)
+        shutil.copy2(target_dir / "release" / "start-menu", probe)
+        if file_digest(probe) == digest:
+            raise RuntimeError(f"the {role} GPU probe did not rebuild the executable")
+    finally:
+        bar.write_bytes(original)
+        shutil.copy2(backup, measured)
+    if file_digest(measured) != digest:
+        raise RuntimeError(f"the {role} benchmark executable changed")
+    return probe
 
 
 def verify_vulkan_presents(args, binary, artifacts):
-    # Prove both sides actually present frames via Vulkan. Loading its driver or
-    # creating a device alone would not exclude rendering after a GL fallback.
-    # This separate lab is created only after all official time/memory samples.
+    # The pinned Vulkan HAL reports the driver's non-empty name; its GLES HAL
+    # leaves that field empty. This ICD only exposes Mesa's llvmpipe CPU device.
+    # Require both its selected adapter and a visible Wayland frame. The build
+    # emitting the adapter is separate from the measure/samples.
     with open_lab(
         binary, size=SIZE, fixture="bar-worst", pointer=args.pointer,
         keyboard=args.keyboard, tray=args.tray, tray_count=8,
         defer_daemon=True, extra_apps=237, events=EVENTS, artifacts=artifacts,
     ) as lab:
         configure_gpu_policy(lab.env, args.gpu_policy)
-        log = lab.directory / "vulkan-present.log"
-        lab.env["VK_INSTANCE_LAYERS"] = "VK_LAYER_MESA_overlay"
-        lab.env["VK_LAYER_MESA_OVERLAY_CONFIG"] = (
-            f"frame=1,no_display=1,fps_sampling_period=10,output_file={log}")
         lab.spawn("daemon", binary, "daemon")
         lab.wait("RSHELL socket", lambda: is_socket(lab.ipc))
         first_frame(lab, "Vulkan diagnostic bar", BAR, color_plate, monotonic())
-        for _ in range(3):
-            for name in ACTIONS:
-                user_action(lab, name)
-    log = artifacts / "vulkan-present.log"
-    if not log.is_file() or not (rows := overlay_present_rows(log.read_text().splitlines())):
-        raise RuntimeError(f"Vulkan presentation not verified; see {artifacts}")
-    return {"layer": "VK_LAYER_MESA_overlay", "nonempty_present_rows": rows,
-            "timed": False, "artifact": log.relative_to(args.out).as_posix()}
+        for name in ACTIONS:
+            user_action(lab, name)
+    log = artifacts / "daemon.log"
+    return {"selected_adapters": probe_adapters(log.read_text(), "llvmpipe"),
+            "visible_frames": ("bar", "menu", "search"), "timed": False,
+            "artifact": log.relative_to(args.out).as_posix()}
 
 
 def check_missing_vulkan(args, binary, artifacts):
@@ -502,7 +542,11 @@ def check_missing_vulkan(args, binary, artifacts):
             user_action(lab, "hide")
     except (OSError, RuntimeError, subprocess.SubprocessError) as err:
         return {"rendered": False, "reason": str(err), "timed": False}
-    return {"rendered": True, "timed": False}
+    try:
+        drivers = probe_adapters((artifacts / "daemon.log").read_text(), "")
+    except (OSError, KeyError, ValueError, RuntimeError) as err:
+        return {"rendered": False, "reason": str(err), "timed": False}
+    return {"rendered": True, "selected_adapters": drivers, "timed": False}
 
 
 def run_trial(args, binary, cache_mode, pair_number, role, position, evidence):
@@ -764,13 +808,14 @@ def markdown(directory, meta, summary, count, visual, backend_check=None):
     if backend_check is not None:
         proof, fallback = backend_check
         lines.extend(["## Renderer validation", "",
-                      "Actual Vulkan presentation was verified outside all measurements.",
-                      "| Role | Vulkan present log rows | Frame with Vulkan unavailable |",
-                      "| --- | ---: | --- |"])
+                      "Selected adapters and visible frames verified using instrumentation-only builds.",
+                      "| Role | Software Vulkan driver | GL frame with Vulkan unavailable |",
+                      "| --- | --- | --- |"])
         for role in ("base", "candidate"):
             gl = ("not exercised" if fallback is None else
                   "observed" if fallback[role]["rendered"] else "not verified")
-            lines.append(f"| {role} | {proof[role]['nonempty_present_rows']} | {gl} |")
+            driver = proof[role]["selected_adapters"][0]["driver"]
+            lines.append(f"| {role} | {driver} | {gl} |")
         lines.append("")
     path = directory / "report.md"
     path.write_text("\n".join(lines))
@@ -866,15 +911,29 @@ def main():
         if not re.fullmatch(r"/[^:]+/lvp_icd[^/]*\.json", vk) or not Path(vk).is_file():
             raise RuntimeError("software mode requires VK_DRIVER_FILES pointing only to Lavapipe's ICD")
     machine = machine_info(args)
+    profiles = [args]
     if args.gpu_policy == "both":
         # Keep the canonical report at the artifact root and put the optional
         # low-memory profile in a separate directory; both use this VM.
-        default = argparse.Namespace(**(vars(args) | {"gpu_policy": "default"}))
-        compare_profile(default, machine)
-        args.out = args.out / "vulkan-preferred"
-        args.gpu_policy = "vulkan-preferred"
-        args.pairs = min(args.pairs, OPT_IN_PAIRS)
-    compare_profile(args, machine)
+        profiles = [
+            argparse.Namespace(**(vars(args) | {"gpu_policy": "default"})),
+            argparse.Namespace(**(vars(args) | {"gpu_policy": "vulkan-preferred",
+                                                "out": args.out / "vulkan-preferred",
+                                                "pairs": min(args.pairs, OPT_IN_PAIRS)})),
+        ]
+    results = [(profile, compare_profile(profile, machine)) for profile in profiles]
+    with tempfile.TemporaryDirectory(prefix="rshell-driver-proof-") as work:
+        probes = {}
+        if args.renderer == "software-lavapipe":
+            root = Path(os.environ["RUNNER_TEMP"]).resolve()
+            for role, src in (("base", root / "rshell-baseline"), ("candidate", ROOT)):
+                measured = getattr(args, role)
+                if not measured.is_relative_to(root) or measured.name != "start-menu":
+                    raise RuntimeError("the GPU probe requires the workflow's private release targets")
+                rev = getattr(args, f"{role}_sha")
+                probes[role] = build_gpu_probe(src, measured, rev, Path(work), role)
+        for profile, result in results:
+            finalize_profile(profile, *result, probes)
 
 
 def compare_profile(args, machine):
@@ -921,15 +980,19 @@ def compare_profile(args, machine):
     write_json(args.out / "summary.json", summary)
     visual = visual_pairs(args.out)
     write_json(args.out / "visual.json", visual)
+    return meta, summary, visual
+
+
+def finalize_profile(args, meta, summary, visual, probes):
     backend_check = None
     if args.renderer == "software-lavapipe":
-        proof = {role: verify_vulkan_presents(args, getattr(args, role),
+        proof = {role: verify_vulkan_presents(args, probes[role],
                                             args.out / "vulkan-proof" / role)
                  for role in ("base", "candidate")}
         write_json(args.out / "vulkan-proof.json", proof)
         backend_check = proof, None
     if args.gpu_policy == "vulkan-preferred":
-        fallback = {role: check_missing_vulkan(args, getattr(args, role),
+        fallback = {role: check_missing_vulkan(args, probes[role],
                                                args.out / "missing-vulkan" / role)
                     for role in ("base", "candidate")}
         write_json(args.out / "missing-vulkan.json", fallback)
