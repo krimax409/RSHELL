@@ -16,3 +16,5 @@ using GPUI Fast's headless renderer on Vulkan. The screenshots use a sample
   the demo catalogue uses [KDE Breeze Icons](https://invent.kde.org/frameworks/breeze-icons).
 
 The README loads still images by default. Both animations are optional links.
+
+To render fresh frames and rebuild the GIF, follow the [capture recipe](../launcher-capture.md).

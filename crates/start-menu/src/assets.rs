@@ -27,6 +27,7 @@ pub const OPEN: &str = "icons/open.svg";
 pub const PIN: &str = "icons/pin.svg";
 pub const UNPIN: &str = "icons/unpin.svg";
 pub const APP: &str = "icons/app.svg";
+pub const MENU_DECK_MARK: &str = "icons/menu-deck-mark.svg";
 
 /// Bar glyphs: square caps and mitred joins, matching the bar's hard-edged look.
 macro_rules! glyph {
@@ -74,6 +75,7 @@ fn svg(path: &str) -> Option<&'static str> {
         BAR_PAUSE => glyph!(r#"<path d="M9 6v12"/><path d="M15 6v12"/>"#),
         BAR_PREV => glyph!(r#"<path d="M7 6v12"/><path d="M18 6l-8.5 6L18 18Z"/>"#),
         BAR_NEXT => glyph!(r#"<path d="M17 6v12"/><path d="M6 6l8.5 6L6 18Z"/>"#),
+        MENU_DECK_MARK => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 75 40" fill="#000"><path d="M0 40 27 0h14L14 40zm20 0L47 0h14L34 40zm20 0L67 0h8v9L54 40z"/></svg>"##,
         SEARCH => icon!(r#"<circle cx="10.5" cy="10.5" r="6.25"/><path d="M15.2 15.2 20 20"/>"#),
         POWER => icon!(r#"<path d="M12 3.5v7.5"/><path d="M7.05 6.4a7.5 7.5 0 1 0 9.9 0"/>"#),
         CHEVRON_RIGHT => icon!(r#"<path d="m9.5 6 6 6-6 6"/>"#),

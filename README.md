@@ -135,4 +135,7 @@ cargo test --locked --workspace --all-targets
 ```
 
 [UI-стенд](docs/ui-lab.md) · [Ревью и проверки](docs/review.md) ·
-[Бенчмарки](BENCHMARK.md) · [Живые превью](LIVE_PREVIEW.md)
+[Бенчмарки](BENCHMARK.md) · [Живые превью](LIVE_PREVIEW.md) ·
+[Как обновить снимки README](docs/launcher-capture.md)
+
+[Превью четырёх вариантов меню в этой ветке](docs/launcher-layouts.md).

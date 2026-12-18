@@ -23,19 +23,20 @@ use crate::search::{self, SearchRow};
 use crate::state::{DropAt, Dragged, Pin, State};
 use crate::theme;
 
+mod layouts;
+mod presentation;
+use layouts::{Layout, TileSpec, TileStyle};
+use presentation::TileContent;
+
 // Geometry, in logical pixels.
-const PANEL_W: f32 = 640.;
-const PANEL_H: f32 = 720.;
 const GAP_ABOVE_BAR: f32 = 12.;
-const GRID_COLS: usize = 6;
-const PIN_ROWS: usize = 2;
 /// A 32 px icon and two 14 px label lines under 12 px of air: 12 + 32 + 6 + 28.
 /// Brackets and the marker are drawn over the cell and take no space.
 const TILE_H: f32 = 88.;
 const TILE_PAD_TOP: f32 = 12.;
 const TILE_GAP: f32 = 6.;
-/// A tile's width: the panel minus the 32 px side margins, over six columns.
-const TILE_W: f32 = (PANEL_W - 64.) / GRID_COLS as f32;
+/// Classic tile width, also used in the shared folder and drag preview.
+const TILE_W: f32 = 96.;
 const FOLDER_COLS: usize = 4;
 /// A press that moved less than this before release counts as a click, even though
 /// GPUI already started a drag (its threshold is 2 px).
@@ -54,16 +55,6 @@ const DEFAULT_OPACITY: f32 = 0.78;
 static CONFIGURED_SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0
 // Effective scale of the single open menu (clamped to its output).
 static UI_SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0
-
-/// Configure can initially report zero; keep the requested zoom until the output is known.
-fn fit_scale(requested: f32, width: f32, height: f32, bar_margin: f32) -> f32 {
-    if width <= 0. || height <= bar_margin {
-        return requested;
-    }
-    requested
-        .min(width / (PANEL_W + 16.))
-        .min((height - bar_margin) / (PANEL_H + GAP_ABOVE_BAR + 8.))
-}
 
 fn ui_scale() -> f32 {
     f32::from_bits(UI_SCALE.load(Ordering::Relaxed))
@@ -203,6 +194,7 @@ pub struct Shell {
     user: SharedString,
     /// Panel tint opacity, 0..1.
     opacity: f32,
+    layout: Layout,
     menu: Option<WindowHandle<Menu>>,
     visibility: VisibilityState,
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -225,6 +217,7 @@ impl Shell {
     /// Re-read on every open, so edits apply without restarting the daemon.
     fn reload_config(&mut self) {
         let config = config_file();
+        self.layout = Layout::parse(config.get("layout").and_then(|v| v.as_str()));
         self.user = config
             .get("user_name")
             .and_then(|v| v.as_str())
@@ -256,6 +249,7 @@ impl Shell {
             state: State::load(),
             user: SharedString::default(),
             opacity: DEFAULT_OPACITY,
+            layout: Layout::Classic,
             menu: None,
             visibility: VisibilityState::default(),
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -540,10 +534,11 @@ enum HomeRow {
     Gap(f32),
     Header(Section),
     Hint(&'static str),
-    /// Up to `GRID_COLS` pins, as indices into [`Menu::pin_views`].
-    Pins(Vec<usize>),
-    /// Up to `GRID_COLS` app tiles of the "All" grid.
-    Tiles(Vec<usize>),
+    /// Pins, as indices into [`Menu::pin_views`], and the row's column capacity.
+    Pins(Vec<usize>, usize),
+    /// App indices and the row's column capacity.
+    Tiles(Vec<usize>, usize),
+    Letter(String),
     /// A full-width trailing strip that accepts a drop after the last pin. Used when
     /// the last pinned row is complete and has no free cell left for the end target.
     EndZone(f32),
@@ -553,7 +548,7 @@ impl HomeRow {
     /// The items of a selectable row and how many columns the row is laid out in.
     fn items(&self) -> Option<(&[usize], usize)> {
         match self {
-            HomeRow::Pins(items) | HomeRow::Tiles(items) => Some((items, GRID_COLS)),
+            HomeRow::Pins(items, cols) | HomeRow::Tiles(items, cols) => Some((items, *cols)),
             _ => None,
         }
     }
@@ -627,32 +622,47 @@ fn normalize_selection(previous: usize, selected_id: Option<&str>, new_ids: &[&s
     previous.min(new_ids.len().saturating_sub(1))
 }
 
-/// The home page rows for a resolved state and catalog.
-fn home_rows_for(catalog: &Catalog, state: &State, pins_expanded: bool) -> Vec<HomeRow> {
+/// A label for the letter groups in the index. Neither a header nor a gap is selectable.
+fn index_letter(name: &str) -> String {
+    name.chars().next().filter(|c| c.is_alphabetic())
+        .map_or_else(|| "#".into(), |c| c.to_uppercase().collect())
+}
+
+/// One row model for every layout: input, painting and drop targets agree on positions.
+fn home_rows_for(catalog: &Catalog, state: &State, pins_expanded: bool, layout: Layout) -> Vec<HomeRow> {
+    let spec = layout.spec();
     let n_pins = resolve_pin_views(catalog, state).len();
-    let mut rows = vec![HomeRow::Gap(12.), HomeRow::Header(Section::Pinned)];
+    let mut rows = vec![HomeRow::Gap(if layout == Layout::Classic { 12. } else { 8. }), HomeRow::Header(Section::Pinned)];
     let mut full_pins = false;
     if n_pins == 0 {
         rows.push(HomeRow::Hint("Перетащите сюда приложение или закрепите его через правый клик."));
     } else {
-        let shown = if pins_expanded { n_pins } else { n_pins.min(GRID_COLS * PIN_ROWS) };
+        let shown = if pins_expanded { n_pins } else { n_pins.min(spec.pins * spec.pin_rows) };
         let pins: Vec<usize> = (0..shown).collect();
-        rows.extend(pins.chunks(GRID_COLS).map(|c| HomeRow::Pins(c.to_vec())));
-        full_pins = shown > 0 && shown % GRID_COLS == 0;
+        rows.extend(pins.chunks(spec.pins).map(|c| HomeRow::Pins(c.to_vec(), spec.pins)));
+        full_pins = shown > 0 && shown.is_multiple_of(spec.pins);
     }
-    // A complete last pinned row has no leftover cell for the end drop zone; replace
-    // the separator gap with a strip of the same height so the layout does not shift.
-    if full_pins {
-        rows.push(HomeRow::EndZone(18.));
-    } else {
-        rows.push(HomeRow::Gap(18.));
-    }
+    // A complete last pinned row has no spare cell for dropping at the end.
+    rows.push(if full_pins { HomeRow::EndZone(18.) } else { HomeRow::Gap(18.) });
     rows.push(HomeRow::Header(Section::All));
-    let all: Vec<usize> = (0..catalog.apps.len()).collect();
-    rows.extend(all.chunks(GRID_COLS).map(|c| HomeRow::Tiles(c.to_vec())));
+    if layout.alphabetic() {
+        let mut previous = String::new();
+        for (i, app) in catalog.apps.iter().enumerate() {
+            let letter = index_letter(&app.name);
+            if letter != previous {
+                rows.push(HomeRow::Letter(letter.clone()));
+                previous = letter;
+            }
+            rows.push(HomeRow::Tiles(vec![i], 1));
+        }
+    } else {
+        let all: Vec<usize> = (0..catalog.apps.len()).collect();
+        rows.extend(all.chunks(spec.apps).map(|c| HomeRow::Tiles(c.to_vec(), spec.apps)));
+    }
     rows.push(HomeRow::Gap(16.));
     rows
 }
+
 /// The value carried by a drag.
 #[derive(Clone)]
 struct DragItem {
@@ -780,6 +790,13 @@ impl PowerAction {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DragScroll {
+    Apps,
+    Pins,
+    Folder,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PowerView {
     Actions,
@@ -788,6 +805,7 @@ enum PowerView {
 
 pub struct Menu {
     shell: Entity<Shell>,
+    layout: Layout,
     focus: FocusHandle,
     caret: Entity<Caret>,
     query: String,
@@ -798,7 +816,9 @@ pub struct Menu {
     /// Keyboard selection on the home page as (row, column); `None` until an arrow key.
     home_sel: Option<(usize, usize)>,
     scroll: ScrollHandle,
+    pin_scroll: ScrollHandle,
     search_scroll: ScrollHandle,
+    folder_scroll: Option<ScrollHandle>,
     pins_expanded: bool,
     power: Option<PowerView>,
     /// The right-clicked app's stable id and the flyout position.
@@ -817,6 +837,7 @@ pub struct Menu {
     press: Option<Point<Pixels>>,
     /// Edge autoscroll speed during a drag, px per tick; positive scrolls up.
     autoscroll: f32,
+    drag_scroll: DragScroll,
     autoscroll_running: bool,
 }
 
@@ -876,9 +897,11 @@ impl Menu {
         };
         let preview_folder_key = preview_folder.as_ref().map(|(key, _)| key.clone());
         let preview_folder_sel = preview_folder.and_then(|(_, first)| first);
+        let layout = shell.read(cx).layout;
         Self {
             power: (preview == "power").then_some(PowerView::Actions),
             context_menu: preview_context,
+            layout,
             shell,
             focus,
             caret: cx.new(Caret::new),
@@ -887,7 +910,9 @@ impl Menu {
             sel: 0,
             home_sel: None,
             scroll: ScrollHandle::new(),
+            pin_scroll: ScrollHandle::new(),
             search_scroll: ScrollHandle::new(),
+            folder_scroll: (layout != Layout::Classic).then(ScrollHandle::new),
             pins_expanded: false,
             was_active: false,
             closing: false,
@@ -898,6 +923,7 @@ impl Menu {
             drop_hint: None,
             press: None,
             autoscroll: 0.,
+            drag_scroll: DragScroll::Apps,
             autoscroll_running: false,
         }
     }
@@ -1029,11 +1055,37 @@ impl Menu {
     /// The home page as one continuous list: pinned, then every app.
     fn home_rows(&self, cx: &App) -> Vec<HomeRow> {
         let shell = self.shell.read(cx);
-        home_rows_for(&shell.catalog, &shell.state, self.pins_expanded)
+        home_rows_for(&shell.catalog, &shell.state, self.pins_expanded, self.layout)
     }
 
     fn all_header_row(rows: &[HomeRow]) -> Option<usize> {
         rows.iter().position(|r| matches!(r, HomeRow::Header(Section::All)))
+    }
+
+    fn pinned_scroll(&self) -> &ScrollHandle {
+        if self.layout.side_by_side() { &self.pin_scroll } else { &self.scroll }
+    }
+
+    /// The keyboard keeps one logical row space. Folio maps it onto two independently
+    /// scrolling panes, and all other layouts use one direct row-to-scroll mapping.
+    fn reveal_home_row(&self, rows: &[HomeRow], row: usize, top: bool) {
+        let (scroll, local_row) = match Self::all_header_row(rows) {
+            Some(split) if self.layout.side_by_side() && row >= split => (&self.scroll, row - split),
+            Some(_) if self.layout.side_by_side() => (&self.pin_scroll, row),
+            _ => (&self.scroll, row),
+        };
+        if top {
+            scroll.scroll_to_top_of_item(local_row);
+        } else {
+            scroll.scroll_to_item(local_row);
+        }
+    }
+
+    fn reset_home_scroll(&self) {
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        if self.layout.side_by_side() {
+            self.pin_scroll.set_offset(point(px(0.), px(0.)));
+        }
     }
 
     fn launch(&mut self, app_id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1120,6 +1172,9 @@ impl Menu {
                 .map(|app| app.id.clone()),
             _ => None,
         });
+        if let Some(scroll) = &self.folder_scroll {
+            scroll.set_offset(point(px(0.), px(0.)));
+        }
         self.open_folder = Some(current_key);
         self.folder_sel = if keyboard { first_id } else { None };
         self.renaming = None;
@@ -1216,7 +1271,11 @@ impl Menu {
             PinView::App(i) => catalog.apps[*i].id.clone(),
             PinView::Folder { key, .. } => key.clone(),
         };
-        let frac = (ev.event.position.x - ev.bounds.left()) / ev.bounds.size.width;
+        let frac = if self.layout.side_by_side() {
+            (ev.event.position.y - ev.bounds.top()) / ev.bounds.size.height
+        } else {
+            (ev.event.position.x - ev.bounds.left()) / ev.bounds.size.width
+        };
         let holds_dragged = match (pin, &item.what) {
             (PinView::App(_), Dragged::App(id)) => *id == key,
             (PinView::Folder { apps, .. }, Dragged::App(id)) => apps.iter().any(|&a| catalog.apps[a].id == *id),
@@ -1238,6 +1297,14 @@ impl Menu {
         (!pointless).then_some(DropHint { at, mark, bounds: ev.bounds })
     }
 
+    fn drag_scroll_handle(&self) -> Option<&ScrollHandle> {
+        match self.drag_scroll {
+            DragScroll::Apps => Some(&self.scroll),
+            DragScroll::Pins => Some(&self.pin_scroll),
+            DragScroll::Folder => self.folder_scroll.as_ref().filter(|_| self.open_folder.is_some()),
+        }
+    }
+
     /// Tracks the pointer during a drag: drops a hint the pointer left, and scrolls the
     /// list near its edges.
     fn track_drag(&mut self, ev: &DragMoveEvent<DragItem>, cx: &mut Context<Self>) {
@@ -1245,8 +1312,20 @@ impl Menu {
         if self.drop_hint.as_ref().is_some_and(|h| !h.bounds.contains(&pos)) {
             self.set_hint(None, cx);
         }
-        let list = self.scroll.bounds();
-        let speed = if self.open_folder.is_some() || !self.query.is_empty() || pos.x < list.left() || pos.x > list.right() {
+        self.drag_scroll = if self.open_folder.is_some() {
+            DragScroll::Folder
+        } else if self.layout.side_by_side()
+            && pos.x >= self.pin_scroll.bounds().left() && pos.x <= self.pin_scroll.bounds().right()
+        {
+            DragScroll::Pins
+        } else {
+            DragScroll::Apps
+        };
+        let list = self.drag_scroll_handle().map(ScrollHandle::bounds).unwrap_or_default();
+        let can_scroll = self.query.is_empty()
+            && self.drag_scroll_handle().is_some_and(|scroll| scroll.max_offset().y > px(0.))
+            && (!matches!(self.drag_scroll, DragScroll::Folder) || list.contains(&pos));
+        let speed = if !can_scroll || pos.x < list.left() || pos.x > list.right() {
             0.
         } else if pos.y < list.top() + px(AUTOSCROLL_EDGE) {
             AUTOSCROLL_MAX * ((list.top() + px(AUTOSCROLL_EDGE) - pos.y) / px(AUTOSCROLL_EDGE)).min(1.)
@@ -1266,9 +1345,13 @@ impl Menu {
                             menu.autoscroll_running = false;
                             return false;
                         }
-                        let mut offset = menu.scroll.offset();
-                        offset.y = (offset.y + px(menu.autoscroll)).min(px(0.)).max(-menu.scroll.max_offset().y);
-                        menu.scroll.set_offset(offset);
+                        let Some(scroll) = menu.drag_scroll_handle() else {
+                            menu.autoscroll_running = false;
+                            return false;
+                        };
+                        let mut offset = scroll.offset();
+                        offset.y = (offset.y + px(menu.autoscroll)).min(px(0.)).max(-scroll.max_offset().y);
+                        scroll.set_offset(offset);
                         // Hints hold stale bounds once the list moved under the pointer.
                         menu.drop_hint = None;
                         cx.notify();
@@ -1283,7 +1366,6 @@ impl Menu {
         }
     }
 
-    /// What the keyboard selection points at, if anything.
     /// What the keyboard selection points at, if anything.
     fn picked(&self, cx: &App) -> Option<Picked> {
         let catalog = self.catalog(cx);
@@ -1305,7 +1387,7 @@ impl Menu {
         let row = rows.get(r)?;
         let item = *row.items()?.0.get(c)?;
         Some(match row {
-            HomeRow::Pins(_) => match self.pin_views(cx).into_iter().nth(item)? {
+            HomeRow::Pins(..) => match self.pin_views(cx).into_iter().nth(item)? {
                 PinView::App(index) => Picked::App(catalog.apps.get(index)?.id.clone()),
                 PinView::Folder { key, .. } => Picked::Folder(key),
             },
@@ -1331,6 +1413,9 @@ impl Menu {
                     .first()
                     .and_then(|&index| catalog.apps.get(index))
                     .map(|app| app.id.clone());
+                if let Some(scroll) = &self.folder_scroll {
+                    scroll.scroll_to_top_of_item(0);
+                }
                 return;
             };
             let next = match key {
@@ -1344,6 +1429,9 @@ impl Menu {
                 .get(next)
                 .and_then(|&index| catalog.apps.get(index))
                 .map(|app| app.id.clone());
+            if let Some(scroll) = &self.folder_scroll {
+                scroll.scroll_to_item(next / FOLDER_COLS);
+            }
             return;
         }
         if !self.query.is_empty() {
@@ -1369,21 +1457,28 @@ impl Menu {
             .filter(|(r, c)| rows.get(*r).and_then(HomeRow::items).is_some_and(|(items, _)| *c < items.len()));
         let Some((r, c)) = current else {
             self.home_sel = next_item_row(&rows, 0, 1).map(|r| (r, 0));
-            self.scroll.set_offset(point(px(0.), px(0.)));
+            self.reset_home_scroll();
             return;
         };
         let (items, cols) = rows[r].items().unwrap();
+        let pane = if self.layout.side_by_side() { Self::all_header_row(&rows) } else { None };
         let vertical = |row: usize, step: isize, times: usize| {
             let mut target = row;
             for _ in 0..times {
                 match next_item_row(&rows, target as isize + step, step) {
-                    Some(t) => target = t,
-                    None => break,
+                    Some(t) if !pane.is_some_and(|split| (t < split) != (row < split)) => target = t,
+                    _ => break,
                 }
             }
             target
         };
         let (nr, nc) = match key {
+            "right" if pane.is_some_and(|split| r < split) => (
+                next_item_row(&rows, pane.unwrap() as isize + 1, 1).unwrap_or(r), 0
+            ),
+            "left" if c == 0 && pane.is_some_and(|split| r > split) => (
+                next_item_row(&rows, 0, 1).filter(|&t| t < pane.unwrap()).unwrap_or(r), 0
+            ),
             "left" if c > 0 => (r, c - 1),
             "left" => match next_item_row(&rows, r as isize - 1, -1) {
                 Some(p) => (p, rows[p].items().unwrap().0.len() - 1),
@@ -1411,11 +1506,11 @@ impl Menu {
         };
         self.home_sel = Some((nr, nc));
         // Show the section header too when entering a section's first row.
-        let first_in_section = nr > 0 && matches!(rows[nr - 1], HomeRow::Header(_));
-        if first_in_section && next_item_row(&rows, 0, 1) == Some(nr) {
-            self.scroll.set_offset(point(px(0.), px(0.)));
+        let follows_title = nr > 0 && matches!(rows[nr - 1], HomeRow::Header(_) | HomeRow::Letter(_));
+        if follows_title && next_item_row(&rows, 0, 1) == Some(nr) {
+            self.pinned_scroll().set_offset(point(px(0.), px(0.)));
         } else {
-            self.scroll.scroll_to_item(if first_in_section && key == "up" { nr - 1 } else { nr });
+            self.reveal_home_row(&rows, if follows_title && key == "up" { nr - 1 } else { nr }, false);
         }
     }
 
@@ -1434,12 +1529,12 @@ impl Menu {
         let Some(all) = Self::all_header_row(&rows) else { return };
         let at_all = self.home_sel.is_some_and(|(row, _)| row > all);
         if at_all {
-            self.scroll.set_offset(point(px(0.), px(0.)));
+            self.pinned_scroll().set_offset(point(px(0.), px(0.)));
             self.home_sel = next_item_row(&rows, 0, 1)
                 .filter(|&row| row < all)
                 .map(|row| (row, 0));
         } else {
-            self.scroll.scroll_to_top_of_item(all);
+            self.reveal_home_row(&rows, all, true);
             self.home_sel = next_item_row(&rows, all as isize + 1, 1).map(|row| (row, 0));
         }
         cx.notify();
@@ -1533,7 +1628,7 @@ impl Menu {
             "home" | "end" if self.open_folder.is_none() => {
                 let rows = self.home_rows(cx);
                 if ks.key == "home" {
-                    self.scroll.set_offset(point(px(0.), px(0.)));
+                    self.reset_home_scroll();
                     self.home_sel = next_item_row(&rows, 0, 1).map(|row| (row, 0));
                 } else {
                     self.scroll.scroll_to_bottom();
@@ -1778,13 +1873,19 @@ impl Menu {
     /// Up to four app icons in a square frame, like an archive folder. 32 px,
     /// the size of an app icon, so labels line up.
     fn folder_glyph(apps: &[usize], catalog: &Catalog) -> AnyElement {
+        Self::folder_glyph_at(apps, catalog, 32.)
+    }
+
+    fn folder_glyph_at(apps: &[usize], catalog: &Catalog, size: f32) -> AnyElement {
+        let mini_size = size * 0.375;
         let mini = |k: usize| match apps.get(k) {
-            Some(&i) => Self::app_icon(&catalog.apps[i], 12.),
-            None => div().size(sp(12.)).into_any_element(),
+            Some(&i) => Self::app_icon(&catalog.apps[i], mini_size),
+            None => div().size(sp(mini_size)).into_any_element(),
         };
         div()
-            .size(sp(32.))
-            .p(sp(3.))
+            .size(sp(size))
+            .flex_none()
+            .p(sp(size * 0.09375))
             .flex()
             .flex_col()
             .justify_between()
@@ -1823,11 +1924,41 @@ impl Menu {
             .into_any_element()
     }
 
+    fn pin_drop_bar(&self, before: bool) -> AnyElement {
+        let spec = self.layout.tile(Section::Pinned);
+        if self.layout == Layout::Folio {
+            return div()
+                .absolute().left(sp(5.)).right(sp(5.)).h(sp(2.))
+                .when(before, |d| d.top(sp(-1.)))
+                .when(!before, |d| d.bottom(sp(-1.)))
+                .bg(accent())
+                .into_any_element();
+        }
+        if self.layout == Layout::Classic {
+            return Self::drop_bar(before);
+        }
+        div()
+            .absolute().top(sp(6.)).h(sp(spec.height - 12.)).w(sp(2.))
+            .when(before, |d| d.left(sp(-1.)))
+            .when(!before, |d| d.right(sp(-1.)))
+            .bg(accent())
+            .into_any_element()
+    }
+
     /// A tile of the "All" grid: click launches, drag pins.
     fn tile(&self, r: usize, c: usize, i: usize, catalog: &Arc<Catalog>, cx: &mut Context<Self>) -> AnyElement {
         let app = &catalog.apps[i];
         let selected = self.home_sel == Some((r, c));
-        Self::tile_frame(("tile", r * GRID_COLS + c), selected, i + 1, Self::app_icon(app, 32.), app.name.clone().into())
+        let spec = self.layout.tile(Section::All);
+        let detail = if spec.style == TileStyle::Directory {
+            app.generic_name.clone().or_else(|| app.comment.clone()).map(SharedString::from)
+        } else {
+            None
+        };
+        self.home_tile_frame(
+            Section::All, ("tile", i), selected, i + 1,
+            TileContent { glyph: Self::app_icon(app, spec.icon), label: app.name.clone().into(), detail, folder: false },
+        )
             .on_click(Self::launch_listener(app.id.clone(), cx))
             .on_mouse_down(MouseButton::Left, Self::press_listener(cx))
             .on_mouse_down(MouseButton::Right, Self::context_listener(app.id.clone(), cx))
@@ -1839,13 +1970,14 @@ impl Menu {
     fn pin_tile(&self, r: usize, c: usize, v: usize, pin: &PinView, catalog: &Arc<Catalog>, cx: &mut Context<Self>) -> AnyElement {
         let selected = self.home_sel == Some((r, c));
         let mark = self.drop_hint.as_ref().map(|h| h.mark);
+        let icon = self.layout.tile(Section::Pinned).icon;
         let (glyph, label, item) = match pin {
             PinView::App(i) => {
                 let app = &catalog.apps[*i];
-                (Self::app_icon(app, 32.), app.name.clone().into(), Self::app_drag(*i, app, false))
+                (Self::app_icon(app, icon), app.name.clone().into(), Self::app_drag(*i, app, false))
             }
             PinView::Folder { key, name, apps } => (
-                Self::folder_glyph(apps, catalog),
+                Self::folder_glyph_at(apps, catalog, icon),
                 name.clone(),
                 DragItem {
                     what: Dragged::Folder(key.clone()),
@@ -1856,15 +1988,18 @@ impl Menu {
             ),
         };
         let view = pin.clone();
-        let mut tile = Self::tile_frame(("pin", v), selected, v + 1, glyph, label)
+        let mut tile = self.home_tile_frame(
+            Section::Pinned, ("pin", v), selected, v + 1,
+            TileContent { glyph, label, detail: None, folder: matches!(pin, PinView::Folder { .. }) },
+        )
             .when(mark == Some(Mark::Into(v)), |d| d.bg(theme::mark_bg()).border_color(accent()))
-            .when(mark == Some(Mark::Before(v)), |d| d.child(Self::drop_bar(true)))
-            .when(mark == Some(Mark::After(v)), |d| d.child(Self::drop_bar(false)))
+            .when(mark == Some(Mark::Before(v)), |d| d.child(self.pin_drop_bar(true)))
+            .when(mark == Some(Mark::After(v)), |d| d.child(self.pin_drop_bar(false)))
             .on_mouse_down(MouseButton::Left, Self::press_listener(cx))
             .on_drag(item, Self::drag_preview(catalog.clone()))
             .on_drag_move(cx.listener(move |menu, ev: &DragMoveEvent<DragItem>, _, cx| {
                 let pos = ev.event.position;
-                if menu.open_folder.is_some() || !ev.bounds.contains(&pos) || !menu.scroll.bounds().contains(&pos) {
+                if menu.open_folder.is_some() || !ev.bounds.contains(&pos) || !menu.pinned_scroll().bounds().contains(&pos) {
                     return;
                 }
                 let hint = menu.pin_hint(v, &view, ev.drag(cx), ev, cx);
@@ -1888,7 +2023,7 @@ impl Menu {
     fn end_zone(&self, el: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
         el.on_drag_move(cx.listener(|menu, ev: &DragMoveEvent<DragItem>, _, cx| {
             let pos = ev.event.position;
-            if menu.open_folder.is_some() || !ev.bounds.contains(&pos) || !menu.scroll.bounds().contains(&pos) {
+            if menu.open_folder.is_some() || !ev.bounds.contains(&pos) || !menu.pinned_scroll().bounds().contains(&pos) {
                 return;
             }
             menu.set_hint(Some(DropHint { at: DropAt::End, mark: Mark::End, bounds: ev.bounds }), cx);
@@ -1902,6 +2037,8 @@ impl Menu {
         let pins = self.pin_views(cx);
         let n_pinned = pins.len();
         let n_apps = catalog.apps.len();
+        let spec = self.layout.spec();
+        let classic = self.layout == Layout::Classic;
         let end_marked = self.drop_hint.as_ref().is_some_and(|h| h.mark == Mark::End);
 
         let mut children: Vec<AnyElement> = Vec::with_capacity(rows.len());
@@ -1917,8 +2054,8 @@ impl Menu {
                             d.child(
                                 div()
                                     .absolute()
-                                    .left(sp(32.))
-                                    .right(sp(32.))
+                                    .left(sp(spec.inset))
+                                    .right(sp(spec.inset))
                                     .top(sp(8.))
                                     .h(sp(1.))
                                     .bg(accent()),
@@ -1930,7 +2067,7 @@ impl Menu {
                 HomeRow::Hint(text) => self
                     .end_zone(
                         div()
-                            .mx(sp(32.))
+                            .mx(sp(spec.inset))
                             .px(sp(14.))
                             .py(sp(14.))
                             .flex_none()
@@ -1942,14 +2079,14 @@ impl Menu {
                         cx,
                     )
                     .into_any_element(),
-                HomeRow::Pins(items) => {
-                    let last_row = items.last() == Some(&(n_pinned - 1)) && items.len() < GRID_COLS;
+                HomeRow::Pins(items, cols) => {
+                    let last_row = items.last() == Some(&(n_pinned - 1)) && items.len() < *cols;
                     let filler = last_row.then(|| {
-                        self.end_zone(div().relative().flex_1().h(sp(TILE_H)), cx)
-                            .when(end_marked, |d| d.child(Self::drop_bar(true)))
+                        self.end_zone(div().relative().flex_1().h(sp(self.layout.tile(Section::Pinned).height)), cx)
+                            .when(end_marked, |d| d.child(self.pin_drop_bar(true)))
                     });
                     div()
-                        .mx(sp(32.))
+                        .mx(sp(spec.inset))
                         .flex()
                         .flex_none()
                         .children(items.iter().enumerate().map(|(c, &v)| self.pin_tile(r, c, v, &pins[v], &catalog, cx)))
@@ -1960,9 +2097,9 @@ impl Menu {
                     let (number, title, count, button): (&'static str, &'static str, usize, Option<AnyElement>) = match section {
                         Section::Pinned => (
                             "01",
-                            "PINNED",
+                            if self.layout == Layout::Folio { "FAVORITES" } else { "PINNED" },
                             n_pinned,
-                            (n_pinned > GRID_COLS * PIN_ROWS).then(|| {
+                            (n_pinned > spec.pins * spec.pin_rows).then(|| {
                                 let expanded = self.pins_expanded;
                                 Self::pill_button(
                                     "pins-more",
@@ -1977,10 +2114,16 @@ impl Menu {
                                 )
                             }),
                         ),
-                        Section::All => ("02", "ALL APPLICATIONS", n_apps, None),
+                        Section::All => (
+                            "02", if self.layout == Layout::Index { "A–Z INDEX" } else { "ALL APPLICATIONS" },
+                            n_apps, None,
+                        ),
                     };
-                    div()
-                        .px(sp(32.))
+                    if !classic {
+                        self.layout_section_header(title, count, button)
+                    } else {
+                        div()
+                        .px(sp(spec.inset))
                         .h(sp(30.))
                         .flex()
                         .flex_none()
@@ -2006,9 +2149,11 @@ impl Menu {
                                 .children(button),
                         )
                         .into_any_element()
+                    }
                 }
-                HomeRow::Tiles(apps) => div()
-                    .mx(sp(32.))
+                HomeRow::Letter(letter) => Self::letter_header(letter, spec.inset),
+                HomeRow::Tiles(apps, _) => div()
+                    .mx(sp(spec.inset))
                     .flex()
                     .flex_none()
                     .children(apps.iter().enumerate().map(|(c, &i)| self.tile(r, c, i, &catalog, cx)))
@@ -2017,20 +2162,43 @@ impl Menu {
             children.push(el);
         }
 
-        div()
-            .id("home-scroll")
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .children(children)
-            .into_any_element()
+        if self.layout.side_by_side() {
+            let all = children.split_off(Self::all_header_row(&rows).expect("all section present"));
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    div().id("home-pins").h_full().w(sp(self.layout.rail_width())).flex_none()
+                        .flex().flex_col().overflow_y_scroll().track_scroll(&self.pin_scroll)
+                        .bg(rgba(0xffffff04)).border_r_1().border_color(theme::rule_strong())
+                        .children(children),
+                )
+                .child(
+                    div().id("home-scroll").flex_1().min_w_0().h_full()
+                        .flex().flex_col().overflow_y_scroll().track_scroll(&self.scroll)
+                        .pt(sp(8.)).children(all),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .id("home-scroll")
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .children(children)
+                .into_any_element()
+        }
     }
 
     fn render_search(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let catalog = self.catalog(cx);
+        let inset = self.layout.spec().inset;
+        let classic = self.layout == Layout::Classic;
+        let palette = self.layout == Layout::Palette;
         let resolved: Vec<(String, usize)> = self
             .results
             .iter()
@@ -2041,7 +2209,7 @@ impl Menu {
                 .flex()
                 .flex_col()
                 .flex_1()
-                .px(sp(32.))
+                .px(sp(inset))
                 .pt(sp(25.))
                 .gap(sp(10.))
                 .child(tracked("NO MATCHES", 9., 1.3, gpui::FontWeight::MEDIUM, text3()))
@@ -2063,14 +2231,14 @@ impl Menu {
             let mut row = div()
                 .id(("result", pos))
                 .relative()
-                .h(sp(if big { 60. } else { ROW_H }))
+                .h(sp(if big { if classic { 60. } else { 51. } } else { ROW_H }))
                 .px(sp(9.))
                 .flex()
                 .flex_none()
                 .items_center()
                 .gap(sp(9.))
-                .when(selected, |d| d.bg(hover_bg()))
-                .hover(|s| s.bg(hover_bg()))
+                .when(selected, |d| d.bg(if palette { theme::paper() } else { hover_bg() }))
+                .hover(move |s| s.bg(if palette && selected { theme::paper() } else { hover_bg() }))
                 .active(|s| s.bg(press_bg()))
                 .on_click(Self::launch_listener(app_id.clone(), cx))
                 .on_mouse_down(MouseButton::Right, Self::context_listener(app_id, cx))
@@ -2079,7 +2247,7 @@ impl Menu {
                         .w(sp(17.))
                         .flex_none()
                         .text_size(sp(8.))
-                        .text_color(if selected { accent() } else { text3() })
+                        .text_color(if selected && palette { theme::on_paper() } else if selected { accent() } else { text3() })
                         .child(format!("{:02}", pos + 1)),
                 )
                 .child(Self::app_icon(app, if big { 30. } else { 22. }))
@@ -2092,12 +2260,17 @@ impl Menu {
                             div()
                                 .text_size(sp(if big { 12. } else { 11. }))
                                 .when(big, |d| d.font_weight(gpui::FontWeight::MEDIUM))
+                                .when(selected && palette, |d| d.text_color(theme::on_paper()))
                                 .truncate()
                                 .child(app.name.clone()),
                         ),
                 );
             if selected {
-                row = row.children(theme::brackets(text1(), sp(6.).into(), sp(1.).into()));
+                if palette {
+                    row = row.child(div().absolute().left_0().top_0().bottom_0().w(sp(3.)).bg(accent()));
+                } else {
+                    row = row.children(theme::brackets(text1(), sp(6.).into(), sp(1.).into()));
+                }
             }
             row
         };
@@ -2118,10 +2291,17 @@ impl Menu {
             .enumerate()
             .map(|(k, (id, i))| row(k + 1, id.clone(), *i, false, cx))
             .collect();
+        let results_width = match self.layout {
+            Layout::Classic => 272.,
+            Layout::Palette => 0.,
+            Layout::Index => 224.,
+            Layout::Deck => 305.,
+            Layout::Folio => self.layout.rail_width(),
+        };
         let left = div()
             .id("results")
-            .w(sp(272.))
-            .flex_none()
+            .when(palette, |d| d.flex_1().min_h_0())
+            .when(!palette, |d| d.w(sp(results_width)).flex_none())
             .flex()
             .flex_col()
             .overflow_y_scroll()
@@ -2137,7 +2317,7 @@ impl Menu {
         let action = |id: &'static str, number: usize, icon: &'static str, label: &'static str| {
             div()
                 .id(id)
-                .h(sp(34.))
+                .h(sp(if classic { 34. } else { 30. }))
                 .px(sp(8.))
                 .flex()
                 .items_center()
@@ -2149,13 +2329,58 @@ impl Menu {
                 .active(|s| s.bg(press_bg()).border_color(accent()))
                 .child(div().w(sp(16.)).flex_none().text_size(sp(8.)).text_color(text3()).child(format!("{number:02}")))
                 .child(svg().path(icon).size(sp(13.)).flex_none().text_color(text2()))
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
         };
+        let pin_label = match (classic, pinned) {
+            (true, true) => "Открепить от начального экрана",
+            (true, false) => "Закрепить на начальном экране",
+            (false, true) => "Открепить",
+            (false, false) => "Закрепить",
+        };
+        let pin_icon = if pinned { assets::UNPIN } else { assets::PIN };
+        let pin = action("pin", 2, pin_icon, pin_label).on_click({
+            let pin_id = chosen_id.clone();
+            cx.listener(move |menu, _, _, cx| menu.toggle_pin(&pin_id, cx))
+        });
+        let open = action("open", 1, assets::OPEN, "Открыть")
+            .on_click(Self::launch_listener(chosen_id, cx));
+        if palette {
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .px(sp(inset))
+                .pt(sp(5.))
+                .pb(sp(8.))
+                .child(left)
+                .child(
+                    div()
+                        .mt(sp(8.))
+                        .px(sp(7.))
+                        .py(sp(4.))
+                        .h(sp(44.))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(sp(6.))
+                        .border_t_1()
+                        .border_color(theme::rule_strong())
+                        .child(Self::app_icon(app, 22.))
+                        .child(div().min_w_0().flex_1().truncate().text_size(sp(11.)).child(app.name.clone()))
+                        .child(open.flex_none())
+                        .child(pin.flex_none()),
+                )
+                .into_any_element();
+        }
         let preview = div()
+            .id("search-dossier")
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .flex()
             .flex_col()
+            .when(!classic, |d| d.overflow_y_scroll())
             .bg(rgba(0x00000026))
             .border_1()
             .border_color(theme::rule_strong())
@@ -2166,10 +2391,11 @@ impl Menu {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .pt(sp(24.))
-                    .pb(sp(18.))
-                    .gap(sp(9.))
-                    .child(Self::app_icon(app, 56.))
+                    .flex_none()
+                    .pt(sp(if classic { 24. } else { 13. }))
+                    .pb(sp(if classic { 18. } else { 11. }))
+                    .gap(sp(if classic { 9. } else { 5. }))
+                    .child(Self::app_icon(app, if classic { 56. } else { 44. }))
                     .child(
                         div()
                             .px(sp(14.))
@@ -2178,28 +2404,10 @@ impl Menu {
                             .text_center()
                             .child(app.name.clone()),
                     )
-                    .child(tracked("APPLICATION", 8., 1.2, gpui::FontWeight::NORMAL, text3())),
+                    .when(classic, |d| d.child(tracked("APPLICATION", 8., 1.2, gpui::FontWeight::NORMAL, text3()))),
             )
             .child(div().h(sp(1.)).bg(stroke()))
-            .child(
-                div()
-                    .p(sp(7.))
-                    .flex()
-                    .flex_col()
-                    .child(action("open", 1, assets::OPEN, "Открыть").on_click(Self::launch_listener(chosen_id.clone(), cx)))
-                    .child(
-                        action(
-                            "pin",
-                            2,
-                            if pinned { assets::UNPIN } else { assets::PIN },
-                            if pinned { "Открепить от начального экрана" } else { "Закрепить на начальном экране" },
-                        )
-                        .on_click({
-                            let pin_id = chosen_id.clone();
-                            cx.listener(move |menu, _, _, cx| menu.toggle_pin(&pin_id, cx))
-                        }),
-                    ),
-            )
+            .child(div().p(sp(7.)).flex().flex_none().flex_col().child(open).child(pin))
             .when_some(app.comment.clone(), |d, comment| {
                 d.child(
                     div()
@@ -2214,7 +2422,8 @@ impl Menu {
             .child(
                 div()
                     .mt_auto()
-                    .h(sp(32.))
+                    .h(sp(if classic { 32. } else { 26. }))
+                    .flex_none()
                     .px(sp(12.))
                     .flex()
                     .items_center()
@@ -2231,7 +2440,7 @@ impl Menu {
             .flex_1()
             .min_h_0()
             .gap(sp(14.))
-            .px(sp(32.))
+            .px(sp(inset))
             .pt(sp(14.))
             .pb(sp(16.))
             .child(left)
@@ -2240,12 +2449,13 @@ impl Menu {
     }
 
     fn render_footer(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let spec = self.layout.spec();
         let user = self.shell.read(cx).user.clone();
         let initial: String = user.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
         div()
-            .h(sp(56.))
+            .h(sp(spec.footer))
             .flex_none()
-            .px(sp(32.))
+            .px(sp(spec.inset))
             .flex()
             .items_center()
             .justify_between()
@@ -2275,9 +2485,19 @@ impl Menu {
                             .flex_col()
                             .gap(sp(1.))
                             .child(tracked("SESSION", 9., 1.2, gpui::FontWeight::NORMAL, text3()))
-                            .child(div().text_size(sp(11.)).text_color(text1()).child(user)),
+                            .child(div().text_size(sp(11.)).text_color(text1()).truncate().child(user)),
                     ),
             )
+            .when(self.layout == Layout::Palette, |d| {
+                d.child(
+                    div().flex_none().mx(sp(9.)).flex().gap(sp(13.)).items_center()
+                        .children([("↑↓", "выбор"), ("Enter", "открыть"), ("Esc", "назад")].into_iter().map(|(key, action)| {
+                            div().flex().items_center().gap(sp(4.)).text_size(sp(9.))
+                                .child(div().text_color(text1()).child(key))
+                                .child(div().text_color(text2()).child(action))
+                        })),
+                )
+            })
             .child(
                 div()
                     .id("power")
@@ -2356,7 +2576,7 @@ impl Menu {
 
     /// The open folder over the panel: a name you can click to edit, and its apps.
     /// Dragging an app past the folder's edge closes it, so the app can go anywhere.
-    fn render_folder(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_folder(&mut self, panel_height: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
         let catalog = self.catalog(cx);
         let (v, view) = self.resolved_open_folder(cx)?;
         let PinView::Folder { name, apps, .. } = view else { return None };
@@ -2433,13 +2653,24 @@ impl Menu {
         let mut grid = Vec::new();
         let mut tiles = tiles.into_iter().peekable();
         while tiles.peek().is_some() {
-            grid.push(div().flex().children(tiles.by_ref().take(FOLDER_COLS)));
+            grid.push(div().flex().flex_none().children(tiles.by_ref().take(FOLDER_COLS)));
         }
 
+        let (grid, top) = match &self.folder_scroll {
+            Some(scroll) => (
+                div().id("folder-grid").p(sp(15.)).min_h_0().flex().flex_col()
+                    .overflow_y_scroll().track_scroll(scroll).children(grid).into_any_element(),
+                (panel_height * 0.12).min(100.),
+            ),
+            None => (div().p(sp(16.)).flex().flex_col().children(grid).into_any_element(), 100.),
+        };
         let folder = div()
             .id("folder")
             .occlude()
             .w(sp(FOLDER_COLS as f32 * TILE_W + 32.))
+            .when(self.folder_scroll.is_some(), |d| {
+                d.max_h(sp(panel_height - top - 14.)).flex_none()
+            })
             .flex()
             .flex_col()
             .bg(flyout_bg())
@@ -2451,6 +2682,7 @@ impl Menu {
                 div()
                     .h(sp(36.))
                     .px(sp(12.))
+                    .flex_none()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2458,7 +2690,7 @@ impl Menu {
                     .border_color(stroke())
                     .child(title),
             )
-            .child(div().p(sp(16.)).flex().flex_col().children(grid))
+            .child(grid)
             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
             // Occluding elements hide the root from drops, so they take drops themselves.
             .on_drop(cx.listener(|menu, item: &DragItem, window, cx| menu.finish_drag(item, window, cx)))
@@ -2481,7 +2713,7 @@ impl Menu {
                 .flex()
                 .flex_col()
                 .items_center()
-                .pt(sp(100.))
+                .pt(sp(top))
                 .bg(rgba(0x00000066))
                 .on_drop(cx.listener(|menu, item: &DragItem, window, cx| menu.finish_drag(item, window, cx)))
                 .on_mouse_down(
@@ -2553,7 +2785,9 @@ impl Menu {
                         }),
                     ),
             )
-            .child(div().absolute().right(sp(32.)).bottom(sp(58.)).w(sp(248.)).child(contents))
+            .child(div().absolute()
+                .right(sp(self.layout.spec().inset)).bottom(sp(self.layout.spec().footer + 2.))
+                .w(sp(248.)).child(contents))
             .into_any_element()
     }
 
@@ -2608,10 +2842,12 @@ impl Render for Menu {
         let viewport = window.viewport_size();
         let bar_margin = px(crate::bar::menu_margin());
         let requested = f32::from_bits(CONFIGURED_SCALE.load(Ordering::Relaxed));
-        UI_SCALE.store(
-            fit_scale(requested, f32::from(viewport.width), f32::from(viewport.height), f32::from(bar_margin)).to_bits(),
-            Ordering::Relaxed,
+        let (scale, fitted_height) = self.layout.fit(
+            requested, f32::from(viewport.width), f32::from(viewport.height), f32::from(bar_margin),
         );
+        let height = self.layout.content_height(fitted_height, (!self.query.is_empty()).then_some(self.results.len()));
+        let spec = self.layout.spec();
+        UI_SCALE.store(scale.to_bits(), Ordering::Relaxed);
 
         // Text without an explicit size and line heights follow the same zoom.
         window.set_rem_size(sp(16.));
@@ -2622,7 +2858,7 @@ impl Render for Menu {
             self.render_home(cx).into_any_element()
         };
         let folder = match self.open_folder {
-            Some(_) if self.query.is_empty() => self.render_folder(cx),
+            Some(_) if self.query.is_empty() => self.render_folder(height, cx),
             _ => None,
         };
         if self.open_folder.is_some() && folder.is_none() {
@@ -2640,8 +2876,8 @@ impl Render for Menu {
 
         let panel = div()
             .relative()
-            .w(sp(PANEL_W))
-            .h(sp(PANEL_H))
+            .w(sp(spec.width))
+            .h(sp(height))
             .flex()
             .flex_col()
             .bg(panel_bg(self.shell.read(cx).opacity))
@@ -2657,8 +2893,8 @@ impl Render for Menu {
                     menu.close(window, cx);
                 }
             }))
-            .child(self.render_header())
-            .child(self.render_search_box(cx))
+            .child(self.layout_header(cx))
+            .child(self.layout_search_box(cx))
             .child(body)
             .child(self.render_footer(cx))
             .children(folder)
@@ -2666,9 +2902,9 @@ impl Render for Menu {
             // The registration marks sit just inside the frame, over the surface but under
             // the flyouts that are anchored outside it.
             .child(theme::crosshair(sp(11.), sp(11.), theme::rule_strong()))
-            .child(theme::crosshair(sp(PANEL_W - 11.), sp(11.), theme::rule_strong()))
-            .child(theme::crosshair(sp(11.), sp(PANEL_H - 11.), theme::rule_strong()))
-            .child(theme::crosshair(sp(PANEL_W - 11.), sp(PANEL_H - 11.), theme::rule_strong()));
+            .child(theme::crosshair(sp(spec.width - 11.), sp(11.), theme::rule_strong()))
+            .child(theme::crosshair(sp(11.), sp(height - 11.), theme::rule_strong()))
+            .child(theme::crosshair(sp(spec.width - 11.), sp(height - 11.), theme::rule_strong()));
 
         div()
             .id("root")
@@ -2687,8 +2923,15 @@ impl Render for Menu {
             .size_full()
             .flex()
             .flex_col()
-            .items_center()
-            .justify_end()
+            .when(self.layout == Layout::Index, |d| d.items_start().pl(sp(8.)))
+            .when(self.layout != Layout::Index, |d| d.items_center())
+            .when(self.layout == Layout::Palette, |d| {
+                // Center the normal panel once; a short result list shrinks from the
+                // bottom so the cursor and input stay fixed while you type.
+                let spare = viewport.height - bar_margin - sp(fitted_height + GAP_ABOVE_BAR);
+                d.justify_start().pt(spare.max(px(0.)) / 2.)
+            })
+            .when(self.layout != Layout::Palette, |d| d.justify_end())
             // The bar's height is panel padding when auto-hide removes its exclusive
             // zone; a layer-shell bottom margin makes Hyprland center the full-anchored
             // overlay vertically instead, pushing the panel down into the bar.
@@ -2721,11 +2964,18 @@ mod tests {
 
     #[test]
     fn fit_keeps_panel_inside_the_configured_output() {
-        assert_eq!(fit_scale(1.25, 1920., 1080., 40.), 1.25);
-        assert_eq!(fit_scale(1., 0., 0., 40.), 1.);
-        let zoom = fit_scale(1.25, 680., 540., 40.);
-        assert!(PANEL_W * zoom <= 680.);
-        assert!((PANEL_H + GAP_ABOVE_BAR) * zoom + 40. <= 540.);
+        assert_eq!(Layout::Classic.fit(1.25, 1920., 1080., 40.), (1.25, 720.));
+        assert_eq!(Layout::Classic.fit(1., 0., 0., 40.), (1., 720.));
+        for layout in [Layout::Classic, Layout::Palette, Layout::Index, Layout::Deck, Layout::Folio] {
+            for (width, height) in [(720., 540.), (480., 360.)] {
+                let (zoom, panel_h) = layout.fit(1.25, width, height, 40.);
+                assert!(layout.spec().width * zoom + 15.99 * zoom <= width);
+                assert!((panel_h + GAP_ABOVE_BAR) * zoom + 40. <= height);
+                assert!(panel_h + 0.01 >= layout.spec().min_height);
+            }
+        }
+        assert_eq!(Layout::Palette.fit(1., 720., 500., 0.).0, 1.);
+        assert_eq!(Layout::Index.fit(1., 720., 500., 0.).0, 1.);
     }
 
     fn app(id: &str) -> AppEntry {
@@ -2741,6 +2991,38 @@ mod tests {
 
     fn state(pinned: Vec<Pin>) -> State {
         State { version: 3, pinned, recent: Vec::new() }
+    }
+
+    #[test]
+    fn layout_is_opt_in_and_keeps_all_catalog_entries() {
+        assert_eq!(Layout::parse(None), Layout::Classic);
+        assert_eq!(Layout::parse(Some("unknown")), Layout::Classic);
+        let catalog = catalog(&["Android", "Ark", "Browser", "Telegram", "Ёж"]);
+        let state = state(vec![Pin::App("Browser".into()), Pin::App("Telegram".into())]);
+        for (setting, layout) in [("classic", Layout::Classic), ("palette", Layout::Palette),
+                                 ("index", Layout::Index), ("deck", Layout::Deck), ("folio", Layout::Folio)] {
+            assert_eq!(Layout::parse(Some(setting)), layout);
+            let rows = home_rows_for(&catalog, &state, true, layout);
+            let mut pins = Vec::new();
+            let mut apps = Vec::new();
+            for row in rows {
+                match row {
+                    HomeRow::Pins(items, cols) => { assert!(items.len() <= cols); pins.extend(items); }
+                    HomeRow::Tiles(items, cols) => { assert!(items.len() <= cols); apps.extend(items); }
+                    _ => assert!(row.items().is_none()),
+                }
+            }
+            assert_eq!(pins, [0, 1]);
+            assert_eq!(apps, [0, 1, 2, 3, 4]);
+        }
+        let rows = home_rows_for(&catalog, &state, false, Layout::Index);
+        let letters: Vec<_> = rows.iter().filter_map(|row| match row {
+            HomeRow::Letter(letter) => Some(letter.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(letters, ["A", "B", "T", "Ё"]);
+        assert!(Layout::Palette.content_height(466., Some(1)) < 466.);
+        assert_eq!(Layout::Palette.content_height(466., None), 466.);
     }
 
     #[test]
@@ -2825,11 +3107,11 @@ mod tests {
             pins.push(Pin::App(id.into()));
         }
         let partial = state(pins.clone());
-        assert!(!has_end_zone(&home_rows_for(&catalog, &partial, false)));
+        assert!(!has_end_zone(&home_rows_for(&catalog, &partial, false, Layout::Classic)));
 
         pins.push(Pin::App("f".into()));
         let six = state(pins.clone());
-        let rows = home_rows_for(&catalog, &six, false);
+        let rows = home_rows_for(&catalog, &six, false, Layout::Classic);
         assert!(has_end_zone(&rows));
         assert!(rows.iter().all(|row| !matches!(row, HomeRow::EndZone(_)) || row.items().is_none()));
 
@@ -2837,9 +3119,9 @@ mod tests {
             pins.push(Pin::App("a".into()));
         }
         let twelve = state(pins.clone());
-        assert!(has_end_zone(&home_rows_for(&catalog, &twelve, false)));
+        assert!(has_end_zone(&home_rows_for(&catalog, &twelve, false, Layout::Classic)));
         pins.push(Pin::App("b".into()));
         let thirteen = state(pins);
-        assert!(!has_end_zone(&home_rows_for(&catalog, &thirteen, true)));
+        assert!(!has_end_zone(&home_rows_for(&catalog, &thirteen, true, Layout::Classic)));
     }
 }

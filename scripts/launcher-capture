@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Render RSHELL with a synthetic catalogue and no desktop connections."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+
+sys.dont_write_bytecode = True
+import ui_lab
+
+ROOT = Path(__file__).resolve().parents[1]
+ICONS = Path("/usr/share/icons/breeze/apps/48")
+BACKDROP = ROOT / "docs/showcase/graphite.jpg"
+APPS = {
+    "code": ("VS Code", "Code editor", "com.visualstudio.code", "Development"),
+    "konsole": ("Terminal", "Terminal emulator", "utilities-terminal", "System"),
+    "web": ("Browser", "Web browser", "internet-web-browser", "Network"),
+    "files": ("Files", "File manager", "system-file-manager", "System"),
+    "notes": ("Notes", "Markdown notebook", "QOwnNotes", "Office"),
+    "org.telegram.desktop": ("Telegram", "Desktop messenger", "org.telegram.desktop", "Network"),
+    "blender": ("Blender", "3D creation", "blender", "Graphics"),
+    "gimp": ("GIMP", "Image editor", "gimp", "Graphics"),
+    "okular": ("Okular", "Document viewer", "org.kde.okular", "Office"),
+    "vlc": ("VLC", "Media player", "vlc", "AudioVideo"),
+    "calc": ("Calc", "Spreadsheet", "libreoffice-calc", "Office"),
+    "screenshot": ("Spectacle", "Screenshots", "spectacle", "Utility"),
+    "ark": ("Ark", "Archive manager", "ark", "Utility"),
+    "calculator": ("Calculator", "Desktop calculator", "accessories-calculator", "Utility"),
+    "studio": ("Android Studio", "Android IDE", "android-studio", "Development"),
+    "darkroom": ("Darktable", "Photo workflow", "darktable", "Graphics"),
+    "monitor": ("System Monitor", "Process viewer", "utilities-system-monitor", "System"),
+}
+PINS = [
+    "code", "konsole", {"name": "Design", "apps": ["blender", "gimp", "darkroom"]}, "files", "web",
+    "notes", "okular", "vlc", "calc", "ark", "screenshot", "calculator",
+]
+WINDOWS = [
+    ("0xa1", "code", "README.md · RSHELL", 1),
+    ("0xa2", "web", "Wayland documentation", 1),
+    ("0xa3", "konsole", "Terminal", 1),
+    ("0xa4", "org.telegram.desktop", "Telegram", 1),
+    ("0xb1", "blender", "Scene · RSHELL", 2),
+    ("0xb2", "gimp", "Workspace", 2),
+    ("0xc1", "notes", "Project notes", 4),
+]
+original = ui_lab.make_fixtures
+def demo_fixtures(directory, *args, **kwargs):
+    mock = original(directory, *args, **kwargs)
+    entries = directory / "data/applications"
+    for old in entries.glob("sample-*.desktop"):
+        old.unlink()
+    for appid, (name, generic, icon_name, category) in APPS.items():
+        icon = ICONS / f"{icon_name}.svg"
+        if not icon.is_file():
+            icon = directory / f"{appid}.svg"
+            color = ("#81a8bb", "#e7a65a", "#a4bf80")[list(APPS).index(appid) % 3]
+            icon.write_text(f'<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><rect x="4" y="4" width="40" height="40" rx="8" fill="{color}"/><path d="M24 13l11 11-11 11-11-11z" fill="#222"/></svg>')
+        (entries / f"{appid}.desktop").write_text(
+            f"[Desktop Entry]\nType=Application\nName={name}\nGenericName={generic}\n"
+            f"Comment={generic}\nExec=/bin/true\nIcon={icon}\n"
+            f"Categories={category};\nStartupWMClass={appid}\n"
+        )
+    (directory / "state/rshell/start-menu.json").write_text(json.dumps({
+        "version":3, "pinned":PINS, "recent":[]
+    }))
+    fixture = json.loads(mock.read_text())
+    fixture["clients"] = [
+        {"address":address, "mapped":True, "hidden":False, "class":app_id,
+         "initialClass":app_id, "title":title, "workspace":{"id":ws, "name":str(ws)},
+         "monitor":0, "fullscreen":0, "pid":1}
+        for address, app_id, title, ws in WINDOWS
+    ]
+    fixture["workspaces"] = [
+        {"id":ws, "name":str(ws), "monitor":"HEADLESS-1",
+         "windows":sum(1 for row in WINDOWS if row[-1]==ws)}
+        for ws in [1,2,4]
+    ]
+    fixture["activewindow"] = "0xa1"
+    fixture["urgent"] = []
+    fixture["keymap"] = "Russian"
+    mock.write_text(json.dumps(fixture))
+    return mock
+
+
+LAYOUTS = ("classic", "palette", "index", "deck", "folio")
+FRAMES = ("home.png", "search.png", "query-0.png", "query-1.png", "cleared.png",
+          "bar-1.png", "bar-2.png", "bar-4.png", "bar-home.png", "folder-overflow.png")
+# Copy only graphics/fonts inputs into the process that makes public images.
+RENDER_ENV = {"PATH", "LD_LIBRARY_PATH", "VK_DRIVER_FILES", "VK_ICD_FILENAMES", "WGPU_BACKEND",
+              "LIBGL_ALWAYS_SOFTWARE", "LIBGL_DRIVERS_PATH", "__EGL_VENDOR_LIBRARY_FILENAMES",
+              "FONTCONFIG_FILE", "FONTCONFIG_PATH"}
+
+
+def parse_size(raw):
+    size = re.fullmatch(r"([0-9]{3,4})x([0-9]{3,4})", raw)
+    if not size or not (480 <= int(size[1]) <= 3840 and 360 <= int(size[2]) <= 2160):
+        raise argparse.ArgumentTypeError("must be WIDTHxHEIGHT within 480x360 to 3840x2160")
+    return tuple(map(int, size.groups()))
+
+
+def build_renderer(tmp):
+    source_copy = tmp / "source"
+    source_copy.mkdir()
+    for file in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
+        shutil.copyfile(ROOT / file, source_copy / file)
+    shutil.copytree(ROOT / "crates", source_copy / "crates")
+    with (source_copy / "Cargo.toml").open("rb") as f:
+        version = tomllib.load(f)["workspace"]["dependencies"]["gpui"]["version"]
+
+    crate = source_copy / "crates/start-menu"
+    manifest = crate / "Cargo.toml"
+    content = manifest.read_text()
+    if "[dependencies]\n" not in content:
+        raise RuntimeError("capture runner could not find the start-menu dependencies")
+    manifest.write_text(content.replace("[dependencies]\n", f'''[dependencies]
+gpui_wgpu = {{ package = "gpui-fast-wgpu", version = "{version}", default-features = false }}
+''', 1) + '''
+[[bin]]
+name = "launcher-capture"
+path = "src/launcher-capture.rs"
+''')
+
+    scripts = ROOT / "scripts"
+    source = crate / "src"
+    for module in ("ui", "bar"):
+        with (source / f"{module}.rs").open("a") as sink:
+            sink.write("\n" + (scripts / f"launcher-capture-{module}.rs").read_text())
+    mods = [line for line in (source / "main.rs").read_text().splitlines()
+            if re.fullmatch(r"mod \w+;", line)]
+    (source / "launcher-capture.rs").write_text(
+        "#![allow(dead_code)]\n" + "\n".join(mods) + "\n" +
+        (scripts / "launcher-capture-main.rs").read_text())
+    target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target/launcher-capture").resolve()
+    target.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["cargo", "build", "--bin", "launcher-capture", "--features",
+                    "gpui_platform/test-support", "--target-dir", target],
+                   cwd=source_copy, check=True)
+    return target / "debug/launcher-capture"
+
+
+def render(renderer, tmp, layout, width, height, out, background):
+    with tempfile.TemporaryDirectory(prefix=f"fixture-{layout}-", dir=tmp) as directory:
+        fixture = Path(directory)
+        fixture_file = demo_fixtures(fixture, width, height, "bar-normal", {},
+                                     {"layout": layout, "user_name": "WORKSTATION", "opacity": .95})
+        runtime = fixture / "runtime"
+        runtime.mkdir(mode=0o700)
+        env = {key: value for key, value in os.environ.items() if key in RENDER_ENV}
+        mesa = os.environ.get("RSHELL_LAB_MESA_DIR")
+        if mesa and not ("VK_DRIVER_FILES" in env or "VK_ICD_FILENAMES" in env):
+            base = Path(mesa)
+            lvp = next(iter(sorted((base / "share/vulkan/icd.d").glob("lvp_icd*.json"))), None)
+            if lvp:
+                env["VK_DRIVER_FILES"] = str(lvp)
+                env.setdefault("LIBGL_DRIVERS_PATH", str(base / "lib/dri"))
+                env.setdefault("__EGL_VENDOR_LIBRARY_FILENAMES", str(base / "share/glvnd/egl_vendor.d/50_mesa.json"))
+        fontconfig = os.environ.get("RSHELL_LAB_FONTCONFIG_FILE")
+        if fontconfig:
+            env.setdefault("FONTCONFIG_FILE", fontconfig)
+        for key, subdir in {"HOME": ".", "XDG_CONFIG_HOME": "config", "XDG_CONFIG_DIRS": "config",
+                            "XDG_STATE_HOME": "state", "XDG_DATA_HOME": "data", "XDG_DATA_DIRS": "data",
+                            "XDG_CACHE_HOME": "cache", "XDG_RUNTIME_DIR": "runtime"}.items():
+            env[key] = str(fixture / subdir)
+        env.update(LC_ALL="C.UTF-8", USER="workstation",
+                   DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime}/no-bus",
+                   DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={runtime}/no-bus")
+        argv = [renderer, fixture_file, out, str(width), str(height)]
+        if background:
+            argv.append(background)
+        print(f"rendering {layout} at {width}x{height}: {out}", flush=True)
+        subprocess.run(argv, env=env, check=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--layout", choices=(*LAYOUTS, "all"), default="classic")
+    parser.add_argument("--size", type=parse_size, action="append", metavar="WIDTHxHEIGHT",
+                        help="full screen size (default 1152x820); repeat to render multiple sizes")
+    parser.add_argument("--output", type=Path, required=True)
+    backdrop = parser.add_mutually_exclusive_group()
+    backdrop.add_argument("--background", type=Path, help="override the showcase backdrop with a public PNG or JPEG")
+    backdrop.add_argument("--plain", action="store_true", help="render over a solid black background")
+    args = parser.parse_args()
+    sizes = tuple(dict.fromkeys(args.size or [(1152, 820)]))
+    layouts = LAYOUTS if args.layout == "all" else (args.layout,)
+    background = args.background.resolve(strict=True) if args.background else (
+        BACKDROP if not args.plain and BACKDROP.is_file() else None
+    )
+    root = args.output.resolve()
+    batch = len(layouts) > 1 or len(sizes) > 1
+    jobs = [(layout, width, height, root / f"{width}x{height}" / layout if batch else root)
+            for width, height in sizes for layout in layouts]
+    for _, _, _, out in jobs:
+        if any((out / frame).exists() or (out / frame).is_symlink() for frame in FRAMES):
+            parser.error(f"{out} contains existing capture files")
+    with tempfile.TemporaryDirectory(prefix="rshell-capture-") as directory:
+        tmp = Path(directory)
+        renderer = build_renderer(tmp)
+        for layout, width, height, out in jobs:
+            out.mkdir(parents=True, exist_ok=True)
+            render(renderer, tmp, layout, width, height, out, background)
+
+
+if __name__ == "__main__":
+    main()
