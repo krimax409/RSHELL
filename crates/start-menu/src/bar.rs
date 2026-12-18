@@ -1235,7 +1235,7 @@ impl BarView {
                 cx.background_executor().timer(delay).await;
                 delay = PREVIEW_WARM_INTERVAL;
                 let targets = match this.update(cx, |view, cx| {
-                    if view.preview.is_some() {
+                    if view.preview.is_some() || view.live.is_some() {
                         return None;
                     }
                     let model = view.model.read(cx);
@@ -1271,8 +1271,18 @@ impl BarView {
                 };
                 let (ids, max) = targets;
                 for stable_id in ids {
-                    let shot = match this.update(cx, |view, cx| view.model.read(cx).capture.request(&stable_id, max)) {
-                        Ok(shot) => shot,
+                    let shot = match this.update(cx, |view, cx| {
+                        let model = view.model.read(cx);
+                        // A shot can take long enough for a menu or live card to open.
+                        // Let the in-flight shot finish; do not queue the rest ahead
+                        // of foreground capture requests.
+                        if model.menu_open || view.preview.is_some() || view.live.is_some() {
+                            return None;
+                        }
+                        Some(model.capture.request(&stable_id, max))
+                    }) {
+                        Ok(Some(shot)) => shot,
+                        Ok(None) => break,
                         Err(_) => return,
                     };
                     let Some(shot) = shot else { continue };

@@ -1,7 +1,7 @@
 name: RSHELL paired benchmark
 on:
   push:
-    branches: ["bench/**", "!bench/profile/**"]
+    branches: ["bench/**", "!bench/profile/**", "!bench/residency/**"]
     paths:
       - ".github/workflows/benchmark.yml"
       - ".cargo/**"
@@ -22,6 +22,13 @@ on:
         type: number
         default: 8
 
+  workflow_call:
+    inputs:
+      baseline_sha:
+        description: Exact commit for a stacked experiment; defaults to main
+        type: string
+        required: false
+
 permissions:
   contents: read
 
@@ -36,6 +43,7 @@ jobs:
     timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: "0"
+      PINNED_BASE_SHA: ${{ inputs.baseline_sha || '' }}
       BENCH_PAIRS: ${{ inputs.pairs || 8 }}
       BENCH_MODE: ${{ (inputs.mode == 'quick' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/bench/quick/'))) && 'quick' || 'full' }}
     steps:
@@ -56,11 +64,19 @@ jobs:
           python3 -B scripts/test_bench_gpu.py
           python3 -B scripts/test_bench_github.py
           python3 -B scripts/bench_github.py --preflight
-      - name: Resolve main and candidate revisions
+      - name: Resolve base and candidate revisions
         id: revisions
+        shell: bash
         run: |
-          git fetch --no-tags --depth=1 origin refs/heads/main:refs/remotes/origin/main
-          base="$(git rev-parse refs/remotes/origin/main)"
+          if [[ -n "$PINNED_BASE_SHA" ]]; then
+            [[ "$PINNED_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+            git fetch --no-tags --depth=1 origin "$PINNED_BASE_SHA"
+            base="$(git rev-parse FETCH_HEAD)"
+            test "$base" = "$PINNED_BASE_SHA"
+          else
+            git fetch --no-tags --depth=1 origin refs/heads/main:refs/remotes/origin/main
+            base="$(git rev-parse refs/remotes/origin/main)"
+          fi
           candidate="$(git rev-parse HEAD)"
           test "$candidate" = "$GITHUB_SHA"
           test "$base" != "$candidate"
