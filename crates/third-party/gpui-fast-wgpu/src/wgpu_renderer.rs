@@ -385,6 +385,7 @@ impl WgpuRenderer {
                 Ok(renderer) => {
                     crate::fast::wgpu_context::note_gpu_context(&gpu_context);
                     *gpu_context.borrow_mut() = Some(context);
+                    eprintln!("RSHELL-RESEARCH-ROUTE: vulkan-only");
                     return Ok(renderer);
                 }
                 Err(error) => {
@@ -435,7 +436,7 @@ impl WgpuRenderer {
 
         let atlas = Arc::new(WgpuAtlas::from_context(context));
 
-        Self::new_internal(
+        let result = Self::new_internal(
             Some(Rc::clone(&gpu_context)),
             context,
             surface,
@@ -443,7 +444,12 @@ impl WgpuRenderer {
             surface_configured,
             compositor_gpu,
             atlas,
-        )
+        );
+        #[cfg(target_os = "linux")]
+        if surface_configured && result.is_ok() {
+            eprintln!("RSHELL-RESEARCH-ROUTE: mixed");
+        }
+        result
     }
 
     #[cfg(target_os = "linux")]
@@ -1301,6 +1307,17 @@ impl WgpuRenderer {
         }
 
         core.resources.queue.present(frame);
+        #[cfg(target_os = "linux")]
+        {
+            static FIRST_PRESENT: std::sync::Once = std::sync::Once::new();
+            FIRST_PRESENT.call_once(|| {
+                let info = &core.adapter_info;
+                eprintln!(
+                    "RSHELL-RESEARCH-PRESENT: backend={:?} type={:?} vendor={:04x} device={:04x} name={:?} driver={:?}",
+                    info.backend, info.device_type, info.vendor, info.device, info.name, info.driver,
+                );
+            });
+        }
         #[cfg(not(target_family = "wasm"))]
         if core.atlas.take_dropped_textures() {
             core.atlas.schedule_reclaim_poll();

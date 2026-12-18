@@ -175,8 +175,16 @@ impl WgpuContext {
             config,
             compositor_gpu,
             reject_software,
-            wgpu::MemoryHints::Manual {
-                suballocated_device_memory_block_size: 4 * MIB..16 * MIB,
+            // Research-only 2×2: leave the allocator at the normal hint
+            // while still bypassing the EGL/GL probe.
+            if std::env::var_os("RSHELL_RESEARCH_FORCE_STANDARD_POOL").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+            {
+                wgpu::MemoryHints::MemoryUsage
+            } else {
+                wgpu::MemoryHints::Manual {
+                    suballocated_device_memory_block_size: 4 * MIB..16 * MIB,
+                }
             },
         )
     }
@@ -629,8 +637,23 @@ impl WgpuContext {
 
             log::info!("Testing adapter: {} ({:?})...", info.name, info.backend);
 
-            match Self::try_adapter_with_surface(&adapter, surface, config, memory_hints.clone())
-                .await
+            // Research-only 2×2: compact Vulkan allocations without
+            // changing the default instance's backend set or adapter ordering.
+            #[cfg(target_os = "linux")]
+            let hints = if info.backend == wgpu::Backend::Vulkan
+                && std::env::var_os("RSHELL_RESEARCH_COMPACT_MIXED").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+            {
+                const MIB: u64 = 1024 * 1024;
+                wgpu::MemoryHints::Manual {
+                    suballocated_device_memory_block_size: 4 * MIB..16 * MIB,
+                }
+            } else {
+                memory_hints.clone()
+            };
+            #[cfg(not(target_os = "linux"))]
+            let hints = memory_hints.clone();
+            match Self::try_adapter_with_surface(&adapter, surface, config, hints).await
             {
                 Ok((device, queue, dual_source_blending, color_atlas_texture_format)) => {
                     log::info!(
