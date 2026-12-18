@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import bench_maps
 import bench_proc
 
 
@@ -85,6 +86,30 @@ class SamplerTests(unittest.TestCase):
         result = self.read()
         for key in ("cpu_usage_usec", "rss_kib", "pss_kib"):
             self.assertEqual(result[key], 0)
+
+
+
+class MappingTests(unittest.TestCase):
+    def test_smaps_counts_file_anon_and_shared_memory(self):
+        def row(addr, name, rss, pss):
+            return f"{addr}-ffff r--p 00000000 00:01 1 {name}\nRss: {rss} kB\nPss: {pss} kB\n"
+
+        contents = "".join([
+            row("1000", "/tmp/start menu", 20, 10),
+            row("2000", "", 16, 16),
+            row("3000", "/memfd:wayland (deleted)", 12, 6),
+            row("4000", "/usr/lib/libLLVM.so", 48, 24),
+        ])
+        result = bench_maps.parse(contents.splitlines(), "/tmp/start menu")
+        self.assertEqual(result["mapping_total"], {"rss_kib": 96, "pss_kib": 56})
+        self.assertEqual(result["by_kind"]["executable"]["pss_kib"], 10)
+        self.assertEqual(result["by_kind"]["anonymous"]["pss_kib"], 16)
+        self.assertEqual(result["by_kind"]["shared_buffer_mappings"]["pss_kib"], 6)
+        self.assertEqual(result["by_kind"]["llvm_library"]["pss_kib"], 24)
+
+    def test_incomplete_mapping_is_never_zero(self):
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            bench_maps.parse(["1000-ffff r--p 0 00:01 1 /tmp/app", "Rss: 8 kB"], "/tmp/app")
 
 
 if __name__ == "__main__":

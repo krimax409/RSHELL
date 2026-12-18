@@ -27,6 +27,7 @@ import uuid
 sys.dont_write_bytecode = True
 
 import bench_gpu
+import bench_maps
 import bench_proc
 from gridlines import decode_png
 from ui_lab import ROOT, SIGNATURE, is_socket, open_lab
@@ -42,7 +43,10 @@ PROBE_PERIOD_S = 1 / 60
 BAR = "288,764 576x31"
 MENU_BADGE = "220,8 400x130"
 SEARCH_ICON = "576,130 288x172"
-PHASES = ("startup", "idle", "interactive", "stress")
+SUSTAINED_PAIRS = (1, 2)  # Both A/B orders in each cache mode.
+SUSTAINED_BURSTS = 4
+VISUAL_STATES = {"bar": "0,754 960x46", "menu": "220,8 716x700",
+                 "search": SEARCH_ICON}
 ACTIONS = ("show", "search", "escape", "hide")
 EVENTS = [
     {"after_ms": 100 + i * 12,
@@ -379,6 +383,54 @@ def phase_metrics(start, end, points):
     return values
 
 
+def capture_visual(lab):
+    # Separate from measurements; repeated samples identify blinking/dynamic pixels.
+    def frames(state):
+        for i in range(3):
+            lab.capture(lab.directory / f"visual-{state}-{i}.png", VISUAL_STATES[state])
+            if i != 2:
+                time.sleep(0.35)
+
+    frames("bar")
+    user_action(lab, "show")
+    frames("menu")
+    user_action(lab, "search")
+    frames("search")
+    user_action(lab, "escape")
+    user_action(lab, "hide")
+
+
+def pixel_difference(base, candidate):
+    """Count exact RGB differences at coordinates stable in both repetitions."""
+    frames = (*base, *candidate)
+    h, w = len(frames[0]), len(frames[0][0])
+    if any(len(frame) != h or any(len(row) != w for row in frame) for frame in frames):
+        raise ValueError("visual comparison: mismatched frame dimensions")
+    different = unstable = max_channel_delta = 0
+    for rows in zip(*frames):
+        for pixels in zip(*rows):
+            a, b = pixels[:len(base)], pixels[len(base):]
+            if any(p != a[0] for p in a[1:]) or any(p != b[0] for p in b[1:]):
+                unstable += 1
+            elif a[0] != b[0]:
+                different += 1
+                max_channel_delta = max(max_channel_delta, *(abs(x - y) for x, y in zip(a[0], b[0])))
+    return {"pixels": w * h, "stable_pixels": w * h - unstable,
+            "different_pixels": different, "max_channel_delta": max_channel_delta}
+
+
+def visual_pairs(out):
+    def frames(directory, state):
+        return [decode_png((directory / f"visual-{state}-{i}.png").read_bytes()) for i in range(3)]
+
+    return [
+        {"cache": mode, "pair": pair, "state": state,
+         **pixel_difference(*(frames(out / "frames" / mode / role / f"pair-{pair:02}", state)
+                              for role in ("base", "candidate")))}
+        for mode in CACHE_MODES for pair in SUSTAINED_PAIRS for state in VISUAL_STATES
+    ]
+
+
 def run_trial(args, binary, cache_mode, pair_number, role, position, evidence):
     # Opening a new session also resets the app's HOME/XDG directories.
     with daemon_group() as (group, membership), open_lab(
@@ -419,7 +471,7 @@ def run_trial(args, binary, cache_mode, pair_number, role, position, evidence):
             inputs["interactive"] = phase("interactive", lambda: [
                 user_action(lab, name) for _ in range(args.interactive_cycles) for name in ACTIONS])
 
-            def stress():
+            def stress(replay_result):
                 hypr = lab.directory / "r" / "hypr" / SIGNATURE / ".socket.sock"
                 lab.wait("mock Hyprland event listener",
                          lambda: json.loads(ready_request(hypr, "bench/status"))["listeners"] > 0)
@@ -432,17 +484,48 @@ def run_trial(args, binary, cache_mode, pair_number, role, position, evidence):
                         return status
                     return None
 
-                replay.update(lab.wait("all mock events sent and the snapshot refreshed", finished))
+                replay_result.update(lab.wait("all mock events sent and the snapshot refreshed", finished))
                 return rows
 
-            inputs["stress"] = phase("stress", stress)
+            inputs["stress"] = phase("stress", lambda: stress(replay))
+            sustained_replays = []
+            if pair_number in SUSTAINED_PAIRS:
+                def sustained():
+                    rows = []
+                    for _ in range(SUSTAINED_BURSTS):
+                        result = {}
+                        rows.extend(stress(result))
+                        sustained_replays.append(result)
+                    return rows
+
+                inputs["sustained"] = phase("sustained", sustained)
+                phase("post_stress_idle", lambda: time.sleep(args.idle_s))
         finally:
             sampler.close()
         if sampler.raw[-1]["daemon_start_ticks"] != before_exec["daemon_start_ticks"]:
             raise RuntimeError("daemon identity changed during measurement")
+        attribution = None
+        if pair_number == 1:
+            # Attribution is descriptive, not a latency or peak measurement.
+            # Sample only after the timed series and give idle heap trim time to finish.
+            time.sleep(0.6)
+            closed = bench_maps.sample(group, daemon.pid)
+            user_action(lab, "show")
+            time.sleep(0.3)
+            opened = bench_maps.sample(group, daemon.pid)
+            attribution = {"retained_closed": closed, "menu_open": opened}
+        if attribution is not None:
+            kinds = {stage: snap.get("by_kind", snap.get("reason"))
+                     for stage, snap in attribution.items()}
+            print(f"PSS attribution [{cache_mode}/{role}]: {json.dumps(kinds, sort_keys=True)}", flush=True)
+            user_action(lab, "hide")
+        if pair_number in SUSTAINED_PAIRS:
+            capture_visual(lab)
+        phases["entire_run"] = before_exec, max(sampler.raw, key=lambda point: point["t_ns"])
         return {
             "pair": pair_number, "role": role, "position": position, "cache": cache,
-            "boot": boot, "inputs": inputs, "replay": replay,
+            "boot": boot, "inputs": inputs, "replay": replay, "sustained_replays": sustained_replays,
+            "memory_attribution": attribution,
             "phases": {name: phase_metrics(a, b, sampler.raw) for name, (a, b) in phases.items()},
             "samples": sorted(sampler.raw, key=lambda point: point["t_ns"]),
         }
@@ -533,7 +616,7 @@ def compare(trials):
     return report
 
 
-def markdown(directory, meta, summary, count):
+def markdown(directory, meta, summary, count, visual):
     selected = {
         "boot.exec_to_ipc_ms": "Exec → socket (ms)",
         "boot.exec_to_bar_ms": "Exec → first bar frame (ms)",
@@ -545,10 +628,21 @@ def markdown(directory, meta, summary, count):
         "interactive.cpu_tree_cores": "Interaction: daemon tree (cores)",
         "stress.cpu_tree_cores": "Event burst: daemon tree (cores)",
         "stress.cpu_daemon_cores": "Event burst: daemon only (cores)",
+        "startup.pss_kib_peak_sampled": "Startup: peak sampled PSS (KiB)",
+        "entire_run.pss_kib_peak_sampled": "Entire run: peak sampled PSS (KiB)",
+        "entire_run.rss_kib_peak_sampled": "Entire run: peak sampled RSS (KiB)",
+        "idle.pss_kib_median_sampled": "Idle: median sampled PSS (KiB)",
         "idle.rss_kib_peak_sampled": "Idle: peak sampled RSS (KiB)",
         "idle.pss_kib_peak_sampled": "Idle: peak sampled PSS (KiB)",
         "stress.rss_kib_peak_sampled": "Event burst: peak sampled RSS (KiB)",
         "stress.pss_kib_peak_sampled": "Event burst: peak sampled PSS (KiB)",
+        "sustained.pss_kib_peak_sampled": "Sustained: peak sampled PSS (KiB)",
+        "sustained.rss_kib_peak_sampled": "Sustained: peak sampled RSS (KiB)",
+        "sustained.pss_kib_median_sampled": "Sustained: median sampled PSS (KiB)",
+        "sustained.show_to_frame_ms": "Sustained: toggle → menu frame (ms)",
+        "sustained.search_to_frame_ms": "Sustained: typing → result frame (ms)",
+        "post_stress_idle.pss_kib_median_sampled": "Post-load idle: median sampled PSS (KiB)",
+        "post_stress_idle.rss_kib_median_sampled": "Post-load idle: median sampled RSS (KiB)",
         "stress.resident_vram_bytes_peak_sampled": "Event burst: sampled VRAM (bytes)",
         "stress.busiest_gpu_engine_percent": "Event burst: busiest process DRM engine (%)",
         "cache.executable_resident_percent": "Executable resident pages before exec (%)",
@@ -581,6 +675,16 @@ def markdown(directory, meta, summary, count):
         lines.extend(f"| {title} | {stat(entries[key]['base'])} | {stat(entries[key]['candidate'])} | "
                      f"{stat(entries[key]['paired_delta'])} |" for key, title in selected.items())
         lines.append("")
+    lines.extend(["## Visual equivalence", "",
+                  "Stable RGB pixels compared exactly. Pixels changing within either role are excluded. "
+                  "A non-zero count requires reviewing the source frames; this is a cropped comparison.", "",
+                  "| Cache | Pair | State | Stable / total | Different | Max RGB channel delta |",
+                  "| --- | ---: | --- | ---: | ---: | ---: |"])
+    for row in visual:
+        lines.append(f"| {row['cache']} | {row['pair']} | {row['state']} | "
+                     f"{row['stable_pixels']} / {row['pixels']} | {row['different_pixels']} | "
+                     f"{row['max_channel_delta']} |")
+    lines.append("")
     path = directory / "report.md"
     path.write_text("\n".join(lines))
     if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
@@ -671,7 +775,7 @@ def main():
     args.out.mkdir(parents=True, exist_ok=False)
     machine = machine_info(args)
     meta = {
-        "schema": 1, "machine": machine,
+        "schema": 2, "machine": machine,
         "fingerprint": hashlib.sha256(json.dumps(machine, sort_keys=True).encode()).hexdigest(),
         "commits": {"base": args.base_sha, "candidate": args.candidate_sha},
         "build": {"base_sha256": file_digest(args.base), "candidate_sha256": file_digest(args.candidate),
@@ -683,6 +787,8 @@ def main():
                      "catalog_size": 240, "tray_items": 8,
                      "idle_s": args.idle_s, "interactive_cycles": args.interactive_cycles,
                      "stress_cycles": args.stress_cycles, "events": EVENTS,
+                     "sustained_pairs": SUSTAINED_PAIRS, "sustained_bursts": SUSTAINED_BURSTS,
+                     "visual_crops": VISUAL_STATES,
                      "sample_period_s": PERIOD_S, "capture_period_s": PROBE_PERIOD_S,
                      "probe": {"bar": BAR, "menu": MENU_BADGE, "search": SEARCH_ICON}},
         "cache_scope": "per-trial conditioning of a private executable copy, no global cache manipulation",
@@ -708,7 +814,9 @@ def main():
                 raw.write(json.dumps(trial, ensure_ascii=False, allow_nan=False) + "\n")
     summary = compare(trials)
     write_json(args.out / "summary.json", summary)
-    markdown(args.out, meta, summary, args.pairs)
+    visual = visual_pairs(args.out)
+    write_json(args.out / "visual.json", visual)
+    markdown(args.out, meta, summary, args.pairs, visual)
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from bench_github import (ACTIONS, CACHE_MODES, compare, condition_executable, first_frame,
-                          numeric_summary, phase_metrics, trial_order)
+                          numeric_summary, phase_metrics, pixel_difference, trial_order)
 
 
 class BenchmarkTests(unittest.TestCase):
@@ -73,6 +73,16 @@ class BenchmarkTests(unittest.TestCase):
         trials[-1]["runner_fingerprint"] = "different"
         with self.assertRaisesRegex(ValueError, "different runner"):
             compare(trials)
+
+    def test_visual_comparison_does_not_count_blinking_pixels(self):
+        black, white, gray = (0, 0, 0), (255, 255, 255), (90, 90, 90)
+        base = [[[black, white, black]], [[black, black, black]]]
+        candidate = [[[black, gray, white]], [[black, gray, white]]]
+        self.assertEqual(pixel_difference(base, candidate), {
+            "pixels": 3, "stable_pixels": 2, "different_pixels": 1, "max_channel_delta": 255,
+        })
+        with self.assertRaisesRegex(ValueError, "frame dimensions"):
+            pixel_difference(base, [[[black]]])
 
     def test_executable_cache_probe_touches_only_owned_file(self):
         with tempfile.TemporaryDirectory() as work:

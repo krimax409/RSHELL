@@ -13,6 +13,7 @@
 //! for a frame before the new one arrived. Files still decode in the background, keyed by
 //! path and device size; the image appears on the next frame, as with a plain `img(path)`.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -23,14 +24,14 @@ use std::sync::Arc;
 
 use gpui::{App, Asset, ImageCacheError, ImageSource, RenderImage, Window};
 use image::imageops::{self, FilterType};
-use image::{Frame, ImageBuffer, ImageFormat, ImageReader, Limits, Rgba, RgbaImage};
+use image::{Frame, GenericImageView, ImageBuffer, ImageFormat, ImageReader, Limits, Rgba, RgbaImage};
 use resvg::{tiny_skia, usvg};
 
 /// Largest icon file read from disk. Icons are small; anything bigger is refused rather
 /// than read into memory.
 const MAX_ICON_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// Largest accepted side and pixel count of a raster icon. The pixel cap also bounds
-/// `fit`'s premultiplied f32 working buffer.
+/// the memory used by image decoding and resampling.
 const MAX_IMAGE_DIMENSION: u32 = 4096;
 const MAX_IMAGE_PIXELS: u64 = 4 * 1024 * 1024;
 /// Decoder allocation budget, including the output image buffer.
@@ -97,14 +98,7 @@ thread_local! {
 fn rasterize(origin: &Origin, size: u32) -> Result<Arc<RenderImage>, ImageCacheError> {
     let bgra = match origin {
         Origin::File(path) => load_file(path, size)?,
-        Origin::Pixmap(p) => {
-            // Check before cloning the pixel buffer; `fit` checks again on its own.
-            if checked_pixel_count(p.width, p.height).is_none() {
-                RgbaImage::new(size, size)
-            } else {
-                fit(p.width, p.height, p.bgra.as_ref().clone(), size)
-            }
-        }
+        Origin::Pixmap(p) => fit_pixels(p.width, p.height, Cow::Borrowed(p.bgra.as_slice()), size),
     };
     Ok(Arc::new(RenderImage::new(vec![Frame::new(bgra)])))
 }
@@ -381,32 +375,48 @@ fn swap_red_blue(image: &mut RgbaImage) {
     }
 }
 
-/// Resamples straight-alpha 4-channel pixels (alpha last; the colour order is kept) into a
-/// `size` square, aspect kept and centred. Filtering runs on premultiplied floats: on
-/// straight alpha the colour of transparent pixels (often black) bleeds into the edges.
-/// Oversized source dimensions yield an empty (transparent) `size` square, just like
-/// malformed input, before any f32 working buffer is allocated.
+/// Present the same premultiplied samples to Lanczos without allocating a second
+/// full-size image (16 bytes per source pixel).
+struct Premultiplied<'a>(ImageBuffer<Rgba<u8>, &'a [u8]>);
+
+impl GenericImageView for Premultiplied<'_> {
+    type Pixel = Rgba<f32>;
+
+    fn dimensions(&self) -> (u32, u32) {
+        self.0.dimensions()
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
+        let [r, g, b, a] = self.0.get_pixel(x, y).0.map(|c| c as f32 / 255.);
+        Rgba([r * a, g * a, b * a, a])
+    }
+}
+
+/// Resample straight-alpha pixels to a centred square, preserving aspect ratio.
+/// Premultiplying avoids colour bleed from transparent pixels during filtering.
+/// Oversized or malformed inputs produce a transparent square.
 pub fn fit(width: u32, height: u32, pixels: Vec<u8>, size: u32) -> RgbaImage {
-    if checked_pixel_count(width, height).is_none() {
+    fit_pixels(width, height, Cow::Owned(pixels), size)
+}
+
+fn fit_pixels(width: u32, height: u32, pixels: Cow<'_, [u8]>, size: u32) -> RgbaImage {
+    if checked_pixel_count(width, height).is_none() || size == 0 {
         return RgbaImage::new(size, size);
     }
-    let Some(src) = RgbaImage::from_raw(width, height, pixels) else {
+    if width == size && height == size {
+        return RgbaImage::from_raw(width, height, pixels.into_owned())
+            .unwrap_or_else(|| RgbaImage::new(size, size));
+    }
+    let Some(src) = ImageBuffer::from_raw(width, height, pixels.as_ref()) else {
         return RgbaImage::new(size, size);
     };
-    if width == size && height == size {
-        return src;
-    }
     let scale = size as f32 / width.max(height) as f32;
     let w = ((width as f32 * scale).round() as u32).clamp(1, size);
     let h = ((height as f32 * scale).round() as u32).clamp(1, size);
 
-    let premultiplied: ImageBuffer<Rgba<f32>, Vec<f32>> = ImageBuffer::from_fn(width, height, |x, y| {
-        let [r, g, b, a] = src.get_pixel(x, y).0.map(|c| c as f32 / 255.);
-        Rgba([r * a, g * a, b * a, a])
-    });
     // Lanczos keeps small icons crisp; for big reductions `resize` widens the kernel to
     // cover every source pixel.
-    let resized = imageops::resize(&premultiplied, w, h, FilterType::Lanczos3);
+    let resized = imageops::resize(&Premultiplied(src), w, h, FilterType::Lanczos3);
 
     let mut out = RgbaImage::new(size, size);
     let (ox, oy) = ((size - w) / 2, (size - h) / 2);
@@ -453,6 +463,28 @@ pub fn preview_image(width: u32, height: u32, bgra: Arc<Vec<u8>>) -> Option<Arc<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lazy_premultiplication_matches_materialized_lanczos() {
+        for (width, height, w, h) in [
+            (512, 768, 19, 28), (768, 512, 28, 19),
+            (7, 5, 23, 16), (1, 21, 1, 9), (21, 1, 9, 1),
+            (8, 8, 8, 8),
+        ] {
+            let rgba = RgbaImage::from_fn(width, height, |x, y| {
+                Rgba([x as u8, y as u8, (x ^ y) as u8, (x * 11 + y * 17) as u8])
+            });
+            let expected = ImageBuffer::from_fn(width, height, |x, y| {
+                let [r, g, b, a] = rgba.get_pixel(x, y).0.map(|c| c as f32 / 255.);
+                Rgba([r * a, g * a, b * a, a])
+            });
+            let src = Premultiplied(ImageBuffer::from_raw(width, height, rgba.as_raw().as_slice()).unwrap());
+            let lazy = imageops::resize(&src, w, h, FilterType::Lanczos3);
+            let eager = imageops::resize(&expected, w, h, FilterType::Lanczos3);
+            assert!(lazy.as_raw().iter().zip(eager.as_raw()).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{width}×{height} -> {w}×{h}");
+        }
+    }
 
     #[test]
     fn pixmaps_are_ready_on_the_first_paint() {
