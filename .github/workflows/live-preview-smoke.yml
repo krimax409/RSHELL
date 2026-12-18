@@ -1,0 +1,70 @@
+name: Experimental live Wayland preview A/B
+on:
+  push:
+    branches: ["bench/live-preview/**"]
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      BASE_SHA: f81c93082b6b4a707af7c4dfcac6ca838013cccb
+      CANDIDATE_SHA: 0e35fd1aed27c971c3fc1c995447fdadfe9fc35c
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+        with:
+          enable_kvm: false
+      - name: Fetch the pinned Sway and runtime from binary cache only
+        run: |
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          echo "SWAY_PKGS=github:NixOS/nixpkgs/$rev" >> "$GITHUB_ENV"
+          nix build --no-link --max-jobs 0 \
+            "github:NixOS/nixpkgs/$rev#sway" "github:NixOS/nixpkgs/$rev#grim" \
+            "github:NixOS/nixpkgs/$rev#wayland-utils"
+      - name: System build and software-rendering dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev libwayland-dev \
+            libxkbcommon-dev libxcb1-dev libegl1 libvulkan1 mesa-vulkan-drivers \
+            vulkan-tools dbus-daemon fonts-dejavu-core
+      - name: Build exact base and candidate plus isolated fixture and controls
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA" "$CANDIDATE_SHA"
+          test "$(git rev-parse "$BASE_SHA")" = "$BASE_SHA"
+          test "$(git rev-parse "$CANDIDATE_SHA")" = "$CANDIDATE_SHA"
+          git diff --exit-code "$CANDIDATE_SHA" HEAD -- crates/start-menu/src crates/third-party Cargo.lock
+          git worktree add --detach "$RUNNER_TEMP/preview-base" "$BASE_SHA"
+          git worktree add --detach "$RUNNER_TEMP/preview-candidate" "$CANDIDATE_SHA"
+          cargo build --locked --release --target-dir "$RUNNER_TEMP/preview-base-target" \
+            --manifest-path "$RUNNER_TEMP/preview-base/Cargo.toml" -p start-menu --bin start-menu
+          # Build the fixture in its test branch, independently from both exact binaries.
+          cargo build --locked --release --target-dir "$RUNNER_TEMP/preview-candidate-target" \
+            -p start-menu --example live-preview-target --example vpointer --example vkeyboard
+          cargo build --locked --release --target-dir "$RUNNER_TEMP/preview-candidate-target" \
+            --manifest-path "$RUNNER_TEMP/preview-candidate/Cargo.toml" -p start-menu --bin start-menu
+      - name: Check both colors arrive without closing or refocusing the live card
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          helpers="$RUNNER_TEMP/preview-candidate-target/release/examples"
+          nix shell --max-jobs 0 "$SWAY_PKGS#sway" "$SWAY_PKGS#grim" "$SWAY_PKGS#wayland-utils" --command \
+            python3 -B scripts/ui_live_preview.py --base "$RUNNER_TEMP/preview-base-target/release/start-menu" \
+              --candidate "$RUNNER_TEMP/preview-candidate-target/release/start-menu" --base-sha "$BASE_SHA" \
+              --candidate-sha "$CANDIDATE_SHA" --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" \
+              --fixture "$helpers/live-preview-target" --out .rshell-live
+      - name: Save real captured preview frames and process accounting
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: live-preview-proof
+          path: .rshell-live/
+          include-hidden-files: true
+          retention-days: 30
+          if-no-files-found: ignore
