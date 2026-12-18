@@ -490,9 +490,11 @@ def build_gpu_probe(source, measured, revision, archive, role):
     try:
         # Change only a post-construction observation in the private CI checkout.
         bar.write_bytes(original.replace(marker, marker + GPU_LOG.encode(), 1))
-        subprocess.run(["cargo", "build", "--locked", "--release", "--manifest-path",
-                        source / "Cargo.toml", "--target-dir", target_dir,
-                        "-p", "start-menu", "--bin", "start-menu"], check=True, timeout=360)
+        # No cross-crate LTO for this observation-only executable. cargo rustc
+        # passes the override to the final crate; neither release arm uses it.
+        subprocess.run(["cargo", "rustc", "--locked", "--release", "--target-dir", target_dir,
+                        "-p", "start-menu", "--bin", "start-menu", "--", "-C", "lto=off"],
+                       cwd=source, check=True, timeout=360)
         shutil.copy2(target_dir / "release" / "start-menu", probe)
         if file_digest(probe) == digest:
             raise RuntimeError(f"the {role} GPU probe did not rebuild the executable")
