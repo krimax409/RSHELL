@@ -1,7 +1,7 @@
-name: RSHELL residency diagnostics
+name: Hidden-bar residency proof
 on:
   push:
-    branches: ["bench/residency/**"]
+    branches: ["bench/residency/hidden-event-proof"]
   workflow_dispatch:
 
 permissions:
@@ -12,42 +12,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  full:
-    uses: ./.github/workflows/benchmark.yml
-    with:
-      baseline_sha: f81c93082b6b4a707af7c4dfcac6ca838013cccb
-
-  preview-resize:
-    name: 4K preview resize, CPU and peak memory
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    env:
-      CARGO_INCREMENTAL: "0"
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-      - name: System build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config libfontconfig1-dev libfreetype-dev libwayland-dev \
-            libxkbcommon-dev libxcb1-dev libegl1 libvulkan1
-      - name: Build the release probe and verify reference pixels
-        run: |
-          cargo build --locked --release -p start-menu --example preview_resize_probe
-          python3 -B scripts/bench_preview_resize.py --bin target/release/examples/preview_resize_probe \
-            --out .rshell-resize --pairs 12
-      - name: Save synthetic preview resize measurements
-        if: always()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        with:
-          name: preview-resize-${{ github.run_attempt }}
-          path: .rshell-resize/
-          include-hidden-files: true
-          if-no-files-found: ignore
-          retention-days: 30
-
   residency:
     name: "${{ matrix.scenario }} / ${{ matrix.bucket }}"
     runs-on: ubuntu-24.04
@@ -55,11 +19,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [visible-bar, hidden-autohide, fresh-no-bar, closed-no-bar]
-        bucket: [short, long]
+        scenario: [hidden-autohide]
+        bucket: [short]
     env:
       CARGO_INCREMENTAL: "0"
       BASE_SHA: f81c93082b6b4a707af7c4dfcac6ca838013cccb
+      CANDIDATE_SHA: 0e35fd1aed27c971c3fc1c995447fdadfe9fc35c
       SCENARIO: ${{ matrix.scenario }}
       PAUSE_BUCKET: ${{ matrix.bucket }}
     steps:
@@ -79,15 +44,18 @@ jobs:
           python3 -B scripts/bench_github.py --preflight
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$BASE_SHA" != "$GITHUB_SHA"
-          git fetch --no-tags --depth=1 origin "$BASE_SHA"
-          test "$(git rev-parse FETCH_HEAD)" = "$BASE_SHA"
+          git fetch --no-tags --depth=1 origin "$BASE_SHA" "$CANDIDATE_SHA"
+          test "$(git rev-parse "$BASE_SHA")" = "$BASE_SHA"
+          test "$(git rev-parse "$CANDIDATE_SHA")" = "$CANDIDATE_SHA"
+          git diff --exit-code "$CANDIDATE_SHA" HEAD -- crates Cargo.toml Cargo.lock rust-toolchain.toml
+          git worktree add --detach "$RUNNER_TEMP/rshell-residency-candidate" "$CANDIDATE_SHA"
           git worktree add --detach "$RUNNER_TEMP/rshell-residency-base" "$BASE_SHA"
       - name: Build both release binaries before timing
         run: |
           cargo build --locked --release --manifest-path "$RUNNER_TEMP/rshell-residency-base/Cargo.toml" \
             --target-dir "$RUNNER_TEMP/rshell-base-target" -p start-menu --bin start-menu
           cargo build --locked --release --target-dir "$RUNNER_TEMP/rshell-candidate-target" \
-            -p start-menu --bin start-menu
+            --manifest-path "$RUNNER_TEMP/rshell-residency-candidate/Cargo.toml" -p start-menu --bin start-menu
           cargo build --locked --release --target-dir "$RUNNER_TEMP/rshell-candidate-target" \
             -p start-menu --example vpointer --example vkeyboard --example gridlines_tray
       - name: Measure alternating residency pairs on this VM
@@ -107,7 +75,7 @@ jobs:
             python3 -B scripts/bench_residency.py --scenario "$SCENARIO" \
               --pause "${cell%:*}" --pairs "${cell##*:}" \
               --base "$RUNNER_TEMP/rshell-base-target/release/start-menu" --base-sha "$BASE_SHA" \
-              --candidate "$RUNNER_TEMP/rshell-candidate-target/release/start-menu" --candidate-sha "$GITHUB_SHA" \
+              --candidate "$RUNNER_TEMP/rshell-candidate-target/release/start-menu" --candidate-sha "$CANDIDATE_SHA" \
               --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --tray "$helpers/gridlines_tray" \
               --out ".rshell-residency/${cell%:*}s"
           done
