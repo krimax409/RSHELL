@@ -108,7 +108,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // wl_shm XRGB8888 is little-endian B/G/R/X on the CI runner. Both frames
     // are immutable; attaching an already-used buffer never races a CPU write.
     for [red, green, blue] in [[0xef, 0x24, 0xb5], [0x12, 0xda, 0xea]] {
-        file.write_all(&[blue, green, red, 0xff].repeat((WIDTH * HEIGHT) as usize))?;
+        let mut pixels = [blue, green, red, 0xff].repeat((WIDTH * HEIGHT) as usize);
+        for shade in [0x12, 0xf0] {
+            for row in pixels.chunks_exact_mut(STRIDE as usize).take(16) {
+                for pixel in row.as_chunks_mut::<4>().0.iter_mut().take(16) {
+                    *pixel = [shade, shade, shade, 0xff];
+                }
+            }
+            file.write_all(&pixels)?;
+        }
     }
 
     let conn = Connection::connect_to_env()?;
@@ -117,8 +125,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 1..=4, ())?;
     let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ())?;
     let wm: xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=1, ())?;
-    let pool = shm.create_pool(file.as_fd(), 2 * FRAME, &qh, ());
-    let buffers = [0, FRAME].map(|offset| {
+    let pool = shm.create_pool(file.as_fd(), 4 * FRAME, &qh, ());
+    let buffers = [0, FRAME, 2 * FRAME, 3 * FRAME].map(|offset| {
         pool.create_buffer(
             offset,
             WIDTH,
@@ -139,6 +147,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     surface.commit();
     let mut state = State::default();
     let mut last = None;
+    let mut pulse = 0;
     while !state.closed {
         queue.roundtrip(&mut state)?;
         if state.configured {
@@ -154,11 +163,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
             };
+            // Sway waits for source damage between captures. Keep a little
+            // corner animating so the capture timeout cannot race a static
+            // fixture while the runner waits to observe the hover dwell.
+            pulse ^= 1;
+            surface.attach(Some(&buffers[color * 2 + pulse]), 0, 0);
+            let (w, h) = if last != Some(color) {
+                (WIDTH, HEIGHT)
+            } else {
+                (16, 16)
+            };
+            surface.damage(0, 0, w, h);
+            surface.commit();
+            conn.flush()?;
             if last != Some(color) {
-                surface.attach(Some(&buffers[color]), 0, 0);
-                surface.damage(0, 0, WIDTH, HEIGHT);
-                surface.commit();
-                conn.flush()?;
                 eprintln!("live-preview-target: committed {}", ["A", "B"][color]);
                 last = Some(color);
             }
