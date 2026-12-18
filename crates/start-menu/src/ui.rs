@@ -2137,7 +2137,7 @@ impl Menu {
         let action = |id: &'static str, number: usize, icon: &'static str, label: &'static str| {
             div()
                 .id(id)
-                .h(sp(34.))
+                .h(sp(30.))
                 .px(sp(8.))
                 .flex()
                 .items_center()
@@ -2149,13 +2149,16 @@ impl Menu {
                 .active(|s| s.bg(press_bg()).border_color(accent()))
                 .child(div().w(sp(16.)).flex_none().text_size(sp(8.)).text_color(text3()).child(format!("{number:02}")))
                 .child(svg().path(icon).size(sp(13.)).flex_none().text_color(text2()))
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
         };
         let preview = div()
+            .id(("search-dossier", chosen_index))
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .flex()
             .flex_col()
+            .overflow_y_scroll()
             .bg(rgba(0x00000026))
             .border_1()
             .border_color(theme::rule_strong())
@@ -2166,25 +2169,27 @@ impl Menu {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .pt(sp(24.))
-                    .pb(sp(18.))
-                    .gap(sp(9.))
-                    .child(Self::app_icon(app, 56.))
+                    .flex_none()
+                    .pt(sp(13.))
+                    .pb(sp(11.))
+                    .gap(sp(5.))
+                    .child(Self::app_icon(app, 44.))
                     .child(
                         div()
                             .px(sp(14.))
                             .text_size(sp(13.))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_center()
+                            .line_clamp(2)
                             .child(app.name.clone()),
-                    )
-                    .child(tracked("APPLICATION", 8., 1.2, gpui::FontWeight::NORMAL, text3())),
+                    ),
             )
             .child(div().h(sp(1.)).bg(stroke()))
             .child(
                 div()
                     .p(sp(7.))
                     .flex()
+                    .flex_none()
                     .flex_col()
                     .child(action("open", 1, assets::OPEN, "Открыть").on_click(Self::launch_listener(chosen_id.clone(), cx)))
                     .child(
@@ -2192,7 +2197,7 @@ impl Menu {
                             "pin",
                             2,
                             if pinned { assets::UNPIN } else { assets::PIN },
-                            if pinned { "Открепить от начального экрана" } else { "Закрепить на начальном экране" },
+                            if pinned { "Открепить" } else { "Закрепить" },
                         )
                         .on_click({
                             let pin_id = chosen_id.clone();
@@ -2214,7 +2219,8 @@ impl Menu {
             .child(
                 div()
                     .mt_auto()
-                    .h(sp(32.))
+                    .h(sp(26.))
+                    .flex_none()
                     .px(sp(12.))
                     .flex()
                     .items_center()
