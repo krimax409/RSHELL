@@ -38,7 +38,7 @@ fn main() {
     };
     let mut source = vec![0_u8; (WIDTH * HEIGHT * 4) as usize];
     let mut seed = 0xcafe_beef_u32;
-    for pixel in source.chunks_exact_mut(4) {
+    for pixel in source.as_chunks_mut::<4>().0 {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         let [b, g, r, a] = seed.to_le_bytes();
         let premul = |v: u8| ((u16::from(v) * u16::from(a) + 127) / 255) as u8;

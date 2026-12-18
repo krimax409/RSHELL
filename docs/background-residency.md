@@ -26,6 +26,6 @@ stable-pixel comparison, sustained load, and the GL fallback.
 
 The preset Ubuntu Sway/pixman fixture does not exercise live Hyprland window
 capture: Sway 1.9 predates ext-image-copy-capture support added in [Sway 1.11](https://github.com/swaywm/sway/releases/tag/1.11). The synthetic resize probe
-checks exact input/output hashes and reports CPU wall time and process RAM,
+uses the same deterministic input, checks output hashes and reports wall time and RAM,
 not preview transport/capture or VRAM. Keep native GPU and real capture tests
 separate from these software results.
