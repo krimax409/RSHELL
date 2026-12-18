@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1152" height="232" viewBox="0 0 1152 232" role="img" aria-labelledby="title description">
+  <title id="title">RSHELL</title>
+  <desc id="description">Geist Mono wordmark in warm off-white, an orange registration square and a graphite drawing.</desc>
+  <defs><clipPath id="window"><path d="M 662 28 H 1124 V 204 H 662 Z"/></clipPath></defs>
+  <path d="M0 0h1152v232H0z" fill="#0c0c0c"/>
+  <path d="M26.5 26.5h1099v179h-1099z" fill="none" stroke="#42413e"/>
+  <path d="M641.5 26.5v179M662 143.5h463M662 82.5h463" fill="none" stroke="#2c2b28"/>
+  <g clip-path="url(#window)">
+    <path d="M 716 24 h 118 l 170 170 h -118 Z" fill="#111112" stroke="#474540" stroke-opacity=".80"/><path d="M 764 24 h 118 l 170 170 h -118 Z" fill="#161616" stroke="#474540" stroke-opacity=".80"/><path d="M 812 24 h 118 l 170 170 h -118 Z" fill="#1c1c1b" stroke="#474540" stroke-opacity=".80"/><path d="M 860 24 h 118 l 170 170 h -118 Z" fill="#232321" stroke="#474540" stroke-opacity=".80"/><path d="M 908 24 h 118 l 170 170 h -118 Z" fill="#292927" stroke="#474540" stroke-opacity=".80"/><path d="M 956 24 h 118 l 170 170 h -118 Z" fill="#32322f" stroke="#474540" stroke-opacity=".80"/><path d="M 1004 24 h 118 l 170 170 h -118 Z" fill="#3a3935" stroke="#474540" stroke-opacity=".80"/>
+    <path d="M666 177.5h460M990.5 29v175M801.5 29v175" fill="none" stroke="#cecbc2" stroke-opacity=".17"/>
+    <path d="M665 161h16v16m428-132h-16V29" fill="none" stroke="#b6b3ab" stroke-opacity=".75"/>
+  </g>
+  <path d="M 18 26.5 h17 m-8.5 -8.5 v17 M 1117 26.5h17 m-8.5 -8.5v17 M 18 205.5h17 m-8.5 -8.5v17 M1117 205.5h17 m-8.5 -8.5v17" stroke="#aaa79e" fill="none"/>
+  <path d="M80 50.5h520m0 155.0v-12m-520 12v-8" stroke="#3b3a36" fill="none"/>
+  <g>
+    <path fill="#ecebe6" transform="translate(76.000 158) scale(0.124000 -0.124000)" d="M64 0V710H289Q403 710 468.0 653.0Q533 596 533 497Q533 433 498.0 388.5Q463 344 412 328Q466 318 493.0 287.5Q520 257 525 200L542 0H418L403 171Q399 227 374.5 247.0Q350 267 289 267H188V0ZM188 381H286Q344 381 374.5 409.0Q405 437 405 489Q405 540 374.5 568.0Q344 596 286 596H188Z"/>
+    <path fill="#ecebe6" transform="translate(143.400 158) scale(0.124000 -0.124000)" d="M307 -16Q189 -16 120.0 52.0Q51 120 42 236L168 243Q178 170 215.0 133.0Q252 96 313 96Q370 96 401.0 119.0Q432 142 432 185Q432 214 418.0 235.5Q404 257 368.0 275.0Q332 293 265 312Q193 331 147.0 356.5Q101 382 79.0 420.0Q57 458 57 515Q57 610 121.0 668.0Q185 726 299 726Q411 726 474.5 663.0Q538 600 548 492L422 486Q414 544 382.5 579.0Q351 614 294 614Q243 614 213.0 589.0Q183 564 183 522Q183 494 196.5 475.0Q210 456 243.0 441.0Q276 426 336 410Q418 387 467.0 357.0Q516 327 537.0 285.5Q558 244 558 187Q558 126 527.0 80.0Q496 34 440.0 9.0Q384 -16 307 -16Z"/>
+    <path fill="#ecebe6" transform="translate(210.800 158) scale(0.124000 -0.124000)" d="M52 0V710H176V414H424V710H548V0H424V300H176V0Z"/>
+    <path fill="#ecebe6" transform="translate(278.200 158) scale(0.124000 -0.124000)" d="M86 0V710H526V596H210V411H514V301H210V114H534V0Z"/>
+    <path fill="#ecebe6" transform="translate(345.600 158) scale(0.124000 -0.124000)" d="M96 0V710H220V114H544V0Z"/>
+    <path fill="#ecebe6" transform="translate(413.000 158) scale(0.124000 -0.124000)" d="M96 0V710H220V114H544V0Z"/>
+  </g>
+  <rect x="492.40" y="67" width="15" height="15" fill="#ff6b1a"/>
+  <g>
+    <path fill="#9c9b96" transform="translate(80.000 194) scale(0.019000 -0.019000)" d="M52 0V710H176V414H424V710H548V0H424V300H176V0Z"/>
+    <path fill="#9c9b96" transform="translate(102.800 194) scale(0.019000 -0.019000)" d="M239 0V294L34 710H168L300 421L432 710H566L362 294V0Z"/>
+    <path fill="#9c9b96" transform="translate(125.600 194) scale(0.019000 -0.019000)" d="M82 0V710H307Q380 710 436.0 682.5Q492 655 523.0 604.5Q554 554 554 485Q554 417 523.0 367.0Q492 317 436.0 289.5Q380 262 307 262H206V0ZM206 375H294Q426 375 426 485Q426 596 294 596H206Z"/>
+    <path fill="#9c9b96" transform="translate(148.400 194) scale(0.019000 -0.019000)" d="M64 0V710H289Q403 710 468.0 653.0Q533 596 533 497Q533 433 498.0 388.5Q463 344 412 328Q466 318 493.0 287.5Q520 257 525 200L542 0H418L403 171Q399 227 374.5 247.0Q350 267 289 267H188V0ZM188 381H286Q344 381 374.5 409.0Q405 437 405 489Q405 540 374.5 568.0Q344 596 286 596H188Z"/>
+    <path fill="#9c9b96" transform="translate(171.200 194) scale(0.019000 -0.019000)" d="M96 0V710H220V114H544V0Z"/>
+    <path fill="#9c9b96" transform="translate(194.000 194) scale(0.019000 -0.019000)" d="M21 0 223 710H377L579 0H452L407 168H193L148 0ZM300 570 222 279H378Z"/>
+    <path fill="#9c9b96" transform="translate(216.800 194) scale(0.019000 -0.019000)" d="M66 0V710H199L414 200V710H534V0H401L186 510V0Z"/>
+    <path fill="#9c9b96" transform="translate(239.600 194) scale(0.019000 -0.019000)" d="M76 0V710H253Q399 710 482.5 617.5Q566 525 566 354Q566 183 482.5 91.5Q399 0 253 0ZM199 114H253Q342 114 390.0 174.0Q438 234 438 354Q438 475 390.0 535.5Q342 596 253 596H199Z"/>
+    <path fill="#9c9b96" transform="translate(285.200 194) scale(0.019000 -0.019000)" d="M94 -110 394 750H506L206 -110Z"/>
+    <path fill="#9c9b96" transform="translate(330.800 194) scale(0.019000 -0.019000)" d="M101 0 26 710H146L192 177L254 630H346L408 177L454 710H574L499 0H356L300 395L244 0Z"/>
+    <path fill="#9c9b96" transform="translate(353.600 194) scale(0.019000 -0.019000)" d="M21 0 223 710H377L579 0H452L407 168H193L148 0ZM300 570 222 279H378Z"/>
+    <path fill="#9c9b96" transform="translate(376.400 194) scale(0.019000 -0.019000)" d="M239 0V294L34 710H168L300 421L432 710H566L362 294V0Z"/>
+    <path fill="#9c9b96" transform="translate(399.200 194) scale(0.019000 -0.019000)" d="M96 0V710H220V114H544V0Z"/>
+    <path fill="#9c9b96" transform="translate(422.000 194) scale(0.019000 -0.019000)" d="M21 0 223 710H377L579 0H452L407 168H193L148 0ZM300 570 222 279H378Z"/>
+    <path fill="#9c9b96" transform="translate(444.800 194) scale(0.019000 -0.019000)" d="M66 0V710H199L414 200V710H534V0H401L186 510V0Z"/>
+    <path fill="#9c9b96" transform="translate(467.600 194) scale(0.019000 -0.019000)" d="M76 0V710H253Q399 710 482.5 617.5Q566 525 566 354Q566 183 482.5 91.5Q399 0 253 0ZM199 114H253Q342 114 390.0 174.0Q438 234 438 354Q438 475 390.0 535.5Q342 596 253 596H199Z"/>
+  </g>
+</svg>

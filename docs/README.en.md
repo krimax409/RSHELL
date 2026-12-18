@@ -1,0 +1,104 @@
+<h1 align="center">
+  <img src="showcase/rshell.svg" width="1152" alt="RSHELL">
+</h1>
+
+<p align="center">
+  <strong>An app launcher and bottom bar for Hyprland.</strong><br>
+  Open the launcher and start typing. Even <code>еуд</code> finds Telegram when your keyboard is on the Russian layout.
+</p>
+
+<p align="center">
+  <a href="#quick-start"><strong>Quick start</strong></a> ·
+  <a href="#in-action">Demos</a> ·
+  <a href="#configuration">Setup</a> ·
+  <a href="../README.md">Русский</a>
+</p>
+
+[![The RSHELL launcher with pinned apps and a Design folder above the workspace tabs, task buttons and tray](showcase/desktop.webp)](showcase/desktop.webp)
+
+## Quick start
+
+You'll need **Hyprland on x86_64 Linux**, Git, and Nix with `nix-command` and `flakes` enabled.
+Run these commands from a terminal in your Hyprland session:
+
+```sh
+nix run github:krimax409/RSHELL -- show
+```
+
+This opens the launcher and bar. To try **only the launcher** on first start,
+put `START_MENU_NO_BAR=1` before the command. To stop RSHELL, run the same command
+with `quit` instead of `show` from another terminal. No system configuration changes are needed.
+
+<details>
+<summary>Build from a checkout</summary>
+
+```sh
+git clone https://github.com/krimax409/RSHELL.git
+cd RSHELL
+nix build
+./result/bin/start-menu show
+```
+
+</details>
+
+## In action
+
+### 01 / Search without switching keyboard layouts
+
+`еуд` → `tel` → Telegram. Results appear as you type, with app details to the right.
+Use the arrow keys to select a result, <kbd>Enter</kbd> to launch it, or <kbd>Esc</kbd>
+to clear the query. Drag pinned apps on the home screen to arrange or group them.
+
+[![The RSHELL search field contains «еуд», with Telegram as the best match and its details open](showcase/search.webp)](showcase/search.gif)
+
+[▶ Watch app search · GIF](showcase/search.gif)
+
+### 02 / Workspaces and windows from the bottom bar
+
+Workspace tabs are on the left, the current workspace's windows are in the center,
+and the tray, keyboard layout and clock are on the right. Scroll over the tasks to
+cycle windows, or right-click a task for its window menu. The bar can hide until
+you move the pointer to the bottom edge.
+
+[![RSHELL's bottom bar showing workspaces 01, 02 and 04, the Start button, tasks and the system tray](showcase/workspaces.webp)](showcase/workspaces.gif)
+
+[▶ Watch workspace switching · GIF](showcase/workspaces.gif)
+
+<sub>Captured from the real RSHELL in an isolated GPUI renderer. The catalogue
+and window data are fixtures. <a href="showcase/README.md">Capture notes</a>.</sub>
+
+## Configuration
+
+RSHELL replaces the launcher and bar, not your whole desktop. Run `nix profile install .`
+from the checkout to add `start-menu` to your Nix profile, then add this to your Hyprland Lua configuration:
+
+```lua
+hl.on("hyprland.start", function()
+    hl.exec_cmd("start-menu daemon")
+end)
+
+hl.bind("SUPER + D", hl.dsp.exec_cmd("start-menu toggle"))
+```
+
+Use `start-menu daemon --no-bar` to keep only the launcher. Window and workspace
+controls use Hyprland 0.57's Lua API.
+
+- **Launcher** · `~/.config/rshell/start-menu.json`: `{"opacity":0.86,"scale":1.05}`.
+  Changes are read each time the launcher opens.
+- **Bar** · `~/.config/rshell/bar.json`: `{"autohide":true,"live_preview":"auto"}`.
+  Apply changes with `start-menu reload`. Window previews depend on compositor
+  capture support; off-screen previews require a [Hyprland patch](../LIVE_PREVIEW.md#поведение).
+
+## Development
+
+Built with Rust, [GPUI Fast](https://github.com/longbridge/gpui-fast) and
+`wlr-layer-shell`. The [RhinE](https://github.com/ericzhang12111-cell/RhinE)
+influence shows in the Geist Mono typography, fine rules and single orange selection marker.
+
+```sh
+nix develop
+cargo test --locked --workspace --all-targets
+```
+
+[Design notes](../DESIGN.md) · [UI lab](ui-lab.md) ·
+[Benchmarks](../BENCHMARK.md) · [Live previews](../LIVE_PREVIEW.md)
