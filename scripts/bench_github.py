@@ -691,7 +691,7 @@ def compare(trials):
     return report
 
 
-def markdown(directory, meta, summary, count, visual):
+def markdown(directory, meta, summary, count, visual, backend_check=None):
     selected = {
         "boot.exec_to_ipc_ms": "Exec → socket (ms)",
         "boot.exec_to_bar_ms": "Exec → first bar frame (ms)",
@@ -761,6 +761,17 @@ def markdown(directory, meta, summary, count, visual):
                      f"{row['stable_pixels']} / {row['pixels']} | {row['different_pixels']} | "
                      f"{row['max_channel_delta']} |")
     lines.append("")
+    if backend_check is not None:
+        proof, fallback = backend_check
+        lines.extend(["## Renderer validation", "",
+                      "Actual Vulkan presentation was verified outside all measurements.",
+                      "| Role | Vulkan present log rows | Frame with Vulkan unavailable |",
+                      "| --- | ---: | --- |"])
+        for role in ("base", "candidate"):
+            gl = ("not exercised" if fallback is None else
+                  "observed" if fallback[role]["rendered"] else "not verified")
+            lines.append(f"| {role} | {proof[role]['nonempty_present_rows']} | {gl} |")
+        lines.append("")
     path = directory / "report.md"
     path.write_text("\n".join(lines))
     if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
@@ -910,18 +921,24 @@ def compare_profile(args, machine):
     write_json(args.out / "summary.json", summary)
     visual = visual_pairs(args.out)
     write_json(args.out / "visual.json", visual)
-    markdown(args.out, meta, summary, args.pairs, visual)
-    if args.gpu_policy == "vulkan-preferred":
+    backend_check = None
+    if args.renderer == "software-lavapipe":
         proof = {role: verify_vulkan_presents(args, getattr(args, role),
                                             args.out / "vulkan-proof" / role)
                  for role in ("base", "candidate")}
         write_json(args.out / "vulkan-proof.json", proof)
+        backend_check = proof, None
+    if args.gpu_policy == "vulkan-preferred":
         fallback = {role: check_missing_vulkan(args, getattr(args, role),
                                                args.out / "missing-vulkan" / role)
                     for role in ("base", "candidate")}
         write_json(args.out / "missing-vulkan.json", fallback)
         if fallback["base"]["rendered"] and not fallback["candidate"]["rendered"]:
             raise RuntimeError("GL fallback rendered on main but not on the Vulkan-preferred candidate")
+        backend_check = proof, fallback
+    # Raw samples remain available on a failure; publish the paired verdict only
+    # after checking that both sides really used the declared software renderer.
+    markdown(args.out, meta, summary, args.pairs, visual, backend_check)
 
 
 if __name__ == "__main__":

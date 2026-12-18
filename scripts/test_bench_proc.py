@@ -107,6 +107,10 @@ class MappingTests(unittest.TestCase):
         self.assertEqual(result["by_kind"]["shared_buffer_mappings"]["pss_kib"], 6)
         self.assertEqual(result["by_kind"]["llvm_library"]["pss_kib"], 24)
 
+    def test_glib_is_not_a_graphics_library(self):
+        self.assertEqual(bench_maps.mapping_kind("/lib/libglib-2.0.so.0", "app"), "other_libraries")
+        self.assertEqual(bench_maps.mapping_kind("/lib/libGLdispatch.so.0", "app"), "graphics_driver")
+
     def test_incomplete_mapping_is_never_zero(self):
         with self.assertRaisesRegex(ValueError, "incomplete"):
             bench_maps.parse(["1000-ffff r--p 0 00:01 1 /tmp/app", "Rss: 8 kB"], "/tmp/app")

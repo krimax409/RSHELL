@@ -28,7 +28,9 @@ def mapping_kind(path: str, executable: str) -> str:
     if name.startswith("libllvm"):
         return "llvm_library"
     if (path.startswith("/dev/dri/") or
-            name.startswith(("libegl", "libgl", "libvulkan", "libdrm", "libgallium")) or
+            name.startswith(("libegl.", "libegl_", "libgl.", "libgles", "libglx",
+                             "libgldispatch.", "libglapi.", "libvulkan", "libdrm",
+                             "libgallium", "libnvidia-")) or
             name.endswith("_dri.so")):
         return "graphics_driver"
     if name.endswith((".ttf", ".ttc", ".otf", ".cache-8")):
