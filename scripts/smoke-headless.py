@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Compatibility entry point for the original RSHELL smoke test."""
 
+import os
+from pathlib import Path
 import sys
 
-sys.dont_write_bytecode = True
-from ui_smoke import main
-
-
 if __name__ == "__main__":
-    sys.exit(main())
+    lab = Path(__file__).with_name("ui-lab")
+    os.execv(lab, [str(lab), "smoke", *sys.argv[1:]])

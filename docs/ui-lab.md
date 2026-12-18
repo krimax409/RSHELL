@@ -11,13 +11,13 @@
 nix develop .#ui -c scripts/ui-lab smoke --build --artifacts .ui-artifacts/local
 ```
 
-Команда соберёт бинарник и два примера, проверит отрисовку бара, открытие
+Команда соберёт бинарник и тестовые примеры, проверит отрисовку бара, открытие
 и закрытие меню, ввод в поиск и тестовый трей. В папке останутся
 `desktop.png`, `home.png`, `search.png` и логи. После первой сборки
 `--build` можно опустить, пока исходники не менялись.
 
 На Debian/Ubuntu нужен Rust из `rust-toolchain.toml`, Wayland, XKB,
-Fontconfig, Freetype, XCB, Mesa Vulkan с Lavapipe, Sway, grim, wtype
+Fontconfig, Freetype, XCB, Mesa Vulkan с Lavapipe, Sway, grim
 и dbus-daemon. Список пакетов есть в [CI](../.github/workflows/ci.yml).
 Из обычной сессии Linux выполните ту же команду, убрав `nix develop .#ui -c`.
 

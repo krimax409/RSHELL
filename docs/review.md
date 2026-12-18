@@ -25,12 +25,11 @@ python3 -B scripts/test_gridlines.py
 python3 -B scripts/test_bench.py
 ```
 
-Короткая проверка с интерфейсом (требуются `sway`, `grim`, `wtype`, `dbus-daemon`
+Короткая проверка с интерфейсом (требуются `sway`, `grim`, `dbus-daemon`
 и совместимый драйвер Mesa/Vulkan):
 
 ```sh
-nix develop -c cargo build --locked -p start-menu --bin start-menu
-nix develop -c python3 -B scripts/smoke-headless.py
+nix develop .#ui -c scripts/ui-lab smoke --build
 ```
 
 Smoke использует отдельные каталоги данных, Wayland и D-Bus, мок Hyprland и

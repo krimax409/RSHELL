@@ -8,9 +8,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import json
+from contextlib import ExitStack
+from types import SimpleNamespace
 
 sys.dont_write_bytecode = True
-from ui_lab import ROOT, SIGNATURE, checked_session, lab_env, make_fixtures
+from ui_lab import Lab, ROOT, SIGNATURE, checked_session, lab_env, make_fixtures
 
 
 class UiLabTests(unittest.TestCase):
@@ -46,16 +48,26 @@ class UiLabTests(unittest.TestCase):
 
     def test_guard_rejects_host_runtime_or_forwarded_wayland_fd(self):
         env = lab_env(self.root, self.runtime)
-        env.update(RSHELL_LAB_DIR=str(self.root), WAYLAND_DISPLAY="wayland-42")
-        (self.root / "session.json").write_text(json.dumps({"display": "wayland-42"}))
+        sway = str(self.runtime / "sway-ipc.1000.123.sock")
+        env.update(RSHELL_LAB_DIR=str(self.root), WAYLAND_DISPLAY="wayland-42", SWAYSOCK=sway)
+        (self.root / "session.json").write_text(json.dumps({
+            "display": "wayland-42", "sway_socket": sway,
+        }))
         with patch("ui_lab.is_socket", return_value=True):
             with patch.dict(os.environ, env, clear=True):
                 self.assertEqual(checked_session()[0], self.root)
             for diff in ({"XDG_RUNTIME_DIR": "/run/user/1000"}, {"WAYLAND_SOCKET": "7"},
-                         {"WAYLAND_DISPLAY": "wayland-0"}, {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/elsewhere"}):
+                         {"WAYLAND_DISPLAY": "wayland-0"}, {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/elsewhere"},
+                         {"SWAYSOCK": "/some/other/sway.sock"}):
                 with self.subTest(diff=diff), patch.dict(os.environ, {**env, **diff}, clear=True):
                     with self.assertRaises(RuntimeError):
                         checked_session()
+
+    def test_quit_never_reports_an_unexpected_daemon_exit_as_success(self):
+        lab = Lab(self.root, {}, ExitStack(), "/not/run", (720, 540))
+        lab.services["daemon"] = SimpleNamespace(poll=lambda: 139, returncode=139)
+        with self.assertRaisesRegex(RuntimeError, r"stopped before quit \(exit 139\)"):
+            lab.shutdown()
 
     def test_controls_refuse_to_run_outside_lab(self):
         env = {k: v for k, v in os.environ.items() if not k.startswith("RSHELL_LAB_")}

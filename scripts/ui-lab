@@ -12,11 +12,11 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
-from ui_lab import LOGS, ROOT, checked_session, open_lab, pointer_command
+from ui_lab import LOGS, ROOT, checked_session, is_socket, open_lab, pointer_command
 from ui_smoke import smoke
 
 BUILD = ["cargo", "build", "--locked", "-p", "start-menu", "--bin", "start-menu",
-         "--example", "vpointer", "--example", "gridlines_tray"]
+         "--example", "vpointer", "--example", "vkeyboard", "--example", "gridlines_tray"]
 
 
 def size_arg(raw):
@@ -88,18 +88,19 @@ def launch(args):
         subprocess.run(BUILD, cwd=ROOT, check=True)
     binary = (args.bin or build / "start-menu").resolve()
     pointer = (args.pointer or build / "examples/vpointer").resolve()
+    keyboard = (build / "examples/vkeyboard").resolve()
     tray = (build / "examples/gridlines_tray").resolve() if args.tray_count else None
-    for target in (binary, pointer, tray):
+    for target in (binary, pointer, keyboard, tray):
         if target is not None and not os.access(target, os.X_OK):
             raise RuntimeError(f"missing executable {target}; add --build")
     if args.action == "smoke" and args.fixture == "bar-fullscreen" and args.bar.get("autohide"):
         raise RuntimeError("smoke expects the bar to auto-hide; use run for the fullscreen fixture")
     artifacts = args.artifacts.resolve() if args.artifacts else None
     with open_lab(binary, size=args.size, fixture=args.fixture, bar=args.bar, menu=args.menu,
-                  pointer=pointer, tray=tray, tray_count=args.tray_count, artifacts=artifacts) as lab:
+                  pointer=pointer, keyboard=keyboard, tray=tray, tray_count=args.tray_count,
+                  artifacts=artifacts) as lab:
         if args.action == "smoke":
-            smoke(lab, autohide=args.bar.get("autohide") is True, test_controls=True,
-                  tray_count=args.tray_count)
+            smoke(lab, autohide=args.bar.get("autohide") is True, tray_count=args.tray_count)
         else:
             arguments = args.command[1:] if args.command[:1] == ["--"] else args.command
             if not arguments:
@@ -142,11 +143,19 @@ def control(args):
         if not ok:
             raise RuntimeError("use ptr abs X Y, click/down/up left|right|middle, or scroll DY (120 = 1 notch)")
         pointer_command(directory / "pointer.pipe", [args.event, *args.arguments])
-    elif args.action == "key":
-        subprocess.run(["wtype", *[x for key in args.keys for x in ("-k", key)], "-s", "250"],
-                       check=True, timeout=8)
-    elif args.action == "type":
-        subprocess.run(["wtype", "-s", "150", "--", args.text], check=True, timeout=12)
+    elif args.action in ("key", "type"):
+        request = {"keys": args.keys} if args.action == "key" else {"text": args.text}
+        target = directory / "keyboard.sock"
+        if not is_socket(target):
+            raise RuntimeError("the private virtual keyboard is unavailable")
+        with socket.socket(socket.AF_UNIX) as keyboard_socket:
+            keyboard_socket.settimeout(4)
+            keyboard_socket.connect(str(target))
+            keyboard_socket.sendall((json.dumps(request, ensure_ascii=False) + "\n").encode())
+            with keyboard_socket.makefile("rb") as stream:
+                reply = stream.readline(256).decode(errors="replace").strip()
+            if reply != "ok":
+                raise RuntimeError(reply or "the virtual keyboard did not acknowledge input")
     elif args.action == "shot":
         subprocess.run(["grim", *([] if args.region is None else ["-g", args.region]), args.output],
                        check=True, timeout=6)

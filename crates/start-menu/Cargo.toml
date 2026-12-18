@@ -25,3 +25,6 @@ zbus = { version = "5.19", default-features = false, features = ["async-io"] }
 [dev-dependencies]
 # examples/vpointer.rs, a virtual pointer for headless checks.
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+# The lab keeps one virtual keyboard attached for the whole session.
+wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
+xkbcommon = "0.8"

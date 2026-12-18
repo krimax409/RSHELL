@@ -97,7 +97,6 @@
               python3
               sway
               grim
-              wtype
               dbus
             ]);
             RSHELL_LAB_MESA_DIR = "${pkgs.mesa}";

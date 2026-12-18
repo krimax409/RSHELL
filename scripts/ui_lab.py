@@ -9,8 +9,8 @@ import shutil
 import signal
 import socket
 import stat
-import sys
 import subprocess
+import sys
 import tempfile
 import time
 from contextlib import contextmanager, ExitStack
@@ -32,7 +32,17 @@ def wait_for(description, check, timeout=8):
 
 def is_socket(path):
     try:
-        return stat.S_ISSOCK(path.stat().st_mode)
+        info = path.lstat()
+        return stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid()
+    except FileNotFoundError:
+        return False
+
+
+def private_dir(path):
+    try:
+        info = path.lstat()
+        return (stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+                and not (info.st_mode & 0o077))
     except FileNotFoundError:
         return False
 
@@ -122,7 +132,7 @@ def make_fixtures(directory, width, height, fixture, bar, menu):
 
 def stop_group(process):
     # Every service is created in its own session. Signal only that process
-    # group, including the tray helper's sleeping child.
+    # group and any children a service started.
     if process.poll() is not None:
         return
     try:
@@ -169,18 +179,20 @@ class Lab:
 
     def shutdown(self):
         proc = self.services.get("daemon")
-        if proc is not None and proc.poll() is None:
-            self.run(self.binary, "quit")
-            if proc.wait(timeout=6) != 0 or self.ipc.exists():
-                raise RuntimeError("quit did not shut down the daemon and unlink its socket")
+        if proc is None or proc.poll() is not None or not is_socket(self.ipc):
+            status = None if proc is None else proc.returncode
+            raise RuntimeError(f"RSHELL daemon stopped before quit (exit {status})")
+        self.run(self.binary, "quit")
+        if proc.wait(timeout=6) != 0 or self.ipc.exists():
+            raise RuntimeError("quit did not shut down the daemon and unlink its socket")
 
 
 @contextmanager
 def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=None,
-             pointer=None, tray=None, tray_count=4, artifacts=None):
+             pointer, keyboard, tray=None, tray_count=4, artifacts=None):
     if os.getuid() == 0:
         raise RuntimeError("run as a regular user; sway will not run as root")
-    for tool in (binary, "sway", "grim", "wtype", "dbus-daemon", pointer, tray):
+    for tool in (binary, "sway", "grim", "dbus-daemon", pointer, keyboard, tray):
         if tool is not None and not shutil.which(str(tool)):
             raise RuntimeError(f"not executable or not in PATH: {tool}")
     with tempfile.TemporaryDirectory(prefix="rs-ui-", dir="/tmp") as work:
@@ -232,12 +244,12 @@ def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=N
                     lab.spawn("pointer", pointer, fifo, str(width), str(height))
                     lab.wait("virtual pointer", lambda: "vpointer: ready" in
                              (directory / "pointer.log").read_text())
-                # Sway drops keyboard focus when the last virtual keyboard
-                # disconnects. Keep a seat device during interactive commands.
-                lab.spawn("keyboard", "wtype", "-s", "1800000")
+                keyboard_socket = directory / "keyboard.sock"
+                lab.spawn("keyboard", keyboard, keyboard_socket)
+                lab.wait("persistent virtual keyboard", lambda: is_socket(keyboard_socket))
                 if tray is not None:
                     # Do not wrap the daemon: it must be stopped/tested independently.
-                    lab.spawn("tray", tray, str(tray_count), shutil.which("sleep"), "86400")
+                    lab.spawn("tray", tray, str(tray_count), "--serve")
                     # All registry updates happen on the private bus. The StatusNotifier
                     # proxy in RSHELL also discovers the watcher arriving after startup.
                 lab.spawn("daemon", binary, "daemon")
@@ -270,8 +282,8 @@ def checked_session():
     root = Path(os.environ.get("RSHELL_LAB_DIR", ""))
     runtime = root / "r"
     if (root.parent != Path("/tmp") or not root.name.startswith("rs-ui-") or
-            not root.is_dir() or root.is_symlink() or root.stat().st_uid != os.getuid() or
-            root.stat().st_mode & 0o077 or os.environ.get("XDG_RUNTIME_DIR") != str(runtime) or
+            not private_dir(root) or not private_dir(runtime) or
+            os.environ.get("XDG_RUNTIME_DIR") != str(runtime) or
             os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") != SIGNATURE or
             os.environ.get("DBUS_SESSION_BUS_ADDRESS") != f"unix:path={runtime / 'bus'}" or
             os.environ.get("DBUS_SYSTEM_BUS_ADDRESS") != f"unix:path={runtime / 'no-system-bus'}" or
@@ -279,8 +291,13 @@ def checked_session():
         raise RuntimeError("UI controls require a private session: start with ui-lab run")
     session = json.loads((root / "session.json").read_text())
     display = session["display"]
-    if not DISPLAY.fullmatch(display) or os.environ.get("WAYLAND_DISPLAY") != display or not is_socket(runtime / display):
+    if (not DISPLAY.fullmatch(display) or os.environ.get("WAYLAND_DISPLAY") != display or
+            not is_socket(runtime / display)):
         raise RuntimeError("the private Wayland socket is missing or does not match the session")
+    sway_ipc = Path(session["sway_socket"])
+    if (sway_ipc.parent != runtime or not re.fullmatch(r"sway-ipc\.\d+\.\d+\.sock", sway_ipc.name) or
+            os.environ.get("SWAYSOCK") != str(sway_ipc) or not is_socket(sway_ipc)):
+        raise RuntimeError("the private Sway socket is missing or does not match the session")
     return root, session
 
 
