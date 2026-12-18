@@ -483,6 +483,28 @@ def verify_vulkan_presents(args, binary, artifacts):
             "timed": False, "artifact": log.relative_to(args.out).as_posix()}
 
 
+def check_missing_vulkan(args, binary, artifacts):
+    # This is not a software benchmark: remove the only available Vulkan ICD in
+    # a diagnostic lab, then check whether the ordinary GL fallback is usable.
+    try:
+        with open_lab(
+            binary, size=SIZE, fixture="bar-worst", pointer=args.pointer,
+            keyboard=args.keyboard, tray=args.tray, tray_count=8,
+            defer_daemon=True, artifacts=artifacts,
+        ) as lab:
+            configure_gpu_policy(lab.env, args.gpu_policy)
+            lab.env["VK_DRIVER_FILES"] = str(lab.directory / "deliberately-missing-icd.json")
+            lab.spawn("daemon", binary, "daemon")
+            lab.wait("RSHELL socket", lambda: is_socket(lab.ipc))
+            first_frame(lab, "fallback bar", BAR, color_plate, monotonic())
+            user_action(lab, "show")
+            lab.capture(lab.directory / "fallback-menu.png")
+            user_action(lab, "hide")
+    except (OSError, RuntimeError, subprocess.SubprocessError) as err:
+        return {"rendered": False, "reason": str(err), "timed": False}
+    return {"rendered": True, "timed": False}
+
+
 def run_trial(args, binary, cache_mode, pair_number, role, position, evidence):
     # Opening a new session also resets the app's HOME/XDG directories.
     with daemon_group() as (group, membership), open_lab(
@@ -894,6 +916,12 @@ def compare_profile(args, machine):
                                             args.out / "vulkan-proof" / role)
                  for role in ("base", "candidate")}
         write_json(args.out / "vulkan-proof.json", proof)
+        fallback = {role: check_missing_vulkan(args, getattr(args, role),
+                                               args.out / "missing-vulkan" / role)
+                    for role in ("base", "candidate")}
+        write_json(args.out / "missing-vulkan.json", fallback)
+        if fallback["base"]["rendered"] and not fallback["candidate"]["rendered"]:
+            raise RuntimeError("GL fallback rendered on main but not on the Vulkan-preferred candidate")
 
 
 if __name__ == "__main__":
