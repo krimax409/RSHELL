@@ -31,13 +31,25 @@ jobs:
           rustup show active-toolchain
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace --all-targets
-          cargo build --locked -p start-menu --bin start-menu
+          cargo build --locked -p start-menu --bin start-menu --example vpointer --example gridlines_tray
       - name: Benchmark and rendering tools
         run: |
           python3 -B scripts/test_gridlines.py
           python3 -B scripts/test_bench.py
+          python3 -B scripts/test_ui_lab.py
       - name: Private Wayland session
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -f "$VK_DRIVER_FILES"
-          python3 -B scripts/smoke-headless.py
+          scripts/ui-lab smoke --artifacts .ui-artifacts/standard
+          scripts/ui-lab smoke --size 720x540 --fixture bar-worst --tray-count 8 \
+            --bar '{"autohide":true}' --menu '{"scale":1.25}' --artifacts .ui-artifacts/compact
+      - name: Save synthetic UI screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: rshell-ui
+          path: .ui-artifacts/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
