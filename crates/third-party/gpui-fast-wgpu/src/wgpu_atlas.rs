@@ -17,6 +17,10 @@ use std::{
 
 use crate::WgpuContext;
 
+const FIRST_PACKED_PAGE: Size<DevicePixels> = Size {
+    width: DevicePixels(512),
+    height: DevicePixels(512),
+};
 const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
     width: DevicePixels(1024),
     height: DevicePixels(1024),
@@ -427,7 +431,22 @@ impl WgpuAtlasTextures {
         let size = if dedicated {
             min_size.min(&max_atlas_size)
         } else {
-            DEFAULT_ATLAS_SIZE.min(&max_atlas_size)
+            // Reserve a small first page per kind and source pool. Once content
+            // outgrows it, keep the upstream page size to amortize texture binds.
+            let has_packed_page = self.storage[kind].textures.iter().any(|entry| {
+                entry.as_ref().is_some_and(|texture| {
+                    !texture.dedicated && texture.is_image == is_image
+                })
+            });
+            let page = if !has_packed_page
+                && min_size.width <= FIRST_PACKED_PAGE.width
+                && min_size.height <= FIRST_PACKED_PAGE.height
+            {
+                FIRST_PACKED_PAGE
+            } else {
+                DEFAULT_ATLAS_SIZE
+            };
+            page.min(&max_atlas_size)
         };
         let format = match kind {
             AtlasTextureKind::Monochrome => wgpu::TextureFormat::R8Unorm,

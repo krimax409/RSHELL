@@ -13,6 +13,8 @@ use wgpu::TextureFormat;
 
 #[derive(Clone)]
 pub struct WgpuContext {
+    // New contexts (including recovery) start with a fresh device-local cache.
+    pub(crate) pipeline_cache: Arc<Mutex<crate::wgpu_renderer::PipelineCache>>,
     pub(crate) fast_dynamic_textures: crate::fast::dynamic_textures::TextureStore,
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
@@ -323,6 +325,7 @@ impl WgpuContext {
             color_texture_format,
             errors,
             fast_dynamic_textures: crate::fast::dynamic_textures::TextureStore::default(),
+            pipeline_cache: Default::default(),
         }
     }
 
@@ -435,6 +438,7 @@ impl WgpuContext {
             color_texture_format,
             errors,
             fast_dynamic_textures: crate::fast::dynamic_textures::TextureStore::default(),
+            pipeline_cache: Default::default(),
         };
         Ok(PreparedWebGraphics { context, surface })
     }

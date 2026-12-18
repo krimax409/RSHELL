@@ -16,8 +16,9 @@ use std::cell::RefCell;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
+const INITIAL_INSTANCE_DATA_SIZE: u64 = 256 * 1024;
 const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 
 const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
@@ -196,12 +197,64 @@ pub(crate) enum InstanceData {
     },
 }
 
+/// Weak entries keep inactive variants from retaining driver allocations.
+#[derive(Default)]
+pub(crate) struct PipelineCache {
+    layouts: Weak<WgpuBindGroupLayouts>,
+    pipelines: FxHashMap<(wgpu::TextureFormat, bool), Weak<WgpuPipelines>>,
+}
+
+impl PipelineCache {
+    fn layouts(
+        &mut self,
+        device: &wgpu::Device,
+        uses_texture_instance_data: bool,
+    ) -> Arc<WgpuBindGroupLayouts> {
+        if let Some(layouts) = self.layouts.upgrade() {
+            return layouts;
+        }
+        let layouts = Arc::new(WgpuRendererCore::create_bind_group_layouts(
+            device,
+            uses_texture_instance_data,
+        ));
+        self.layouts = Arc::downgrade(&layouts);
+        layouts
+    }
+
+    fn pipelines(
+        &mut self,
+        device: &wgpu::Device,
+        layouts: &WgpuBindGroupLayouts,
+        format: wgpu::TextureFormat,
+        alpha_mode: wgpu::CompositeAlphaMode,
+        dual_source_blending: bool,
+        uses_texture_instance_data: bool,
+    ) -> Arc<WgpuPipelines> {
+        // Pipeline state only distinguishes premultiplied and straight alpha.
+        let key = (format, alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied);
+        if let Some(pipelines) = self.pipelines.get(&key).and_then(Weak::upgrade) {
+            return pipelines;
+        }
+        self.pipelines.retain(|_, entry| entry.strong_count() != 0);
+        let pipelines = Arc::new(WgpuRendererCore::create_pipelines(
+            device,
+            layouts,
+            format,
+            alpha_mode,
+            dual_source_blending,
+            uses_texture_instance_data,
+        ));
+        self.pipelines.insert(key, Arc::downgrade(&pipelines));
+        pipelines
+    }
+}
+
 /// GPU resources that must be dropped together during device recovery.
 pub(crate) struct WgpuResources {
     pub(crate) device: Arc<wgpu::Device>,
     pub(crate) queue: Arc<wgpu::Queue>,
-    pub(crate) pipelines: WgpuPipelines,
-    pub(crate) bind_group_layouts: WgpuBindGroupLayouts,
+    pub(crate) pipelines: Arc<WgpuPipelines>,
+    pub(crate) bind_group_layouts: Arc<WgpuBindGroupLayouts>,
     pub(crate) atlas_sampler: wgpu::Sampler,
     atlas_texture_bind_groups: FxHashMap<AtlasTextureId, CachedTextureBindGroup>,
     pub(crate) globals_buffer: wgpu::Buffer,
@@ -232,6 +285,7 @@ pub(crate) struct WgpuRendererCore {
     pub(crate) target_format: wgpu::TextureFormat,
     max_texture_size: u32,
     pub(crate) fast_frame: crate::fast::frame::FrameState,
+    pipeline_cache: Arc<parking_lot::Mutex<PipelineCache>>,
 }
 
 /// GPU resources of a windowed renderer. A surface is only ever configured against the
@@ -1200,16 +1254,19 @@ impl WgpuRendererCore {
         let rendering_params = RenderingParameters::new();
         let uses_texture_instance_data = context.uses_texture_instance_data();
         let dual_source_blending = context.supports_dual_source_blending();
-        let bind_group_layouts =
-            Self::create_bind_group_layouts(&device, uses_texture_instance_data);
-        let pipelines = Self::create_pipelines(
-            &device,
-            &bind_group_layouts,
-            target_format,
-            alpha_mode,
-            dual_source_blending,
-            uses_texture_instance_data,
-        );
+        let (bind_group_layouts, pipelines) = {
+            let mut cache = context.pipeline_cache.lock();
+            let layouts = cache.layouts(&device, uses_texture_instance_data);
+            let pipelines = cache.pipelines(
+                &device,
+                &layouts,
+                target_format,
+                alpha_mode,
+                dual_source_blending,
+                uses_texture_instance_data,
+            );
+            (layouts, pipelines)
+        };
         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("atlas_sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -1236,7 +1293,7 @@ impl WgpuRendererCore {
             let max_instance_data_size = (u64::from(max_texture_dimension).pow(2)
                 * INSTANCE_TEXTURE_TEXEL_SIZE)
                 .min(MAX_INSTANCE_BUFFER_SIZE);
-            let initial_capacity = (2 * 1024 * 1024).min(max_instance_data_size);
+            let initial_capacity = INITIAL_INSTANCE_DATA_SIZE.min(max_instance_data_size);
             let (instance_data, capacity) =
                 Self::create_instance_texture(&device, initial_capacity, max_texture_dimension);
             (
@@ -1251,7 +1308,7 @@ impl WgpuRendererCore {
                 .max_buffer_size
                 .min(device.limits().max_storage_buffer_binding_size)
                 .min(MAX_INSTANCE_BUFFER_SIZE);
-            let initial_capacity = (2 * 1024 * 1024).min(max_buffer_size);
+            let initial_capacity = INITIAL_INSTANCE_DATA_SIZE.min(max_buffer_size);
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("instance_buffer"),
                 size: initial_capacity,
@@ -1316,6 +1373,7 @@ impl WgpuRendererCore {
             target_format,
             max_texture_size,
             fast_frame: crate::fast::frame::FrameState::default(),
+            pipeline_cache: Arc::clone(&context.pipeline_cache),
             fast_dynamic_textures: crate::fast::dynamic_textures::TextureStore::clone(
                 &context.fast_dynamic_textures,
             ),
@@ -1331,7 +1389,7 @@ impl WgpuRendererCore {
         surface_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
     ) {
-        self.resources.pipelines = Self::create_pipelines(
+        self.resources.pipelines = self.pipeline_cache.lock().pipelines(
             &self.resources.device,
             &self.resources.bind_group_layouts,
             surface_format,
@@ -3273,5 +3331,42 @@ mod tests {
                 33.0_f32.to_bits(),
             ]
         );
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod shared_pipeline_tests {
+    use super::*;
+
+    fn core(context: &WgpuContext, format: wgpu::TextureFormat, alpha: wgpu::CompositeAlphaMode) -> WgpuRendererCore {
+        let atlas = Arc::new(WgpuAtlas::from_context(context));
+        WgpuRendererCore::new(context, atlas, format, alpha)
+    }
+
+    #[test]
+    fn pipelines_share_only_compatible_live_resources() {
+        let (context, format) = WgpuContext::new_headless().expect("headless WGPU adapter");
+        let opaque = wgpu::CompositeAlphaMode::Opaque;
+        let straight = wgpu::CompositeAlphaMode::PostMultiplied;
+        let premultiplied = wgpu::CompositeAlphaMode::PreMultiplied;
+        let first = core(&context, format, opaque);
+        let mut second = core(&context.clone(), format, straight);
+        assert!(Arc::ptr_eq(&first.resources.pipelines, &second.resources.pipelines));
+        assert!(Arc::ptr_eq(&first.resources.bind_group_layouts, &second.resources.bind_group_layouts));
+        assert!(!Arc::ptr_eq(&first.atlas, &second.atlas));
+        let weak = Arc::downgrade(&first.resources.pipelines);
+        drop(first);
+        assert!(weak.upgrade().is_some());
+        second.rebuild_pipelines(format, premultiplied);
+        assert!(weak.upgrade().is_none());
+        assert!(second.resources.pipelines.premultiplied_alpha);
+        let other_alpha = core(&context, format, opaque);
+        assert!(!Arc::ptr_eq(&other_alpha.resources.pipelines, &second.resources.pipelines));
+        assert!(Arc::ptr_eq(&other_alpha.resources.bind_group_layouts, &second.resources.bind_group_layouts));
+
+        let (other_device, other_format) = WgpuContext::create_headless().expect("second headless WGPU device");
+        let separate_device = core(&other_device, other_format, opaque);
+        assert!(!Arc::ptr_eq(&other_alpha.resources.pipelines, &separate_device.resources.pipelines));
+        assert!(!Arc::ptr_eq(&other_alpha.resources.bind_group_layouts, &separate_device.resources.bind_group_layouts));
     }
 }
