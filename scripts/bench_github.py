@@ -40,6 +40,7 @@ PERIOD_S = 0.125
 PROBE_PERIOD_S = 1 / 60
 GPU_POLICIES = ("default", "vulkan-preferred")
 OPT_IN_PAIRS = 4
+QUICK_PAIRS = 2
 # Keep the sampled crops small enough for frequent capture, but leave room
 # for changes in menu layout between the two releases.
 BAR = "288,764 576x31"
@@ -608,7 +609,7 @@ def run_trial(args, binary, cache_mode, pair_number, role, position, evidence):
 
             inputs["stress"] = phase("stress", lambda: stress(replay))
             sustained_replays = []
-            if pair_number in SUSTAINED_PAIRS:
+            if args.mode == "full" and pair_number in SUSTAINED_PAIRS:
                 def sustained():
                     rows = []
                     for _ in range(SUSTAINED_BURSTS):
@@ -624,7 +625,7 @@ def run_trial(args, binary, cache_mode, pair_number, role, position, evidence):
         if sampler.raw[-1]["daemon_start_ticks"] != before_exec["daemon_start_ticks"]:
             raise RuntimeError("daemon identity changed during measurement")
         attribution = None
-        if pair_number == 1:
+        if args.mode == "full" and pair_number == 1:
             # Attribution is descriptive, not a latency or peak measurement.
             # Sample only after the timed series and give idle heap trim time to finish.
             time.sleep(0.6)
@@ -638,7 +639,7 @@ def run_trial(args, binary, cache_mode, pair_number, role, position, evidence):
                      for stage, snap in attribution.items()}
             print(f"PSS attribution [{cache_mode}/{role}]: {json.dumps(kinds, sort_keys=True)}", flush=True)
             user_action(lab, "hide")
-        if pair_number in SUSTAINED_PAIRS:
+        if args.mode == "full" and pair_number in SUSTAINED_PAIRS:
             capture_visual(lab)
         phases["entire_run"] = before_exec, max(sampler.raw, key=lambda point: point["t_ns"])
         return {
@@ -710,11 +711,11 @@ def trial_metrics(trial):
     return result
 
 
-def compare(trials):
+def compare(trials, cache_modes=CACHE_MODES, expected_pairs=None):
     if len({trial.get("runner_fingerprint") for trial in trials}) > 1:
         raise ValueError("refusing to combine different runner fingerprints")
     report = {}
-    for mode in CACHE_MODES:
+    for mode in cache_modes:
         pairs = {}
         for trial in trials:
             if trial["cache"]["mode"] == mode:
@@ -722,7 +723,8 @@ def compare(trials):
                 if trial["role"] in pair:
                     raise ValueError(f"{mode} has duplicate trials in pair {trial['pair']}")
                 pair[trial["role"]] = trial_metrics(trial)
-        if not pairs or any(set(pair) != {"base", "candidate"} for pair in pairs.values()):
+        if (not pairs or any(set(pair) != {"base", "candidate"} for pair in pairs.values())
+                or (expected_pairs is not None and set(pairs) != set(range(1, expected_pairs + 1)))):
             raise ValueError(f"{mode} has missing A/B trials")
         keys = sorted({key for pair in pairs.values() for version in pair.values() for key in version})
         report[mode] = {}
@@ -773,7 +775,9 @@ def markdown(directory, meta, summary, count, visual, backend_check=None):
         return f'{values["p50"]:.2f} / {values["p95"]:.2f} ({values["n"]})'
 
     host = meta["machine"]
-    lines = ["# RSHELL paired benchmark", "",
+    quick = meta["workload"]["mode"] == "quick"
+    lines = [("# RSHELL quick iteration (not an official benchmark)" if quick
+              else "# RSHELL paired benchmark"), "",
              f'Base: {meta["commits"]["base"]}; candidate: {meta["commits"]["candidate"]}.',
              f'One VM, {count} paired repeats per cache policy. Renderer: {host["renderer"]}.',
              f'GPU selection policy: {meta["workload"]["gpu_policy"]}.',
@@ -788,23 +792,27 @@ def markdown(directory, meta, summary, count, visual, backend_check=None):
               "GPU load is process DRM engine time; only supported drivers report VRAM. See raw counters."),
              "Compositor captures bound the first observed frame; this is not GPU scan-out timing. "
              "Only the private executable's cache is conditioned, not the OS, libraries, or fonts.", ""]
+    if quick:
+        lines.extend(["Two warm-executable pairs; no cold-executable or sustained workload, exact RGB comparison, "
+                      "selected-adapter proof or GL fallback check. Use a full run before accepting a change.", ""])
     for mode, entries in summary.items():
         lines.extend([f"## {mode}", "",
                       "| Metric | Base | Candidate | Candidate − base (paired) |",
                       "| --- | ---: | ---: | ---: |"])
         lines.extend(f"| {title} | {stat(entries[key]['base'])} | {stat(entries[key]['candidate'])} | "
-                     f"{stat(entries[key]['paired_delta'])} |" for key, title in selected.items())
+                     f"{stat(entries[key]['paired_delta'])} |" for key, title in selected.items() if key in entries)
         lines.append("")
-    lines.extend(["## Visual equivalence", "",
-                  "Stable RGB pixels compared exactly. Pixels changing within either role are excluded. "
-                  "A non-zero count requires reviewing the source frames; this is a cropped comparison.", "",
-                  "| Cache | Pair | State | Stable / total | Different | Max RGB channel delta |",
-                  "| --- | ---: | --- | ---: | ---: | ---: |"])
-    for row in visual:
-        lines.append(f"| {row['cache']} | {row['pair']} | {row['state']} | "
-                     f"{row['stable_pixels']} / {row['pixels']} | {row['different_pixels']} | "
-                     f"{row['max_channel_delta']} |")
-    lines.append("")
+    if visual:
+        lines.extend(["## Visual equivalence", "",
+                      "Stable RGB pixels compared exactly. Pixels changing within either role are excluded. "
+                      "A non-zero count requires reviewing the source frames; this is a cropped comparison.", "",
+                      "| Cache | Pair | State | Stable / total | Different | Max RGB channel delta |",
+                      "| --- | ---: | --- | ---: | ---: | ---: |"])
+        for row in visual:
+            lines.append(f"| {row['cache']} | {row['pair']} | {row['state']} | "
+                         f"{row['stable_pixels']} / {row['pixels']} | {row['different_pixels']} | "
+                         f"{row['max_channel_delta']} |")
+        lines.append("")
     if backend_check is not None:
         proof, fallback = backend_check
         lines.extend(["## Renderer validation", "",
@@ -832,6 +840,7 @@ def parse_args(argv=None):
         parser.add_argument(f"--{name}", required=True)
     parser.add_argument("--renderer", choices=("software-lavapipe", "hardware-drm"),
                         default="software-lavapipe")
+    parser.add_argument("--mode", choices=("full", "quick"), default="full")
     parser.add_argument("--pairs", type=int, default=8)
     parser.add_argument("--gpu-policy", choices=(*GPU_POLICIES, "both"),
                         help="GPU profile; hosted software runs both, hardware runs default")
@@ -839,6 +848,12 @@ def parse_args(argv=None):
     parser.add_argument("--interactive-cycles", type=int, default=4)
     parser.add_argument("--stress-cycles", type=int, default=6)
     args = parser.parse_args(argv)
+    if args.mode == "quick":
+        if args.renderer != "software-lavapipe" or args.gpu_policy not in (None, "default"):
+            parser.error("quick mode is the default software-rendering policy only")
+        args.pairs = QUICK_PAIRS
+        args.idle_s, args.interactive_cycles, args.stress_cycles = 1.0, 2, 2
+        args.gpu_policy = "default"
     if args.gpu_policy is None:
         args.gpu_policy = "both" if args.renderer == "software-lavapipe" else "default"
     if args.renderer != "software-lavapipe" and args.gpu_policy != "default":
@@ -891,10 +906,10 @@ def preflight():
                 proc.wait(timeout=5)
 
 
-def trial_order(pairs):
+def trial_order(pairs, cache_modes=CACHE_MODES):
     for i in range(pairs):
         order = ("base", "candidate") if i % 2 == 0 else ("candidate", "base")
-        modes = CACHE_MODES if i % 2 == 0 else CACHE_MODES[::-1]
+        modes = cache_modes if i % 2 == 0 else cache_modes[::-1]
         for mode in modes:
             for position, role in enumerate(order, 1):
                 yield i + 1, mode, position, role
@@ -922,6 +937,10 @@ def main():
                                                 "pairs": min(args.pairs, OPT_IN_PAIRS)})),
         ]
     results = [(profile, compare_profile(profile, machine)) for profile in profiles]
+    if args.mode == "quick":
+        meta, summary, visual = results[0][1]
+        markdown(args.out, meta, summary, args.pairs, visual)
+        return
     with tempfile.TemporaryDirectory(prefix="rshell-driver-proof-") as work:
         probes = {}
         if args.renderer == "software-lavapipe":
@@ -938,24 +957,29 @@ def main():
 
 def compare_profile(args, machine):
     args.out.mkdir(parents=True, exist_ok=False)
+    full = args.mode == "full"
+    cache_modes = CACHE_MODES if full else ("warm_exec",)
     meta = {
-        "schema": 3, "machine": machine,
+        "schema": 4, "machine": machine,
         "fingerprint": hashlib.sha256(json.dumps(machine, sort_keys=True).encode()).hexdigest(),
         "commits": {"base": args.base_sha, "candidate": args.candidate_sha},
         "build": {"base_sha256": file_digest(args.base), "candidate_sha256": file_digest(args.candidate),
                   "profile": "release", "timed": False, "separate_targets": True},
         "workflow": {k: os.environ.get(k) for k in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT",
                                                    "GITHUB_SHA", "GITHUB_REF")},
-        "workload": {"pairs": args.pairs, "fixture": "bar-worst", "gpu_policy": args.gpu_policy,
+        "workload": {"mode": args.mode, "cache_modes": cache_modes, "pairs": args.pairs,
+                     "fixture": "bar-worst", "gpu_policy": args.gpu_policy,
                      "fixture_sha256": file_digest(ROOT / "scripts/fixtures/bar-worst.json"),
                      "catalog_size": 240, "tray_items": 8,
                      "idle_s": args.idle_s, "interactive_cycles": args.interactive_cycles,
                      "stress_cycles": args.stress_cycles, "events": EVENTS,
-                     "sustained_pairs": SUSTAINED_PAIRS, "sustained_bursts": SUSTAINED_BURSTS,
-                     "visual_crops": VISUAL_STATES,
+                     "sustained_pairs": SUSTAINED_PAIRS if full else (),
+                     "sustained_bursts": SUSTAINED_BURSTS if full else 0,
+                     "visual_crops": VISUAL_STATES if full else {},
                      "sample_period_s": PERIOD_S, "capture_period_s": PROBE_PERIOD_S,
                      "probe": {"bar": BAR, "menu": MENU_BADGE, "search": SEARCH_ICON}},
         "cache_scope": "per-trial conditioning of a private executable copy, no global cache manipulation",
+        "adapter_proof": "required" if full else "not checked; quick iteration",
         "gpu": ("unavailable: software rendering on CPU" if args.renderer == "software-lavapipe"
                 else "process DRM fdinfo only; see per-sample reasons and limitations"),
     }
@@ -968,7 +992,7 @@ def compare_profile(args, machine):
             binary.parent.mkdir()
             shutil.copy2(getattr(args, role), binary)
             binaries[role] = binary
-        for pair, mode, position, role in trial_order(args.pairs):
+        for pair, mode, position, role in trial_order(args.pairs, cache_modes):
             print(f"pair {pair}/{args.pairs} {mode} #{position} {role}", flush=True)
             evidence = args.out / "frames" / mode / role / f"pair-{pair:02}"
             trial = run_trial(args, binaries[role], mode, pair, role, position, evidence)
@@ -976,10 +1000,11 @@ def compare_profile(args, machine):
             trials.append(trial)
             with (args.out / "trials.jsonl").open("a") as raw:
                 raw.write(json.dumps(trial, ensure_ascii=False, allow_nan=False) + "\n")
-    summary = compare(trials)
+    summary = compare(trials, cache_modes, expected_pairs=args.pairs)
     write_json(args.out / "summary.json", summary)
-    visual = visual_pairs(args.out)
-    write_json(args.out / "visual.json", visual)
+    visual = visual_pairs(args.out) if full else []
+    if full:
+        write_json(args.out / "visual.json", visual)
     return meta, summary, visual
 
 

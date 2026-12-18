@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from bench_github import (ACTIONS, CACHE_MODES, compare, condition_executable, first_frame,
-                          configure_gpu_policy, numeric_summary, phase_metrics, pixel_difference,
+                          configure_gpu_policy, numeric_summary, parse_args, phase_metrics, pixel_difference,
                           probe_adapters, trial_order)
 
 
@@ -36,7 +36,23 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(plan[4:6], [(2, "evict_exec_only", 1, "candidate"),
                                     (2, "evict_exec_only", 2, "base")])
 
-    def test_p95_is_nearest_rank_missing_values_are_not_zero(self):
+    def test_quick_mode_uses_two_warm_pairs_and_keeps_alternating_order(self):
+        plan = list(trial_order(2, ("warm_exec",)))
+        self.assertEqual(plan, [(1, "warm_exec", 1, "base"), (1, "warm_exec", 2, "candidate"),
+                                (2, "warm_exec", 1, "candidate"), (2, "warm_exec", 2, "base")])
+        with tempfile.TemporaryDirectory() as work:
+            exe = Path(work) / "exe"
+            exe.touch(mode=0o700)
+            args = [item for name in ("base", "candidate", "pointer", "keyboard", "tray", "out")
+                    for item in (f"--{name}", str(exe))]
+            args += ["--base-sha", "1" * 40, "--candidate-sha", "2" * 40]
+            full = parse_args(args)
+            self.assertEqual((full.mode, full.pairs, full.gpu_policy), ("full", 8, "both"))
+            quick = parse_args(args + ["--mode", "quick"])
+            self.assertEqual((quick.mode, quick.pairs, quick.gpu_policy), ("quick", 2, "default"))
+            self.assertEqual((quick.idle_s, quick.interactive_cycles, quick.stress_cycles), (1.0, 2, 2))
+
+
         self.assertEqual(numeric_summary(range(1, 21)), {"n": 20, "p50": 10.5, "p95": 19})
         self.assertEqual(numeric_summary([None]), {"n": 0, "p50": None, "p95": None})
 

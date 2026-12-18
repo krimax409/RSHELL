@@ -2,8 +2,21 @@ name: RSHELL paired benchmark
 on:
   push:
     branches: ["bench/**"]
+    paths:
+      - ".github/workflows/benchmark.yml"
+      - ".cargo/**"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "rust-toolchain.toml"
+      - "crates/**"
+      - "scripts/**"
   workflow_dispatch:
     inputs:
+      mode:
+        description: Full release gate or fast iteration
+        type: choice
+        options: [full, quick]
+        default: full
       pairs:
         description: Paired repeats per executable-cache policy
         type: number
@@ -13,21 +26,22 @@ permissions:
   contents: read
 
 concurrency:
-  group: rshell-benchmark-${{ github.ref }}
+  group: rshell-benchmark-${{ github.ref }}-${{ inputs.mode || 'push' }}
   cancel-in-progress: true
 
 jobs:
   compare:
-    name: Main vs candidate (one hosted VM)
+    name: ${{ (inputs.mode == 'quick' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/bench/quick/'))) && 'Quick A/B (one hosted VM)' || 'Full A/B (one hosted VM)' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: "0"
       BENCH_PAIRS: ${{ inputs.pairs || 8 }}
+      BENCH_MODE: ${{ (inputs.mode == 'quick' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/bench/quick/'))) && 'quick' || 'full' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
       - name: System build and headless dependencies
         run: |
@@ -45,23 +59,84 @@ jobs:
       - name: Resolve main and candidate revisions
         id: revisions
         run: |
-          git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+          git fetch --no-tags --depth=1 origin refs/heads/main:refs/remotes/origin/main
           base="$(git rev-parse refs/remotes/origin/main)"
           candidate="$(git rev-parse HEAD)"
           test "$candidate" = "$GITHUB_SHA"
           test "$base" != "$candidate"
           printf 'base=%s\ncandidate=%s\n' "$base" "$candidate" >> "$GITHUB_OUTPUT"
           git worktree add --detach "$RUNNER_TEMP/rshell-baseline" "$base"
-      - name: Build both release binaries before timing
+      - name: Identify release dependency inputs
+        id: build-key
+        shell: bash
         run: |
-          cargo build --locked --release --manifest-path "$RUNNER_TEMP/rshell-baseline/Cargo.toml" \
-            --target-dir "$RUNNER_TEMP/rshell-base-target" -p start-menu --bin start-menu
-          cargo build --locked --release --target-dir "$RUNNER_TEMP/rshell-candidate-target" \
-            -p start-menu --bin start-menu
-          # Select test-only targets separately so their feature union does not
-          # influence which dependency features are used to build the app.
-          cargo build --locked --release --target-dir "$RUNNER_TEMP/rshell-candidate-target" \
-            -p start-menu --example vpointer --example vkeyboard --example gridlines_tray
+          for arm in base candidate; do
+            src="$GITHUB_WORKSPACE"
+            if [[ "$arm" == base ]]; then src="$RUNNER_TEMP/rshell-baseline"; fi
+            (
+              cd "$src"
+              pwd -P
+              rustc -vV
+              cargo -vV
+              cc --version
+              ld --version
+              ldd --version
+              pkg-config --modversion fontconfig freetype2 wayland-client xkbcommon xcb
+              git ls-files -z -- '*Cargo.toml' Cargo.lock rust-toolchain.toml .cargo crates/third-party \
+                | xargs -0 sha256sum
+            ) > "$RUNNER_TEMP/rshell-$arm-build-inputs"
+            printf '%s=rshell-release-v1-ubuntu-24.04-%s-%s-%s\n' "$arm" "$RUNNER_ARCH" "$arm" \
+              "$(sha256sum "$RUNNER_TEMP/rshell-$arm-build-inputs" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+          done
+      - name: Restore main release dependencies
+        id: base-cache
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/rshell-base-target/release
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+          key: ${{ steps.build-key.outputs.base }}
+      - name: Restore candidate release dependencies
+        id: candidate-cache
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/rshell-candidate-target/release
+          key: ${{ steps.build-key.outputs.candidate }}
+      - name: Build both release binaries before timing
+        id: release-build
+        shell: bash
+        env:
+          BASE_CACHE_HIT: ${{ steps.base-cache.outputs.cache-hit }}
+          CANDIDATE_CACHE_HIT: ${{ steps.candidate-cache.outputs.cache-hit }}
+        run: |
+          mkdir -p .rshell-ci
+          printf 'target\tseconds\tcache_hit\n' > .rshell-ci/release-build.tsv
+          build() {
+            local label="$1" cache="$2" src="$3" target="$4"
+            shift 4
+            (
+              cd "$src"
+              /usr/bin/time -ao "$GITHUB_WORKSPACE/.rshell-ci/release-build.tsv" \
+                -f "$label\t%e\t${cache:-false}" \
+                cargo build --locked --release --timings --target-dir "$target" -p start-menu "$@"
+            )
+            cp "$target/cargo-timings/cargo-timing.html" ".rshell-ci/$label.html"
+          }
+          # The cache can only supply dependencies; always link fresh app executables.
+          test ! -e "$RUNNER_TEMP/rshell-base-target/release/start-menu"
+          test ! -e "$RUNNER_TEMP/rshell-candidate-target/release/start-menu"
+          build main "$BASE_CACHE_HIT" "$RUNNER_TEMP/rshell-baseline" "$RUNNER_TEMP/rshell-base-target" --bin start-menu
+          build candidate "$CANDIDATE_CACHE_HIT" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/rshell-candidate-target" --bin start-menu
+          # Select test-only targets separately so their feature union does not affect the app.
+          build helpers "$CANDIDATE_CACHE_HIT" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/rshell-candidate-target" \
+            --example vpointer --example vkeyboard --example gridlines_tray
+          cat .rshell-ci/release-build.tsv
       - name: Measure alternating A/B on this VM
         env:
           BASE_SHA: ${{ steps.revisions.outputs.base }}
@@ -73,7 +148,7 @@ jobs:
           trap 'rmdir "$XDG_RUNTIME_DIR" 2>/dev/null || true' EXIT
           helpers="$RUNNER_TEMP/rshell-candidate-target/release/examples"
           sleep 3
-          python3 -B scripts/bench_github.py --pairs "$BENCH_PAIRS" \
+          python3 -B scripts/bench_github.py --mode "$BENCH_MODE" --pairs "$BENCH_PAIRS" \
             --base "$RUNNER_TEMP/rshell-base-target/release/start-menu" --base-sha "$BASE_SHA" \
             --candidate "$RUNNER_TEMP/rshell-candidate-target/release/start-menu" --candidate-sha "$CANDIDATE_SHA" \
             --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --tray "$helpers/gridlines_tray" \
@@ -82,8 +157,45 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: rshell-benchmark-${{ github.run_attempt }}
-          path: .rshell-bench/
+          name: ${{ env.BENCH_MODE == 'quick' && 'rshell-iteration' || 'rshell-benchmark' }}-${{ github.run_attempt }}
+          path: |
+            .rshell-bench/
+            .rshell-ci/
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 30
+      - name: Prune main app outputs before cache save
+        id: prune-base
+        if: ${{ !cancelled() && steps.release-build.outcome == 'success' && steps.base-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        run: |
+          cargo clean --locked --release --manifest-path "$RUNNER_TEMP/rshell-baseline/Cargo.toml" \
+            --target-dir "$RUNNER_TEMP/rshell-base-target" -p start-menu
+          test ! -e "$RUNNER_TEMP/rshell-base-target/release/start-menu"
+      - name: Prune candidate app and helper outputs before cache save
+        id: prune-candidate
+        if: ${{ !cancelled() && steps.release-build.outcome == 'success' && steps.candidate-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        run: |
+          cargo clean --locked --release --target-dir "$RUNNER_TEMP/rshell-candidate-target" -p start-menu
+          test ! -e "$RUNNER_TEMP/rshell-candidate-target/release/start-menu"
+      - name: Save main release dependencies
+        if: ${{ !cancelled() && steps.prune-base.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/rshell-base-target/release
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+          key: ${{ steps.build-key.outputs.base }}
+      - name: Save candidate release dependencies
+        if: ${{ !cancelled() && steps.prune-candidate.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/rshell-candidate-target/release
+          key: ${{ steps.build-key.outputs.candidate }}
