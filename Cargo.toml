@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/start-menu"]
+exclude = ["crates/third-party/gpui-fast-wgpu"]
 
 [workspace.package]
 edition = "2024"
@@ -11,6 +12,10 @@ license = "Apache-2.0"
 # The package keys make the crates import as `gpui` and `gpui_platform`.
 gpui = { package = "gpui-fast", version = "=0.1.22", default-features = false, features = ["font-kit", "wayland"] }
 gpui_platform = { package = "gpui-fast-platform", version = "=0.1.22", default-features = false, features = ["font-kit", "wayland"] }
+
+[patch.crates-io]
+# Exact upstream renderer, with focused residency changes. See the vendor note.
+gpui-fast-wgpu = { path = "crates/third-party/gpui-fast-wgpu" }
 
 [profile.release]
 opt-level = 3
