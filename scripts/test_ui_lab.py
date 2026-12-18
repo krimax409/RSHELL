@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 sys.dont_write_bytecode = True
 from ui_lab import Lab, ROOT, SIGNATURE, checked_session, lab_env, make_fixtures
+from ui_smoke import INK, menu_region, rgb_count
 
 
 class UiLabTests(unittest.TestCase):
@@ -75,6 +76,20 @@ class UiLabTests(unittest.TestCase):
                                 env=env, capture_output=True, timeout=3)
         self.assertEqual(result.returncode, 1)
         self.assertIn(b"require a private session", result.stderr)
+
+    def test_compact_menu_probe_includes_the_plate_not_the_bar(self):
+        # At 720×540 the panel fits to ~0.67 scale. Its START plate sits
+        # near (166, 14), above the old crop, while the bar starts at y=500.
+        rows = [[(0, 0, 0)] * 720 for _ in range(540)]
+        for y in range(14, 29):
+            rows[y][166:195] = [INK] * 29
+        for y in range(500, 540):
+            rows[y][310:350] = [INK] * 40
+        origin, size = menu_region(720, 540).split()
+        x, y = map(int, origin.split(","))
+        width, height = map(int, size.split("x"))
+        self.assertEqual(rgb_count([row[x:x + width] for row in rows[y:y + height]], INK),
+                         29 * 15)
 
     def test_compact_fixture_uses_private_files_and_logical_size(self):
         mock = make_fixtures(self.root, 720, 540, "bar-worst", {"autohide": True}, {"scale": 1.25})
