@@ -196,7 +196,7 @@ class Lab:
 @contextmanager
 def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=None,
              pointer, keyboard, tray=None, tray_count=4, artifacts=None,
-             defer_daemon=False, extra_apps=None, events=None):
+             defer_daemon=False, extra_apps=None, events=None, two_outputs=False):
     if os.getuid() == 0:
         raise RuntimeError("run as a regular user; sway will not run as root")
     for tool in (binary, "sway", "grim", "dbus-daemon", pointer, keyboard, tray):
@@ -229,7 +229,22 @@ def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=N
   </policy>
 </busconfig>""")
             sway = directory / "sway.conf"
-            sway.write_text(f"xwayland disable\noutput HEADLESS-1 mode {width}x{height}\n")
+            if two_outputs:
+                env["WLR_HEADLESS_OUTPUTS"] = "2"
+                fixture_data = json.loads(mock.read_text())
+                first = fixture_data["monitors"][0]
+                second = first | {"id": 1, "name": "HEADLESS-2", "x": width,
+                                  "focused": False, "activeWorkspace": {"id": 2, "name": "2"}}
+                fixture_data["monitors"] = [first, second]
+                fixture_data["workspaces"] = [w for w in fixture_data["workspaces"] if w["id"] != 2]
+                fixture_data["workspaces"].append(
+                    {"id": 2, "name": "2", "monitor": "HEADLESS-2", "windows": 0})
+                mock.write_text(json.dumps(fixture_data))
+                sway.write_text(f"xwayland disable\n"
+                                f"output HEADLESS-1 mode {width}x{height} pos 0 0\n"
+                                f"output HEADLESS-2 mode {width}x{height} pos {width} 0\n")
+            else:
+                sway.write_text(f"xwayland disable\noutput HEADLESS-1 mode {width}x{height}\n")
             with ExitStack() as stack:
                 lab = Lab(directory, env, stack, binary, size)
                 lab.spawn("dbus", "dbus-daemon", "--nofork", f"--config-file={bus}")
@@ -249,7 +264,7 @@ def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=N
                 if pointer is not None:
                     fifo = directory / "pointer.pipe"
                     os.mkfifo(fifo, 0o600)
-                    lab.spawn("pointer", pointer, fifo, str(width), str(height))
+                    lab.spawn("pointer", pointer, fifo, str(width * (2 if two_outputs else 1)), str(height))
                     lab.wait("virtual pointer", lambda: "vpointer: ready" in
                              (directory / "pointer.log").read_text())
                 keyboard_socket = directory / "keyboard.sock"
