@@ -38,6 +38,8 @@ MIB = 1024 * 1024
 CACHE_MODES = ("warm_exec", "evict_exec_only")
 PERIOD_S = 0.125
 PROBE_PERIOD_S = 1 / 60
+GPU_POLICIES = ("default", "vulkan-preferred")
+OPT_IN_PAIRS = 4
 # Keep the sampled crops small enough for frequent capture, but leave room
 # for changes in menu layout between the two releases.
 BAR = "288,764 576x31"
@@ -431,6 +433,56 @@ def visual_pairs(out):
     ]
 
 
+def configure_gpu_policy(lab_env, policy):
+    # The benchmark never inherits a renderer preference or a diagnostic layer.
+    # Both sides see the same env; pristine main ignores the new opt-in hint.
+    for name in ("RSHELL_GPU_POLICY", "VK_INSTANCE_LAYERS", "VK_LOADER_LAYERS_ENABLE",
+                 "VK_LAYER_MESA_OVERLAY_CONFIG"):
+        lab_env.pop(name, None)
+    if policy != "default":
+        lab_env["RSHELL_GPU_POLICY"] = policy
+
+
+def overlay_present_rows(lines):
+    """Count numeric rows written by Mesa's Vulkan presentation statistics."""
+    count = 0
+    for line in lines:
+        try:
+            values = [float(field) for field in line.strip().rstrip(",").split(",")]
+        except ValueError:
+            continue
+        if all(math.isfinite(value) and value >= 0 for value in values) and any(values):
+            count += 1
+    return count
+
+
+def verify_vulkan_presents(args, binary, artifacts):
+    # Prove both sides actually present frames via Vulkan. Loading its driver or
+    # creating a device alone would not exclude rendering after a GL fallback.
+    # This separate lab is created only after all official time/memory samples.
+    with open_lab(
+        binary, size=SIZE, fixture="bar-worst", pointer=args.pointer,
+        keyboard=args.keyboard, tray=args.tray, tray_count=8,
+        defer_daemon=True, extra_apps=237, events=EVENTS, artifacts=artifacts,
+    ) as lab:
+        configure_gpu_policy(lab.env, args.gpu_policy)
+        log = lab.directory / "vulkan-present.log"
+        lab.env["VK_INSTANCE_LAYERS"] = "VK_LAYER_MESA_overlay"
+        lab.env["VK_LAYER_MESA_OVERLAY_CONFIG"] = (
+            f"frame=1,no_display=1,fps_sampling_period=10,output_file={log}")
+        lab.spawn("daemon", binary, "daemon")
+        lab.wait("RSHELL socket", lambda: is_socket(lab.ipc))
+        first_frame(lab, "Vulkan diagnostic bar", BAR, color_plate, monotonic())
+        for _ in range(3):
+            for name in ACTIONS:
+                user_action(lab, name)
+    log = artifacts / "vulkan-present.log"
+    if not log.is_file() or not (rows := overlay_present_rows(log.read_text().splitlines())):
+        raise RuntimeError(f"Vulkan presentation not verified; see {artifacts}")
+    return {"layer": "VK_LAYER_MESA_overlay", "nonempty_present_rows": rows,
+            "timed": False, "artifact": log.relative_to(args.out).as_posix()}
+
+
 def run_trial(args, binary, cache_mode, pair_number, role, position, evidence):
     # Opening a new session also resets the app's HOME/XDG directories.
     with daemon_group() as (group, membership), open_lab(
@@ -439,6 +491,7 @@ def run_trial(args, binary, cache_mode, pair_number, role, position, evidence):
         defer_daemon=True, extra_apps=237, events=EVENTS, artifacts=evidence,
     ) as lab:
         lab.env.pop("START_MENU_DEBUG", None)
+        configure_gpu_policy(lab.env, args.gpu_policy)
         cache = condition_executable(binary, cache_mode)
         daemon, before_exec, boot = gated_launch(lab, group, membership)
         before_exec["mark"] = "startup:start"
@@ -657,6 +710,7 @@ def markdown(directory, meta, summary, count, visual):
     lines = ["# RSHELL paired benchmark", "",
              f'Base: {meta["commits"]["base"]}; candidate: {meta["commits"]["candidate"]}.',
              f'One VM, {count} paired repeats per cache policy. Renderer: {host["renderer"]}.',
+             f'GPU selection policy: {meta["workload"]["gpu_policy"]}.',
              f'{host["cpu"].get("model name", "unknown CPU")}, {host["logical_cpus"]} logical CPUs; '
              f'{host["ram"]}; {host["kernel"]}; {SIZE[0]}×{SIZE[1]}.',
              f'Runner fingerprint: `{meta["fingerprint"]}`. See metadata.json for exact settings.',
@@ -701,10 +755,16 @@ def parse_args(argv=None):
     parser.add_argument("--renderer", choices=("software-lavapipe", "hardware-drm"),
                         default="software-lavapipe")
     parser.add_argument("--pairs", type=int, default=8)
+    parser.add_argument("--gpu-policy", choices=(*GPU_POLICIES, "both"),
+                        help="GPU profile; hosted software runs both, hardware runs default")
     parser.add_argument("--idle-s", type=float, default=2.0)
     parser.add_argument("--interactive-cycles", type=int, default=4)
     parser.add_argument("--stress-cycles", type=int, default=6)
     args = parser.parse_args(argv)
+    if args.gpu_policy is None:
+        args.gpu_policy = "both" if args.renderer == "software-lavapipe" else "default"
+    if args.renderer != "software-lavapipe" and args.gpu_policy != "default":
+        parser.error("this Vulkan preference experiment is verified on hosted Lavapipe only")
     if not (2 <= args.pairs <= 30 and 1 <= args.idle_s <= 30 and
             1 <= args.interactive_cycles <= 30 and 1 <= args.stress_cycles <= 60):
         parser.error("exercise limits: pairs 2–30, idle 1–30 s, interactive cycles 1–30, stress cycles 1–60")
@@ -772,17 +832,29 @@ def main():
         vk = os.environ.get("VK_DRIVER_FILES", "")
         if not re.fullmatch(r"/[^:]+/lvp_icd[^/]*\.json", vk) or not Path(vk).is_file():
             raise RuntimeError("software mode requires VK_DRIVER_FILES pointing only to Lavapipe's ICD")
-    args.out.mkdir(parents=True, exist_ok=False)
     machine = machine_info(args)
+    if args.gpu_policy == "both":
+        # Keep the canonical report at the artifact root and put the optional
+        # low-memory profile in a separate directory; both use this VM.
+        default = argparse.Namespace(**(vars(args) | {"gpu_policy": "default"}))
+        compare_profile(default, machine)
+        args.out = args.out / "vulkan-preferred"
+        args.gpu_policy = "vulkan-preferred"
+        args.pairs = min(args.pairs, OPT_IN_PAIRS)
+    compare_profile(args, machine)
+
+
+def compare_profile(args, machine):
+    args.out.mkdir(parents=True, exist_ok=False)
     meta = {
-        "schema": 2, "machine": machine,
+        "schema": 3, "machine": machine,
         "fingerprint": hashlib.sha256(json.dumps(machine, sort_keys=True).encode()).hexdigest(),
         "commits": {"base": args.base_sha, "candidate": args.candidate_sha},
         "build": {"base_sha256": file_digest(args.base), "candidate_sha256": file_digest(args.candidate),
                   "profile": "release", "timed": False, "separate_targets": True},
         "workflow": {k: os.environ.get(k) for k in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT",
                                                    "GITHUB_SHA", "GITHUB_REF")},
-        "workload": {"pairs": args.pairs, "fixture": "bar-worst",
+        "workload": {"pairs": args.pairs, "fixture": "bar-worst", "gpu_policy": args.gpu_policy,
                      "fixture_sha256": file_digest(ROOT / "scripts/fixtures/bar-worst.json"),
                      "catalog_size": 240, "tray_items": 8,
                      "idle_s": args.idle_s, "interactive_cycles": args.interactive_cycles,
@@ -817,6 +889,11 @@ def main():
     visual = visual_pairs(args.out)
     write_json(args.out / "visual.json", visual)
     markdown(args.out, meta, summary, args.pairs, visual)
+    if args.gpu_policy == "vulkan-preferred":
+        proof = {role: verify_vulkan_presents(args, getattr(args, role),
+                                            args.out / "vulkan-proof" / role)
+                 for role in ("base", "candidate")}
+        write_json(args.out / "vulkan-proof.json", proof)
 
 
 if __name__ == "__main__":

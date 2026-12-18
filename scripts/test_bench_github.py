@@ -6,10 +6,25 @@ import unittest
 from unittest.mock import patch
 
 from bench_github import (ACTIONS, CACHE_MODES, compare, condition_executable, first_frame,
-                          numeric_summary, phase_metrics, pixel_difference, trial_order)
+                          configure_gpu_policy, numeric_summary, overlay_present_rows,
+                          phase_metrics, pixel_difference, trial_order)
 
 
 class BenchmarkTests(unittest.TestCase):
+    def test_gpu_policy_is_explicit_and_never_inherits_overlay(self):
+        env = {"RSHELL_GPU_POLICY": "something-else", "VK_INSTANCE_LAYERS": "overlay",
+               "VK_LAYER_MESA_OVERLAY_CONFIG": "frame=1", "VK_DRIVER_FILES": "/icd"}
+        configure_gpu_policy(env, "default")
+        self.assertEqual(env, {"VK_DRIVER_FILES": "/icd"})
+        configure_gpu_policy(env, "vulkan-preferred")
+        self.assertEqual(env["RSHELL_GPU_POLICY"], "vulkan-preferred")
+
+    def test_overlay_proof_distinguishes_frames_from_metadata(self):
+        self.assertEqual(overlay_present_rows([
+            "frame_timing,fps", "0,0", "nan,5", "inf,5", "33,12", "17,23,",
+        ]), 2)
+        self.assertEqual(overlay_present_rows([".log heading", "0,0", ""]), 0)
+
     def test_paired_repeats_switch_role_and_policy_order(self):
         plan = list(trial_order(2))
         self.assertEqual(len(plan), 8)

@@ -113,6 +113,7 @@ pub(crate) struct GammaParams {
     pub(crate) _pad: u32,
 }
 
+#[derive(Clone, Copy)]
 pub struct WgpuSurfaceConfig {
     pub size: Size<DevicePixels>,
     pub transparent: bool,
@@ -363,6 +364,35 @@ impl WgpuRenderer {
             .window_handle()
             .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
 
+        #[cfg(target_os = "linux")]
+        let empty_slot = gpu_context.borrow().is_none();
+        #[cfg(target_os = "linux")]
+        if empty_slot
+            && let Some((surface, context)) = Self::try_vulkan_preferred(
+                window, window_handle.as_raw(), &config, compositor_gpu, false,
+            )
+        {
+            let atlas = Arc::new(WgpuAtlas::from_context(&context));
+            match Self::new_internal(
+                Some(gpu_context.clone()),
+                &context,
+                surface,
+                config,
+                true,
+                compositor_gpu,
+                atlas,
+            ) {
+                Ok(renderer) => {
+                    crate::fast::wgpu_context::note_gpu_context(&gpu_context);
+                    *gpu_context.borrow_mut() = Some(context);
+                    return Ok(renderer);
+                }
+                Err(error) => {
+                    log::info!("RSHELL Vulkan renderer unavailable; trying the default GPU policy: {error:#}");
+                }
+            }
+        }
+
         let target = wgpu::SurfaceTargetUnsafe::RawHandle {
             // Fall back to the display handle already provided via InstanceDescriptor::display.
             raw_display_handle: None,
@@ -414,6 +444,45 @@ impl WgpuRenderer {
             compositor_gpu,
             atlas,
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_vulkan_preferred<W>(
+        window: &W,
+        handle: raw_window_handle::RawWindowHandle,
+        config: &WgpuSurfaceConfig,
+        compositor_gpu: Option<CompositorGpuHint>,
+        reject_software: bool,
+    ) -> Option<(wgpu::Surface<'static>, WgpuContext)>
+    where
+        W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
+    {
+        if !matches!(handle, raw_window_handle::RawWindowHandle::Wayland(_))
+            || std::env::var_os("RSHELL_GPU_POLICY").as_deref()
+                != Some(std::ffi::OsStr::new("vulkan-preferred"))
+        {
+            return None;
+        }
+        let attempt = || {
+            let instance = WgpuContext::instance_with_backends(
+                Some(Box::new(window.clone())),
+                wgpu::Backends::VULKAN,
+            );
+            let surface = create_surface(&instance, handle)?;
+            let context = if reject_software {
+                WgpuContext::new_rejecting_software(instance, &surface, config, compositor_gpu)?
+            } else {
+                WgpuContext::new(instance, &surface, config, compositor_gpu)?
+            };
+            anyhow::Ok((surface, context))
+        };
+        match attempt() {
+            Ok(pair) => Some(pair),
+            Err(error) => {
+                log::info!("RSHELL Vulkan preference unavailable; trying the default GPU policy: {error:#}");
+                None
+            }
+        }
     }
 
     #[cfg(target_family = "wasm")]
@@ -2306,14 +2375,21 @@ impl WgpuRenderer {
             // may need more time to come back (e.g. after suspend/resume).
             std::thread::sleep(std::time::Duration::from_millis(350));
 
-            let instance = WgpuContext::instance(Some(Box::new(window.clone())));
-            let surface = create_surface(&instance, window_handle.as_raw())?;
-            let new_context = WgpuContext::new_rejecting_software(
-                instance,
-                &surface,
-                &config,
-                self.compositor_gpu,
-            )?;
+            let fallback = || {
+                let instance = WgpuContext::instance(Some(Box::new(window.clone())));
+                let surface = create_surface(&instance, window_handle.as_raw())?;
+                let context = WgpuContext::new_rejecting_software(
+                    instance, &surface, &config, self.compositor_gpu,
+                )?;
+                anyhow::Ok((surface, context))
+            };
+            #[cfg(target_os = "linux")]
+            let preferred = Self::try_vulkan_preferred(
+                window, window_handle.as_raw(), &config, self.compositor_gpu, true,
+            );
+            #[cfg(not(target_os = "linux"))]
+            let preferred = None;
+            let (surface, new_context) = preferred.map_or_else(fallback, Ok)?;
             *gpu_context.borrow_mut() = Some(new_context);
             surface
         } else {
