@@ -26,6 +26,7 @@ impl SearchRow {
             .collect();
         let mut metadata = vec![app.id.to_lowercase()];
         metadata.extend(app.generic_name.iter().map(|s| normalize(s)));
+        metadata.extend(app.comment.iter().map(|s| normalize(s)));
         metadata.extend(app.keywords.iter().map(|s| normalize(s)));
         metadata.extend(app.categories.iter().map(|s| normalize(s)));
         Self { name, words, metadata }
@@ -94,6 +95,16 @@ mod tests {
 
     fn app(id: &str, name: &str) -> AppEntry {
         AppEntry { id: id.into(), name: name.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn description_matches_without_outranking_the_name() {
+        let mut other = app("x", "Example");
+        other.comment = Some("A camera utility".into());
+        let primary = app("y", "Camera");
+        let rows = [SearchRow::new(&other), SearchRow::new(&primary)];
+        assert_eq!(search(&rows, " CAMera  "), vec![1, 0]);
+        assert_eq!(search(&rows, "utility"), vec![0]);
     }
 
     #[test]

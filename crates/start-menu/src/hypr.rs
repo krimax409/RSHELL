@@ -5,16 +5,20 @@
 //! patching state event by event: a snapshot is a few JSON requests (~1 ms), and it can
 //! never drift from what Hyprland actually has.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::mpsc::{SyncSender, sync_channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedSender;
 use serde::Deserialize;
 
 use crate::ipc::{check_private_dir, connect_socket, runtime_dir};
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_REPLY: usize = 8 * 1024 * 1024;
+const MAX_EVENT: u64 = 128 * 1024;
 
 /// Rejects a Hyprland instance signature that is not a single safe path component.
 fn validate_instance_signature(sig: &str) -> std::io::Result<()> {
@@ -49,15 +53,32 @@ fn socket_dir() -> std::io::Result<PathBuf> {
 pub fn request(cmd: &str) -> std::io::Result<String> {
     let dir = socket_dir()?;
     let mut stream = connect_socket(&dir.join(".socket.sock"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
     stream.write_all(cmd.as_bytes())?;
-    let mut out = String::new();
-    stream.read_to_string(&mut out)?;
-    Ok(out)
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    let mut out = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "Hyprland reply timed out"));
+        }
+        stream.set_read_timeout(Some(left))?;
+        let n = match stream.read(&mut chunk) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if n == 0 {
+            return String::from_utf8(out).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
+        }
+        if out.len() + n > MAX_REPLY {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Hyprland reply is too large"));
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
 }
 
-fn json<T: for<'de> Deserialize<'de>>(cmd: &str) -> Option<T> {
+fn json<T: for<'de> Deserialize<'de>>(cmd: &str, request: &mut impl FnMut(&str) -> io::Result<String>) -> Option<T> {
     let text = request(cmd).ok()?;
     match serde_json::from_str(&text) {
         Ok(v) => Some(v),
@@ -89,7 +110,7 @@ fn lua_str(s: &str) -> String {
     out
 }
 
-/// Bounded FIFO of dispatchers. A single background worker executes them in the order
+/// Bounded FIFO of compositor commands. A single background worker executes them in the order
 /// the UI issued them, so focus/close/workspace sequences cannot be reordered by
 /// per-command threads. The bounded queue keeps a stuck compositor from accumulating
 /// an unbounded backlog.
@@ -100,15 +121,15 @@ fn dispatch_queue() -> &'static SyncSender<String> {
         let (tx, rx) = sync_channel::<String>(64);
         let spawned = std::thread::Builder::new().name("hypr-dispatch".into()).spawn(move || {
             for expr in rx {
-                match request(&format!("dispatch {expr}")) {
+                match request(&expr) {
                     Ok(reply) if reply.trim() == "ok" => {}
                     Ok(reply) => {
                         if std::env::var_os("START_MENU_DEBUG").is_some() {
-                            eprintln!("hypr: dispatch {expr} failed: {}", reply.trim());
+                            eprintln!("hypr: command {expr} failed: {}", reply.trim());
                         }
                     }
                     Err(err) => {
-                        eprintln!("hypr: dispatch {expr} failed: {err}");
+                        eprintln!("hypr: command {expr} failed: {err}");
                     }
                 }
             }
@@ -123,10 +144,14 @@ fn dispatch_queue() -> &'static SyncSender<String> {
 /// Queues a dispatcher. Hyprland 0.57 with a Lua config takes Lua expressions here
 /// (`hl.dsp.focus({...})`); the old `focuswindow address:…` syntax is rejected.
 fn dispatch(expr: &str) {
+    queue_command(format!("dispatch {expr}"));
+}
+
+fn queue_command(command: String) {
     // Off the UI thread: Hyprland answers fast, but a stuck compositor must not freeze the bar.
-    match dispatch_queue().try_send(expr.to_string()) {
+    match dispatch_queue().try_send(command) {
         Ok(()) => {}
-        Err(err) => eprintln!("hypr: dispatch queue unavailable for {expr}: {err}"),
+        Err(err) => eprintln!("hypr: dispatch queue unavailable: {err}"),
     }
 }
 
@@ -145,9 +170,7 @@ pub fn focus_workspace(id: i64) {
 }
 
 pub fn next_layout() {
-    std::thread::spawn(|| {
-        let _ = request("switchxkblayout all next");
-    });
+    queue_command("switchxkblayout all next".into());
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -280,33 +303,34 @@ pub struct Snapshot {
 
 impl Snapshot {
     /// Blocking; call it off the UI thread.
-    pub fn take() -> Self {
-        let mut clients: Vec<Client> = json("j/clients").unwrap_or_default();
+    pub fn try_take() -> Option<Self> {
+        Self::read_with(request)
+    }
+
+    fn read_with(mut request: impl FnMut(&str) -> io::Result<String>) -> Option<Self> {
+        // Retain the last good layout rather than replacing it with empty lists
+        // during temporary compositor/IPC failures.
+        let mut clients: Vec<Client> = json("j/clients", &mut request)?;
         // Special workspaces (scratchpads) have negative ids and stay off the taskbar.
         clients.retain(|c| c.mapped && !c.hidden && c.workspace.id > 0);
         // j/clients comes in creation order; the taskbar follows the layout instead:
         // columns left to right, windows in a column top to bottom (stable for ties).
         clients.sort_by_key(|c| (c.workspace.id, c.at[0], c.at[1]));
-        let mut workspaces: Vec<Workspace> = json("j/workspaces").unwrap_or_default();
+        let monitors = json("j/monitors", &mut request)?;
+        let mut workspaces: Vec<Workspace> = json("j/workspaces", &mut request)?;
+        let active_window = json::<ActiveWindow>("j/activewindow", &mut request)?.address;
         workspaces.retain(|w| w.id > 0);
         workspaces.sort_by_key(|w| w.id);
-        let keymap = json::<Devices>("j/devices")
+        let keymap = json::<Devices>("j/devices", &mut request)
             .and_then(|d| {
                 let main = d.keyboards.iter().find(|k| k.main).or(d.keyboards.first())?;
                 Some(main.active_keymap.clone())
             })
             .unwrap_or_default();
-        let layouts = json::<OptionStr>("j/getoption input:kb_layout")
+        let layouts = json::<OptionStr>("j/getoption input:kb_layout", &mut request)
             .map(|o| o.str.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
             .unwrap_or_default();
-        Self {
-            clients,
-            monitors: json("j/monitors").unwrap_or_default(),
-            workspaces,
-            active_window: json::<ActiveWindow>("j/activewindow").map(|a| a.address).unwrap_or_default(),
-            keymap,
-            layouts,
-        }
+        Some(Self { clients, monitors, workspaces, active_window, keymap, layouts })
     }
 
     /// Whether the workspace shown on `monitor` has a real fullscreen window.
@@ -400,35 +424,67 @@ pub fn parse_event(line: &str) -> Option<Event> {
 
 /// Follows the event socket on a thread, reconnecting if Hyprland restarts its socket.
 pub fn watch(tx: UnboundedSender<Event>) {
-    let dir = match socket_dir() {
-        Ok(dir) => dir,
-        Err(err) => {
-            eprintln!("hypr: cannot watch events: {err}");
-            return;
-        }
-    };
-    let _ = std::thread::Builder::new().name("hypr-events".into()).spawn(move || loop {
-        if let Ok(stream) = connect_socket(&dir.join(".socket2.sock")) {
-            for line in BufReader::new(stream).lines() {
-                let Ok(line) = line else { break };
-                if let Some(event) = parse_event(&line)
-                    && tx.unbounded_send(event).is_err()
-                {
+    // Resolve the directory again after a disconnect: during startup the compositor
+    // may not have created it when the initial snapshot ran.
+    let result = std::thread::Builder::new().name("hypr-events".into()).spawn(move || {
+        while !tx.is_closed() {
+            if let Ok(stream) = socket_dir().and_then(|dir| connect_socket(&dir.join(".socket2.sock"))) {
+                let mut reader = BufReader::new(stream);
+                let mut line = Vec::new();
+                // Refresh after every successful connection, including the first:
+                // this closes the gap between the initial snapshot and subscription.
+                if tx.unbounded_send(Event::Changed).is_err() {
                     return;
                 }
+                loop {
+                    line.clear();
+                    match reader.by_ref().take(MAX_EVENT + 1).read_until(b'\n', &mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) if n as u64 > MAX_EVENT => break,
+                        Ok(_) => {}
+                    }
+                    if !line.ends_with(b"\n") {
+                        break;
+                    }
+                    let Ok(line) = std::str::from_utf8(&line) else { continue };
+                    let line = line.trim_end_matches(['\r', '\n']);
+                    if let Some(event) = parse_event(line)
+                        && tx.unbounded_send(event).is_err()
+                    {
+                        return;
+                    }
+                }
             }
+            std::thread::sleep(Duration::from_secs(1));
         }
-        if tx.is_closed() {
-            return;
-        }
-        std::thread::sleep(Duration::from_secs(1));
-        let _ = tx.unbounded_send(Event::Changed);
     });
+    if let Err(err) = result {
+        eprintln!("hypr: cannot start event watcher: {err}");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_requires_a_complete_core_but_can_accept_missing_keyboard_details() {
+        let response = |cmd: &str| match cmd {
+            "j/clients" | "j/monitors" | "j/workspaces" => Ok("[]".to_string()),
+            "j/activewindow" => Ok("{}".to_string()),
+            _ => Err(io::Error::other("unsupported")),
+        };
+        let empty = Snapshot::read_with(response).expect("no windows is a complete snapshot");
+        assert!(empty.active_window.is_empty());
+        assert!(empty.layouts.is_empty());
+        assert!(Snapshot::read_with(|cmd| {
+            if cmd == "j/monitors" {
+                Err(io::Error::new(io::ErrorKind::TimedOut, "fixture"))
+            } else {
+                response(cmd)
+            }
+        }).is_none());
+    }
 
     #[test]
     fn events() {

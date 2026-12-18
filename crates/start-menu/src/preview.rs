@@ -120,14 +120,22 @@ pub struct Preview {
 
 impl Preview {
     pub fn new(mut data: Data, hooks: Hooks, cx: &mut Context<Self>) -> Self {
-        let shot = data.thumb.take().and_then(|thumb| make_shot(thumb, data.scale));
-        let note = if shot.is_some() { String::new() } else { data.note.clone() };
-        let badge = data.badge.clone();
+        // A live request starts before the dwell timer; sample it when the
+        // popup actually opens, not only when the pointer first enters.
         let live = data.live.take();
+        let fresh = live
+            .as_ref()
+            .and_then(|feed| feed.latest.snapshot())
+            .and_then(|thumb| make_shot(thumb, data.scale));
+        let badge = fresh.is_none().then(|| data.badge.clone()).flatten();
+        let shot = fresh.or_else(|| data.thumb.take().and_then(|thumb| make_shot(thumb, data.scale)));
+        let note = if shot.is_some() { String::new() } else { data.note.clone() };
         let live_scale = data.scale;
         let live_task = live.map(|mut feed| {
             cx.spawn(async move |this, cx| {
-                let mut seen = feed.latest.version();
+                // The worker may have already published the first frame before the
+                // popup task is polled. Consume that queued wake as well.
+                let mut seen = 0;
                 while feed.wake.next().await.is_some() {
                     let version = feed.latest.version();
                     if version == seen {
@@ -176,10 +184,10 @@ impl Preview {
     /// The captured picture, already scaled down to the card by the capture worker. Its
     /// pixels are device pixels: divide by the window scale to get the layout size.
     pub fn set_thumbnail(&mut self, thumb: Thumbnail, scale: f32, cx: &mut Context<Self>) {
-        if let Some(old) = self.shot.take() {
+        let Some(shot) = make_shot(thumb, scale) else { return };
+        if let Some(old) = self.shot.replace(shot) {
             cx.drop_image(old.image, None);
         }
-        self.shot = make_shot(thumb, scale);
         self.note.clear();
         // A live capture is a fresh frame: any last-seen badge no longer applies.
         self.badge = None;

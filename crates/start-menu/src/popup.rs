@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, FocusHandle, FontWeight, ImageSource,
-    KeyDownEvent, Pixels, Render, SharedString, Size, Window, WindowBackgroundAppearance,
+    KeyDownEvent, Pixels, Render, ScrollHandle, SharedString, Size, Window, WindowBackgroundAppearance,
     WindowBounds, WindowKind, WindowOptions, div, img, point, popup::*, prelude::*, px, svg,
 };
 
@@ -20,8 +20,7 @@ use crate::theme::{self, MONO};
 
 const ROW_H: f32 = 30.;
 const SEP_H: f32 = 9.;
-/// Upper bound for a popup menu's height. Longer menus are clipped by the sheet's
-/// `overflow_hidden` instead of ordering an arbitrarily tall surface.
+/// Upper bound for a popup menu's height. Longer menus scroll below a fixed header.
 const MAX_MENU_HEIGHT: f32 = 720.;
 const HEADER_H: f32 = 26.;
 const PAD: f32 = 4.;
@@ -445,6 +444,7 @@ pub struct MenuView {
     menu: Menu,
     hovered: Option<usize>,
     focus: FocusHandle,
+    scroll: ScrollHandle,
     hold: Hold,
     popup_id: u64,
 }
@@ -462,7 +462,7 @@ impl MenuView {
         window.focus(&focus, cx);
         cx.on_release(move |_, cx| finish_released(popup_id, &release, cx))
             .detach();
-        Self { menu, hovered: None, focus, hold, popup_id }
+        Self { menu, hovered: None, focus, scroll: ScrollHandle::new(), hold, popup_id }
     }
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -472,8 +472,8 @@ impl MenuView {
             let parent_id = self.popup_id;
             close_descendants(parent_id, cx);
             let width = window.viewport_size().width;
-            let top = self.menu.entry_top(index);
-            let rect = Bounds { origin: point(px(0.), px(top)), size: Size::new(width, px(ROW_H)) };
+            let top = px(self.menu.entry_top(index)) + self.scroll.offset().y;
+            let rect = Bounds { origin: point(px(0.), top), size: Size::new(width, px(ROW_H)) };
             open_menu_at(
                 window.window_handle(),
                 rect,
@@ -503,17 +503,9 @@ impl MenuView {
     }
 
     fn step(&mut self, dir: isize) {
-        let n = self.menu.entries.len() as isize;
-        if n == 0 {
-            return;
-        }
-        let mut i = self.hovered.map(|h| h as isize).unwrap_or(if dir > 0 { -1 } else { n });
-        for _ in 0..n {
-            i = (i + dir).rem_euclid(n);
-            if matches!(self.menu.entries[i as usize], Entry::Item { enabled: true, .. }) {
-                self.hovered = Some(i as usize);
-                return;
-            }
+        self.hovered = next_enabled(&self.menu.entries, self.hovered, dir);
+        if let Some(i) = self.hovered {
+            self.scroll.scroll_to_item(i);
         }
     }
 
@@ -526,7 +518,14 @@ impl MenuView {
             }
             "down" => self.step(1),
             "up" => self.step(-1),
-            "enter" | "space" | "right" => {
+            "right" => {
+                if let Some(i) = self.hovered
+                    && matches!(self.menu.entries.get(i), Some(Entry::Item { submenu: Some(_), .. }))
+                {
+                    self.activate(i, window, cx);
+                }
+            }
+            "enter" | "space" => {
                 if let Some(i) = self.hovered {
                     self.activate(i, window, cx);
                 }
@@ -535,6 +534,18 @@ impl MenuView {
         }
         cx.notify();
     }
+}
+
+fn next_enabled(entries: &[Entry], current: Option<usize>, dir: isize) -> Option<usize> {
+    let n = entries.len() as isize;
+    let mut i = current.map_or(if dir > 0 { -1 } else { n }, |i| i as isize);
+    for _ in 0..n {
+        i = (i + dir).rem_euclid(n);
+        if matches!(entries[i as usize], Entry::Item { enabled: true, .. }) {
+            return Some(i as usize);
+        }
+    }
+    None
 }
 
 fn header(title: &str, tag: &str) -> gpui::Div {
@@ -564,12 +575,21 @@ fn sheet() -> gpui::Div {
 
 impl Render for MenuView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut list = div().flex().flex_col().py(px(PAD - 1.)).px(px(PAD - 1.));
+        let mut list = div()
+            .id("entries")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .py(px(PAD - 1.))
+            .px(px(PAD - 1.));
         let mut number = 0;
         for (i, entry) in self.menu.entries.iter().enumerate() {
             match entry {
                 Entry::Separator => {
-                    list = list.child(div().h(px(SEP_H)).flex().items_center().px(px(8.)).child(div().h(px(1.)).w_full().bg(theme::rule())));
+                    list = list.child(div().h(px(SEP_H)).flex_none().flex().items_center().px(px(8.)).child(div().h(px(1.)).w_full().bg(theme::rule())));
                 }
                 Entry::Item { label, enabled, check, glyph, submenu, .. } => {
                     number += 1;
@@ -596,6 +616,7 @@ impl Render for MenuView {
                     let row = div()
                         .id(("entry", i))
                         .h(px(ROW_H))
+                        .flex_none()
                         .px(px(8.))
                         .flex()
                         .items_center()
@@ -619,7 +640,9 @@ impl Render for MenuView {
                         .children(submenu.is_some().then(|| svg().path(assets::CHEVRON_RIGHT).size(px(12.)).text_color(theme::ink2())))
                         .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
                             if *hovered {
-                                if view.hovered != Some(i) {
+                                if matches!(view.menu.entries.get(i), Some(Entry::Item { enabled: true, .. }))
+                                    && view.hovered != Some(i)
+                                {
                                     view.hovered = Some(i);
                                     cx.notify();
                                 }
@@ -716,6 +739,17 @@ mod tests {
             submenu: None,
             secondary: None,
         }
+    }
+
+    #[test]
+    fn keyboard_steps_over_disabled_rows_and_wraps() {
+        let entries = [item("First"), Entry::Separator, item("Unavailable").enabled(false), item("Last")];
+        assert_eq!(next_enabled(&entries, None, 1), Some(0));
+        assert_eq!(next_enabled(&entries, None, -1), Some(3));
+        assert_eq!(next_enabled(&entries, Some(0), 1), Some(3));
+        assert_eq!(next_enabled(&entries, Some(3), 1), Some(0));
+        assert_eq!(next_enabled(&entries[1..3], None, 1), None);
+        assert_eq!(next_enabled(&[], None, -1), None);
     }
 
     #[test]

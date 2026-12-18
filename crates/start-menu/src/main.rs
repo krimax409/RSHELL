@@ -115,25 +115,30 @@ fn main() {
     let mut retry_cmd = None;
     match command {
         Some(cmd) => {
-            if ipc::send(cmd) {
-                return;
-            }
-            match cmd {
-                Command::Toggle | Command::Show => {
-                    if ipc::daemon_lock_held() {
-                        eprintln!("start-menu: a daemon is starting or stuck and did not accept the command");
-                        std::process::exit(1);
+            match ipc::send_wait(cmd, Duration::from_secs(2)) {
+                Ok(()) => return,
+                Err(ipc::SendError::NotListening(err))
+                    if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused)
+                        && !ipc::daemon_lock_held() =>
+                {
+                    if matches!(cmd, Command::Toggle | Command::Show) {
+                        retry_cmd = Some(cmd);
+                    } else {
+                        // Closing or reloading a daemon that isn't running is a no-op.
+                        return;
                     }
-                    retry_cmd = Some(cmd);
                 }
-                Command::Hide | Command::Peek | Command::Quit | Command::Reload => return,
+                Err(err) => {
+                    eprintln!("start-menu: {err}");
+                    std::process::exit(1);
+                }
             }
         }
         // `daemon` replaces a running daemon (e.g. after an upgrade): ask it to quit and
         // wait until its lock is released, so the two never share the socket.
         None if ipc::daemon_lock_held() => {
-            if !ipc::send(Command::Quit) {
-                eprintln!("start-menu: failed to ask the running daemon to quit");
+            if let Err(err) = ipc::send_wait(Command::Quit, Duration::from_secs(2)) {
+                eprintln!("start-menu: failed to ask the running daemon to quit: {err}");
                 std::process::exit(1);
             }
             let mut released = false;
@@ -157,7 +162,7 @@ fn main() {
     if let Err(err) = ipc::listen(tx) {
         if err.kind() == std::io::ErrorKind::WouldBlock
             && let Some(cmd) = retry_cmd
-            && ipc::send(cmd)
+            && ipc::send_wait(cmd, Duration::from_secs(2)).is_ok()
         {
             return;
         }
@@ -206,8 +211,8 @@ fn main() {
                         Command::Quit => true,
                     });
                     if quit {
-                        if !state::State::flush(Duration::from_millis(1500)) {
-                            eprintln!("start-menu: state flush timed out");
+                        if !cx.background_spawn(async { state::State::flush(Duration::from_millis(1500)) }).await {
+                            eprintln!("start-menu: state save failed or timed out");
                         }
                         break;
                     }

@@ -51,7 +51,19 @@ const DEFAULT_OPACITY: f32 = 0.78;
 /// still fits a 1080p output), as `f32` bits. Applied on top
 /// of the output scale, so the panel can be a bit larger on one monitor without changing
 /// the monitor's scale for every other window.
+static CONFIGURED_SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0
+// Effective scale of the single open menu (clamped to its output).
 static UI_SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0
+
+/// Configure can initially report zero; keep the requested zoom until the output is known.
+fn fit_scale(requested: f32, width: f32, height: f32, bar_margin: f32) -> f32 {
+    if width <= 0. || height <= bar_margin {
+        return requested;
+    }
+    requested
+        .min(width / (PANEL_W + 16.))
+        .min((height - bar_margin) / (PANEL_H + GAP_ABOVE_BAR + 8.))
+}
 
 fn ui_scale() -> f32 {
     f32::from_bits(UI_SCALE.load(Ordering::Relaxed))
@@ -230,7 +242,7 @@ impl Shell {
             .and_then(|v| v.as_f64())
             .map(|s| (s as f32).clamp(0.75, 1.25))
             .unwrap_or(1.0);
-        UI_SCALE.store(scale.to_bits(), Ordering::Relaxed);
+        CONFIGURED_SCALE.store(scale.to_bits(), Ordering::Relaxed);
     }
 
     /// The installed apps; the bar matches window classes against them.
@@ -717,7 +729,7 @@ fn next_item_row(rows: &[HomeRow], from: isize, step: isize) -> Option<usize> {
     None
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PowerAction {
     Lock,
     Sleep,
@@ -749,17 +761,29 @@ impl PowerAction {
         }
     }
 
-    fn command(self) -> Vec<String> {
-        let user = std::env::var("USER").unwrap_or_default();
-        let v: Vec<&str> = match self {
-            Self::Lock => vec!["loginctl", "lock-session"],
-            Self::Sleep => vec!["systemctl", "suspend"],
-            Self::SignOut => vec!["loginctl", "terminate-user", &user],
-            Self::Restart => vec!["loginctl", "reboot"],
-            Self::Shutdown => vec!["loginctl", "poweroff"],
-        };
-        v.into_iter().map(String::from).collect()
+    fn needs_confirmation(self) -> bool {
+        matches!(self, Self::SignOut | Self::Restart | Self::Shutdown)
     }
+
+    fn command(self, session: Option<&str>) -> Vec<String> {
+        // Never terminate every session of the user. If the graphical session
+        // was not exported, logind will resolve "self" or refuse the request.
+        let session = session.filter(|s| !s.is_empty()).unwrap_or("self");
+        let args: &[&str] = match self {
+            Self::Lock => &["loginctl", "--", "lock-session", session],
+            Self::Sleep => &["systemctl", "suspend"],
+            Self::SignOut => &["loginctl", "--", "terminate-session", session],
+            Self::Restart => &["systemctl", "reboot"],
+            Self::Shutdown => &["systemctl", "poweroff"],
+        };
+        args.iter().map(|arg| (*arg).into()).collect()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PowerView {
+    Actions,
+    Confirm(PowerAction),
 }
 
 pub struct Menu {
@@ -774,8 +798,9 @@ pub struct Menu {
     /// Keyboard selection on the home page as (row, column); `None` until an arrow key.
     home_sel: Option<(usize, usize)>,
     scroll: ScrollHandle,
+    search_scroll: ScrollHandle,
     pins_expanded: bool,
-    power_open: bool,
+    power: Option<PowerView>,
     /// The right-clicked app's stable id and the flyout position.
     context_menu: Option<(String, Point<Pixels>)>,
     was_active: bool,
@@ -852,7 +877,7 @@ impl Menu {
         let preview_folder_key = preview_folder.as_ref().map(|(key, _)| key.clone());
         let preview_folder_sel = preview_folder.and_then(|(_, first)| first);
         Self {
-            power_open: preview == "power",
+            power: (preview == "power").then_some(PowerView::Actions),
             context_menu: preview_context,
             shell,
             focus,
@@ -862,6 +887,7 @@ impl Menu {
             sel: 0,
             home_sel: None,
             scroll: ScrollHandle::new(),
+            search_scroll: ScrollHandle::new(),
             pins_expanded: false,
             was_active: false,
             closing: false,
@@ -982,9 +1008,10 @@ impl Menu {
         // Commit any folder rename before leaving the folder view.
         self.commit_rename(cx);
         self.query = query;
+        self.search_scroll.set_offset(point(px(0.), px(0.)));
         self.results.clear();
         self.sel = 0;
-        self.power_open = false;
+        self.power = None;
         self.context_menu = None;
         // Typing searches; an open folder gives way.
         self.open_folder = None;
@@ -1039,8 +1066,34 @@ impl Menu {
         cx.notify();
     }
 
+    fn request_power(&mut self, action: PowerAction, window: &mut Window, cx: &mut Context<Self>) {
+        if self.power != Some(PowerView::Actions) {
+            return;
+        }
+        if action.needs_confirmation() {
+            self.power = Some(PowerView::Confirm(action));
+            cx.notify();
+        } else {
+            self.run_power(action, window, cx);
+        }
+    }
+
     fn run_power(&mut self, action: PowerAction, window: &mut Window, cx: &mut Context<Self>) {
-        apps::spawn_scoped("start-menu-power", &action.command(), None);
+        let session = std::env::var("XDG_SESSION_ID").ok();
+        let argv = action.command(session.as_deref());
+        cx.background_spawn(async move {
+            // These utilities don't need a transient scope. Unlike app launch,
+            // a power request is never retried, even when it reports failure.
+            let result = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .env_remove("LD_LIBRARY_PATH")
+                .status();
+            match result {
+                Ok(status) if status.success() => {}
+                Ok(status) => eprintln!("start-menu: {} ({status})", action.label()),
+                Err(err) => eprintln!("start-menu: {}: {err}", action.label()),
+            }
+        }).detach();
         self.close(window, cx);
     }
 
@@ -1071,7 +1124,7 @@ impl Menu {
         self.folder_sel = if keyboard { first_id } else { None };
         self.renaming = None;
         self.context_menu = None;
-        self.power_open = false;
+        self.power = None;
         cx.notify();
     }
 
@@ -1306,6 +1359,7 @@ impl Menu {
                 "pagedown" => (cur + 8).min(n - 1),
                 _ => cur,
             };
+            self.reveal_search_selection();
             return;
         }
 
@@ -1365,20 +1419,29 @@ impl Menu {
         }
     }
 
+    fn reveal_search_selection(&self) {
+        if self.sel == 0 {
+            self.search_scroll.set_offset(point(px(0.), px(0.)));
+        } else {
+            // BEST MATCH, result 0, APPLICATIONS, then results 1 and onward.
+            self.search_scroll.scroll_to_item(self.sel + 2);
+        }
+    }
+
     /// Tab: jump to "All", and back to the top.
     fn jump_to_all(&mut self, cx: &mut Context<Self>) {
         let rows = self.home_rows(cx);
         let Some(all) = Self::all_header_row(&rows) else { return };
-        let at_all = self
-            .scroll
-            .bounds_for_item(all)
-            .is_some_and(|b| (b.top() - self.scroll.bounds().top()).abs() < px(2.));
+        let at_all = self.home_sel.is_some_and(|(row, _)| row > all);
         if at_all {
             self.scroll.set_offset(point(px(0.), px(0.)));
+            self.home_sel = next_item_row(&rows, 0, 1)
+                .filter(|&row| row < all)
+                .map(|row| (row, 0));
         } else {
             self.scroll.scroll_to_top_of_item(all);
+            self.home_sel = next_item_row(&rows, all as isize + 1, 1).map(|row| (row, 0));
         }
-        self.home_sel = None;
         cx.notify();
     }
 
@@ -1419,10 +1482,22 @@ impl Menu {
             cx.notify();
             return;
         }
+        // Flyouts are mouse-driven. Don't operate the app behind a flyout via Enter.
+        if self.context_menu.is_some() || self.power.is_some() {
+            if ks.key == "escape" {
+                self.context_menu = None;
+                self.power = match self.power {
+                    Some(PowerView::Confirm(_)) => Some(PowerView::Actions),
+                    _ => None,
+                };
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
         match ks.key.as_str() {
             "escape" => {
-                if self.context_menu.take().is_some() || std::mem::take(&mut self.power_open) {
-                } else if self.open_folder.is_some() {
+                if self.open_folder.is_some() {
                     self.close_folder(cx);
                 } else if !self.query.is_empty() {
                     self.set_query(String::new(), cx);
@@ -1451,15 +1526,22 @@ impl Menu {
             "up" | "down" | "left" | "right" | "pageup" | "pagedown" => {
                 self.move_selection(&ks.key, cx);
             }
-            "home" if self.query.is_empty() => {
-                self.scroll.set_offset(point(px(0.), px(0.)));
-                self.home_sel = None;
+            "home" | "end" if !self.query.is_empty() => {
+                self.sel = if ks.key == "home" { 0 } else { self.results.len().saturating_sub(1) };
+                self.reveal_search_selection();
             }
-            "end" if self.query.is_empty() => {
-                self.scroll.scroll_to_bottom();
-                self.home_sel = None;
+            "home" | "end" if self.open_folder.is_none() => {
+                let rows = self.home_rows(cx);
+                if ks.key == "home" {
+                    self.scroll.set_offset(point(px(0.), px(0.)));
+                    self.home_sel = next_item_row(&rows, 0, 1).map(|row| (row, 0));
+                } else {
+                    self.scroll.scroll_to_bottom();
+                    self.home_sel = next_item_row(&rows, rows.len() as isize - 1, -1)
+                        .and_then(|row| rows[row].items().map(|(items, _)| (row, items.len() - 1)));
+                }
             }
-            "tab" if self.query.is_empty() => self.jump_to_all(cx),
+            "tab" if self.query.is_empty() && self.open_folder.is_none() => self.jump_to_all(cx),
             _ => {
                 if m.control || m.alt || m.platform || m.function {
                     return;
@@ -1505,7 +1587,7 @@ impl Menu {
         cx: &mut Context<Self>,
     ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
         cx.listener(move |menu: &mut Menu, ev: &MouseDownEvent, _, cx| {
-            menu.power_open = false;
+            menu.power = None;
             menu.context_menu = Some((app_id.clone(), ev.position));
             cx.stop_propagation();
             cx.notify();
@@ -2043,6 +2125,7 @@ impl Menu {
             .flex()
             .flex_col()
             .overflow_y_scroll()
+            .track_scroll(&self.search_scroll)
             .child(caption("BEST MATCH"))
             .child(row(0, best_id, best_index, true, cx))
             .when(!rest.is_empty(), |d| d.child(caption("APPLICATIONS")).children(rest));
@@ -2205,18 +2288,18 @@ impl Menu {
                     .items_center()
                     .gap(sp(7.))
                     .border_1()
-                    .border_color(if self.power_open { accent() } else { stroke() })
-                    .when(self.power_open, |d| d.bg(hover_bg()))
+                    .border_color(if self.power.is_some() { accent() } else { stroke() })
+                    .when(self.power.is_some(), |d| d.bg(hover_bg()))
                     .hover(|s| s.bg(hover_bg()).border_color(theme::rule_strong()))
                     .active(|s| s.bg(press_bg()))
                     .on_click(cx.listener(|menu, _, _, cx| {
-                        menu.power_open = !menu.power_open;
+                        menu.power = menu.power.is_none().then_some(PowerView::Actions);
                         menu.context_menu = None;
                         cx.notify();
                     }))
-                    .child(svg().path(assets::POWER).size(sp(12.)).flex_none().text_color(if self.power_open { accent() } else { text2() }))
+                    .child(svg().path(assets::POWER).size(sp(12.)).flex_none().text_color(if self.power.is_some() { accent() } else { text2() }))
                     .child(tracked("POWER", 9., 1.1, gpui::FontWeight::NORMAL, text2()))
-                    .when(self.power_open, |d| d.child(theme::marker(sp(4.).into()))),
+                    .when(self.power.is_some(), |d| d.child(theme::marker(sp(4.).into()))),
             )
             .into_any_element()
     }
@@ -2415,25 +2498,62 @@ impl Menu {
         )
     }
 
-    fn render_power_flyout(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let items = PowerAction::ALL.into_iter().enumerate().map(|(k, action)| {
-            Self::flyout_item(("power-action", k), k + 1, action.icon(), action.label())
-                .on_click(cx.listener(move |menu, _, window, cx| menu.run_power(action, window, cx)))
-        });
+    fn render_power_flyout(&mut self, view: PowerView, cx: &mut Context<Self>) -> AnyElement {
+        let contents = match view {
+            PowerView::Actions => Self::flyout()
+                .child(Self::flyout_header("SYSTEM", "PWR"))
+                .children(PowerAction::ALL.into_iter().enumerate().map(|(index, action)| {
+                    Self::flyout_item(("power-action", index), index + 1, action.icon(), action.label())
+                        .on_click(cx.listener(move |menu, _, window, cx| {
+                            menu.request_power(action, window, cx);
+                        }))
+                })),
+            PowerView::Confirm(action) => Self::flyout()
+                .child(Self::flyout_header(action.label(), "PWR"))
+                .child(
+                    div()
+                        .px(sp(11.))
+                        .py(sp(10.))
+                        .text_size(sp(11.))
+                        .text_color(text2())
+                        .child("Сохраните открытые документы."),
+                )
+                .child(Self::flyout_item("power-cancel", 1, assets::BAR_BACK, "Назад")
+                    .on_click(cx.listener(|menu, _, _, cx| {
+                        menu.power = Some(PowerView::Actions);
+                        cx.notify();
+                    })))
+                .child(Self::flyout_item("power-confirm", 2, assets::BAR_CHECK, "Подтвердить")
+                    .border_color(accent())
+                    .on_click(cx.listener(move |menu, _, window, cx| {
+                        if menu.power == Some(PowerView::Confirm(action)) {
+                            menu.run_power(action, window, cx);
+                        }
+                    }))),
+        };
         div()
             .absolute()
-            .right(sp(32.))
-            .bottom(sp(58.))
-            .w(sp(232.))
+            .top_0()
+            .left_0()
+            .size_full()
             .child(
-                Self::flyout()
-                    .on_mouse_down_out(cx.listener(|menu, _, _, cx| {
-                        menu.power_open = false;
-                        cx.notify();
-                    }))
-                    .child(Self::flyout_header("SYSTEM", "PWR"))
-                    .children(items),
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .id("power-overlay")
+                    .occlude()
+                    .bg(rgba(0x00000042))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|menu, _, _, cx| {
+                            menu.power = None;
+                            cx.notify();
+                        }),
+                    ),
             )
+            .child(div().absolute().right(sp(32.)).bottom(sp(58.)).w(sp(248.)).child(contents))
             .into_any_element()
     }
 
@@ -2485,6 +2605,13 @@ impl Menu {
 
 impl Render for Menu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let bar_margin = px(crate::bar::menu_margin());
+        let requested = f32::from_bits(CONFIGURED_SCALE.load(Ordering::Relaxed));
+        UI_SCALE.store(
+            fit_scale(requested, f32::from(viewport.width), f32::from(viewport.height), f32::from(bar_margin)).to_bits(),
+            Ordering::Relaxed,
+        );
 
         // Text without an explicit size and line heights follow the same zoom.
         window.set_rem_size(sp(16.));
@@ -2505,7 +2632,7 @@ impl Render for Menu {
             self.folder_sel = None;
             self.renaming = None;
         }
-        let power = self.power_open.then(|| self.render_power_flyout(cx));
+        let power = self.power.map(|view| self.render_power_flyout(view, cx));
         let context = self
             .context_menu
             .clone()
@@ -2565,7 +2692,7 @@ impl Render for Menu {
             // The bar's height is panel padding when auto-hide removes its exclusive
             // zone; a layer-shell bottom margin makes Hyprland center the full-anchored
             // overlay vertically instead, pushing the panel down into the bar.
-            .pb(sp(GAP_ABOVE_BAR) + px(crate::bar::menu_margin()))
+            .pb(sp(GAP_ABOVE_BAR) + bar_margin)
             .font_family(theme::MONO)
             .text_color(text1())
             .child(panel)
@@ -2576,6 +2703,30 @@ impl Render for Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn power_commands_target_the_current_session_and_confirm_destructive_choices() {
+        assert_eq!(
+            PowerAction::SignOut.command(Some("c42")),
+            ["loginctl", "--", "terminate-session", "c42"],
+        );
+        assert_eq!(PowerAction::Lock.command(None), ["loginctl", "--", "lock-session", "self"]);
+        assert_eq!(PowerAction::Restart.command(None), ["systemctl", "reboot"]);
+        assert_eq!(PowerAction::Shutdown.command(None), ["systemctl", "poweroff"]);
+        assert!(PowerAction::SignOut.needs_confirmation());
+        assert!(PowerAction::Restart.needs_confirmation());
+        assert!(PowerAction::Shutdown.needs_confirmation());
+        assert!(!PowerAction::Sleep.needs_confirmation());
+    }
+
+    #[test]
+    fn fit_keeps_panel_inside_the_configured_output() {
+        assert_eq!(fit_scale(1.25, 1920., 1080., 40.), 1.25);
+        assert_eq!(fit_scale(1., 0., 0., 40.), 1.);
+        let zoom = fit_scale(1.25, 680., 540., 40.);
+        assert!(PANEL_W * zoom <= 680.);
+        assert!((PANEL_H + GAP_ABOVE_BAR) * zoom + 40. <= 540.);
+    }
 
     fn app(id: &str) -> AppEntry {
         AppEntry { id: id.to_string(), name: id.to_string(), ..Default::default() }

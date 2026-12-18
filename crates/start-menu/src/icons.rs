@@ -8,38 +8,40 @@ use std::path::{Path, PathBuf};
 const WANTED_SIZE: u32 = 64;
 
 fn base_dirs() -> Vec<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let mut dirs = vec![home.join(".icons")];
-    let data_home = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".local/share"));
-    dirs.push(data_home.join("icons"));
-    let data_dirs = std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
-    dirs.extend(data_dirs.split(':').filter(|s| !s.is_empty()).map(|d| Path::new(d).join("icons")));
+    let mut dirs = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
+        dirs.push(home.join(".icons"));
+    }
+    if let Some(data_home) = crate::apps::xdg_home("XDG_DATA_HOME", ".local/share") {
+        dirs.push(data_home.join("icons"));
+    }
+    dirs.extend(crate::apps::system_data_dirs().into_iter().map(|d| d.join("icons")));
     let mut seen = HashSet::new();
     dirs.retain(|d| d.is_dir() && seen.insert(d.clone()));
     dirs
 }
 
 fn pixmap_dirs() -> Vec<PathBuf> {
-    let data_dirs = std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
-    data_dirs
-        .split(':')
-        .filter(|s| !s.is_empty())
-        .map(|d| Path::new(d).join("pixmaps"))
-        .filter(|d| d.is_dir())
+    crate::apps::system_data_dirs()
+        .into_iter()
+        .map(|dir| dir.join("pixmaps"))
+        .filter(|dir| dir.is_dir())
         .collect()
 }
 
 /// The GTK icon theme name from settings.ini, defaulting to Adwaita.
 fn gtk_theme() -> String {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    for file in [".config/gtk-4.0/settings.ini", ".config/gtk-3.0/settings.ini"] {
-        if let Ok(text) = std::fs::read_to_string(home.join(file)) {
+    let Some(config) = crate::apps::xdg_home("XDG_CONFIG_HOME", ".config") else {
+        return "Adwaita".into();
+    };
+    for file in ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"] {
+        if let Ok(text) = std::fs::read_to_string(config.join(file)) {
             for line in text.lines() {
-                if let Some(v) = line.trim().strip_prefix("gtk-icon-theme-name") {
-                    let v = v.trim_start_matches([' ', '=']).trim().trim_matches('"');
-                    if !v.is_empty() {
+                if let Some((key, v)) = line.split_once('=')
+                    && key.trim() == "gtk-icon-theme-name"
+                {
+                    let v = v.trim().trim_matches('"');
+                    if is_themed_name(v) {
                         return v.to_string();
                     }
                 }
@@ -54,7 +56,7 @@ fn theme_chain(bases: &[PathBuf]) -> Vec<String> {
     let mut chain = Vec::new();
     let mut queue = vec![gtk_theme()];
     while let Some(theme) = queue.pop() {
-        if chain.contains(&theme) || chain.len() > 8 {
+        if !is_themed_name(&theme) || chain.contains(&theme) || chain.len() >= 8 {
             continue;
         }
         let inherits = bases.iter().find_map(|b| {
@@ -112,6 +114,9 @@ fn walk(dir: &Path, depth: u32, wanted: &HashSet<&str>, rank: u32, found: &mut H
         if !matches!(ext, "png" | "svg") || !wanted.contains(stem) {
             continue;
         }
+        if !path.is_file() {
+            continue;
+        }
         let score = size_score(&path);
         let better = match found.get(stem) {
             None => true,
@@ -126,7 +131,8 @@ fn walk(dir: &Path, depth: u32, wanted: &HashSet<&str>, rank: u32, found: &mut H
 /// Whether a name can be looked up as a plain themed icon name: no absolute path and no
 /// directory separators, so an untrusted window class cannot point the lookup at a file.
 fn is_themed_name(name: &str) -> bool {
-    !Path::new(name).is_absolute() && !name.contains('/') && !name.contains('\\')
+    !matches!(name, "" | "." | "..")
+        && !name.contains(['/', '\\', '\0'])
 }
 
 /// Resolves icon names (or absolute paths) to PNG/SVG files. Absolute paths are used by
@@ -152,10 +158,10 @@ fn resolve_with(names: &[&str], allow_absolute: bool) -> HashMap<String, PathBuf
                 continue;
             }
             let ok = p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "png" | "svg" | "jpg" | "jpeg" | "webp"));
-            if ok && p.exists() {
+            if ok && p.is_file() {
                 out.insert(name.to_string(), p.to_path_buf());
             }
-        } else if allow_absolute || is_themed_name(name) {
+        } else if is_themed_name(name) {
             wanted.insert(name);
         }
     }
