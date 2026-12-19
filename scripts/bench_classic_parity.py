@@ -938,9 +938,13 @@ def packaged_entry_smoke(args, cfg):
             lab.spawn("daemon", cli, *action, "--classic-lab")
             lab.wait("native packaged IPC socket", lambda: is_socket(lab.ipc))
             bar = rectangle(BASE_REGIONS["bar"])
-            field = rectangle(BASE_REGIONS["field"])
-            badge = rectangle(BASE_REGIONS["menu-badge"])
-            result = rectangle(BASE_REGIONS["result"])
+            # This 1152×800 fixture fits the panel at 1× logical size in
+            # either mode. A launcher-only session has no 40px BAR_HEIGHT
+            # inset, so its real panel is 40 logical pixels lower.
+            menu_dy = 40 if mode == "no-bar" else 0
+            field = rectangle(BASE_REGIONS["field"], y=menu_dy)
+            badge = rectangle(BASE_REGIONS["menu-badge"], y=menu_dy)
+            result = rectangle(BASE_REGIONS["result"], y=menu_dy)
             trace = lab.directory / "daemon.log"
 
             def start_visible(rows):
@@ -969,6 +973,8 @@ def packaged_entry_smoke(args, cfg):
                     observed(lab, bar, lambda rows: not start_visible(rows))
                     lab.run(cli, "toggle", "--classic-lab")
                 observed(lab, badge, paper)
+                lab.wait("native packaged menu owns keyboard focus",
+                         lambda: "classic-keyboard-focus generation=" in trace.read_text())
                 # Prove the first character worked, not just a later full query.
                 bench_input.key(lab, text="t")
                 lab.wait("native rendered first character",

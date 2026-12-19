@@ -441,7 +441,9 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
       - name: Verify cold show, launcher-only and reload through packaged start-menu
+        id: packaged-smoke
         if: ${{ env.DEFAULT_GATE == 'true' && env.NATIVE_SHA != '' }}
+        continue-on-error: true
         run: bash "$RUNNER_TEMP/rshell-classic-lane" --default-entry-smoke --scale 1.0 --out .classic-parity/default-entry-smoke
       - name: Compare 100% primary on this VM
         id: primary
@@ -509,6 +511,11 @@ jobs:
             !.classic-parity/native-motion/
           include-hidden-files: true
           retention-days: 30
+      - name: Keep the packaged smoke a required, independent gate
+        if: ${{ !cancelled() && env.DEFAULT_GATE == 'true' && env.NATIVE_SHA != '' }}
+        env:
+          SMOKE: ${{ steps.packaged-smoke.outcome }}
+        run: test "$SMOKE" = success
       - name: Remove GPUI and fixture products before saving dependencies
         id: prune-gpui
         if: ${{ !cancelled() && steps.gpui-build.outcome == 'success' && steps.gpui-cache.outputs.cache-hit != 'true' }}
