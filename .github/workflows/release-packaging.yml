@@ -57,6 +57,21 @@ jobs:
           cmp crates/start-menu/assets/fonts/OFL.txt "$out/share/licenses/rshell/Geist-OFL.txt"
           sha256sum "$out/share/licenses/rshell/Geist-OFL.txt" > packaging-evidence/embedded-font-notice.sha256
           nix-store -qR "$out" > packaging-evidence/nix-closure.txt
+          nix path-info -rS --json "$out" > packaging-evidence/nix-native-size.json
+          python3 - "$out" <<'PY'
+          import json, sys
+          from pathlib import Path
+          path = sys.argv[1]
+          records = json.loads(Path("packaging-evidence/nix-native-size.json").read_text())
+          size = records[path]["closureSize"]
+          print(f"Native install closure (NAR): {size} bytes")
+          if size > 200 * 1024 * 1024:
+              raise SystemExit("Native installation exceeded the 200 MiB NAR closure budget")
+          PY
+          if grep -E '/[^/]+-(rustc|rust-std|rust-(minimal|src|analyzer)|cargo|clippy|rustfmt)(-|$)' packaging-evidence/nix-closure.txt; then
+            echo "Native installation retained an unintended compiler or developer tool" >&2
+            exit 1
+          fi
           if grep -Ei '(^|[- /])(gpui|wgpu|mesa|libglvnd|vulkan-loader|llvm)([- ./]|$)' packaging-evidence/nix-closure.txt; then
             echo "GPU library found in the default Nix closure" >&2
             exit 1

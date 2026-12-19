@@ -3,7 +3,13 @@
 Both packages install the same public command, `start-menu`. The app picker
 uses `start-menu show` and runs only inside an authenticated Hyprland session.
 There is no installer hook, extra systemd unit, second daemon, or compositor
-restart. Existing Hyprland startup (`start-menu daemon`) and bindings such as
+restart. The Nix native package builds with the same pinned Rust compiler
+and standard library using the minimal toolchain profile. Dev shells and
+GPUI keep the original toolchain. The hosted release check rejects compiler
+or IDE tooling in the native installation and records its NAR closure size;
+this is installed store size, not app RAM.
+
+Existing Hyprland startup (`start-menu daemon`) and bindings such as
 `start-menu toggle` are unchanged. The package does not touch the user's
 RSHELL settings/data.
 
