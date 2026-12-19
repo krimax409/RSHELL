@@ -36,9 +36,9 @@ def verify_hidden(lab, outputs):
                       lambda rows: not bench.color_plate(rows), bench.monotonic())
 
 
-def first_click(lab, *, output=0):
+def first_click(lab, *, output=0, prefix='steady'):
     width = lab.size[0]
-    target_img = lab.directory / "start-button.png"
+    target_img = lab.directory / f"{prefix}-start-button.png"
     y = lab.size[1] - 46
     lab.capture(target_img, f"{output * width},{y} {width}x46")
     x, y = bench_input.paper_plate(read_png(target_img))
@@ -52,7 +52,7 @@ def first_click(lab, *, output=0):
     # The mock Hyprland focus is set to the first output; only time a click
     # and search there. Second-output edge wake is a separate sanity capture.
     first = bench.first_frame(lab, "first click opened launcher", bench.MENU_BADGE,
-                              bench.color_plate, start)
+                              bench.color_plate, start, timeout=1.5)
     bench_input.key(lab, text="telegram")
     search = bench.first_frame(lab, "first click transferred keyboard focus",
                                bench.SEARCH_ICON, bench.green_icon, start)
@@ -148,7 +148,23 @@ def trial(args, pair, role):
             start = bench.monotonic()
             move(lab, width // 2, height - 1)
             reveal = visible(lab, True, start)
-            first, focus = first_click(lab)
+            # Record the early click as its own test. If it lands on another
+            # element during layout settlement, retain the miss and its frames.
+            # A second click is diagnostic only and never repairs early success.
+            miss = None
+            try:
+                first, focus = first_click(lab, prefix="wake")
+                recovery = None
+            except RuntimeError as err:
+                first = focus = None
+                miss = str(err)
+                lab.capture(lab.directory / "failed-early-click.png")
+                # The warmed bar may have collapsed during the failure wait;
+                # reveal it again before the separately reported control click.
+                move(lab, width // 2, height - 1)
+                visible(lab, True, bench.monotonic())
+                fallback_first, fallback_focus = first_click(lab, prefix="recovery")
+                recovery = {"first_click": fallback_first, "focus": fallback_focus}
             sampler.sample("wake:after")
         finally:
             sampler.close()
@@ -157,9 +173,10 @@ def trial(args, pair, role):
             "role": role, "pair": pair, "boot": boot, "idle": bench.phase_metrics(before, after, [before, after]),
             "idle_samples": [before, after], "short_dwell_cancelled": True,
             "wake_start_ns": start, "bar_reveal": reveal, "second_output_reveal": secondary_reveal,
-            "first_click": first, "first_search_focus": focus,
-            "edge_to_first_click_menu_ms": (first["observed_frame_ns"] - start) / 1e6,
-            "edge_to_search_accepted_ms": (focus["observed_frame_ns"] - start) / 1e6,
+            "first_click": first, "first_search_focus": focus, "early_click_miss": miss,
+            "independent_later_control_click": recovery,
+            "edge_to_first_click_menu_ms": (first["observed_frame_ns"] - start) / 1e6 if first else None,
+            "edge_to_search_accepted_ms": (focus["observed_frame_ns"] - start) / 1e6 if focus else None,
             "wake_samples": sampler.raw,
         }
 
@@ -175,18 +192,22 @@ def summarize(trials):
         "hidden_rss_mib": lambda t: t["idle"]["rss_kib_median_sampled"] / 1024,
         "idle_cpu_percent_one_core": lambda t: 100 * t["idle"]["cpu_tree_cores"],
         "edge_to_first_bar_ms": lambda t: t["bar_reveal"]["latency_ms"],
-        "first_click_to_menu_ms": lambda t: t["first_click"]["latency_ms"],
+        "first_click_to_menu_ms": lambda t: t["first_click"]["latency_ms"] if t["first_click"] else None,
         "edge_to_click_menu_ms": lambda t: t["edge_to_first_click_menu_ms"],
         "edge_to_search_accepted_ms": lambda t: t["edge_to_search_accepted_ms"],
         "peak_wake_pss_mib": lambda t: max(p["pss_kib"] for p in t["wake_samples"]
                                          if p["pss_kib"] is not None) / 1024,
     }
-    out = {}
+    out = {"early_clicks": {
+        role: {"n": len(cells), "misses": sum(bool(p[role]["early_click_miss"]) for p in cells.values())}
+        for role in ("base", "candidate")
+    }}
     for name, value in cols.items():
         a = [value(p["base"]) for p in cells.values()]
         b = [value(p["candidate"]) for p in cells.values()]
         out[name] = {"warm_hidden": bench.numeric_summary(a), "sleeping_hidden": bench.numeric_summary(b),
-                     "paired_delta": bench.numeric_summary([y - x for x, y in zip(a, b)])}
+                     "paired_delta": bench.numeric_summary([y - x for x, y in zip(a, b)
+                                                             if x is not None and y is not None])}
     return out
 
 
@@ -214,7 +235,8 @@ def main():
         "limitations": [
             "no physical GPU or VRAM; Sway/Pixman + Lavapipe",
             "fixed lab outputs; no hotplug, persistent SNI ownership, offscreen state migration or production key routing",
-            "first click immediately after observed bar; no promise of replaying transition clicks",
+            "first click immediately after observed bar; misses counted separately from successful latencies",
+            "a later diagnostic click never counts as success for the initial press",
             "edge uses Wayland SHM, no cached screenshot or hitbox above mapped worker",
         ],
     })

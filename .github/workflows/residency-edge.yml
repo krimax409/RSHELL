@@ -29,7 +29,8 @@ jobs:
             libxkbcommon-dev libxcb1-dev libegl1 libvulkan1 mesa-vulkan-drivers \
             vulkan-tools sway grim dbus-daemon fonts-dejavu-core
       - name: Restore dependency build cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: edge-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/cache
@@ -38,6 +39,7 @@ jobs:
             target/release
           key: rshell-edge-release-v1-${{ runner.arch }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'rust-toolchain.toml', 'crates/third-party/**') }}
       - name: Verify the worker and build release programs
+        id: edge-build
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git fetch --no-tags --depth=1 origin "$ORIGINAL_SHA"
@@ -55,16 +57,26 @@ jobs:
           export XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/rshell-vulkan.XXXXXX")"
           trap 'rmdir "$XDG_RUNTIME_DIR" 2>/dev/null || true' EXIT
           for n in 1 2; do
-            pairs=2
-            if [[ "$n" = 1 ]]; then pairs=4; fi
+            pairs=4
+            if [[ "$n" = 1 ]]; then pairs=8; fi
             python3 -B scripts/bench_idle_edge.py --worker target/release/start-menu \
               --edge target/release/examples/residency-edge --pointer target/release/examples/vpointer \
               --keyboard target/release/examples/vkeyboard --tray target/release/examples/gridlines_tray \
               --out ".rshell-idle-edge/${n}-output" --outputs "$n" --pairs "$pairs"
           done
       - name: Keep only dependencies for future iterations
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.edge-build.outcome == 'success' && steps.edge-cache.outputs.cache-hit != 'true' }}
         run: cargo clean --locked --release -p start-menu
+      - name: Save dependencies after a complete build
+        if: ${{ !cancelled() && steps.edge-build.outcome == 'success' && steps.edge-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/registry/src
+            target/release
+          key: ${{ steps.edge-cache.outputs.cache-primary-key }}
       - name: Save maps, raw timings and test frames
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0

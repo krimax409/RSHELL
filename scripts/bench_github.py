@@ -285,9 +285,9 @@ def frame_at(lab, region):
     return began_ns, completed_ns, decode_png(p.stdout)
 
 
-def first_frame(lab, label, region, predicate, request_ns, ack_ns=None):
+def first_frame(lab, label, region, predicate, request_ns, ack_ns=None, *, timeout=8):
     """Timestamp an observed compositor capture, not the CLI or GPU present clock."""
-    until = time.monotonic() + 8
+    until = time.monotonic() + timeout
     previous = None
     attempts = 0
     while time.monotonic() < until:
