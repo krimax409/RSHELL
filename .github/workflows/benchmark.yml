@@ -36,6 +36,10 @@ on:
         description: Keep one VM for visible readiness and the long delayed reopen cells
         type: boolean
         default: false
+      require_distinct_app_binaries:
+        description: Reject a reused or byte-identical app executable in an implementation A/B
+        type: boolean
+        default: false
       artifact_suffix:
         description: Distinguish multiple compares called within one workflow
         type: string
@@ -146,6 +150,7 @@ jobs:
         env:
           BASE_CACHE_HIT: ${{ steps.base-cache.outputs.cache-hit }}
           CANDIDATE_CACHE_HIT: ${{ steps.candidate-cache.outputs.cache-hit }}
+          REQUIRE_DISTINCT_APPS: ${{ inputs.require_distinct_app_binaries }}
         run: |
           mkdir -p .rshell-ci
           printf 'target\tseconds\tcache_hit\n' > .rshell-ci/release-build.tsv
@@ -168,6 +173,16 @@ jobs:
           # Select test-only targets separately so their feature union does not affect the app.
           build helpers "$CANDIDATE_CACHE_HIT" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/rshell-candidate-target" \
             --example vpointer --example vkeyboard --example gridlines_tray
+          (
+            cd "$RUNNER_TEMP"
+            sha256sum rshell-base-target/release/start-menu rshell-candidate-target/release/start-menu
+          ) | tee .rshell-ci/release-executables.sha256
+          if [[ "$REQUIRE_DISTINCT_APPS" == true ]] && cmp -s \
+              "$RUNNER_TEMP/rshell-base-target/release/start-menu" \
+              "$RUNNER_TEMP/rshell-candidate-target/release/start-menu"; then
+            echo "::error::This implementation A/B requires two distinct application ELFs"
+            exit 1
+          fi
           cat .rshell-ci/release-build.tsv
       - name: Measure alternating A/B on this VM
         env:

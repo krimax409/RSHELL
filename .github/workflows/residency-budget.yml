@@ -30,6 +30,7 @@ jobs:
       mode: ${{ (inputs.mode == 'full' || (github.event_name == 'push' && github.ref_name == 'bench/residency/budget-release' && contains(github.event.head_commit.message, '[full-residency]'))) && 'full' || 'quick' }}
       input_path_gate: ${{ inputs.mode == 'full' || (github.event_name == 'push' && github.ref_name == 'bench/residency/budget-release' && contains(github.event.head_commit.message, '[full-residency]')) }}
       residency_delays: ${{ inputs.mode == 'full' || (github.event_name == 'push' && github.ref_name == 'bench/residency/budget-release' && contains(github.event.head_commit.message, '[full-residency]')) }}
+      require_distinct_app_binaries: true
       artifact_suffix: '-reviewed'
 
   against-main:
@@ -38,4 +39,5 @@ jobs:
     with:
       baseline_sha: 24e1d038dc1a4550cb562c7b134675c6fc17ada7
       mode: full
+      require_distinct_app_binaries: true
       artifact_suffix: '-main'

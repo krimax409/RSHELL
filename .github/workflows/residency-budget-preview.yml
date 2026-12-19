@@ -56,6 +56,15 @@ jobs:
             -p start-menu --example live-preview-target --example vpointer --example vkeyboard
           cargo build --locked --release --target-dir "$RUNNER_TEMP/preview-candidate-target" \
             -p start-menu --bin start-menu
+          (
+            cd "$RUNNER_TEMP"
+            sha256sum preview-base-target/release/start-menu preview-candidate-target/release/start-menu
+          )
+          if cmp -s "$RUNNER_TEMP/preview-base-target/release/start-menu" \
+              "$RUNNER_TEMP/preview-candidate-target/release/start-menu"; then
+            echo "::error::This preview A/B requires two distinct application ELFs"
+            exit 1
+          fi
       - name: Check both colors arrive without closing or refocusing the live card
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
