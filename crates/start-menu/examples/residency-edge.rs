@@ -483,10 +483,8 @@ fn run() -> Outcome<()> {
         }
         let deadline = state.hovering.values().map(|(_, deadline)| *deadline).min();
         let permitted = deadline.is_some_and(|deadline| Instant::now() >= deadline);
-        if worker.intent && state.enabled {
-            if state.hovering.is_empty() {
-                worker.cancel_preflight()?;
-            }
+        if worker.intent && state.enabled && state.hovering.is_empty() {
+            worker.cancel_preflight()?;
         }
         if worker.step(!worker.intent || permitted)? {
             // Peek unlocks the research worker after a continuous edge dwell.

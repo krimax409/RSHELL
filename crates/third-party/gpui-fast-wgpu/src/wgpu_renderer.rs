@@ -1137,6 +1137,13 @@ impl WgpuRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) -> bool {
+        self.draw_before_present(scene, || {})
+    }
+
+    /// Run a platform hook only after successfully acquiring and rendering the frame.
+    /// On Wayland this lets a client latch double-buffered surface state with the
+    /// upcoming present instead of committing it to the previous buffer.
+    pub fn draw_before_present(&mut self, scene: &Scene, before_present: impl FnOnce()) -> bool {
         #[cfg(target_family = "wasm")]
         if self.device_lost() {
             if matches!(self.state, RendererState::Ready { .. }) {
@@ -1217,6 +1224,7 @@ impl WgpuRenderer {
             return false;
         }
 
+        before_present();
         core.resources.queue.present(frame);
         #[cfg(not(target_family = "wasm"))]
         if core.atlas.take_dropped_textures() {

@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/start-menu"]
-exclude = ["crates/third-party/gpui-fast-wgpu"]
+exclude = ["crates/third-party/gpui-fast-wgpu", "crates/third-party/gpui-fast-linux"]
 
 [workspace.package]
 edition = "2024"
@@ -16,6 +16,7 @@ gpui_platform = { package = "gpui-fast-platform", version = "=0.1.22", default-f
 [patch.crates-io]
 # Exact upstream renderer, with focused residency changes. See the vendor note.
 gpui-fast-wgpu = { path = "crates/third-party/gpui-fast-wgpu" }
+gpui-fast-linux = { path = "crates/third-party/gpui-fast-linux" }
 
 [profile.release]
 opt-level = 3
