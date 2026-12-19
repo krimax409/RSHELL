@@ -84,6 +84,57 @@ def thread_names(process: Path) -> Counter:
     return names
 
 
+def thread_activity(cgroup: Path, *, proc: Path = Path("/proc")) -> dict:
+    """Observed scheduler/CPU counters of stable cgroup threads, not wakeups."""
+    records, unreadable = {}, 0
+    try:
+        members = bench_proc._members(cgroup)
+    except (OSError, ValueError):
+        return {"threads": {}, "unreadable": 1}
+    for member in sorted(members):
+        task = proc / str(member) / "task"
+        try:
+            entries = tuple(task.iterdir())
+        except OSError:
+            unreadable += 1
+            continue
+        for entry in entries:
+            try:
+                tid = int(entry.name)
+                start, state, ticks = bench_proc._stat(task, tid)
+                if state in bench_proc._DEAD:
+                    continue
+                info = dict(line.split(":", 1) for line in (entry / "status").read_text().splitlines() if ":" in line)
+                voluntary = bench_proc._uint(info["voluntary_ctxt_switches"].strip())
+                forced = bench_proc._uint(info["nonvoluntary_ctxt_switches"].strip())
+                name = (entry / "comm").read_text(errors="replace").strip()
+                if bench_proc._stat(task, tid)[0] != start:
+                    unreadable += 1
+                    continue
+            except (OSError, KeyError, ValueError):
+                unreadable += 1
+                continue
+            records[(member, tid, start)] = (name, ticks, voluntary, forced)
+    return {"threads": records, "unreadable": unreadable}
+
+
+def thread_activity_delta(before: dict, after: dict) -> dict:
+    names = {}
+    prior, latter = before["threads"], after["threads"]
+    rejected = 0
+    for identity in prior.keys() & latter.keys():
+        a, b = prior[identity], latter[identity]
+        if a[0] != b[0] or any(end < begin for begin, end in zip(a[1:], b[1:])):
+            rejected += 1
+            continue
+        group = names.setdefault(a[0], Counter())
+        group.update(threads=1, cpu_ticks=b[1] - a[1], voluntary_switches=b[2] - a[2], forced_switches=b[3] - a[3])
+    return {"scope": "stable matching cgroup threads; context switches are a proxy, not kernel wakeups",
+            "by_thread_name": names, "starts": len(latter.keys() - prior.keys()),
+            "exits": len(prior.keys() - latter.keys()), "identity_rejected": rejected,
+            "unreadable_at_start": before["unreadable"], "unreadable_at_end": after["unreadable"]}
+
+
 def sample(cgroup: Path, pid: int, *, proc: Path = Path("/proc"),
            raw: Path | None = None) -> dict:
     """Compare full mappings with a rollup; do not silently count a partial tree."""

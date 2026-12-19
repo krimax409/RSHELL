@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - 'ci-lab/native-feature-*'
+      - 'ci-lab/native-idle-maps-*'
   pull_request:
     paths:
       - ".github/workflows/classic-parity.yml"
@@ -57,7 +58,8 @@ jobs:
       STRICT_VISUAL: "false"
       NATIVE_MOTION_AB: ${{ inputs.native_motion_ab }}
       DEFAULT_GATE: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
-      FEATURE_ONLY: ${{ github.event_name == 'push' }}
+      FEATURE_ONLY: ${{ startsWith(github.ref, 'refs/heads/ci-lab/native-feature-') }}
+      RESIDENCY_ONLY: ${{ startsWith(github.ref, 'refs/heads/ci-lab/native-idle-maps-') }}
       OLD_NATIVE_SHA: b7258cf7801e08d85dedb569ba2c779aae41f401
       CARGO_INCREMENTAL: "0"
     steps:
@@ -330,6 +332,7 @@ jobs:
           if [[ "$DEFAULT_GATE" == true && -n "$NATIVE_SHA" ]]; then
             opts+=(--default-gate --idle-s 10)
           fi
+          if [[ "$RESIDENCY_ONLY" == true ]]; then opts+=(--residency-maps); fi
           exec python3 -B scripts/bench_classic_parity.py "${opts[@]}" \
             --blocks "$blocks" --repeats "$repeats" "$@"
           LANE
@@ -473,7 +476,7 @@ jobs:
           include-hidden-files: true
           retention-days: 30
       - name: Compare 125%, first key, and real tray on the same VM
-        if: ${{ env.FEATURE_ONLY != 'true' }}
+        if: ${{ env.FEATURE_ONLY != 'true' && env.RESIDENCY_ONLY != 'true' }}
         shell: bash
         env:
           PRIMARY_OUTCOME: ${{ steps.primary.outcome }}
@@ -521,7 +524,7 @@ jobs:
           retention-days: 30
       - name: Build genuine private input-method and preview target clients
         id: feature-clients
-        if: ${{ !cancelled() && env.DEFAULT_GATE == 'true' && env.NATIVE_SHA != '' && steps.gpui-build.outcome == 'success' }}
+        if: ${{ !cancelled() && env.DEFAULT_GATE == 'true' && env.RESIDENCY_ONLY != 'true' && env.NATIVE_SHA != '' && steps.gpui-build.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail

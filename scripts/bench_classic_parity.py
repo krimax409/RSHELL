@@ -14,6 +14,7 @@ import time
 
 import bench_github as bench
 import bench_input
+import bench_maps
 import bench_proc
 from gridlines import decode_png, read_png
 from ui_lab import is_socket, open_lab, pointer_command
@@ -636,14 +637,29 @@ def trial(args, arm, n, cfg):
             observed(lab, region["menu-badge"], lambda p: not paper(p))
             observed(lab, region["bar"], lambda p: not start_in(p))
 
-        def settled_hidden():
+        diagnostic_maps = getattr(args, "residency_maps", False)
+        maps = destination / "residency-maps"
+
+        def diagnostic(phase, activity=None):
+            if not diagnostic_maps:
+                return
+            item = bench_maps.sample(group, exe.pid, raw=maps / phase)
+            if activity is not None:
+                item["thread_activity"] = bench_maps.thread_activity_delta(
+                    activity, bench_maps.thread_activity(group))
+            bench.write_json(maps / f"{phase}.json", item)
+
+        def settled_hidden(phase):
             hidden()
+            activity = bench_maps.thread_activity(group) if diagnostic_maps else None
             a = bench_proc.sample(group, exe.pid)
             time.sleep(args.idle_s)
             b = bench_proc.sample(group, exe.pid)
-            return bench.phase_metrics(a, b, [a, b])
+            result = bench.phase_metrics(a, b, [a, b])
+            diagnostic(phase, activity)
+            return result, a["t_ns"], b["t_ns"]
 
-        result["hidden"] = settled_hidden()
+        result["hidden"], _, _ = settled_hidden("cold-hidden")
         state_artifacts(lab, "hidden", whole)
         # First deliberate activation is recorded; later untimed coordinate
         # calibration cannot reduce the official cold request lifetime.
@@ -665,6 +681,7 @@ def trial(args, arm, n, cfg):
                 raise RuntimeError("actual native edge uses the wrong output's workspace or task list")
         result["visible_sample"] = bench_proc.sample(group, exe.pid)
         if args.default_gate:
+            activity = bench_maps.thread_activity(group) if diagnostic_maps else None
             a = bench_proc.sample(group, exe.pid)
             t0 = bench.monotonic()
             time.sleep(args.idle_s)
@@ -672,10 +689,14 @@ def trial(args, arm, n, cfg):
             b = bench_proc.sample(group, exe.pid)
             result["visible_idle"] = bench.phase_metrics(a, b, [a, b])
             result["visible_idle"]["observed_seconds"] = (t1 - t0) / 1e9
+            diagnostic("visible-bar", activity)
+        elif diagnostic_maps:
+            diagnostic("visible-bar")
         move(*click_at)
         pointer_command(pointer, ("click", "left"))
         observed(lab, region["menu-badge"], paper)
         state_artifacts(lab, "home", whole)
+        diagnostic("launcher-home")
         if args.default_gate and is_native(arm):
             fx, fy, fw, fh = BASE_REGIONS["field"]
             result["quiet_search"] = check_quiet_search(
@@ -689,6 +710,7 @@ def trial(args, arm, n, cfg):
         observed(lab, region["field"], full_query)
         observed(lab, region["result"], green)
         state_artifacts(lab, "search", whole)
+        diagnostic("launcher-search")
         bench_input.key(lab, keys=["Escape", "Escape"])
         hidden()
 
@@ -770,13 +792,11 @@ def trial(args, arm, n, cfg):
             bench.write_json(destination / "partial.json", result)
         # Do not let a cold hidden sample stand in for residency after fonts,
         # launcher, application icons and real SNI state were touched.
-        warm_before = bench.monotonic()
-        result["warm_hidden"] = settled_hidden()
+        result["warm_hidden"], t0, t1 = settled_hidden("warm-hidden")
         if args.default_gate and is_native(arm):
-            t1 = bench.monotonic()
-            # settled_hidden waits for the hidden screenshot before taking
-            # its PSS/CPU sample; only count the interior of the idle window.
-            t0 = max(warm_before, t1 - int(args.idle_s * 1e9)) + 100_000_000
+            # Preserve the measured boundaries before collecting attribution.
+            # Exclude only the first 100 ms of the validated hidden interval.
+            t0 += 100_000_000
             trace = (lab.directory / "daemon.log").read_text(errors="replace")
             result["hidden_commits"] = sum(t0 <= int(t) <= t1 for t in NATIVE_COMMITS.findall(trace))
         if is_native(arm):
@@ -1055,6 +1075,8 @@ def main():
                       help="native control/candidate on one runner, strict present and candidate quiescence")
     parser.add_argument("--enforce-visual", action="store_true")
     parser.add_argument("--default-entry-smoke", action="store_true")
+    parser.add_argument("--residency-maps", action="store_true",
+                        help="collect extra untimed smaps and matching-thread counters in isolated runs")
     parser.add_argument("--default-gate", action="store_true",
                         help="require packaged CLI, actual presentation and quiet search")
     parser.add_argument("--sni-menu", action="store_true", help="actual private SNI right-click and first DBusMenu leaf")
