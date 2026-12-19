@@ -1,15 +1,16 @@
-name: Experimental Noctalia comparison preflight
+name: RSHELL and Noctalia three-arm research
 on:
   push:
-    branches: ["research/noctalia-preflight/**"]
+    branches: ["research/noctalia-three-arm/**"]
 permissions:
   contents: read
 jobs:
   private-software:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 45
     env:
-      RSHELL_SHA: 0e35fd1aed27c971c3fc1c995447fdadfe9fc35c
+      RSHELL_SHA: 8439b24db879cda7c422192b96815b939005518d
+      RSHELL_CANDIDATE_SHA: a2171af667d4df24920c6ef3185ae9408da16b3b
       PKGS: github:NixOS/nixpkgs/23bf3288d87fd6d46b0f2ef6e7050b770839f5d6
       CARGO_INCREMENTAL: "0"
     steps:
@@ -41,21 +42,29 @@ jobs:
         run: |
           git fetch --depth=1 --no-tags origin "$RSHELL_SHA"
           test "$(git rev-parse FETCH_HEAD)" = "$RSHELL_SHA"
-          git diff --exit-code "$RSHELL_SHA" HEAD -- crates Cargo.toml Cargo.lock rust-toolchain.toml
+          [[ "$RSHELL_CANDIDATE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test "$RSHELL_CANDIDATE_SHA" != "$RSHELL_SHA"
           git worktree add --detach "$RUNNER_TEMP/pinned-rshell" "$RSHELL_SHA"
-          cargo build --locked --release --manifest-path "$RUNNER_TEMP/pinned-rshell/Cargo.toml" \
-            --target-dir "$RUNNER_TEMP/noctalia-rshell-target" -p start-menu --bin start-menu
-          cargo build --locked --release --manifest-path "$RUNNER_TEMP/pinned-rshell/Cargo.toml" \
-            --target-dir "$RUNNER_TEMP/noctalia-rshell-target" -p start-menu --example vkeyboard --example gridlines_tray
-      - name: Verify a real software-rendered screenshot and sample each tree
+          git fetch --depth=1 --no-tags origin "$RSHELL_CANDIDATE_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$RSHELL_CANDIDATE_SHA"
+          git worktree add --detach "$RUNNER_TEMP/candidate-rshell" "$RSHELL_CANDIDATE_SHA"
+          target="$RUNNER_TEMP/noctalia-rshell-target"
+          cargo build --locked --release --manifest-path "$RUNNER_TEMP/pinned-rshell/Cargo.toml" --target-dir "$target" -p start-menu --bin start-menu
+          cp "$target/release/start-menu" "$RUNNER_TEMP/start-menu-base"
+          cargo build --locked --release --manifest-path "$RUNNER_TEMP/candidate-rshell/Cargo.toml" --target-dir "$target" -p start-menu --bin start-menu
+          cp "$target/release/start-menu" "$RUNNER_TEMP/start-menu-candidate"
+          cargo build --locked --release --manifest-path "$RUNNER_TEMP/pinned-rshell/Cargo.toml" --target-dir "$target" -p start-menu --example vkeyboard --example gridlines_tray
+      - name: Capture actual frames and measure each private process tree
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -f "$VK_DRIVER_FILES"
           r="$RUNNER_TEMP/noctalia-rshell-target/release"
           python3 -B scripts/bench_github.py --preflight
-          python3 -B scripts/noctalia_preflight.py --rshell "$r/start-menu" --keyboard "$r/examples/vkeyboard" \
-            --tray "$r/examples/gridlines_tray" --noctalia "$NOCTALIA" --egl "$NOCTALIA_EGL" \
-            --egl-dri "$NOCTALIA_DRI" --out .noctalia-preflight --pairs 3
+          python3 -B scripts/noctalia_preflight.py --rshell "$RUNNER_TEMP/start-menu-base" \
+            --candidate "$RUNNER_TEMP/start-menu-candidate" --candidate-sha "$RSHELL_CANDIDATE_SHA" \
+            --keyboard "$r/examples/vkeyboard" --tray "$r/examples/gridlines_tray" \
+            --noctalia "$NOCTALIA" --egl "$NOCTALIA_EGL" --egl-dri "$NOCTALIA_DRI" \
+            --out .noctalia-preflight --pairs 3
       - name: Save preflight evidence
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0

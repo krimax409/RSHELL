@@ -1,11 +1,14 @@
-"""Private, screenshot-gated competitor smoke. Not a release latency benchmark."""
+"""Private, screenshot-gated competitor smoke. Capture-observed frame timings; no GPU scan-out or RPC-latency claim."""
 import argparse
 import json
 import re
 import shlex
+import socket
+import itertools
 import statistics
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import bench_github as b
@@ -57,9 +60,10 @@ def compare(a, c, threshold=10):
 
 
 def trial(args, role, directory):
-    is_noc = role != "rshell"
+    is_noc = role.startswith("noc-")
+    binary = args.candidate if role == "rshell-candidate" else args.rshell
     with b.daemon_group() as (group, membership), open_lab(
-        args.rshell, size=b.SIZE, fixture="noctalia-empty-workspace", pointer=None, keyboard=args.keyboard,
+        binary, size=b.SIZE, fixture="noctalia-empty-workspace", pointer=None, keyboard=args.keyboard,
         tray=args.tray, tray_count=4, extra_apps=48, artifacts=directory, defer_daemon=True,
     ) as lab:
         # Cargo and Nix may use distinct Mesa builds; both client paths must be
@@ -122,13 +126,50 @@ def trial(args, role, directory):
             except (ValueError, OSError, subprocess.SubprocessError):
                 return {}
 
+        def visual_interval(name, region, expected, start):
+            last_miss = start
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                if lab.services["daemon"].poll() is not None:
+                    raise RuntimeError("application exited during visual observation")
+                began = time.monotonic_ns()
+                image = frame(name, region)
+                ended = time.monotonic_ns()
+                if expected(image):
+                    return {"last_negative_capture_started_ns": last_miss,
+                            "positive_capture_started_ns": began, "positive_capture_finished_ns": ended,
+                            "origin_ns": start, "elapsed_upper_ms": (ended - start) / 1e6}
+                last_miss = began
+                time.sleep(.025)
+            raise RuntimeError(f"no expected image: {name}")
+
+        def request_open():
+            if not is_noc:
+                b.require_ack(lab.ipc, "show")
+            else:
+                path = Path(lab.env["XDG_RUNTIME_DIR"]) / f'noctalia-{lab.env["WAYLAND_DISPLAY"]}.sock'
+                with socket.socket(socket.AF_UNIX) as peer:
+                    peer.settimeout(4)
+                    peer.connect(str(path))
+                    peer.sendall(b"panel-open launcher")
+                    peer.shutdown(socket.SHUT_WR)
+                    reply = peer.makefile("rb").read(4096)
+                    if reply.startswith(b"error:"):
+                        raise RuntimeError(reply.decode(errors="replace"))
+
         basebar = frame("no-app-bar", barregion)
         proc = None
         try:
-            proc, _, _ = b.gated_launch(lab, group, membership)
-            # Guard capture/routing independently from the IPC acknowledgment.
+            proc, _, boot = b.gated_launch(lab, group, membership)
+            first_bar = None
+            if role != "noc-default-private":
+                first_bar = visual_interval("fresh-bar", barregion,
+                                            lambda img: compare(basebar, img) > 300,
+                                            boot["release_ns"])
+            # Defaults can paint wallpaper first: no unverified cold-bar time.
             if is_noc:
                 lab.wait("Noctalia status with visible bar", lambda: status().get("barVisible"), 20)
+
                 def software_logged():
                     for path in (lab.directory / "daemon.log", lab.directory / "cache/noctalia/noctalia.log"):
                         if path.is_file() and SOFTWARE_GLES.search(path.read_text(errors="replace")):
@@ -138,7 +179,7 @@ def trial(args, role, directory):
                 lab.wait("actual software GLES", software_logged, 10)
             else:
                 lab.wait("RSHELL IPC ready", lambda: lab.ipc.is_socket(), 20)
-                lab.wait("RSHELL bar pixels", lambda: b.color_plate(frame("fresh-bar", barregion)), 15)
+                lab.wait("RSHELL bar pixels", lambda: b.color_plate(frame("confirmed-rshell-bar", barregion)), 15)
             time.sleep(1)
 
             def sample():
@@ -168,12 +209,23 @@ def trial(args, role, directory):
             if compare(basebar, shownbar) <= 300:
                 raise RuntimeError("bar IPC did not have independent visual proof")
             closed = frame("closed", menuregion)
-            if is_noc:
-                noc("panel-open", "launcher")
-                lab.wait("launcher context confirmed", lambda: status().get("activePanelId") == "launcher")
-                lab.wait("launcher pixels changed", lambda: compare(closed, frame("opened", menuregion)) > 1500)
-            else:
-                b.user_action(lab, "show")
+            def observe_open(reference, evidence):
+                opening_request_started = time.monotonic_ns()
+                def send():
+                    request_open()
+                    return time.monotonic_ns()
+
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pending_ack = pool.submit(send)
+                    open_frame = visual_interval(evidence, menuregion,
+                                                 lambda img: compare(reference, img) > 1500,
+                                                 opening_request_started)
+                    open_frame["ack_return_ns"] = pending_ack.result()
+                if is_noc:
+                    lab.wait("launcher context confirmed", lambda: status().get("activePanelId") == "launcher")
+                return open_frame
+
+            open_frame = observe_open(closed, "opened")
             time.sleep(.5)
             lab.capture(lab.directory / "opened-full.png")
             opened = sample()
@@ -185,7 +237,23 @@ def trial(args, role, directory):
                 b.user_action(lab, "hide")
             time.sleep(3)
             lab.capture(lab.directory / "retained-full.png")
-            return {"role": role, "fresh": fresh, "open": opened, "retained": sample(),
+            retained = sample()
+            cpu_before = bench_proc.sample(group, proc.pid)
+            time.sleep(3)
+            cpu_after = bench_proc.sample(group, proc.pid)
+            elapsed_ns = cpu_after["t_ns"] - cpu_before["t_ns"]
+            cpu_start, cpu_end = cpu_before["cpu_usage_usec"], cpu_after["cpu_usage_usec"]
+            if cpu_start is None or cpu_end is None or elapsed_ns <= 0 or cpu_end < cpu_start or (
+                    cpu_before["daemon_start_ticks"] != cpu_after["daemon_start_ticks"]):
+                raise RuntimeError("invalid idle CPU window")
+            closed_again = frame("closed-before-warm", menuregion)
+            warm_frame = observe_open(closed_again, "warm-reopened")
+            lab.capture(lab.directory / "warm-reopened-full.png")
+            return {"role": role, "fresh": fresh, "open": opened, "retained": retained,
+                    "timing": {"first_bar": first_bar, "first_open_frame": open_frame, "warm_reopen_frame": warm_frame, "exec_gate": boot},
+                    "idle_cpu": {"window_ns": elapsed_ns, "usec": cpu_end - cpu_start,
+                                 "percent_one_core": (cpu_end - cpu_start) * 1e5 / elapsed_ns},
+                    "runtime": {"pid": proc.pid, "wayland_display": lab.env["WAYLAND_DISPLAY"]},
                     "evidence": str(directory)}
         finally:
             if proc is not None:
@@ -195,29 +263,39 @@ def trial(args, role, directory):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    for name in ("rshell", "keyboard", "tray", "noctalia", "egl", "egl-dri", "out"):
+    for name in ("rshell", "candidate", "keyboard", "tray", "noctalia", "egl", "egl-dri", "out"):
         p.add_argument("--" + name, type=Path, required=True)
-    p.add_argument("--pairs", type=int, choices=(1, 2, 3, 4), default=3)
+    p.add_argument("--pairs", type=int, choices=(3, 6), default=3)
+    p.add_argument("--candidate-sha", required=True)
     args = p.parse_args()
+    if not re.fullmatch(r"[a-f0-9]{40}", args.candidate_sha):
+        p.error("candidate requires an immutable SHA")
     b.hosted_only()
     args.out.mkdir()
     b.write_json(args.out / "metadata.json", {
-        "scope": "preflight; different rendered UX; manually review screenshots before using memory",
-        "rshell_sha": "0e35fd1aed27c971c3fc1c995447fdadfe9fc35c",
+        "scope": "capture-observed intervals, not input readiness, GPU presentation or RPC metrics; inspect frames",
+        "renderer": "Sway/Pixman; distinct Ubuntu Vulkan/EGL and nixpkgs Mesa GLES software builds",
+        "runner": {"sway": b.command_text("sway", "--version"), "kernel": b.command_text("uname", "-a"),
+                   "mesa_ubuntu": b.command_text("dpkg-query", "-W", "mesa-vulkan-drivers"),
+                   "mesa_nix": str(args.egl_dri.parent.parent)},
+        "rshell_base_sha": "8439b24db879cda7c422192b96815b939005518d",
+        "rshell_candidate_sha": args.candidate_sha,
         "noctalia_sha": "102ad37c506cfa11607b041bb1f32e9c1cac1b36",
         "noctalia_nixpkgs": "23bf3288d87fd6d46b0f2ef6e7050b770839f5d6",
         "fixture": "same 1152x800 Sway/Pixman, one empty workspace, 0 xdg windows, 51 desktop entries, 4 SNI items",
         "default_limits": "offline/plugins off/polkit off; first-run marker; private buses and audio; no real devices/services",
         "native_gpu": False,
-        "hashes": {role: b.file_digest(getattr(args, role)) for role in ("rshell", "noctalia")},
+        "hashes": {role: b.file_digest(getattr(args, role)) for role in ("rshell", "candidate", "noctalia")},
     })
-    for mode in ("noc-default-private", "noc-bar-launcher"):
+    for profile in ("noc-bar-launcher", "noc-default-private"):
+        orders = list(itertools.permutations(("rshell-base", "rshell-candidate", profile)))
         for i in range(args.pairs):
-            order = ("rshell", mode) if i % 2 == 0 else (mode, "rshell")
-            for role in order:
-                label = f"{mode}-pair-{i + 1}-{role}"
+            order = orders[(0, 3, 4, 1, 2, 5)[i % 6]]
+            for position, role in enumerate(order):
+                label = f"{profile}-pair-{i + 1}-{role}"
                 print(label, flush=True)
                 record = trial(args, role, args.out / label)
+                record.update(profile=profile, block=i + 1, position=position + 1)
                 with (args.out / "raw.jsonl").open("a") as f:
                     f.write(json.dumps(record, allow_nan=False) + "\n")
 

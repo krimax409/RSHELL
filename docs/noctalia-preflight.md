@@ -7,11 +7,11 @@ The release archive is source only. Both this package and its Mesa must be
 present in a binary cache. No unpinned or older Qt/Quickshell fallback.
 RSHELL is separately built from its exact production candidate source.
 
-A push on an explicitly named `research/noctalia-preflight/*` test branch runs one
+A push on an explicitly named `research/noctalia-three-arm/*` test branch runs one
 hosted smoke only. Inspect the actual screenshot and Noctalia renderer logs
 before reporting results. A failed preflight is not a memory measurement.
 The workflow runs three pairs per Noctalia profile in alternating order.
-Each memory point is the median of three process-tree samples 200 ms apart. Do not compare startup latency from this smoke; it uses wide image
+Each memory point is the median of three process-tree samples 200 ms apart. Interpret startup latency as a sampled bound; it uses wide image
 crops with intentionally conservative waits. No physical GPU/VRAM claim.
 
 Both arms use 1152×800 Sway/Pixman, one empty default workspace named `1`,
@@ -29,3 +29,18 @@ defaults; this is **not** an unrestricted desktop on real services. The
 bar+launcher lane additionally suppresses optional features in config but
 some underlying services instantiate regardless of the visible widgets.
 Do not label it a process-level pure bar-only configuration.
+
+## Three-arm measurement
+
+`research/noctalia-three-arm/*` schedules three fresh trials per role per
+profile, with each role occupying each position exactly once per three
+blocks. RSHELL base and candidate are independently built from immutable
+commits. The full-default private profile remains separate.
+
+JSONL records measured tree memory, idle CPU over a quiet 3-second interval,
+test PID identity in raw smaps_rollup samples, and rendered evidence. Times
+bound the first matching compositor capture, not GPU scan-out or keyboard
+readiness. Do not rank IPC ACK times: RSHELL and Noctalia implement distinct
+protocols. Default-private Noctalia may paint wallpaper before its bar; no
+cold bar time is emitted for that arm. RSHELL uses Ubuntu Mesa while Noctalia
+uses pinned Nix Mesa, and neither uses a physical GPU here.
