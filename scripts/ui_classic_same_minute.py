@@ -19,6 +19,12 @@ from ui_lab import is_socket, open_lab, pointer_command
 
 MINUTE_NS = 60 * 10**9
 BAR = BASE_REGIONS["bar"]
+# The bar-worst fixture marks an omitted window urgent one second after
+# each independent client connects. Require the actual orange "+27" glyph
+# before timing the settled comparisons. This is a readiness witness, not
+# a mask: every pixel of the full bar is still compared for every pair.
+URGENT_OVERFLOW = (650, 774, 45, 13)
+ACCENT = (255, 107, 26)
 VISIBLE = re.compile(r"^classic-bar output=HEADLESS-1 visible=(true|false) ", re.M)
 ITEM0 = (117, 194, 181)
 
@@ -96,7 +102,16 @@ def run(args, scale, destination):
             pointer_command(lab.directory / "pointer.pipe", ("abs", str(W//2), str(H-1)))
         for lab in labs.values():
             verify_visible(lab)
-        time.sleep(.65)  # visual settling, not a latency measurement
+        ready = {}
+        for role, lab in labs.items():
+            stamp, image = observed(lab, rectangle(URGENT_OVERFLOW),
+                                    lambda rows: rgb_count(rows, ACCENT) >= 8)
+            path = lab.directory / "fixture-urgent-overflow-ready.png"
+            path.write_bytes(image)
+            ready[role] = {**stamp, "png_sha256": hashlib.sha256(image).hexdigest(),
+                           "region": URGENT_OVERFLOW}
+        # Let any reveal animation finish; this is a settled visual test.
+        time.sleep(.2)
         for attempt in range(2):
             minute = minute_for_capture()
             ended = []
@@ -130,6 +145,7 @@ def run(args, scale, destination):
             "utc_minute": datetime.fromtimestamp(minute * 60, timezone.utc).isoformat(),
             "visual_only": True, "clock": "real wall clock",
             "logical_full_bar_crop": BAR, "exact_rgb": exact, "receipts": ended,
+            "fixture_urgent_overflow_ready": ready,
             "consensus": consensus, "same_minute_pairs": scores,
         })
         if not exact:
