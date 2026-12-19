@@ -38,3 +38,11 @@ intentional animation during separate motion exercise.
 No new hosted run was launched while preparing these files. Pure fixtures,
 CLI and workflow syntax verify observer behavior, not available native
 surfaces or compositor input/presentation in the cloud sandbox.
+
+The native-only early START test uses the application's existing Wayland click
+receipt, not the timestamp of a command placed in the virtual pointer FIFO.
+Both arms must dispatch the real START click, then request the first `t` at
+33–41 ms from that delivery, before checking its actual output pixels. A
+missing/delayed driver receipt, a dropped character, and a missing compositor
+frame all fail the same gate. F10 and CLI paths still use their original
+injection/command timestamps; these are reported separately.

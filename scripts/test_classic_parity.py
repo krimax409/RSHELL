@@ -12,7 +12,7 @@ import ui_lab
 from bench_classic_parity import LAUNCH_KEY, anchored, block_order, correlate_presentation, first_menu_leaf, masks, native_budget, native_output_view, summary, visual_score
 
 from bench_classic_motion import evidence, motion_trace
-from bench_classic_parity import native_ab_metrics
+from bench_classic_parity import check_click_pacing, native_ab_metrics, start_deliveries
 
 
 class Parity(unittest.TestCase):
@@ -68,6 +68,15 @@ class Parity(unittest.TestCase):
         self.assertTrue(native_ab_metrics([a,b], 1, 1)["pass"])
         b["events"][0]["bar"].pop("present_ns")
         self.assertFalse(native_ab_metrics([a,b], 1, 1)["pass"])
+
+    def test_start_stress_is_paced_from_delivery_and_never_queues_t_ahead_of_click(self):
+        trace = b"pointer-start t_ns=1000000000\nnoise t_ns=2200000000\npointer-start t_ns=2250000000\n"
+        self.assertEqual(start_deliveries(trace, 2200000000), [2250000000])
+        self.assertFalse(check_click_pacing(2250000000, 2249999999, 33))
+        self.assertFalse(check_click_pacing(2250000000, 2282999999, 33))
+        self.assertTrue(check_click_pacing(2250000000, 2283000000, 33))
+        self.assertTrue(check_click_pacing(2250000000, 2291000000, 33))
+        self.assertFalse(check_click_pacing(2250000000, 2291000001, 33))
 
     def test_motion_commit_evidence_counts_hidden_menu_and_unmatched_present_distinctly(self):
         text = "\n".join([

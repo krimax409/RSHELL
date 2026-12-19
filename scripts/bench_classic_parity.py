@@ -341,6 +341,36 @@ ABORTED_EDGE = re.compile(r"^classic-dwell-abort enter_ns=(\d+) leave_ns=(\d+)$"
 CLASSIC_VIEW = re.compile(r"^classic-bar output=(\S+) visible=true t_ns=(\d+) workspace=(-?\d+) tasks=(\d+)$", re.M)
 
 
+# The FIFO write is not delivery: vpointer is an independent Wayland client
+# and can queue behind a round trip. Both exact native arms record the click
+# at the established entry point before opening the menu.
+ACTUAL_START = re.compile(rb"^pointer-start t_ns=(\d+)$", re.M)
+
+
+def start_deliveries(trace, not_before):
+    return [int(stamp) for stamp in ACTUAL_START.findall(trace) if int(stamp) >= not_before]
+
+
+def wait_actual_start(path, request_ns):
+    deadline = bench.monotonic() + 1_000_000_000
+    while bench.monotonic() < deadline:
+        with path.open("rb") as f:
+            end = f.seek(0, 2)
+            f.seek(max(0, end - 8192))
+            marks = start_deliveries(f.read(), request_ns)
+        if marks:
+            if len(marks) != 1:
+                raise RuntimeError("could not correlate exactly one real native START click")
+            return marks[0]
+        time.sleep(.001)
+    raise RuntimeError("no real native START click entered the app within 1 second")
+
+
+def check_click_pacing(start_ns, key_ns, target_ms):
+    offset_ns = key_ns - start_ns
+    return target_ms * 1_000_000 <= offset_ns <= (target_ms + 8) * 1_000_000
+
+
 def native_output_view(trace, name, request, seen):
     matches = [(int(t), int(w), int(n)) for output, t, w, n in CLASSIC_VIEW.findall(trace)
                if output == name and request <= int(t) <= seen]
@@ -554,6 +584,8 @@ def trial(args, arm, n, cfg):
                     ev["action_ns"] = bench.monotonic()
                     if lane == "START":
                         pointer_command(pointer, ("click", "left"))
+                        if args.native_ab and args.key_at_ms is not None:
+                            ev["click_delivery_ns"] = wait_actual_start(lab.directory / "daemon.log", ev["action_ns"])
                     elif lane == "F10":
                         bench_input.key(lab, keys=["F10"])
                     else:
@@ -562,10 +594,13 @@ def trial(args, arm, n, cfg):
                         data = observed(lab, region["menu-badge"], paper)
                         ev["menu"] = data[0]; frames.append(data[1])
                     else:
-                        ns = ev["action_ns"] + args.key_at_ms * 1_000_000 - bench.monotonic()
+                        when = ev.get("click_delivery_ns", ev["action_ns"]) + args.key_at_ms * 1_000_000
+                        ns = when - bench.monotonic()
                         if ns > 0:
                             time.sleep(ns/1e9)
                     ev["key_ns"] = bench.monotonic()
+                    if "click_delivery_ns" in ev and not check_click_pacing(ev["click_delivery_ns"], ev["key_ns"], args.key_at_ms):
+                        raise RuntimeError("the driver did not inject t within 8 ms of the selected real click offset")
                     bench_input.key(lab, text="t")
                     data = observed(lab, region["field"], first_glyph, timeout=1.5)
                     ev["glyph"] = data[0]; frames.append(data[1])
@@ -662,6 +697,12 @@ def summary(rows):
                 stat[key + "_ms"] = bench.numeric_summary(
                     (e[end]["capture_end_ns"] - e[start]) / 1e6 for e in events if start in e and end in e)
             if lane == "START":
+                stat["click_delivery_to_key_request_ms"] = bench.numeric_summary(
+                    (e["key_ns"] - e["click_delivery_ns"]) / 1e6 for e in events
+                    if "click_delivery_ns" in e and "key_ns" in e)
+                stat["click_delivery_to_glyph_readback_ms"] = bench.numeric_summary(
+                    (e["glyph"]["capture_end_ns"] - e["click_delivery_ns"]) / 1e6 for e in events
+                    if "click_delivery_ns" in e and "glyph" in e)
                 stat["edge_request_to_wayland_present_ms"] = bench.numeric_summary(
                     (e["bar"]["present_ns"] - e["edge_request_ns"]) / 1e6 for e in events
                     if "edge_request_ns" in e and "present_ns" in e.get("bar", {}))
@@ -732,7 +773,7 @@ def visual_report(out, blocks, min_match, min_coverage, roles=("gpui", "native")
     return ret
 
 
-def native_ab_metrics(rows, blocks, repeats):
+def native_ab_metrics(rows, blocks, repeats, *, key_at_ms=None):
     arms = {}
     for role in NATIVE_AB_ROLES:
         cohort = [r for r in rows if r["role"] == role]
@@ -748,6 +789,11 @@ def native_ab_metrics(rows, blocks, repeats):
                     and all(warm[k]["n"] == blocks for k in warm)
                     and all("error" not in r and all(not e.get("miss") for e in r.get("events", []))
                             for r in cohort))
+        paced = [((e["key_ns"] - e["click_delivery_ns"]) / 1e6) for e in edges
+                 if "click_delivery_ns" in e and "key_ns" in e and key_at_ms is not None
+                 and check_click_pacing(e["click_delivery_ns"], e["key_ns"], key_at_ms)]
+        if key_at_ms is not None:
+            complete &= len(paced) == blocks * repeats
         limit = 20 * 1024
         sizes = [r.get("warm_hidden", {}).get("pss_kib_median_sampled") for r in cohort]
         valid = [v for v in sizes if isinstance(v, (int, float)) and math.isfinite(v) and v >= 0]
@@ -758,6 +804,7 @@ def native_ab_metrics(rows, blocks, repeats):
                          and all(v is True for v in motion) and within)
         arms[role] = {"wayland_enter_to_present_ms": latency, "warm_hidden": warm,
                      "hidden_pss": {"worst_kib": worst, "limit_kib": limit, "pass": within},
+                     "actual_start_to_key_request_ms": bench.numeric_summary(paced),
                      "quiescence": motion, "pass": complete}
     return {"expected_edges_per_arm": blocks*repeats,
             "latency": "actual Wayland enter and same-cycle monotonic presentation; no readback substitution",
@@ -851,7 +898,7 @@ def main():
         verdict = visual_report(args.out, args.blocks, args.min_stable_match, args.min_stable_coverage,
                                 roles=NATIVE_AB_ROLES)
         bench.write_json(args.out/"visual.json", verdict)
-        metrics = native_ab_metrics(rows, args.blocks, args.repeats)
+        metrics = native_ab_metrics(rows, args.blocks, args.repeats, key_at_ms=args.key_at_ms)
         bench.write_json(args.out/"native-ab.json", metrics)
         budget_failure = not metrics["pass"]
     elif not args.reference_only:
