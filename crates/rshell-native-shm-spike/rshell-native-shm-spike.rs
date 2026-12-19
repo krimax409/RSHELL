@@ -30,6 +30,7 @@ mod classic_menu_model;
 mod classic_menu_scene;
 mod classic_painter;
 mod classic_popup_model;
+mod classic_popup_timing;
 mod classic_popup_transport;
 mod classic_power;
 mod classic_task_popup;

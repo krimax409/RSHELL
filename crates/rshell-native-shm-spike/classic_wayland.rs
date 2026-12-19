@@ -12,6 +12,7 @@ use crate::{
     classic_menu_scene::{self, MenuHit, MenuStyle, ScrollState},
     classic_painter::{IconRequest, Painter},
     classic_popup_model::{self, PopupAction, PopupModel},
+    classic_popup_timing::PopupTiming,
     classic_popup_transport::{AnchorRect, LogicalSize, Popup, PopupId},
     classic_power::{PowerChoice, PowerView, external_panel},
     classic_task_popup::{TaskAction, TaskPopup, launcher_for_window},
@@ -307,7 +308,7 @@ struct BarPopup {
     opened: bool,
     dirty: bool,
     pending_buffers: u8,
-    exit: Option<Instant>,
+    timing: PopupTiming,
     scroll: f32,
     hover: Option<usize>,
     hits: Vec<PopupRow>,
@@ -986,7 +987,7 @@ impl Classic {
                 opened: false,
                 dirty: true,
                 pending_buffers: 0,
-                exit: Some(Instant::now() + POPUP_PREPARE),
+                timing: PopupTiming::new(Instant::now(), POPUP_PREPARE),
                 scroll: 0.,
                 hover: None,
                 hits: Vec::new(),
@@ -1335,7 +1336,7 @@ impl Classic {
         );
         if !p.opened {
             p.opened = true;
-            p.exit = None;
+            p.timing.attached();
         }
         p.pending_buffers += 1;
         p.dirty = false;
@@ -1420,7 +1421,7 @@ impl Classic {
         if self
             .popup
             .as_ref()
-            .and_then(|p| p.exit)
+            .and_then(|p| p.timing.deadline())
             .is_some_and(|at| at <= now)
             || self.pending_popup.as_ref().is_some_and(|p| p.expire <= now)
         {
@@ -1502,7 +1503,7 @@ impl Classic {
             .chain(self.menu.as_ref().and_then(|m| m.focus_loss))
             .chain(self.menu.as_ref().and_then(|m| m.caret_due))
             .chain(self.repeat.map(|(_, at, _)| at))
-            .chain(self.popup.as_ref().and_then(|p| p.exit))
+            .chain(self.popup.as_ref().and_then(|p| p.timing.deadline()))
             .chain(self.pending_popup.as_ref().map(|p| p.expire))
             .min()
     }
@@ -2197,7 +2198,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
                     }
                     if let Some(p) = &mut st.popup {
                         if id == SurfaceId::Popup(p.id) || id == SurfaceId::Bar(p.output) {
-                            p.exit = None;
+                            p.timing.enter();
                         }
                     }
                     st.mark_changed();
@@ -2216,14 +2217,16 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
                         }
                         o.visibility.leave(now);
                     }
-                    if let Some(p) = &mut st.popup {
-                        if id == SurfaceId::Popup(p.id) || id == SurfaceId::Bar(p.output) {
-                            p.exit = Some(now + POPUP_LEAVE);
-                        }
-                    } else if st
-                        .pending_popup
-                        .as_ref()
-                        .is_some_and(|p| id == SurfaceId::Bar(p.output))
+                    let cancel_unmapped = st
+                        .popup
+                        .as_mut()
+                        .filter(|p| id == SurfaceId::Popup(p.id) || id == SurfaceId::Bar(p.output))
+                        .is_some_and(|p| p.timing.leave(now, POPUP_LEAVE));
+                    if cancel_unmapped
+                        || st
+                            .pending_popup
+                            .as_ref()
+                            .is_some_and(|p| id == SurfaceId::Bar(p.output))
                     {
                         st.close_popup();
                     }
