@@ -51,5 +51,7 @@ target remains 20 MiB settled hidden tree PSS and p95 below 100 ms including
 the genuine 80 ms dwell; a missing or red visual/input/latency check is not
 a passing result.
 
-See the [same-VM checkpoints](../benchmarks/native-classic-first-cross.md)
-for original frames, input receipts and measured timing/footprint.
+See the [final same-VM report](../benchmarks/native-classic-final.md) for
+exact source SHAs, original frames, input receipts and measured latency,
+footprint and remaining discrepancies. The earlier evidence is retained in
+[the checkpoint report](../benchmarks/native-classic-first-cross.md).
