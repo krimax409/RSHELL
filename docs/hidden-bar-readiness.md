@@ -23,8 +23,12 @@ claim that the underlying driver or bar CPU/GPU state was unloaded.
 Live hover preview remains live. The hybrid optionally packs the background
 last-seen payload off the UI thread, with a bounded lossless format and raw
 fallback. It does not compress the active feed. The compact snapshot is
-sampled *after* the ordinary PSS/RSS/CPU measurement. Asynchronous encoding,
-resize/scale and first card readiness must be tested separately.
+sampled *after* the ordinary PSS/RSS/CPU measurement. The last-seen QA moves a
+captured A source logically offscreen in the private Hyprland mock, changes the
+still-mapped Sway source to B, and requires the first real hover card to show
+the retained A, not a fresh B or a placeholder. It compares all RGB bytes of
+that first colored crop. The ordinary decoder and physical compositor scale
+remain separate from the cache accounting.
 
 ## Cold worker: measured control experiment, not the selected architecture
 
