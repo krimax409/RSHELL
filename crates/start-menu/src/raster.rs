@@ -46,22 +46,64 @@ enum Origin {
     Pixmap(Pixels),
 }
 
-#[derive(Clone)]
-struct Pixels {
+/// Lossless storage for the original tray raster. Device sizes are not known to the
+/// SNI thread, and scaling an already resized image would change its pixels.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TrayPixels {
     width: u32,
     height: u32,
-    bgra: Arc<Vec<u8>>,
+    storage: TrayPixelStorage,
 }
+
+#[derive(Debug, PartialEq, Eq)]
+enum TrayPixelStorage {
+    Raw(Vec<u8>),
+    Qoi(Box<[u8]>),
+}
+
+impl TrayPixels {
+    pub fn new(width: u32, height: u32, bgra: Vec<u8>) -> Self {
+        // Leave small icons free of codec overhead. Only retain compressed bytes when
+        // there is a substantial saving, and discard the encoder's spare capacity.
+        let compressed = (bgra.len() >= 64 * 1024)
+            .then(|| qoi::encode_to_vec(&bgra, width, height).ok())
+            .flatten()
+            .filter(|data| data.len() <= bgra.len() / 2);
+        let storage = match compressed {
+            Some(data) => TrayPixelStorage::Qoi(data.into_boxed_slice()),
+            None => TrayPixelStorage::Raw(bgra),
+        };
+        Self { width, height, storage }
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn rasterize(&self, size: u32) -> Result<RgbaImage, ImageCacheError> {
+        let pixels = match &self.storage {
+            TrayPixelStorage::Raw(bytes) => Cow::Borrowed(bytes.as_slice()),
+            // Only our encoder produces this payload, and we encode the same four BGRA
+            // bytes per pixel without colour space conversion.
+            TrayPixelStorage::Qoi(bytes) => Cow::Owned(qoi::decode_to_vec(bytes)
+                .map_err(|err| ImageCacheError::Asset(format!("tray pixmap: {err}").into()))?.1),
+        };
+        Ok(fit_pixels(self.width, self.height, pixels, size))
+    }
+}
+
+#[derive(Clone)]
+struct Pixels(Arc<TrayPixels>);
 
 impl PartialEq for Pixels {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.bgra, &other.bgra)
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 impl Eq for Pixels {}
 impl Hash for Pixels {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        (Arc::as_ptr(&self.bgra) as usize).hash(state);
+        (Arc::as_ptr(&self.0) as usize).hash(state);
     }
 }
 
@@ -98,7 +140,7 @@ thread_local! {
 fn rasterize(origin: &Origin, size: u32) -> Result<Arc<RenderImage>, ImageCacheError> {
     let bgra = match origin {
         Origin::File(path) => load_file(path, size)?,
-        Origin::Pixmap(p) => fit_pixels(p.width, p.height, Cow::Borrowed(p.bgra.as_slice()), size),
+        Origin::Pixmap(p) => p.0.rasterize(size)?,
     };
     Ok(Arc::new(RenderImage::new(vec![Frame::new(bgra)])))
 }
@@ -151,8 +193,8 @@ pub fn file(path: impl Into<PathBuf>, logical: f32) -> ImageSource {
 /// Straight-alpha BGRA pixels drawn `logical` px square. The same `Arc` must come back
 /// for the same picture: it is the cache key. Rasterized on the first paint, so a tray
 /// icon that changes does not paint an empty frame while the asset loader catches up.
-pub fn pixmap(width: u32, height: u32, bgra: Arc<Vec<u8>>, logical: f32) -> ImageSource {
-    ready_source(Origin::Pixmap(Pixels { width, height, bgra }), logical)
+pub fn pixmap(pixels: Arc<TrayPixels>, logical: f32) -> ImageSource {
+    ready_source(Origin::Pixmap(Pixels(pixels)), logical)
 }
 
 /// Drops every size cached for a file or pixmap that is no longer shown, with its texture.
@@ -160,8 +202,8 @@ pub fn forget_file(path: &Path, cx: &mut App) {
     forget(|o| matches!(o, Origin::File(p) if p == path), cx);
 }
 
-pub fn forget_pixmap(bgra: &Arc<Vec<u8>>, cx: &mut App) {
-    forget(|o| matches!(o, Origin::Pixmap(p) if Arc::ptr_eq(&p.bgra, bgra)), cx);
+pub fn forget_pixmap(pixels: &Arc<TrayPixels>, cx: &mut App) {
+    forget(|o| matches!(o, Origin::Pixmap(p) if Arc::ptr_eq(&p.0, pixels)), cx);
 }
 
 fn forget(matches: impl Fn(&Origin) -> bool, cx: &mut App) {
@@ -487,13 +529,42 @@ mod tests {
     }
 
     #[test]
+    fn compact_tray_source_preserves_straight_alpha_and_exact_device_pixels() {
+        let (width, height) = (512, 289);
+        let source: Vec<u8> = (0..height)
+            .flat_map(|y| (0..width).flat_map(move |x| {
+                let v = ((x / 32 + y / 16) % 4) as u8;
+                [11 * v, 27 * v, 7 * v, 85 * v]
+            }))
+            .collect();
+        let pixels = TrayPixels::new(width, height, source.clone());
+        let TrayPixelStorage::Qoi(encoded) = &pixels.storage else {
+            panic!("large graphical icon should be compact");
+        };
+        assert!(encoded.len() < source.len() / 4);
+        for size in [16, 20, 24, 28, 32, 48, 71] {
+            let original = fit_pixels(width, height, Cow::Borrowed(&source), size);
+            assert_eq!(pixels.rasterize(size).unwrap(), original, "device size {size}");
+        }
+    }
+
+    #[test]
+    fn large_incompressible_tray_sources_stay_raw() {
+        let mut state = 0x1234_abcd_u32;
+        let source: Vec<u8> = (0..512 * 512 * 4).map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 24) as u8
+        }).collect();
+        let pixels = TrayPixels::new(512, 512, source.clone());
+        assert_eq!(pixels.storage, TrayPixelStorage::Raw(source));
+    }
+
+    #[test]
     fn pixmaps_are_ready_on_the_first_paint() {
         let key = Key {
-            origin: Origin::Pixmap(Pixels {
-                width: 4,
-                height: 4,
-                bgra: Arc::new(vec![255; 4 * 4 * 4]),
-            }),
+            origin: Origin::Pixmap(Pixels(Arc::new(TrayPixels::new(4, 4, vec![255; 4 * 4 * 4])))),
             size: 16,
         };
         let first = ready_image(&key).unwrap();

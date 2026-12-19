@@ -55,13 +55,7 @@ pub enum TrayIcon {
     /// A resolved PNG/SVG file.
     Path(PathBuf),
     /// Best pixmap from IconPixmap: the smallest with width >= 32, else the largest.
-    /// SNI pixmaps are ARGB32 in network byte order ([A,R,G,B] per pixel); the pixels are
-    /// converted to straight (non-premultiplied) BGRA, row-major, width*height*4 bytes.
-    Pixmap {
-        width: u32,
-        height: u32,
-        bgra: Arc<Vec<u8>>,
-    },
+    Pixmap(Arc<crate::raster::TrayPixels>),
 }
 
 #[derive(Clone, Debug)]
@@ -1433,27 +1427,22 @@ fn tooltip_text(title: &str, description: &str) -> String {
 }
 
 /// ARGB32 (network byte order) premultiplied -> straight BGRA, as expected by image loaders.
-fn argb_to_bgra(argb: &[u8]) -> Vec<u8> {
-    let mut bgra = Vec::with_capacity(argb.len());
-    for pixel in argb.as_chunks::<4>().0 {
-        let alpha = pixel[0];
-        if alpha == 0 {
-            bgra.extend_from_slice(&[0, 0, 0, 0]);
-            continue;
+fn argb_to_bgra(mut bytes: Vec<u8>) -> Vec<u8> {
+    for pixel in bytes.as_chunks_mut::<4>().0 {
+        let [a, r, g, b] = *pixel;
+        if a == 0 {
+            *pixel = [0; 4];
+        } else if a == 255 {
+            *pixel = [b, g, r, a];
+        } else {
+            let alpha = u32::from(a);
+            let straight = |channel: u8| -> u8 {
+                ((u32::from(channel) * 255 + alpha / 2) / alpha).min(255) as u8
+            };
+            *pixel = [straight(b), straight(g), straight(r), a];
         }
-        let alpha = u32::from(alpha);
-        let straight = |channel: u8| -> u8 {
-            // Un-premultiply: c * 255 / a, rounded and clamped.
-            ((u32::from(channel) * 255 + alpha / 2) / alpha).min(255) as u8
-        };
-        bgra.extend_from_slice(&[
-            straight(pixel[3]),
-            straight(pixel[2]),
-            straight(pixel[1]),
-            alpha as u8,
-        ]);
     }
-    bgra
+    bytes
 }
 
 type PixmapData = (i32, i32, Vec<u8>);
@@ -1473,23 +1462,15 @@ fn valid_pixmap((width, height, data): &PixmapData) -> bool {
 }
 
 /// The smallest pixmap at least 32 px wide, or the largest one if none is that big.
-fn choose_pixmap(pixmaps: &[PixmapData]) -> Option<(u32, u32, Vec<u8>)> {
-    let best = pixmaps
-        .iter()
-        .filter(|pixmap| valid_pixmap(pixmap))
-        .filter(|pixmap| pixmap.0 >= 32)
-        .min_by_key(|pixmap| pixmap.0)
-        .or_else(|| {
-            pixmaps
-                .iter()
-                .filter(|pixmap| valid_pixmap(pixmap))
-                .max_by_key(|pixmap| pixmap.0)
-        })?;
-    Some((
-        best.0 as u32,
-        best.1 as u32,
-        argb_to_bgra(&best.2),
-    ))
+fn choose_pixmap(mut pixmaps: Vec<PixmapData>) -> Option<(u32, u32, Vec<u8>)> {
+    let valid = || pixmaps.iter().enumerate().filter(|(_, pixmap)| valid_pixmap(pixmap));
+    let (index, _) = valid()
+        .filter(|(_, pixmap)| pixmap.0 >= 32)
+        .min_by_key(|(_, pixmap)| pixmap.0)
+        .or_else(|| valid().max_by_key(|(_, pixmap)| pixmap.0))?;
+    let (width, height, argb) = pixmaps.swap_remove(index);
+    drop(pixmaps);
+    Some((width as u32, height as u32, argb_to_bgra(argb)))
 }
 
 /// Searches an item's `IconThemePath` (usually a directory of PNGs shipped with the app).
@@ -1600,17 +1581,13 @@ fn resolve_icon_name_uncached(name: &str, theme_path: Option<&str>) -> Option<Pa
 fn build_icon(
     name: Option<&str>,
     theme_path: Option<&str>,
-    pixmaps: &[PixmapData],
+    pixmaps: impl FnOnce() -> Vec<PixmapData>,
 ) -> TrayIcon {
     if let Some(path) = name.and_then(|name| resolve_icon_name(name, theme_path)) {
         return TrayIcon::Path(path);
     }
-    if let Some((width, height, bgra)) = choose_pixmap(pixmaps) {
-        return TrayIcon::Pixmap {
-            width,
-            height,
-            bgra: Arc::new(bgra),
-        };
+    if let Some((width, height, bgra)) = choose_pixmap(pixmaps()) {
+        return TrayIcon::Pixmap(Arc::new(crate::raster::TrayPixels::new(width, height, bgra)));
     }
     TrayIcon::None
 }
@@ -1641,14 +1618,11 @@ fn entry_from_properties(
     let theme_path = properties.string("IconThemePath");
 
     let attention_name = properties.string("AttentionIconName");
-    let attention_pixmaps = properties.pixmaps("AttentionIconPixmap");
-    let use_attention = status == Status::NeedsAttention
-        && (attention_name.is_some() || !attention_pixmaps.is_empty());
-    let icon = if use_attention {
+    let icon = if status == Status::NeedsAttention {
         let icon = build_icon(
             attention_name.as_deref(),
             theme_path.as_deref(),
-            &attention_pixmaps,
+            || properties.pixmaps("AttentionIconPixmap"),
         );
         if matches!(icon, TrayIcon::None) {
             regular_icon(&mut properties, theme_path.as_deref())
@@ -1679,8 +1653,7 @@ fn entry_from_properties(
 
 fn regular_icon(properties: &mut Props, theme_path: Option<&str>) -> TrayIcon {
     let name = properties.string("IconName");
-    let pixmaps = properties.pixmaps("IconPixmap");
-    build_icon(name.as_deref(), theme_path, &pixmaps)
+    build_icon(name.as_deref(), theme_path, || properties.pixmaps("IconPixmap"))
 }
 
 /// `org.freedesktop.DBus.Properties.GetAll` result with typed accessors. Values are consumed
@@ -2003,11 +1976,11 @@ mod tests {
 
     #[test]
     fn converts_argb_to_straight_bgra() {
-        assert_eq!(argb_to_bgra(&[255, 10, 20, 30]), vec![30, 20, 10, 255]);
-        assert_eq!(argb_to_bgra(&[0, 10, 20, 30]), vec![0, 0, 0, 0]);
+        assert_eq!(argb_to_bgra(vec![255, 10, 20, 30]), vec![30, 20, 10, 255]);
+        assert_eq!(argb_to_bgra(vec![0, 10, 20, 30]), vec![0, 0, 0, 0]);
         // Premultiplied half-transparent red/green/blue.
         assert_eq!(
-            argb_to_bgra(&[128, 64, 32, 16]),
+            argb_to_bgra(vec![128, 64, 32, 16]),
             vec![32, 64, 128, 128]
         );
     }
@@ -2022,15 +1995,15 @@ mod tests {
             )
         };
         let (width, height, data) =
-            choose_pixmap(&[pixmap(16, 16), pixmap(24, 24), pixmap(22, 22)]).unwrap();
+            choose_pixmap(vec![pixmap(16, 16), pixmap(24, 24), pixmap(22, 22)]).unwrap();
         assert_eq!((width, height, data.len()), (24, 24, 24 * 24 * 4));
 
-        let (width, _, _) = choose_pixmap(&[pixmap(16, 16), pixmap(64, 64)]).unwrap();
+        let (width, _, _) = choose_pixmap(vec![pixmap(16, 16), pixmap(64, 64)]).unwrap();
         assert_eq!(width, 64);
 
         // Invalid lengths are ignored rather than producing a corrupt pixmap.
-        assert!(choose_pixmap(&[(32, 32, vec![0; 10])]).is_none());
-        assert!(choose_pixmap(&[]).is_none());
+        assert!(choose_pixmap(vec![(32, 32, vec![0; 10])]).is_none());
+        assert!(choose_pixmap(vec![]).is_none());
     }
 
     #[test]
@@ -2044,7 +2017,7 @@ mod tests {
         assert!(!valid_pixmap(&(2048, 1, vec![0; 4])));
         assert!(!valid_pixmap(&(-1, 1, vec![0; 4])));
         assert!(!valid_pixmap(&(0, 1, vec![])));
-        assert!(choose_pixmap(&[(2048, 1, vec![0; 2048 * 4])]).is_none());
+        assert!(choose_pixmap(vec![(2048, 1, vec![0; 2048 * 4])]).is_none());
     }
 
     #[test]

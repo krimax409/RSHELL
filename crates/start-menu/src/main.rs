@@ -331,7 +331,10 @@ fn describe_icon(icon: &tray::TrayIcon) -> String {
     match icon {
         tray::TrayIcon::None => "none".to_string(),
         tray::TrayIcon::Path(path) => format!("path {}", path.display()),
-        tray::TrayIcon::Pixmap { width, height, .. } => format!("pixmap {width}x{height}"),
+        tray::TrayIcon::Pixmap(pixels) => {
+            let (width, height) = pixels.dimensions();
+            format!("pixmap {width}x{height}")
+        }
     }
 }
 

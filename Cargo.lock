@@ -4571,6 +4571,7 @@ dependencies = [
  "gpui-fast-platform",
  "image",
  "libc",
+ "qoi",
  "resvg",
  "serde",
  "serde_json",
