@@ -413,20 +413,44 @@ def scenario(args, role, block):
             # This fixture implements NewIcon, not a clickable DBusMenu.
             move(lab, *edge)
             wait_frame(lab, tight, plate)
-            changed_rgb = (238, 40, 250)
-            magenta = lambda rows: sum(p[:3] == changed_rgb for row in rows for p in row) > 8
+            # The full tray has eight items, but overflow hides Item7. Item0
+            # (Sync) is inlined on both outputs; learn its actual texel locations
+            # from an untimed frame rather than assuming a DPI-dependent rectangle.
+            initial_rgb, changed_rgb = (117, 194, 181), (238, 40, 250)
+            item = "/Item0"
+
+            def color_count(rows, rgb):
+                return sum(p[:3] == rgb for row in rows for p in row)
+
+            wait_frame(lab, broad_bar, lambda pixels: color_count(pixels, initial_rgb) >= 24
+                       and color_count(pixels, changed_rgb) == 0)
+            baseline = capture(lab, "tray-proof-original", broad_bar)
+            original = [(x, y) for y, row in enumerate(baseline) for x, px in enumerate(row)
+                        if px[:3] == initial_rgb]
+            if len(original) < 24 or color_count(baseline, changed_rgb):
+                raise RuntimeError(f"SNI {item} missing or dirty baseline")
+
             def change_tray(changed):
                 lab.run("busctl", f"--address={lab.env['DBUS_SESSION_BUS_ADDRESS']}",
-                        "--timeout=2s", "call", "org.kde.StatusNotifierWatcher", "/Item7",
+                        "--timeout=2s", "call", "org.kde.StatusNotifierWatcher", item,
                         "org.kde.StatusNotifierItem", "BenchSetIcon", "b", str(changed).lower(),
                         capture_output=True, text=True)
-            wait_frame(lab, broad_bar, lambda pixels: not magenta(pixels))
+
+            def overlap(pixels, color):
+                return sum(pixels[y][x][:3] == color for x, y in original)
+
             change_tray(True)
-            changed = wait_frame(lab, broad_bar, magenta)
-            capture(lab, "tray-proof-changed", broad_bar)
+            changed = wait_frame(lab, broad_bar, lambda pixels: overlap(pixels, changed_rgb) >= 16)
+            changed_frame = capture(lab, "tray-proof-changed", broad_bar)
             change_tray(False)
-            restored = wait_frame(lab, broad_bar, lambda pixels: not magenta(pixels))
-            tray_probe = {"observed_change": changed, "observed_restore": restored}
+            restored = wait_frame(lab, broad_bar, lambda pixels: (
+                10 * overlap(pixels, initial_rgb) >= 9 * len(original) and
+                color_count(pixels, changed_rgb) == 0))
+            restored_frame = capture(lab, "tray-proof-restored", broad_bar)
+            tray_probe = {"item": item, "baseline_texels": len(original),
+                          "changed_texels_in_same_location": overlap(changed_frame, changed_rgb),
+                          "restored_texels_in_same_location": overlap(restored_frame, initial_rgb),
+                          "observed_change": changed, "observed_restore": restored}
             move(lab, *away)
             wait_frame(lab, broad_bar, lambda pixels: not bench.color_plate(pixels))
 
