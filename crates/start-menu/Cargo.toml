@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "RhinE archive-style Start menu and taskbar for Hyprland, built on GPUI Fast"
 
+[features]
+# Local-only cache accounting for repeatable CI CPU/PSS experiments.
+residency-diagnostics = []
+
 [dependencies]
 async-io = "2"
 futures = { version = "0.3.34", default-features = false, features = ["std", "executor"] }

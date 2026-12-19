@@ -166,6 +166,14 @@ def reply(cmd):
                 batch.update(running=True, sent=0, snapshot_after_burst=False)
                 threading.Thread(target=replay, args=(time.monotonic(),), daemon=True).start()
                 return "ok"
+        if cmd == "bench/preview-logical-offscreen" and state.get("allow_preview_logical_offscreen"):
+            if len(state["clients"]) != 1 or len(state["monitors"]) != 1 or not listeners:
+                return "invalid preview fixture or missing event listener"
+            client = state["clients"][0]
+            monitor = state["monitors"][0]
+            client["at"] = [monitor["x"] + monitor["width"] + 4096, monitor["y"]]
+            emit(f"movewindowv2>>{client['address'].removeprefix('0x')},1,1")
+            return "ok"
         if cmd == "j/clients":
             if schedule and not batch["running"] and batch["sent"] == len(schedule):
                 batch["snapshot_after_burst"] = True

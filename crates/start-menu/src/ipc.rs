@@ -36,6 +36,8 @@ pub enum Command {
     Quit,
     /// Re-read the bar config.
     Reload,
+    #[cfg(feature = "residency-diagnostics")]
+    PreviewCacheSnapshot,
 }
 
 impl Command {
@@ -47,6 +49,8 @@ impl Command {
             "peek" => Some(Self::Peek),
             "quit" => Some(Self::Quit),
             "reload" => Some(Self::Reload),
+            #[cfg(feature = "residency-diagnostics")]
+            "preview-cache-snapshot" => Some(Self::PreviewCacheSnapshot),
             _ => None,
         }
     }
@@ -59,6 +63,8 @@ impl Command {
             Self::Peek => "peek",
             Self::Quit => "quit",
             Self::Reload => "reload",
+            #[cfg(feature = "residency-diagnostics")]
+            Self::PreviewCacheSnapshot => "preview-cache-snapshot",
         }
     }
 }

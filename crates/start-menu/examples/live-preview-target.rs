@@ -9,9 +9,9 @@ use std::{
     time::Duration,
 };
 use wayland_client::{
-    Connection, Dispatch, QueueHandle, delegate_noop,
+    Connection, Dispatch, QueueHandle, WEnum, delegate_noop,
     globals::{GlobalListContents, registry_queue_init},
-    protocol::{wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface},
+    protocol::{wl_buffer, wl_compositor, wl_keyboard, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface},
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
@@ -25,6 +25,7 @@ const APP_ID: &str = "rshell-live-preview-target";
 struct State {
     configured: bool,
     closed: bool,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
@@ -85,6 +86,46 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
     }
 }
 
+impl Dispatch<wl_seat::WlSeat, ()> for State {
+    fn event(
+        state: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = event
+            && caps.contains(wl_seat::Capability::Keyboard)
+            && state.keyboard.is_none()
+        {
+            state.keyboard = Some(seat.get_keyboard(qh, ()));
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Enter { .. } => eprintln!("focus-probe: enter"),
+            wl_keyboard::Event::Leave { .. } => eprintln!("focus-probe: leave"),
+            // The lab injects only its F8 probe during these intervals. Its
+            // virtual keyboard assigns transient evdev codes in a new keymap.
+            // Observe delivery without logging the key value.
+            wl_keyboard::Event::Key { state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. } =>
+                eprintln!("focus-probe: press"),
+            _ => {}
+        }
+    }
+}
+
 delegate_noop!(State: ignore wl_compositor::WlCompositor);
 delegate_noop!(State: ignore wl_surface::WlSurface);
 delegate_noop!(State: ignore wl_shm::WlShm);
@@ -107,12 +148,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::remove_file(shm_path)?;
     // wl_shm XRGB8888 is little-endian B/G/R/X on the CI runner. Both frames
     // are immutable; attaching an already-used buffer never races a CPU write.
+    let static_pixels = env::var_os("RSHELL_BENCH_STATIC_PREVIEW_PIXELS").is_some();
     for [red, green, blue] in [[0xef, 0x24, 0xb5], [0x12, 0xda, 0xea]] {
         let mut pixels = [blue, green, red, 0xff].repeat((WIDTH * HEIGHT) as usize);
         for shade in [0x12, 0xf0] {
-            for row in pixels.as_chunks_mut::<{ STRIDE as usize }>().0.iter_mut().take(16) {
-                for pixel in row.as_chunks_mut::<4>().0.iter_mut().take(16) {
-                    *pixel = [shade, shade, shade, 0xff];
+            if !static_pixels {
+                for row in pixels.as_chunks_mut::<{ STRIDE as usize }>().0.iter_mut().take(16) {
+                    for pixel in row.as_chunks_mut::<4>().0.iter_mut().take(16) {
+                        *pixel = [shade, shade, shade, 0xff];
+                    }
                 }
             }
             file.write_all(&pixels)?;
@@ -125,6 +169,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 1..=4, ())?;
     let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ())?;
     let wm: xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=1, ())?;
+    let _seat: Option<wl_seat::WlSeat> = if env::var_os("RSHELL_TEST_WL_KEYBOARD_FOCUS").is_some() {
+        let lab = PathBuf::from(env::var_os("RSHELL_LAB_DIR").ok_or("missing private lab directory")?);
+        if runtime != lab.join("r") || lab.parent() != Some(std::path::Path::new("/tmp"))
+            || !lab.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("rs-ui-"))
+        {
+            return Err("focus probe requires a private Wayland lab".into());
+        }
+        Some(globals.bind(&qh, 1..=5, ())?)
+    } else {
+        None
+    };
     let pool = shm.create_pool(file.as_fd(), 4 * FRAME, &qh, ());
     let buffers = [0, FRAME, 2 * FRAME, 3 * FRAME].map(|offset| {
         pool.create_buffer(
@@ -164,8 +219,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             // Sway waits for source damage between captures. Keep a little
-            // corner animating so the capture timeout cannot race a static
-            // fixture while the runner waits to observe the hover dwell.
+            // corner damaged while the runner waits for the hover dwell. The
+            // cached-only case swaps identical pixels, not different pulse phases.
             pulse ^= 1;
             surface.attach(Some(&buffers[color * 2 + pulse]), 0, 0);
             let (w, h) = if last != Some(color) {

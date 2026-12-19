@@ -464,6 +464,53 @@ pub fn reload_config(cx: &mut App) {
     }
 }
 
+/// One on-demand diagnostics record after benchmark sampling. No IDs or pixel
+/// contents are emitted, and neither cache age nor view invalidation changes.
+#[cfg(feature = "residency-diagnostics")]
+pub(crate) fn trace_preview_cache(cx: &mut App) {
+    let Some(bars) = global_bars(cx) else { return };
+    let windows = bars.read(cx).windows.clone();
+    let mut raw_count = 0;
+    let mut raw_bytes = 0;
+    let mut raw_capacity_bytes = 0;
+    let mut packed_count = 0;
+    let mut packed_bytes = 0;
+    let mut sampled_windows = 0;
+    let mut shown_windows = 0;
+    for (_, window) in &windows {
+        let _ = window.update(cx, |bar, _, _| {
+            sampled_windows += 1;
+            shown_windows += usize::from(bar.shown);
+            for entry in bar.preview_cache.values() {
+                match &entry.thumb {
+                    CachedThumbnail::Raw(thumb) => {
+                        raw_count += 1;
+                        raw_bytes += thumb.bgra.len();
+                        raw_capacity_bytes += thumb.bgra.capacity();
+                    }
+                    CachedThumbnail::Packed(bytes) => {
+                        packed_count += 1;
+                        packed_bytes += bytes.len();
+                    }
+                }
+            }
+        });
+    }
+    eprintln!(
+        "rshell-preview-cache-snapshot: {}",
+        serde_json::json!({
+            "windows": windows.len(),
+            "sampled_windows": sampled_windows,
+            "shown_windows": shown_windows,
+            "raw_count": raw_count,
+            "raw_bytes": raw_bytes,
+            "raw_capacity_bytes": raw_capacity_bytes,
+            "packed_count": packed_count,
+            "packed_bytes": packed_bytes,
+        })
+    );
+}
+
 /// Starts the bars on every output and everything that feeds them.
 pub fn start(shell: &Entity<Shell>, cx: &mut App) {
     theme::load_fonts(cx);
@@ -1165,8 +1212,42 @@ pub struct BarView {
 
 #[derive(Clone)]
 struct CachedPreview {
-    thumb: Thumbnail,
+    thumb: CachedThumbnail,
     at: Instant,
+}
+
+#[derive(Clone)]
+enum CachedThumbnail {
+    Raw(Thumbnail),
+    Packed(Arc<[u8]>),
+}
+
+impl CachedThumbnail {
+    fn pack(thumb: Thumbnail) -> Self {
+        let bytes = thumb.bgra.len();
+        if (64 * 1024..=2 * 1024 * 1024).contains(&bytes)
+            && let Ok(encoded) = qoi::encode_to_vec(thumb.bgra.as_slice(), thumb.width, thumb.height)
+            && encoded.len() <= bytes / 2
+        {
+            return Self::Packed(encoded.into_boxed_slice().into());
+        }
+        Self::Raw(thumb)
+    }
+
+    fn unpack(&self) -> Option<Thumbnail> {
+        match self {
+            Self::Raw(thumb) => Some(thumb.clone()),
+            Self::Packed(bytes) => {
+                let (header, pixels) = qoi::decode_to_vec(bytes.as_ref()).ok()?;
+                Some(Thumbnail { width: header.width, height: header.height, bgra: Arc::new(pixels) })
+            }
+        }
+    }
+}
+
+fn compact_hidden_previews() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("RSHELL_HIDDEN_BAR_MODE").as_deref() == Ok("hybrid"))
 }
 
 impl BarView {
@@ -1271,6 +1352,7 @@ impl BarView {
                 };
                 let (ids, max) = targets;
                 for stable_id in ids {
+                    let requested_at = Instant::now();
                     let shot = match this.update(cx, |view, cx| {
                         let model = view.model.read(cx);
                         // A shot can take long enough for a menu or live card to open.
@@ -1287,7 +1369,28 @@ impl BarView {
                     };
                     let Some(shot) = shot else { continue };
                     let Ok(Ok(thumb)) = shot.await else { continue };
-                    let _ = this.update(cx, |view, _| view.cache_preview(stable_id.clone(), thumb));
+                    let at = Instant::now();
+                    let compact_scale = this.update(cx, |view, cx| {
+                        (compact_hidden_previews() && view.model.read(cx).config.autohide)
+                            .then_some(view.scale)
+                    }).ok().flatten();
+                    if let Some(scale) = compact_scale {
+                        let packed = cx.background_spawn(async move { CachedThumbnail::pack(thumb) }).await;
+                        let _ = this.update(cx, |view, cx| {
+                            let current_max = (
+                                (preview::IMAGE_W * view.scale).round().max(1.) as u32,
+                                (preview::IMAGE_H * view.scale).round().max(1.) as u32,
+                            );
+                            if view.scale == scale && current_max == max
+                                && view.model.read(cx).config.autohide
+                                && !view.preview_cache.get(&stable_id).is_some_and(|entry| entry.at > requested_at)
+                            {
+                                view.store_preview(stable_id, packed, at);
+                            }
+                        });
+                    } else {
+                        let _ = this.update(cx, |view, _| view.cache_preview(stable_id, thumb));
+                    }
                 }
             }
         })
@@ -1324,6 +1427,25 @@ impl BarView {
         hypr::focus_window(&address);
     }
 
+    fn prepare_menu_on_edge(&self, hover_generation: u64, cx: &mut Context<Self>) {
+        // Do not pay for a graze. During a real dwell the parked launcher
+        // gets a head start, but the normal 80 ms bar delay is unchanged.
+        let timer = cx.background_executor().timer(Duration::from_millis(30));
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.hover_gen == hover_generation && view.hovered && !view.shown {
+                    let app = view.model.read(cx);
+                    if app.config.autohide && !app.menu_open && app.holds == 0 {
+                        let shell = app.shell.clone();
+                        ui::prepare_menu(&shell, view.display_id, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn on_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
         if hovered == self.hovered {
             return;
@@ -1331,6 +1453,16 @@ impl BarView {
         self.hovered = hovered;
         self.hover_gen += 1;
         let generation = self.hover_gen;
+        if ui::experimental_prepared_launcher() && self.model.read(cx).config.autohide {
+            if hovered {
+                if !self.shown {
+                    self.prepare_menu_on_edge(generation, cx);
+                }
+            } else {
+                let shell = self.model.read(cx).shell.clone();
+                ui::cancel_prepared_menu(&shell, self.display_id, cx);
+            }
+        }
         let delay = if hovered { REVEAL_DWELL } else { HIDE_DELAY };
         if !hovered {
             // Leaving cancels a pending reveal at once; hiding waits for HIDE_DELAY.
@@ -1493,7 +1625,9 @@ impl BarView {
     }
 
     fn start_button(&self, menu_open: bool, cx: &mut Context<Self>) -> AnyElement {
-        let shell = self.model.read(cx).shell.clone();
+        let model = self.model.read(cx);
+        let shell = model.shell.clone();
+        let display = (ui::experimental_prepared_launcher() && model.config.autohide).then_some(self.display_id);
         div()
             .id("start")
             .relative()
@@ -1507,7 +1641,7 @@ impl BarView {
             .hover(|s| s.bg(theme::paper_hover()))
             .child(svg().path(assets::BAR_START).size(px(14.)).text_color(theme::on_paper()))
             .children(menu_open.then(|| theme::marker(6.)))
-            .on_click(move |_, _, cx| ui::toggle(&shell, cx))
+            .on_click(move |_, _, cx| ui::toggle_for_display(&shell, display, cx))
             .into_any_element()
     }
 
@@ -2389,8 +2523,21 @@ impl BarView {
                 .flatten()
         };
         let cached = self.preview_cache.get(&stable_id).cloned();
-        let cached_thumb = cached.as_ref().map(|cached| cached.thumb.clone());
-        let had_cached = cached_thumb.is_some();
+        let cached_thumb = cached.as_ref().and_then(|cached| match &cached.thumb {
+            CachedThumbnail::Raw(thumb) => Some(thumb.clone()),
+            CachedThumbnail::Packed(_) => None,
+        });
+        let packed = cached.as_ref().and_then(|cached| match &cached.thumb {
+            CachedThumbnail::Packed(_) if live_thumb.is_none() => Some(cached.thumb.clone()),
+            _ => None,
+        });
+        let mut decoded = packed.as_ref().map(|packed| {
+            let packed = packed.clone();
+            let (send, receive) = futures::channel::oneshot::channel();
+            cx.background_spawn(async move { let _ = send.send(packed.unpack()); }).detach();
+            receive
+        });
+        let had_cached = cached.is_some();
         // A live frame always wins over the cache. If the stream has not produced one yet,
         // the cached still is the first paint; the feed replaces it as soon as it arrives.
         let thumb = live_thumb.clone().or(cached_thumb);
@@ -2501,6 +2648,13 @@ impl BarView {
                     if !view.preview_allowed(Some(address.as_str()), cx) {
                         view.stop_live_if(live_generation);
                         return None;
+                    }
+                    let mut data = data;
+                    if let Some(packed) = packed {
+                        // Do not wait on a saturated worker pool at the first-frame
+                        // deadline. The bounded in-memory payload is safe to decode here.
+                        data.thumb = decoded.as_mut().and_then(|rx| rx.try_recv().ok().flatten().flatten())
+                            .or_else(|| packed.unpack());
                     }
                     Some(cx.open_window(options, move |_, cx| {
                         cx.new(|cx| preview::Preview::new(data, hooks, cx))
@@ -2631,6 +2785,10 @@ impl BarView {
     /// Remembers the last good picture of a window. A window that scrolls off the
     /// output keeps this frame, so its card still shows something useful.
     fn cache_preview(&mut self, stable_id: String, thumb: Thumbnail) {
+        self.store_preview(stable_id, CachedThumbnail::Raw(thumb), Instant::now());
+    }
+
+    fn store_preview(&mut self, stable_id: String, thumb: CachedThumbnail, at: Instant) {
         if stable_id.is_empty() {
             return;
         }
@@ -2644,7 +2802,7 @@ impl BarView {
                 self.preview_cache.remove(&id);
             }
         }
-        self.preview_cache.insert(stable_id, CachedPreview { thumb, at: Instant::now() });
+        self.preview_cache.insert(stable_id, CachedPreview { thumb, at });
     }
 
     fn card_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
@@ -2866,5 +3024,23 @@ mod tests {
         assert_eq!(tray_name(&item), "Bitwarden");
         let odd = TrayItem { id: "x_status_icon_beta".into(), ..item };
         assert_eq!(tray_name(&odd), "x_status_icon_beta");
+    }
+}
+
+#[cfg(test)]
+mod compact_preview_tests {
+    use super::*;
+    #[test]
+    fn exact_bgra_and_small_raw_fallback() {
+        let pixels = [17, 74, 240, 91].repeat(256 * 128);
+        let packed = CachedThumbnail::pack(Thumbnail { width: 256, height: 128, bgra: Arc::new(pixels.clone()) });
+        assert!(matches!(packed, CachedThumbnail::Packed(_)));
+        let image = packed.unpack().unwrap();
+        assert_eq!((image.width, image.height), (256, 128));
+        assert_eq!(*image.bgra, pixels);
+        let pixels = Arc::new(vec![10, 20, 30, 40]);
+        let raw = CachedThumbnail::pack(Thumbnail { width: 1, height: 1, bgra: pixels.clone() });
+        assert!(matches!(raw, CachedThumbnail::Raw(_)));
+        assert!(Arc::ptr_eq(&raw.unpack().unwrap().bgra, &pixels));
     }
 }
