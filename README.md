@@ -1,121 +1,138 @@
-# RSHELL
+<h1 align="center">
+  <img src="docs/showcase/rshell.svg" width="1152" alt="RSHELL">
+</h1>
 
-Лёгкие куски десктоп-оболочки на Rust для Hyprland — замена noctalia по частям.
-UI на [GPUI Fast](https://github.com/longbridge/gpui-fast) (форк GPUI из Zed с retained-рендером),
-окна — `wlr-layer-shell`.
+<p align="center">
+  <strong>Меню приложений и нижний бар для Hyprland.</strong><br>
+  Откройте «Пуск» и печатайте. Даже <code>еуд</code> найдёт Telegram, если осталась русская раскладка.
+</p>
 
-## start-menu
+<p align="center">
+  <a href="#быстрый-старт"><strong>Установка</strong></a> ·
+  <a href="#в-действии">Демо</a> ·
+  <a href="#настройка">Настройка</a> ·
+  <a href="docs/README.en.md">English</a>
+</p>
 
-Меню «Пуск» и нижний бар в стиле RhinE — архивный терминал: моноширинный Geist Mono,
-монохром с одним оранжевым акцентом, острые углы и волосяные линии ([DESIGN.md](DESIGN.md)).
+[![RSHELL: меню START с закреплёнными приложениями и папкой Design, внизу — бар с рабочими столами, окнами и треем](docs/showcase/desktop.webp)](docs/showcase/desktop.webp)
 
-- Одна прокручиваемая лента в Windows-подобной раскладке: «Закреплённые» (два ряда,
-  «Показать все»), затем «Все» — сетка всех приложений с архивными номерами.
-- Поиск с первого нажатия клавиши; список «BEST MATCH» + досье приложения с действиями.
-  Понимает запрос в неправильной раскладке (`еуд`, набранное в русской раскладке, находит Telegram).
-- Клавиатура: стрелки (между разделами тоже), PageUp/PageDown, Home/End, Enter — запустить,
-  Tab — к «Все» и обратно, Esc — сначала закрыть всплывающее меню или очистить поиск,
-  Ctrl+Backspace — стереть запрос. Выбранный результат поиска остаётся в видимой области.
-- ПКМ по приложению — «Закрепить/Открепить». Кнопка питания — блокировка, сон, выход,
-  перезагрузка, выключение. Выход, перезагрузка и выключение требуют подтверждения.
-  «Выйти» завершает только сеанс `XDG_SESSION_ID` (либо сеанс вызывающего процесса),
-  а не все сеансы пользователя.
-- Окно — прозрачный полноэкранный overlay (без зоны бара) с `keyboard_interactivity: exclusive`:
-  клик мимо панели закрывает меню, а `follow_mouse = 1` не уводит фокус, когда курсор
-  проходит над другим окном (с `on_demand` меню закрывалось от простого наведения).
-- Приложения запускаются в своём systemd scope `app-<id>-<rand>.scope`, как и в старом
-  Quickshell-меню, поэтому drop-in'ы для `app-<id>-.scope.d` продолжают работать.
-- Состояние: `~/.local/state/rshell/start-menu.json`. При первом запуске импортирует
-  закрепления и историю из `~/.local/state/win11-start-menu/state.json`.
-  Старый RSHELL не перезаписывает состояние, сохранённое более новой версией.
-- Настройка: `~/.config/rshell/start-menu.json`, например `{"user_name": "Krimax", "opacity": 0.78}`
-  (прозрачность панели 0.55–1, масштаб 0.75–1.25; перечитывается при каждом открытии).
-  На маленьком рабочем столе меню уменьшится, чтобы остались видны его края и панель питания.
+## Быстрый старт
 
-Первый запуск становится демоном (каталог приложений и шрифты остаются в памяти, поэтому
-меню открывается мгновенно); следующие вызовы передают команду через сокет
-`$XDG_RUNTIME_DIR/rshell-start-menu-$WAYLAND_DISPLAY.sock`:
+**Hyprland на x86_64 Linux**, Git и Nix с включёнными `nix-command` и `flakes`.
+В терминале внутри сеанса Hyprland:
 
 ```sh
-start-menu            # toggle; если демона нет — запускает его и открывает меню
-start-menu show|hide|toggle|quit
-start-menu peek       # ненадолго показать автоскрытый бар
-start-menu reload     # перечитать настройки бара
-start-menu daemon     # запустить демон без открытия меню; заменяет работающий
-start-menu daemon --no-bar  # только меню
-start-menu tray-dump  # вывести содержимое трея, ничего не запуская
+nix run github:krimax409/RSHELL -- show
 ```
+
+Откроются меню и бар. Чтобы впервые попробовать **только меню**, добавьте
+`START_MENU_NO_BAR=1` перед командой. Чтобы остановить RSHELL, в другом терминале
+запустите ту же команду с `quit` вместо `show`. Системную конфигурацию менять не нужно.
+
+<details>
+<summary>Собрать из клона</summary>
+
+```sh
+git clone https://github.com/krimax409/RSHELL.git
+cd RSHELL
+nix build
+./result/bin/start-menu show
+```
+
+</details>
+
+## В действии
+
+### 01 / Поиск без переключения раскладки
+
+`еуд` → `tel` → Telegram. Результаты появляются при вводе; справа — карточка приложения.
+Стрелками выбираете результат, <kbd>Enter</kbd> запускает, <kbd>Esc</kbd> очищает поиск.
+На главном экране можно перетаскивать закрепления и собирать их в папки.
+
+[![По запросу «еуд» в меню RSHELL лучшим совпадением стал Telegram; справа открыта его карточка](docs/showcase/search.webp)](docs/showcase/search.gif)
+
+[▶ Посмотреть ввод в неправильной раскладке · GIF](docs/showcase/search.gif)
+
+### 02 / Рабочий стол и его окна в одном баре
+
+Слева переключаются рабочие столы, в центре — окна текущего стола. Справа —
+системный трей, раскладка и часы. Колесо над задачами переключает окна,
+правый клик открывает меню окна. Бар можно скрывать до наведения на нижний край.
+
+[![Нижний бар RSHELL: вкладки рабочих столов 01, 02 и 04, кнопка «Пуск», иконки окон и системный трей](docs/showcase/workspaces.webp)](docs/showcase/workspaces.gif)
+
+[▶ Посмотреть переключение рабочих столов · GIF](docs/showcase/workspaces.gif)
+
+<sub>Кадры настоящего RSHELL из изолированного GPUI-стенда. Приложения и состояние
+окон в кадре — тестовые данные. <a href="docs/showcase/README.md">Как снято</a>.</sub>
+
+## Настройка
+
+RSHELL заменяет меню приложений и бар, а не весь рабочий стол. Остальные части
+оболочки (например, уведомления и обои) можно оставить как есть.
 
 ### Hyprland
 
-В `configs/hyprland/hyprland.lua` (nixos-config):
+Чтобы установить `start-menu` в профиль Nix, из клона выполните `nix profile install .`.
+Затем добавьте в Lua-конфиг Hyprland:
 
 ```lua
--- автозапуск демона (внутри существующего hl.on("hyprland.start", ...))
-hl.exec_cmd("start-menu daemon")
--- клавиша вместо Quickshell-меню
-key("D", "Открыть меню Пуск", exec("start-menu toggle"))
+hl.on("hyprland.start", function()
+    hl.exec_cmd("start-menu daemon")
+end)
+
+hl.bind("SUPER + D", hl.dsp.exec_cmd("start-menu toggle"))
 ```
 
-Фон «акриловый»: панель полупрозрачная, размывает Hyprland по layer rule для namespace
-`rshell-start-menu` (`blur = true, ignore_alpha = 0.5`).
+Для одного меню используйте `start-menu daemon --no-bar`. Управление окнами
+и рабочими столами в баре рассчитано на Lua API Hyprland 0.57.
+Для размытия фона меню задайте в Hyprland правило слоя `rshell-start-menu`
+(`blur = true`, `ignore_alpha = 0.5`).
 
-Заметки для агентов (архитектура, проверки, как обновлять систему) — [AGENTS.md](AGENTS.md).
+### Меню и бар
 
-### Память и GPU
+- **Меню** · `~/.config/rshell/start-menu.json`: `{"opacity":0.86,"scale":1.05}`.
+  Настройки читаются при каждом открытии. Диапазон прозрачности: 0.55–1, масштаба: 0.75–1.25.
+- **Бар** · `~/.config/rshell/bar.json`: `{"autohide":true,"live_preview":"auto"}`.
+  Применить настройки бара: `start-menu reload`. Превью окон зависит от
+  поддержки захвата в композиторе; заэкранным окнам нужен
+  [патч Hyprland](LIVE_PREVIEW.md#поведение).
 
-GPUI создаёт и Vulkan-, и GL-контекст, а загрузчики по умолчанию подтягивают драйверы
-всех видеокарт (на этом ПК — NVIDIA + AMD). Если Hyprland рисует на iGPU AMD, оставьте
-процессу только Mesa — это почти вдвое уменьшает память:
+<details>
+<summary>Команды, состояние и диагностика</summary>
 
-```sh
-VK_DRIVER_FILES=/run/opengl-driver/share/vulkan/icd.d/radeon_icd.x86_64.json \
-__EGL_VENDOR_LIBRARY_FILENAMES=/run/opengl-driver/share/glvnd/egl_vendor.d/50_mesa.json \
-start-menu daemon
+```text
+start-menu             открыть или закрыть меню
+start-menu show        открыть меню
+start-menu hide        закрыть меню
+start-menu peek        ненадолго показать скрытый бар
+start-menu reload      перечитать настройки бара
+start-menu quit        остановить демон
+start-menu tray-dump   вывести содержимое трея
 ```
 
-Замеры на этом ПК (release, 2560×1440, демон):
+Закрепления и история хранятся в `~/.local/state/rshell/start-menu.json`.
+При первом запуске RSHELL может импортировать их из
+`~/.local/state/win11-start-menu/state.json`. Более старые сборки RSHELL не
+перезаписывают состояние, сохранённое более новой версией. Приложения запускаются
+в отдельных scope через `systemd-run --user`, когда пользовательский systemd доступен.
 
-| | RSS | PSS | открытие (toggle → окно на экране) |
-|---|---|---|---|
-| все драйверы | 183 MiB | 92 MiB | ≈30 мс |
-| только Mesa (RADV) | 103 MiB | 61 MiB | ≈30–45 мс |
-| старое Quickshell-меню | 231 MiB | 113 MiB | — |
+Для диагностики используйте `START_MENU_DEBUG=1`. При нескольких GPU и
+разных Vulkan/EGL-драйверах смотрите [методику замеров и сценарии](BENCHMARK.md).
 
-CPU в простое (меню открыто, мигает курсор, и меню скрыто) — 0–1 тик за 4 с.
+</details>
 
-Известное: после 35 открытий RSS вырос на ~7 МиБ — надо проверить, утечка это или кэши.
-`START_MENU_DEBUG=1` печатает время загрузки каталога и события фокуса;
-`START_MENU_PREVIEW=power|context` открывает меню с развёрнутым флайаутом (для скриншотов).
+## Разработка
 
-## Сборка
+RSHELL написан на Rust, интерфейс работает на [GPUI Fast](https://github.com/longbridge/gpui-fast),
+а поверхности — на `wlr-layer-shell`. Визуальный язык взят у
+[RhinE](https://github.com/ericzhang12111-cell/RhinE): Geist Mono, тонкие линии и
+оранжевый маркер выбора. Подробнее — в [дизайн-документе](DESIGN.md).
 
 ```sh
-nix build            # ./result/bin/start-menu (обёрнут LD_LIBRARY_PATH для Vulkan/Wayland)
-nix develop          # Rust 1.100 (нужен GPUI Fast 0.1.22) + библиотеки
-cargo run -p start-menu
+nix develop
 cargo test --locked --workspace --all-targets
 ```
 
-Для проверки интерфейса без запуска на вашем рабочем столе:
-
-```sh
-nix develop .#ui -c scripts/ui-lab smoke --build --artifacts .ui-artifacts/local
-```
-
-[Ручной UI-стенд: клавиши, указатель, фикстуры и скриншоты](docs/ui-lab.md).
-Подробнее о [проверках на отдельном экране и ревью](docs/review.md). Для обычного
-`nix build` не требуется менять конфигурацию NixOS или останавливать текущую службу.
-
-GPUI Fast закреплён точно (`=0.1.22`): форк до 1.0 и меняет API между релизами.
-
-### Необязательный выбор GPU на Linux Wayland
-
-`RSHELL_GPU_POLICY=vulkan-preferred start-menu daemon` сначала пробует Vulkan
-без инициализации EGL/GL и использует меньшие блоки пула памяти Vulkan
-(4–16 МиБ вместо 8–64 МиБ; большие ресурсы не урезаются). Если Vulkan не
-может создать устройство и настроить
-поверхность, RSHELL пробует прежний выбор между Vulkan и GL. Обычный запуск
-не меняется. Режим может предпочесть программный Vulkan аппаратному GL, поэтому
-включайте его только при подходящем драйвере. При восстановлении после потери
-устройства сохраняется прежний запрет программного рендера.
+[UI-стенд](docs/ui-lab.md) · [Ревью и проверки](docs/review.md) ·
+[Бенчмарки](BENCHMARK.md) · [Живые превью](LIVE_PREVIEW.md)
