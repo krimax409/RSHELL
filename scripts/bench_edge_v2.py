@@ -50,6 +50,53 @@ def capture(lab, name, region):
     return read_png(path)
 
 
+def text_samples_match(samples, wanted, rejected):
+    """Learn stable RGB differences against each negative, omitting blinking pixels."""
+    normalized = {tag: [tuple(px[:3] for row in frame for px in row) for frame in frames]
+                  for tag, frames in samples.items()}
+    positive = normalized[wanted]
+    masks = []
+    for tag in rejected:
+        negative = normalized[tag]
+        mask = [(i, color) for i, color in enumerate(positive[0])
+                if all(frame[i] == color for frame in positive[1:])
+                and all(frame[i] != color for frame in negative)]
+        if len(mask) < 12:
+            raise RuntimeError(f"search-field calibration cannot distinguish {wanted!r} from {tag!r}")
+        masks.append(mask)
+
+    def matches(rows):
+        fmt = tuple(px[:3] for row in rows for px in row)
+        return len(fmt) == len(positive[0]) and all(
+            10 * sum(fmt[i] == rgb for i, rgb in mask) >= 9 * len(mask) for mask in masks)
+
+    if any(matches(frame) != (tag == wanted) for tag, frames in samples.items() for frame in frames):
+        raise RuntimeError(f"search-field calibration yielded a false match for {wanted!r}")
+    return matches
+
+
+def calibrate_text(lab, region):
+    # Fixed crop of the Classic preset label, not the caret or result count.
+    # Calibration is untimed. Capture multiple phases of the caret blink.
+    samples = {}
+    for q in ("", "r", "t", "telegrm", "telegram"):
+        if q:
+            bench_input.key(lab, text=q)
+        time.sleep(.17)
+        frames = []
+        for i in range(3):
+            frames.append(capture(lab, f"field-{q or 'empty'}-{i}", region))
+            if i < 2:
+                time.sleep(.28)
+        samples[q] = frames
+        if q:
+            bench_input.key(lab, keys=["Escape"])
+            time.sleep(.14)
+    # Naively matching only Telegram's green icon could accept a typo.
+    return (text_samples_match(samples, "t", ("", "r", "telegrm", "telegram")),
+            text_samples_match(samples, "telegram", ("", "r", "t", "telegrm")))
+
+
 def check_focus_target(lab, fixture, target_name, x0, away, edge, click_at, tight, plate, menu, search):
     """Check compositor tree AND actual keyboard delivery, outside timing."""
     control = lab.directory / "focus-target-color"
@@ -143,6 +190,7 @@ def scenario(args, role, block):
     # Require the positives and their preceding negatives anew during calibration.
     timed_menu = f"{x0+325},45 16x16" if args.tight_menu else menu
     timed_search = f"{x0+731},234 16x16" if args.tight_menu else search
+    field = f"{x0+310},95 190x28"
 
     def prepare(lab, fixture):
         info = json.loads(fixture.read_text())
@@ -172,7 +220,7 @@ def scenario(args, role, block):
         binary, size=bench.SIZE, fixture="bar-worst", pointer=args.pointer, keyboard=args.keyboard,
         tray=args.tray, tray_count=8, extra_apps=237, defer_daemon=True,
         bar={"autohide": True}, output_scale=args.scale, second_output=args.outputs == 2,
-        prepare_fixture=prepare, artifacts=out,
+        prepare_fixture=prepare, artifacts=out, keyboard_preload=args.first_key_delay_ms is not None,
     ) as lab:
         lab.env.pop("START_MENU_DEBUG", None)
         bench.configure_gpu_policy(lab.env, "default")
@@ -257,6 +305,8 @@ def scenario(args, role, block):
         if args.tight_menu:
             wait_frame(lab, timed_menu, bench.color_plate)
             wait_frame(lab, timed_search, lambda r: not bench.green_icon(r))
+        if args.first_key_delay_ms is not None:
+            one_glyph, full_query = calibrate_text(lab, field)
         bench_input.key(lab, text="telegram")
         wait_frame(lab, search, bench.green_icon)
         if args.tight_menu:
@@ -276,8 +326,7 @@ def scenario(args, role, block):
                 bench.require_ack(control, "sleep")
                 lab.wait("worker absent", lambda: not lab.ipc.exists())
             idle0 = bench_proc.sample(group, daemon.pid)
-            if wake == 0:
-                time.sleep(args.idle_s)
+            time.sleep(args.idle_s if wake == 0 else .25)
             idle1 = bench_proc.sample(group, daemon.pid)
             maps = bench_maps.sample(group, daemon.pid, raw=out / "proc-hidden") if wake == 0 else None
             sampler = bench.Samples(group, daemon.pid, "software-lavapipe")
@@ -297,10 +346,24 @@ def scenario(args, role, block):
                 event["click_ns"] = bench.monotonic()
                 pointer_command(pointer, ("click", "left"))
                 event["click_fifo_return_ns"] = bench.monotonic()
-                event["first_menu_pixels"] = paced(timed_menu, bench.color_plate, color="ecebe6", minimum=61, evidence=evidence)
-                event["keyboard_ns"] = bench.monotonic()
-                bench_input.key(lab, text="telegram")
-                event["keyboard_helper_ack_ns"] = bench.monotonic()
+                if args.first_key_delay_ms is None:
+                    event["first_menu_pixels"] = paced(timed_menu, bench.color_plate, color="ecebe6", minimum=61, evidence=evidence)
+                    event["keyboard_ns"] = bench.monotonic()
+                    bench_input.key(lab, text="telegram")
+                    event["keyboard_helper_ack_ns"] = bench.monotonic()
+                else:
+                    # No menu observation, focus polling, or retry gates the first key.
+                    wait_ns = event["click_ns"] + int(args.first_key_delay_ms * 1e6) - bench.monotonic()
+                    if wait_ns > 0:
+                        time.sleep(wait_ns / 1e9)
+                    event["keyboard_ns"] = bench.monotonic()
+                    event["first_key_attempted"] = True
+                    bench_input.key(lab, text="t")
+                    event["keyboard_helper_ack_ns"] = bench.monotonic()
+                    event["first_glyph_pixels"] = wait_frame(lab, field, one_glyph, timeout=1.5, evidence=evidence)
+                    event["remaining_keys_ns"] = bench.monotonic()
+                    bench_input.key(lab, text="elegram")
+                    event["full_query_pixels"] = wait_frame(lab, field, full_query, timeout=1.5, evidence=evidence)
                 event["first_confirmed_search_pixels"] = paced(timed_search, bench.green_icon, color="08f582", minimum=61, evidence=evidence)
                 event["miss"] = None
             except RuntimeError as err:
@@ -321,11 +384,15 @@ def scenario(args, role, block):
             event["active_samples"] = sampler.raw
             capture(lab, f"wake-{wake}-menu-or-miss", f"{x0},0 {width}x{height}")
             bench_input.key(lab, keys=["Escape", "Escape"])
-            # Hold the bar visible without hovering the START plate, whose
-            # hover tint would otherwise invalidate the exact RGB predicate.
-            move(lab, *edge)
-            # Sample observed ready-visible idle separately (never fold into wake).
+            # Sample an independent ready-visible phase, not the keyboard focus
+            # transition. A pointer already inside the menu cannot supply a new
+            # bar entrance until the menu really closed and the old bar hid.
             try:
+                move(lab, *away)
+                wait_frame(lab, menu, lambda rows: not bench.color_plate(rows))
+                wait_frame(lab, tight, lambda rows: not plate(rows))
+                # Hover the edge, not the START plate (which changes color).
+                move(lab, *edge)
                 wait_frame(lab, tight, plate, timeout=1.5)
                 visible0 = bench_proc.sample(group, daemon.pid)
                 time.sleep(args.visible_idle_s)
@@ -472,7 +539,19 @@ def summary(rows):
             measures = {"n": len(events), "misses": sum(bool(e["miss"]) for e in events)}
             if any("prepared_activated" in e for e in events):
                 measures["prepared_activated"] = sum(e.get("prepared_activated", False) for e in events)
-            for end in ("first_start_pixels", "first_menu_pixels", "first_confirmed_search_pixels"):
+            one_shot = [e for e in events if e.get("first_key_attempted")]
+            if one_shot:
+                measures["first_key_attempts"] = len(one_shot)
+                measures["first_glyph_misses"] = sum("first_glyph_pixels" not in e for e in one_shot)
+                measures["full_query_misses_after_glyph"] = sum(
+                    "first_glyph_pixels" in e and "full_query_pixels" not in e for e in one_shot)
+                measures["click_submit_to_key_request_ms"] = bench.numeric_summary(
+                    (e["keyboard_ns"] - e["click_ns"]) / 1e6 for e in one_shot)
+                measures["key_request_to_first_glyph_ms"] = bench.numeric_summary(
+                    (e["first_glyph_pixels"]["capture_end_ns"] - e["keyboard_ns"]) / 1e6
+                    for e in one_shot if "first_glyph_pixels" in e)
+            for end in ("first_start_pixels", "first_menu_pixels", "first_glyph_pixels",
+                        "full_query_pixels", "first_confirmed_search_pixels"):
                 measures[end + "_since_edge_ms"] = bench.numeric_summary(
                     [(e[end]["capture_end_ns"] - e["edge_ns"]) / 1e6 for e in events if end in e])
             for phase in ("hidden_idle", "visible_idle", "active"):
@@ -495,6 +574,8 @@ def main():
     parser.add_argument("--tight-menu", action="store_true", help="calibrated 16px probes for menu/search, separate from broad profile")
     parser.add_argument("--frame-probe", type=lambda value: Path(value).resolve(),
                         help="optional persistent screencopy helper (only 1×); no timed fallback")
+    parser.add_argument("--first-key-delay-ms", type=float, choices=(0., 8., 16., 33., 50., 67.),
+                        help="opt-in 1× Classic no-retry timing lane: click→one key without a menu screenshot gate")
     parser.add_argument("--improved-env", action="append", default=[], metavar="KEY=VALUE")
     parser.add_argument("--improved-control", action="store_true", help="use explicit edge-control sleep on candidate")
     parser.add_argument("--pairs", type=int, default=6, choices=range(1, 25))
@@ -521,6 +602,8 @@ def main():
         parser.error("pass --improved-app OR (--improved-edge AND --improved-worker)")
     if args.frame_probe and args.scale != 1:
         parser.error("persistent screencopy parity is not established at fractional scale; use grim")
+    if args.first_key_delay_ms is not None and args.scale != 1:
+        parser.error("search-field glyph calibration is restricted to 1× Classic")
     settings = [item.split("=", 1) for item in args.improved_env]
     if any(len(pair) != 2 or not pair[0].startswith(("RSHELL_", "START_MENU_")) for pair in settings):
         parser.error("use only RSHELL_ or START_MENU_ candidate options")
@@ -537,8 +620,11 @@ def main():
         "machine": bench.machine_info(args), "elf_sha256": digests,
         "scale": args.scale, "outputs": args.outputs, "target_output": args.target_output,
         "blocks": args.pairs, "order": ORDERS, "wakes": args.wakes, "hidden_idle_s": args.idle_s,
+        "repeat_early_hidden_idle_s": .25,
         "meaning": "edge→search includes paced tester screenshots and helper IPC; capture-end is an upper bound. FIFO-return and keyboard-helper ack are not compositor delivery timestamps.",
         "visible_idle_s": args.visible_idle_s,
+        "first_key_delay_ms": args.first_key_delay_ms,
+        "first_key_meaning": "one-shot real key; actual submit offset recorded. Glyph uses grim post-readback upper bound; includes helper ACK and Python. No layer focus or hardware timestamp.",
         "visual_audit_frames": args.audit_frames,
         "tray_probe": args.tray_probe, "brush_probe": args.brush_probe,
         "popup_probe": args.popup_probe,

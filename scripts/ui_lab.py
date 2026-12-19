@@ -205,7 +205,7 @@ class Lab:
 def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=None,
              pointer, keyboard, tray=None, tray_count=4, artifacts=None,
              defer_daemon=False, extra_apps=None, events=None, output_scale=1,
-             second_output=False, prepare_fixture=None):
+             second_output=False, prepare_fixture=None, keyboard_preload=False):
     if os.getuid() == 0:
         raise RuntimeError("run as a regular user; sway will not run as root")
     for tool in (binary, "sway", "grim", "dbus-daemon", pointer, keyboard, tray):
@@ -292,7 +292,8 @@ def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=N
                     lab.wait("virtual pointer", lambda: "vpointer: ready" in
                              (directory / "pointer.log").read_text())
                 keyboard_socket = directory / "keyboard.sock"
-                lab.spawn("keyboard", keyboard, keyboard_socket)
+                lab.spawn("keyboard", keyboard, keyboard_socket,
+                          *(("--preload-ascii",) if keyboard_preload else ()))
                 lab.wait("persistent virtual keyboard", lambda: is_socket(keyboard_socket))
                 if tray is not None:
                     # Do not wrap the daemon: it must be stopped/tested independently.
