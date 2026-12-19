@@ -877,7 +877,11 @@ pub(crate) fn draw_scene(
                 &mut pass,
                 &mut bound,
                 scene_globals,
-                &pipelines.shadows,
+                pipelines.detail_pipeline(
+                    crate::wgpu_renderer::DeferredPrimitive::Shadow,
+                    target.device,
+                    target.bind_group_layouts,
+                ),
                 &upload.shadows,
                 None,
                 range,
@@ -889,7 +893,11 @@ pub(crate) fn draw_scene(
                 if step.tiles.is_empty() {
                     continue;
                 }
-                bound.set_pipeline(&mut pass, &pipelines.path_tiles);
+                bound.set_pipeline(&mut pass, pipelines.detail_pipeline(
+                    crate::wgpu_renderer::DeferredPrimitive::Path,
+                    target.device,
+                    target.bind_group_layouts,
+                ));
                 bound.set_bind_group(&mut pass, 0, scene_globals);
                 bound.set_bind_group(&mut pass, 1, group);
                 let first = graph.paths.tiles_first;
@@ -899,7 +907,11 @@ pub(crate) fn draw_scene(
                 &mut pass,
                 &mut bound,
                 scene_globals,
-                &pipelines.underlines,
+                pipelines.detail_pipeline(
+                    crate::wgpu_renderer::DeferredPrimitive::Underline,
+                    target.device,
+                    target.bind_group_layouts,
+                ),
                 &upload.underlines,
                 None,
                 range,

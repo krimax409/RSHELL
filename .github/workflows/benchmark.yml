@@ -24,6 +24,10 @@ on:
 
   workflow_call:
     inputs:
+      pairs:
+        description: Paired repeats per executable-cache policy
+        type: number
+        default: 8
       baseline_sha:
         description: Exact commit for a stacked experiment; defaults to main
         type: string

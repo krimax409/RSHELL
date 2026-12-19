@@ -1,0 +1,13 @@
+name: RSHELL detail pipeline research
+on:
+  push:
+    branches: ["research/residency-budget/lazy-pipelines"]
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    uses: ./.github/workflows/benchmark.yml
+    with:
+      baseline_sha: 3ba11369fe004210b0ef52bd7ff7a4fe307b35aa
+      pairs: 4
