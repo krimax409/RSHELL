@@ -51,13 +51,18 @@ impl NativeTray {
         }
         let socket = UnixStream::connect(path)?;
         verify_peer(&socket, pid)?;
+        eprintln!("sni-native peer-verified");
         let (wake, send) = UnixDatagram::pair()?;
         wake.set_nonblocking(true)?;
         send.set_nonblocking(true)?;
         let (tx, rx) = unbounded();
         let tx = tray::spawn_private(tx, socket, move || {
             // A full socket already guarantees a wake; the events stay in rx.
-            let _ = send.send(&[1]);
+            if let Err(err) = send.send(&[1])
+                && err.kind() != io::ErrorKind::WouldBlock
+            {
+                eprintln!("sni-native wake-send-failed {err}");
+            }
         });
         Ok(Self {
             wake,
@@ -89,6 +94,16 @@ impl NativeTray {
         while let Ok(event) = self.rx.try_recv() {
             match event {
                 TrayEvent::Items(items) => {
+                    let candidate = items.iter().find(|it| it.key == ITEM);
+                    let shape = candidate.and_then(|it| match &it.icon {
+                        TrayIcon::Pixmap(pix) => Some(pix.dimensions()),
+                        _ => None,
+                    });
+                    eprintln!(
+                        "sni-native receive items={} item0={} pixmap={shape:?}",
+                        items.len(),
+                        candidate.is_some()
+                    );
                     self.image = items.into_iter().find_map(|it| match it.icon {
                         TrayIcon::Pixmap(pix)
                             if it.key == ITEM && pix.dimensions() == (SIZE, SIZE) =>

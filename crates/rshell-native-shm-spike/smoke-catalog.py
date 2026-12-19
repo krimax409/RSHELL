@@ -123,6 +123,10 @@ def run(tools, binaries, runtime, stack, diagnostics, output_percent, repeats, e
         diagnostics["sway_log"] = os.pread(sway_log.fileno(), 65536, 0).decode(errors="replace")
         diagnostics["background_log"] = os.pread(background_log.fileno(), 65536, 0).decode(errors="replace")
         diagnostics["background_status"] = background.poll()
+        for filename in ("sni-bus.log", "sni-fixture.log"):
+            path = runtime / filename
+            if path.exists():
+                diagnostics[filename] = path.read_text(errors="replace")[-4096:]
         data = capture()
         path.write_bytes(data)
         diagnostics["failure_png"] = {"bytes": len(data), "name": path.name}
@@ -279,6 +283,8 @@ def run(tools, binaries, runtime, stack, diagnostics, output_percent, repeats, e
 
     wait(lambda: line("commit visible=false"), "initial transparent commit")
     wait(lambda: color(BACKGROUND), "initial calibrated background")
+    if with_tray:
+        wait(lambda: line("tray-snapshot revision=1"), "transport delivered initial actual SNI pixmap", timeout=9)
     diagnostics["hidden_kib"] = metrics(bar.pid)
     wait(lambda: (runtime / "native-show.sock").is_socket(), "F10 socket")
     # Reject the same socket/tree if the expected compositor identity is wrong.
@@ -337,7 +343,6 @@ def run(tools, binaries, runtime, stack, diagnostics, output_percent, repeats, e
     pointer("abs 18 380")
     wait(lambda: color(BACKGROUND), "return to hidden after pointer launch")
     if with_tray:
-        wait(lambda: line("tray-snapshot revision=1"), "transport delivered initial actual SNI pixmap")
         tag = len(log())
         tray_call("BenchSetIcon", "boolean:true")
         hidden_changed = wait(lambda: line("tray-snapshot revision=2 visible=false", tag),

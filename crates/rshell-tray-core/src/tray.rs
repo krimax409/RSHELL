@@ -421,6 +421,7 @@ impl Backend {
             .map(|entry| entry.item.clone())
             .collect();
         self.empty_announced = items.is_empty();
+        self.trace_private(format_args!("emit items={}", items.len()));
         let _ = self.events.unbounded_send(TrayEvent::Items(items));
     }
 
@@ -487,38 +488,60 @@ impl Backend {
             .min()
     }
 
+    fn private(&self) -> bool {
+        matches!(self.bus, Bus::Private(_))
+    }
+
+    fn trace_private(&self, message: std::fmt::Arguments<'_>) {
+        if self.private() {
+            eprintln!("sni-private {message}");
+        }
+    }
+
     async fn connect(&mut self) {
+        self.trace_private(format_args!("handshake-start"));
         let source = async {
             match &mut self.bus {
                 Bus::Session => Connection::session().await,
                 Bus::Private(socket) => {
                     let stream = socket.take().ok_or_else(|| zbus::Error::Failure("private bus already closed".into()))?;
-                    zbus::connection::Builder::async_io_unix_stream(stream).build().await
+                    zbus::connection::Builder::async_io_unix_stream(stream)
+                        .auth_mechanism(zbus::AuthMechanism::External).build().await
                 }
             }
         };
-        match with_timeout(Duration::from_secs(5), source).await {
-            Some(Ok(conn)) => {
-                match with_timeout(WATCHER_TIMEOUT, signal_stream(&conn)).await {
-                    Some(Ok(stream)) => {
-                        let watcher_owner = fetch_watcher_owner(&conn).await;
-                        self.generation += 1;
-                        self.watcher_owner = watcher_owner;
-                        self.conn = Some(conn);
-                        self.signals = Some(stream);
-                        self.host_registered = false;
-                        self.retry_at = Some(Instant::now());
-                    }
-                    _ => {
-                        self.retry_at = matches!(self.bus, Bus::Session).then(|| Instant::now() + RETRY_DELAY);
-                        self.announce_empty();
-                    }
-                }
-            }
-            _ => {
-                self.retry_at = matches!(self.bus, Bus::Session).then(|| Instant::now() + RETRY_DELAY);
+        let conn = match with_timeout(Duration::from_secs(5), source).await {
+            Some(Ok(conn)) => conn,
+            failure => {
+                self.trace_private(format_args!("handshake-failed {}", transport_failure(failure)));
+                self.retry_at = (!self.private()).then(|| Instant::now() + RETRY_DELAY);
                 self.announce_empty();
+                return;
             }
+        };
+        self.trace_private(format_args!("handshake-ok unique={}", conn.unique_name().is_some()));
+        let stream = match with_timeout(WATCHER_TIMEOUT, signal_stream(&conn)).await {
+            Some(Ok(stream)) => stream,
+            failure => {
+                self.trace_private(format_args!("subscribe-failed {}", transport_failure(failure)));
+                self.retry_at = (!self.private()).then(|| Instant::now() + RETRY_DELAY);
+                self.announce_empty();
+                return;
+            }
+        };
+        self.trace_private(format_args!("subscribe-ok"));
+        self.generation += 1;
+        self.watcher_owner = fetch_watcher_owner(&conn).await;
+        self.trace_private(format_args!("watcher-owner-present={}", self.watcher_owner.is_some()));
+        self.conn = Some(conn);
+        self.signals = Some(stream);
+        self.host_registered = false;
+        if self.private() {
+            // The test fixture is already verified and ready. Do not rely on a
+            // second scheduler/timer turn to register the one-shot private bus.
+            self.register().await;
+        } else {
+            self.retry_at = Some(Instant::now());
         }
     }
 
@@ -534,21 +557,25 @@ impl Backend {
         if !self.host_registered {
             // The name is per process id, so a failure means something is wrong with the bus;
             // retry on the next reconnect rather than spamming every few seconds.
-            self.host_registered = with_timeout(
+            let reply = with_timeout(
                 WATCHER_TIMEOUT,
                 conn.request_name(self.host_name.as_str()),
-            )
-            .await
-            .is_some_and(|result| result.is_ok());
+            ).await;
+            self.host_registered = reply.as_ref().is_some_and(|result| result.is_ok());
+            if !self.host_registered {
+                self.trace_private(format_args!("host-name-failed {}", transport_failure(reply)));
+            }
         }
 
-        match with_timeout(WATCHER_TIMEOUT, register_host(&conn, &self.host_name)).await {
+        match with_timeout(WATCHER_TIMEOUT, register_host(&conn, &self.host_name, self.private())).await {
             Some(Ok(keys)) => {
+                self.trace_private(format_args!("watcher-register-ok keys={}", keys.len()));
                 self.retry_at = None;
                 self.sync_keys(keys);
             }
-            _ => {
-                self.retry_at = matches!(self.bus, Bus::Session).then(|| Instant::now() + RETRY_DELAY);
+            failure => {
+                self.trace_private(format_args!("watcher-register-failed {}", transport_failure(failure)));
+                self.retry_at = (!self.private()).then(|| Instant::now() + RETRY_DELAY);
                 if self.order.is_empty() {
                     self.announce_empty();
                 } else {
@@ -700,6 +727,9 @@ impl Backend {
     }
 
     fn handle_read(&mut self, outcome: ReadOutcome) {
+        if matches!(outcome.kind, ReadKind::Failed | ReadKind::Gone) {
+            self.trace_private(format_args!("item-read-unavailable key={}", outcome.key));
+        }
         if outcome.generation != self.generation {
             return;
         }
@@ -1230,7 +1260,7 @@ fn is_known_item_sender(sender: &str, entries: &HashMap<String, Entry>) -> bool 
         .any(|entry| entry.owner == sender || entry.bus == sender)
 }
 
-async fn register_host(conn: &Connection, host: &str) -> zbus::Result<Vec<String>> {
+async fn register_host(conn: &Connection, host: &str, private: bool) -> zbus::Result<Vec<String>> {
     call(
         conn,
         WATCHER_NAME,
@@ -1254,9 +1284,11 @@ async fn register_host(conn: &Connection, host: &str) -> zbus::Result<Vec<String
     let keys = properties
         .get("RegisteredStatusNotifierItems")
         .and_then(|value| value.try_clone().ok())
-        .and_then(|value| Vec::<String>::try_from(value).ok())
-        .unwrap_or_default();
-    Ok(keys)
+        .and_then(|value| Vec::<String>::try_from(value).ok());
+    if private && keys.is_none() {
+        return Err(zbus::Error::Failure("watcher GetAll missing or malformed RegisteredStatusNotifierItems".into()));
+    }
+    Ok(keys.unwrap_or_default())
 }
 
 async fn name_owner(conn: &Connection, bus: &str) -> zbus::Result<String> {
@@ -1374,6 +1406,14 @@ async fn load_menu(
 
     let root = with_timeout(MENU_TIMEOUT, request).await.flatten();
     MenuRequests::is_current(latest, request_id).then(|| root.unwrap_or_else(empty_menu_root))
+}
+
+fn transport_failure<T>(reply: Option<zbus::Result<T>>) -> String {
+    match reply {
+        Some(Ok(_)) => "none".into(),
+        Some(Err(err)) => err.to_string(),
+        None => "timeout".into(),
+    }
 }
 
 async fn with_timeout<F>(duration: Duration, future: F) -> Option<F::Output>
