@@ -68,6 +68,8 @@ if os.read(gate, 1) != b"1":
     sys.exit(125)
 os.close(gate)
 try:
+    if len(sys.argv) > 5:
+        os.environ["GLIBC_TUNABLES"] = sys.argv[5]
     os.execv(binary, [binary, "daemon"])
 except OSError as err:
     os.write(result, str(err).encode())
@@ -165,7 +167,7 @@ def timed_read(fd):
     return os.read(fd, 1024)
 
 
-def gated_launch(lab, group, membership, *, observer=None):
+def gated_launch(lab, group, membership, *, observer=None, malloc_tunables=None):
     gate_read, gate_write = os.pipe()
     ready_read, ready_write = os.pipe()
     result_read, result_write = os.pipe()
@@ -179,6 +181,7 @@ def gated_launch(lab, group, membership, *, observer=None):
         spawn_ns = monotonic()
         daemon = lab.spawn("daemon", sys.executable, "-c", GATED_EXEC,
                            str(gate_read), str(ready_write), str(result_write), str(lab.binary),
+                           *(() if malloc_tunables is None else (malloc_tunables,)),
                            pass_fds=(gate_read, ready_write, result_write))
         spawn_return_ns = monotonic()
         for fd in (gate_read, ready_write, result_write):
@@ -554,7 +557,8 @@ def check_missing_vulkan(args, binary, artifacts):
     return {"rendered": True, "selected_adapters": drivers, "timed": False}
 
 
-def run_trial(args, binary, cache_mode, pair_number, role, position, evidence, *, observer=None):
+def run_trial(args, binary, cache_mode, pair_number, role, position, evidence, *,
+              observer=None, malloc_tunables=None, diagnostic_maps=False, idle_settle_s=0):
     # Opening a new session also resets the app's HOME/XDG directories.
     with daemon_group() as (group, membership), open_lab(
         binary, size=SIZE, fixture="bar-worst", pointer=args.pointer,
@@ -566,7 +570,8 @@ def run_trial(args, binary, cache_mode, pair_number, role, position, evidence, *
         if observer is not None:
             observer.configure(lab.env)
         cache = condition_executable(binary, cache_mode)
-        daemon, before_exec, boot = gated_launch(lab, group, membership, observer=observer)
+        daemon, before_exec, boot = gated_launch(lab, group, membership, observer=observer,
+                                                 malloc_tunables=malloc_tunables)
         before_exec["mark"] = "startup:start"
         before_exec["launcher_only"] = True
         sampler = Samples(group, daemon.pid, args.renderer)
@@ -605,6 +610,8 @@ def run_trial(args, binary, cache_mode, pair_number, role, position, evidence, *
                     observer.snapshot(f"{name}:end", group, daemon.pid, maps=name == "idle")
                 return value
 
+            if idle_settle_s:
+                time.sleep(idle_settle_s)
             phase("idle", lambda: time.sleep(args.idle_s))
             inputs["interactive"] = phase("interactive", lambda: [
                 user_action(lab, name) for _ in range(args.interactive_cycles) for name in ACTIONS])
@@ -643,7 +650,7 @@ def run_trial(args, binary, cache_mode, pair_number, role, position, evidence, *
         if sampler.raw[-1]["daemon_start_ticks"] != before_exec["daemon_start_ticks"]:
             raise RuntimeError("daemon identity changed during measurement")
         attribution = None
-        if args.mode == "full" and pair_number == 1:
+        if diagnostic_maps or (args.mode == "full" and pair_number == 1):
             # Attribution is descriptive, not a latency or peak measurement.
             # Sample only after the timed series and give idle heap trim time to finish.
             time.sleep(0.6)
@@ -657,7 +664,7 @@ def run_trial(args, binary, cache_mode, pair_number, role, position, evidence, *
                      for stage, snap in attribution.items()}
             print(f"PSS attribution [{cache_mode}/{role}]: {json.dumps(kinds, sort_keys=True)}", flush=True)
             user_action(lab, "hide")
-        if args.mode == "full" and pair_number in SUSTAINED_PAIRS:
+        if (diagnostic_maps or args.mode == "full") and pair_number in SUSTAINED_PAIRS:
             capture_visual(lab)
         phases["entire_run"] = before_exec, max(sampler.raw, key=lambda point: point["t_ns"])
         return {

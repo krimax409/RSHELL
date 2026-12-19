@@ -1,0 +1,58 @@
+name: RSHELL ready memory glibc sensitivity
+on:
+  push:
+    branches: ["research/residency-budget/glibc"]
+permissions:
+  contents: read
+
+jobs:
+  balance:
+    name: Four allocator policies, one release binary and one VM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    env:
+      CARGO_INCREMENTAL: "0"
+      APP_SHA: a2171af667d4df24920c6ef3185ae9408da16b3b
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install existing headless lab dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev libwayland-dev \
+            libxkbcommon-dev libxcb1-dev libegl1 libvulkan1 mesa-vulkan-drivers \
+            vulkan-tools sway grim dbus-daemon fonts-dejavu-core
+      - name: Build the measured binary only once from the immutable release source
+        run: |
+          git fetch --no-tags --depth=1 origin "$APP_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$APP_SHA"
+          git worktree add --detach "$RUNNER_TEMP/rshell-application" "$APP_SHA"
+          app="$RUNNER_TEMP/rshell-application"
+          target="$RUNNER_TEMP/rshell-glibc-release"
+          cargo build --locked --release --target-dir "$target" --manifest-path "$app/Cargo.toml" \
+            -p start-menu --bin start-menu
+          cargo build --locked --release --target-dir "$target" --manifest-path "$app/Cargo.toml" \
+            -p start-menu --example vpointer --example vkeyboard --example gridlines_tray
+          sha256sum "$target/release/start-menu"
+      - name: Measure four balanced blocks and retain exact RSS/PSS and frame evidence
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          export XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/rshell-glibc-vulkan.XXXXXX")"
+          trap 'rmdir "$XDG_RUNTIME_DIR" 2>/dev/null || true' EXIT
+          python3 -B scripts/bench_github.py --preflight
+          target="$RUNNER_TEMP/rshell-glibc-release/release"
+          python3 -B scripts/bench_glibc_residency.py --app-src "$RUNNER_TEMP/rshell-application" \
+            --app-sha "$APP_SHA" --binary "$target/start-menu" --pointer "$target/examples/vpointer" \
+            --keyboard "$target/examples/vkeyboard" --tray "$target/examples/gridlines_tray" --out .rshell-glibc
+      - name: Upload raw allocations, paired summary, adapter proof and pixels
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: glibc-ready-sweep
+          path: .rshell-glibc/
+          include-hidden-files: true
+          retention-days: 30
+          if-no-files-found: ignore
