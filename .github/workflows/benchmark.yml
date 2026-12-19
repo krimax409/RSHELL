@@ -24,6 +24,14 @@ on:
 
   workflow_call:
     inputs:
+      mode:
+        description: Explicit fast iteration or full release measurement
+        type: string
+        default: full
+      input_path_gate:
+        description: Also exercise the actual bar click and Wayland keyboard
+        type: boolean
+        default: false
       baseline_sha:
         description: Exact commit for a stacked experiment; defaults to main
         type: string
@@ -169,6 +177,20 @@ jobs:
             --candidate "$RUNNER_TEMP/rshell-candidate-target/release/start-menu" --candidate-sha "$CANDIDATE_SHA" \
             --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --tray "$helpers/gridlines_tray" \
             --renderer software-lavapipe --out .rshell-bench
+      - name: Verify the compositor keyboard and bar click paths on this VM
+        if: ${{ inputs.input_path_gate }}
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          export XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/rshell-input-vulkan.XXXXXX")"
+          trap 'rmdir "$XDG_RUNTIME_DIR" 2>/dev/null || true' EXIT
+          python3 -B scripts/test_bench_input.py
+          helpers="$RUNNER_TEMP/rshell-candidate-target/release/examples"
+          options=(--base "$RUNNER_TEMP/rshell-base-target/release/start-menu"
+                   --candidate "$RUNNER_TEMP/rshell-candidate-target/release/start-menu"
+                   --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --tray "$helpers/gridlines_tray")
+          python3 -B scripts/bench_input.py "${options[@]}" --out .rshell-ci/input --pairs 8 --repeats 13
+          python3 -B scripts/bench_input.py "${options[@]}" --out .rshell-ci/2x-fractional             --pairs 2 --scale 1.25 --second-output
       - name: Save raw data, paired results and sample frames
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0

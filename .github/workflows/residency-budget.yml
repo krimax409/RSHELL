@@ -1,0 +1,37 @@
+name: RSHELL ready-memory optimization
+on:
+  push:
+    branches: ["bench/residency/budget", "bench/residency/budget-release"]
+    paths:
+      - ".github/workflows/benchmark.yml"
+      - ".github/workflows/residency-budget.yml"
+      - "crates/**"
+      - "scripts/**"
+      - "Cargo.lock"
+      - "Cargo.toml"
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        description: Do not run full release verification for every iteration
+        options: [quick, full]
+        default: quick
+permissions:
+  contents: read
+
+# Both ordinary arms use the same Classic UI and the earlier residency changes.
+# This deliberately does not alter main or trigger the older residency matrix.
+jobs:
+  against-reviewed-residency:
+    uses: ./.github/workflows/benchmark.yml
+    with:
+      baseline_sha: 8439b24db879cda7c422192b96815b939005518d
+      mode: ${{ (inputs.mode == 'full' || github.ref_name == 'bench/residency/budget-release') && 'full' || 'quick' }}
+      input_path_gate: ${{ inputs.mode == 'full' || github.ref_name == 'bench/residency/budget-release' }}
+
+  against-main:
+    if: ${{ inputs.mode == 'full' || github.ref_name == 'bench/residency/budget-release' }}
+    uses: ./.github/workflows/benchmark.yml
+    with:
+      baseline_sha: 24e1d038dc1a4550cb562c7b134675c6fc17ada7
+      mode: full
