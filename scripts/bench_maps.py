@@ -84,7 +84,8 @@ def thread_names(process: Path) -> Counter:
     return names
 
 
-def sample(cgroup: Path, pid: int, *, proc: Path = Path("/proc")) -> dict:
+def sample(cgroup: Path, pid: int, *, proc: Path = Path("/proc"),
+           raw: Path | None = None) -> dict:
     """Compare full mappings with a rollup; do not silently count a partial tree."""
     start = bench_proc.sample(cgroup, pid, proc=proc)
     if start["pss_kib"] is None:
@@ -95,8 +96,16 @@ def sample(cgroup: Path, pid: int, *, proc: Path = Path("/proc")) -> dict:
         for member in start["pids"]:
             process = proc / str(member)
             executable = os.readlink(process / "exe").removesuffix(" (deleted)")
-            with (process / "smaps").open(errors="replace") as source:
-                record = parse(source, executable)
+            if raw is None:
+                with (process / "smaps").open(errors="replace") as source:
+                    record = parse(source, executable)
+            else:
+                raw.mkdir(parents=True, exist_ok=True)
+                maps = (process / "smaps").read_bytes()
+                rollup = (process / "smaps_rollup").read_bytes()
+                (raw / f"{member}.smaps").write_bytes(maps)
+                (raw / f"{member}.smaps_rollup").write_bytes(rollup)
+                record = parse(maps.decode(errors="replace").splitlines(), executable)
             record["threads_by_name"] = thread_names(process)
             processes[member] = record
             for kind, values in record["by_kind"].items():
