@@ -173,3 +173,23 @@ other sampled settled comparisons are exact. These are capture samples, not
 a physical no-flicker guarantee. [Separate, same-ELF resident functional
 replay](https://github.com/krimax409/RSHELL/actions/runs/50460290857) diagnoses
 the additional controls without rebuilding or rerunning the whole crossover.
+
+### Real focus, tray, popup and short intent
+
+- [Independent same-ELF focus and tray cases](https://github.com/krimax409/RSHELL/actions/runs/50460290857/artifacts/17299085601):
+  the ordinary xdg client received real F8 before the bar event, after the
+  edge dwell, and after closing the launcher with Escape. It lost focus
+  only after the actual START click. All 164 visible SNI test texels
+  changed and restored at the same coordinates on both resident policies.
+- [Targeted pointer/intent replay](https://github.com/krimax409/RSHELL/actions/runs/50461245841/artifacts/17299535962):
+  genuine task context popup opened on both policies, outside click closed
+  it, and one real task click produced precisely one expected mock focus
+  dispatch. Escape **did not** dismiss this child of the pointer-only layer
+  in either policy on Sway; that is distinct from launcher Escape. A ~22 ms
+  brush did not reveal the bar. There were zero post-reveal blanks among
+  30 sampled frames per policy. These checks do not claim tray DBusMenu
+  coverage or physical scanout guarantees.
+- A separate 100% persistent-screencopy observation on that same diagnostic
+  ELF saw the START plate at 97.17 ms stock vs 96.78 ms hybrid and the full
+  search at 164.75 vs 181.61 ms. One wake per arm; do not call this p95 or
+  subtract it from a grim-based observation.

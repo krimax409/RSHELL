@@ -6560,5 +6560,271 @@
         ]
       }
     ]
+  },
+  "resident_focus_and_tray": {
+    "ci": "https://github.com/krimax409/RSHELL/actions/runs/50460290857",
+    "artifact": "https://github.com/krimax409/RSHELL/actions/runs/50460290857/artifacts/17299085601",
+    "source_sha": "ef5e5f533a7307188d346105b0ab4063b455c401",
+    "scope": "Resident default and hybrid on the same release ELF; not the official three-way latency crossover.",
+    "binary_sha256": "912e68980994a9eb9b033a6e10d961791f64707c7527eab5f73e02bb3dde9087",
+    "checks": {
+      "focus": [
+        {
+          "role": "stock",
+          "focus_target": {
+            "node_id": 5,
+            "geometry": {
+              "x": 28,
+              "y": 343,
+              "width": 960,
+              "height": 360
+            },
+            "output": "HEADLESS-1",
+            "keyboard_trace": [
+              "enter",
+              "press",
+              "press",
+              "leave",
+              "enter",
+              "press"
+            ],
+            "test": "the ordinary xdg receives F8 before/after edge and after Escape"
+          },
+          "popup_probe": null,
+          "tray_probe": null,
+          "setup_error": null
+        },
+        {
+          "role": "improved",
+          "focus_target": {
+            "node_id": 5,
+            "geometry": {
+              "x": 28,
+              "y": 343,
+              "width": 960,
+              "height": 360
+            },
+            "output": "HEADLESS-1",
+            "keyboard_trace": [
+              "enter",
+              "press",
+              "press",
+              "leave",
+              "enter",
+              "press"
+            ],
+            "test": "the ordinary xdg receives F8 before/after edge and after Escape"
+          },
+          "popup_probe": null,
+          "tray_probe": null,
+          "setup_error": null
+        }
+      ],
+      "tray": [
+        {
+          "role": "stock",
+          "focus_target": null,
+          "popup_probe": null,
+          "tray_probe": {
+            "item": "/Item0",
+            "baseline_texels": 164,
+            "changed_texels_in_same_location": 164,
+            "restored_texels_in_same_location": 164,
+            "observed_change": {
+              "capture_begin_ns": 411687826963,
+              "capture_end_ns": 411693883588,
+              "decoded_ns": 411734216849,
+              "last_absent_capture": [
+                411643286898,
+                411649728113
+              ],
+              "attempts": 2
+            },
+            "observed_restore": {
+              "capture_begin_ns": 411830097108,
+              "capture_end_ns": 411836233043,
+              "decoded_ns": 411876200094,
+              "last_absent_capture": [
+                411785121431,
+                411791671614
+              ],
+              "attempts": 2
+            }
+          },
+          "setup_error": null
+        },
+        {
+          "role": "improved",
+          "focus_target": null,
+          "popup_probe": null,
+          "tray_probe": {
+            "item": "/Item0",
+            "baseline_texels": 164,
+            "changed_texels_in_same_location": 164,
+            "restored_texels_in_same_location": 164,
+            "observed_change": {
+              "capture_begin_ns": 421756195415,
+              "capture_end_ns": 421762121141,
+              "decoded_ns": 421800368015,
+              "last_absent_capture": [
+                421712159744,
+                421718507401
+              ],
+              "attempts": 2
+            },
+            "observed_restore": {
+              "capture_begin_ns": 421894302108,
+              "capture_end_ns": 421908737967,
+              "decoded_ns": 421948300102,
+              "last_absent_capture": [
+                421849995567,
+                421856291237
+              ],
+              "attempts": 2
+            }
+          },
+          "setup_error": null
+        }
+      ],
+      "popup": [
+        {
+          "role": "stock",
+          "focus_target": null,
+          "popup_probe": null,
+          "tray_probe": null,
+          "setup_error": "expected frame not observed in 296,520 484x229; 26 captures"
+        },
+        {
+          "role": "improved",
+          "focus_target": null,
+          "popup_probe": null,
+          "tray_probe": null,
+          "setup_error": "expected frame not observed in 296,520 484x229; 26 captures"
+        }
+      ]
+    }
+  },
+  "resident_context_and_graze": {
+    "ci": "https://github.com/krimax409/RSHELL/actions/runs/50461245841",
+    "artifact": "https://github.com/krimax409/RSHELL/actions/runs/50461245841/artifacts/17299535962",
+    "source_sha": "3d4e68432632e20d49d507a9454804685a7f074d",
+    "scope": "Resident default and hybrid on the same release ELF; not the official three-way latency crossover.",
+    "binary_sha256": "912e68980994a9eb9b033a6e10d961791f64707c7527eab5f73e02bb3dde9087",
+    "checks": {
+      "popup": [
+        {
+          "role": "stock",
+          "focus_target": null,
+          "popup_probe": {
+            "task_position": [
+              538,
+              777
+            ],
+            "popup_crop": "296,520 484x229",
+            "kind": "task context popup, not tray",
+            "escape": {
+              "dismissed": false,
+              "error": "expected frame not observed in 296,520 484x229; 23 captures"
+            },
+            "popup": {
+              "capture_begin_ns": 562262315483,
+              "capture_end_ns": 562284537982,
+              "decoded_ns": 562364357600,
+              "last_absent_capture": null,
+              "attempts": 1
+            },
+            "new_paper_pixels": 5443,
+            "outside_click": {
+              "capture_begin_ns": 565301484305,
+              "capture_end_ns": 565323523348,
+              "decoded_ns": 565399838250,
+              "last_absent_capture": null,
+              "attempts": 1
+            },
+            "focus_dispatch": "dispatch hl.dsp.focus({window = \"address:0xc00\"})"
+          },
+          "tray_probe": null,
+          "setup_error": null
+        },
+        {
+          "role": "improved",
+          "focus_target": null,
+          "popup_probe": {
+            "task_position": [
+              538,
+              777
+            ],
+            "popup_crop": "296,520 484x229",
+            "kind": "task context popup, not tray",
+            "escape": {
+              "dismissed": false,
+              "error": "expected frame not observed in 296,520 484x229; 23 captures"
+            },
+            "popup": {
+              "capture_begin_ns": 577135477273,
+              "capture_end_ns": 577157820744,
+              "decoded_ns": 577236923780,
+              "last_absent_capture": null,
+              "attempts": 1
+            },
+            "new_paper_pixels": 5443,
+            "outside_click": {
+              "capture_begin_ns": 580164329970,
+              "capture_end_ns": 580186272063,
+              "decoded_ns": 580261583916,
+              "last_absent_capture": null,
+              "attempts": 1
+            },
+            "focus_dispatch": "dispatch hl.dsp.focus({window = \"address:0xc00\"})"
+          },
+          "tray_probe": null,
+          "setup_error": null
+        }
+      ],
+      "frame-intent": [
+        {
+          "role": "stock",
+          "focus_target": null,
+          "popup_probe": null,
+          "tray_probe": null,
+          "setup_error": null,
+          "short_intent": {
+            "submitted_dwell_ms": 22.12366,
+            "cpu_tree_ms": 1.981,
+            "pss_kib_peak_sampled": 159596
+          },
+          "visual": {
+            "sampled_blank_after_first": 0,
+            "first_visible_observed": true,
+            "observations": 30
+          },
+          "one_native_trial": {
+            "first_start_pixels": 97.173213,
+            "first_confirmed_search_pixels": 164.74786
+          }
+        },
+        {
+          "role": "improved",
+          "focus_target": null,
+          "popup_probe": null,
+          "tray_probe": null,
+          "setup_error": null,
+          "short_intent": {
+            "submitted_dwell_ms": 22.133493,
+            "cpu_tree_ms": 2.257,
+            "pss_kib_peak_sampled": 160267
+          },
+          "visual": {
+            "sampled_blank_after_first": 0,
+            "first_visible_observed": true,
+            "observations": 30
+          },
+          "one_native_trial": {
+            "first_start_pixels": 96.782842,
+            "first_confirmed_search_pixels": 181.609608
+          }
+        }
+      ]
+    }
   }
 }
