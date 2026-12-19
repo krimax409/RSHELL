@@ -86,3 +86,56 @@ discarding the query; actual sustained focus loss cancels Search. It is
 not a periodic timer, accepts no keys while unfocused, and does not
 delay explicit Enter/Escape teardown. The smoke distinguishes a transient
 leave from the actual leave after the keyboard mode is released.
+
+## Real catalogue slice (opt-in, still private)
+
+`--catalog` replaces only the fixture actions. The native SHM layer and 80 ms
+dwell are unchanged. START opens an inline search on that same surface; the
+best RSHELL-ranked result is actionable by Enter or a real pointer click.
+A private Sway F10 binding invokes `--private-show RUNTIME DISPLAY SWAY_PID`;
+the checked 0600 Unix datagram is integrated with the Wayland event wait.
+No focus is requested from pointer dwell alone, and no Wayland input serial
+is passed to another client.
+
+The runner must provide the exact private XDG environment and owned fixture
+catalogue required by `native_catalog.rs`. That path reuses RSHELL's actual
+desktop-entry and Exec parsing, search ranking and state schema. It displays
+one result, remembers launches only in this process, rejects host paths,
+symlinks, terminal entries and D-Bus activation, and starts only the trusted
+runner's fixture executable with an environment allowlist. It deliberately does
+not call the installed application launcher or the session bus. The same
+non-catalogue binary invocation is still the old fixture control.
+
+The current small bitmap frontend accepts ASCII letters only and renders at
+integer buffer scale. One output/seat, no SNI, IME, accessibility, arrows,
+fractional equivalence or production rollout is claimed.
+
+On a private Sway runner with `sway swaybg swaymsg grim wtype` and Python Pillow:
+
+```sh
+cargo test --locked --all-targets
+cargo build --release --locked --bin rshell-native-shm-spike --example vpointer
+python3 -B smoke-catalog.py --tools /usr/bin --binaries target/release --report catalog-smoke.json
+```
+
+The smoke asserts negative compositor identity, actual F10 mapped by Sway,
+real layer keyboard enter, changed pixels after input, no focus on dwell,
+one surface, and two Exec witnesses written by the launched fixtures
+(Enter and pointer). PSS/RSS snapshots are from the binary with the real
+catalogue in hidden and editing states, not a paired benchmark. The cloud
+sandbox used for code review cannot create AF_UNIX sockets, so do not mark
+this compositor smoke as passed unless run on the private runner.
+
+An optional `--output-percent 125` uses Sway's 800×600 physical mode at
+125%, keeping the same 640×480 logical geometry. The JSON checks and records
+the actual compositor scale, physical and logical modes, and the client's
+observed **integer** buffer scales. It is not a fractional-scale protocol
+or viewport implementation; no equivalence claim is made from this check.
+
+Pass `--repeat 8` for ten total alternating input observations (five per
+entry point, including the initial two external launches). Timing fields
+are monotonic stamps from protocol handling and screenshot readback. Input
+is intentionally sent after real keyboard enter; the observation is not a
+claim that earlier keys could not be lost. Bare smoke samples are not a
+paired p95 benchmark. The report also includes idle PSS/RSS four seconds
+after both launches and a confirmed hidden frame.

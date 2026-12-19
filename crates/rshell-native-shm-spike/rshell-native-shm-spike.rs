@@ -1,4 +1,17 @@
 //! One native layer, fixed geometry: 2 px input when hidden, CPU UI when visible.
+#[allow(dead_code)]
+#[path = "../start-menu/src/apps.rs"]
+mod apps;
+#[allow(dead_code)]
+#[path = "../start-menu/src/icons.rs"]
+mod icons;
+#[allow(dead_code)]
+#[path = "../start-menu/src/state.rs"]
+mod state;
+#[path = "../start-menu/src/search.rs"]
+mod search;
+mod native_catalog;
+
 use std::{
     env,
     fs::{self, File, OpenOptions},
@@ -7,7 +20,7 @@ use std::{
         fd::{AsFd, AsRawFd, OwnedFd},
         unix::{
             fs::{FileExt, MetadataExt, OpenOptionsExt},
-            net::UnixStream,
+            net::{UnixDatagram, UnixStream},
         },
     },
     path::{Path, PathBuf},
@@ -34,6 +47,7 @@ const HIDE: Duration = Duration::from_millis(450);
 const FOCUS_LOSS_GRACE: Duration = Duration::from_millis(18);
 const START_END: f64 = 108.0;
 const SEARCH_END: f64 = 320.0;
+const RESULT_END: f64 = 625.0;
 const ITEMS: [(&str, &str); 3] = [("SHOW", "show"), ("HIDE", "hide"), ("RELOAD", "reload")];
 
 fn dwell_policy(value: Option<&str>) -> Result<Duration> {
@@ -123,6 +137,11 @@ impl Ui {
             false
         }
     }
+    fn begin_edit(&mut self) {
+        self.visible = true;
+        self.editing = true;
+        self.deadline = None;
+    }
     fn end_edit(&mut self, now: Instant) {
         self.editing = false;
         self.focus_loss_deadline = None;
@@ -179,6 +198,7 @@ struct Bar {
     keyboard_mode: layer::KeyboardInteractivity,
     runtime: PathBuf,
     action: PathBuf,
+    catalog: Option<native_catalog::Catalog>,
     ui: Ui,
     dirty: bool,
     trace: bool,
@@ -358,19 +378,25 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Bar {
                 state: WEnum::Value(wl_pointer::ButtonState::Pressed),
                 ..
             } => match st.ui.click() {
+                Hit::None if st.catalog.is_some()
+                    && st.ui.visible && st.ui.editing && st.ui.inside
+                    && (SEARCH_END..RESULT_END).contains(&st.ui.x)
+                    && (0.0..HEIGHT as f64).contains(&st.ui.y) => st.submit(),
                 Hit::None => (),
                 Hit::Start => {
-                    st.report(format_args!("pointer-start serial={serial}"));
-                    st.send("show");
+                    st.report(format_args!("pointer-start serial={serial} t_ns={}", monotonic_ns()));
+                    if st.catalog.is_some() {
+                        st.begin_edit();
+                    } else {
+                        st.send("show");
+                    }
                 }
                 Hit::Search => {
                     st.report(format_args!(
                         "pointer-search serial={serial} t_ns={}",
                         monotonic_ns()
                     ));
-                    st.ui.editing = true;
-                    st.ui.deadline = None;
-                    st.dirty = true;
+                    st.begin_edit();
                 }
             },
             _ => {}
@@ -509,17 +535,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Bar {
                 match decoded {
                     SearchKey::Escape => st.end_edit(),
                     SearchKey::Backspace => {
-                        st.dirty |= st.ui.query.pop().is_some();
-                    }
-                    SearchKey::Submit => {
-                        if let Some((_, cmd)) = st.ui.selected() {
-                            st.send(cmd);
-                            st.end_edit();
+                        if st.ui.query.pop().is_some() {
+                            st.update_search();
                         }
                     }
+                    SearchKey::Submit => st.submit(),
                     SearchKey::Letter(ch) if st.ui.query.len() < 12 => {
                         st.ui.query.push(ch);
-                        st.dirty = true;
+                        st.update_search();
                     }
                     SearchKey::Letter(_) => {}
                 }
@@ -556,6 +579,28 @@ impl Bar {
             self.report(format_args!("ipc-sent {cmd}"));
         }
     }
+    fn begin_edit(&mut self) {
+        self.ui.begin_edit();
+        self.update_search();
+    }
+    fn update_search(&mut self) {
+        if let Some(catalog) = self.catalog.as_mut() {
+            catalog.update(&self.ui.query);
+        }
+        self.dirty = true;
+    }
+    fn submit(&mut self) {
+        if let Some(catalog) = self.catalog.as_mut() {
+            match catalog.launch() {
+                Ok(true) => self.end_edit(),
+                Ok(false) => {}
+                Err(err) => eprintln!("lab desktop launch failed: {err}"),
+            }
+        } else if let Some((_, cmd)) = self.ui.selected() {
+            self.send(cmd);
+            self.end_edit();
+        }
+    }
     fn end_edit(&mut self) {
         self.ui.end_edit(Instant::now());
         self.dirty = true;
@@ -584,7 +629,12 @@ impl Bar {
         fs::remove_file(path)?;
         file.set_len(bytes.into())?;
         if self.ui.visible {
-            file.write_all(&pixels(&self.ui, self.width, self.scale))?;
+            let result = if let Some(catalog) = &self.catalog {
+                catalog.label()
+            } else {
+                self.ui.selected().map(|(label, _)| label)
+            };
+            file.write_all(&pixels(&self.ui, self.width, self.scale, result))?;
         }
         let pool = self.shm.create_pool(file.as_fd(), bytes as i32, qh, ());
         let buf = pool.create_buffer(
@@ -627,7 +677,7 @@ impl Bar {
         Ok(())
     }
 }
-fn pixels(ui: &Ui, logical_width: u32, scale: u32) -> Vec<u8> {
+fn pixels(ui: &Ui, logical_width: u32, scale: u32, result: Option<&str>) -> Vec<u8> {
     let w = (logical_width * scale) as usize;
     let mut image = vec![0; w * (HEIGHT * scale) as usize * 4];
     let mut rect = |x: u32, y: u32, rw: u32, rh: u32, rgb: u32| {
@@ -669,9 +719,11 @@ fn pixels(ui: &Ui, logical_width: u32, scale: u32) -> Vec<u8> {
         },
     );
     if ui.editing
-        && let Some((result, _)) = ui.selected()
+        && let Some(result) = result
     {
-        label(&mut rect, 335, 13, result);
+        let bitmap_name: String = result.chars().take(24)
+            .map(|c| if c.is_ascii_alphabetic() { c.to_ascii_uppercase() } else { ' ' }).collect();
+        label(&mut rect, 335, 13, &bitmap_name);
     }
     image
 }
@@ -755,7 +807,7 @@ fn verify_peer(stream: &UnixStream, expected: i32) -> Result<()> {
     }
     Ok(())
 }
-fn poll_wayland(conn: &Connection, deadline: Option<Instant>) -> Result<()> {
+fn poll_wayland(conn: &Connection, deadline: Option<Instant>, show: Option<&UnixDatagram>) -> Result<bool> {
     let timeout = deadline.map_or(-1, |d| {
         d.saturating_duration_since(Instant::now())
             .as_millis()
@@ -763,7 +815,7 @@ fn poll_wayland(conn: &Connection, deadline: Option<Instant>) -> Result<()> {
             .min(i32::MAX as u128) as i32
     });
     let Some(read) = conn.prepare_read() else {
-        return Ok(());
+        return Ok(false);
     };
     let write = match conn.flush() {
         Ok(()) => false,
@@ -774,44 +826,63 @@ fn poll_wayland(conn: &Connection, deadline: Option<Instant>) -> Result<()> {
         }
         Err(e) => return Err(e.into()),
     };
-    let mut fd = libc::pollfd {
-        fd: read.connection_fd().as_raw_fd(),
-        events: libc::POLLIN | if write { libc::POLLOUT } else { 0 },
-        revents: 0,
-    };
-    // One fd guarded by prepare_read; waits indefinitely at idle.
-    let ready = unsafe { libc::poll(&mut fd, 1, timeout) };
+    let mut fds = [
+        libc::pollfd {
+            fd: read.connection_fd().as_raw_fd(),
+            events: libc::POLLIN | if write { libc::POLLOUT } else { 0 },
+            revents: 0,
+        },
+        libc::pollfd { fd: show.map_or(-1, AsRawFd::as_raw_fd), events: libc::POLLIN, revents: 0 },
+    ];
+    // Negative fd is ignored in fixture mode; both sources block without polling at idle.
+    let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
     if ready < 0 {
         let err = io::Error::last_os_error();
         if err.kind() != io::ErrorKind::Interrupted {
             return Err(err.into());
         }
     }
-    if fd.revents & libc::POLLIN != 0 {
+    if fds[0].revents & libc::POLLIN != 0 {
         read.read()?;
-    } else if fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+    } else if fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
         return Err("compositor disconnected".into());
     }
-    Ok(())
+    Ok(fds[1].revents & libc::POLLIN != 0)
 }
-fn run() -> Result<()> {
-    let root = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("missing lab runtime")?);
-    if !private_lab(&root) || env::var_os("WAYLAND_SOCKET").is_some() {
+
+fn lab_connection(root: &Path, display: &str, pid: i32) -> Result<UnixStream> {
+    if !private_lab(root) || env::var_os("WAYLAND_SOCKET").is_some() {
         return Err("a private disposable rshell-shm-lab-* runtime with no inherited Wayland fd is required".into());
     }
-    let display = env::var("WAYLAND_DISPLAY")?;
-    if !display
-        .strip_prefix("wayland-")
+    if pid <= 1 || !display.strip_prefix("wayland-")
         .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
     {
-        return Err("invalid isolated WAYLAND_DISPLAY".into());
+        return Err("invalid isolated Wayland identity".into());
     }
-    let pid: i32 = env::var("RSHELL_SHM_SPIKE_COMPOSITOR_PID")?.parse()?;
-    if pid <= 1 {
-        return Err("invalid compositor pid".into());
+    let path = root.join(display);
+    use std::os::unix::fs::FileTypeExt as _;
+    if !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_socket() && m.uid() == unsafe { libc::geteuid() }) {
+        return Err("missing private Wayland socket".into());
     }
-    let stream = UnixStream::connect(root.join(display))?;
+    let stream = UnixStream::connect(path)?;
     verify_peer(&stream, pid)?;
+    Ok(stream)
+}
+
+fn run(catalog_mode: bool) -> Result<()> {
+    let root = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("missing lab runtime")?);
+    let display = env::var("WAYLAND_DISPLAY")?;
+    let pid: i32 = env::var("RSHELL_SHM_SPIKE_COMPOSITOR_PID")?.parse()?;
+    let stream = lab_connection(&root, &display, pid)?;
+    let catalog = catalog_mode.then(|| native_catalog::Catalog::from_lab(&root, &display)).transpose()?;
+    let show = if catalog_mode {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = root.join("native-show.sock");
+        let sock = UnixDatagram::bind(&path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        sock.set_nonblocking(true)?;
+        Some(sock)
+    } else { None };
     let conn = Connection::from_socket(stream)?;
     let (reg, mut queue) = registry_queue_init::<Bar>(&conn)?;
     let qh = queue.handle();
@@ -852,6 +923,7 @@ fn run() -> Result<()> {
         scale: 1,
         keyboard_mode: layer::KeyboardInteractivity::None,
         action: root.join("action.sock"),
+        catalog,
         runtime: root,
         ui: Ui::default(),
         dirty: false,
@@ -873,11 +945,36 @@ fn run() -> Result<()> {
         }
         bar.dirty |= bar.ui.tick(now);
         bar.draw(&qh)?;
-        poll_wayland(&conn, bar.ui.next_deadline())?;
+        if poll_wayland(&conn, bar.ui.next_deadline(), show.as_ref())?
+            && let Some(show) = &show
+        {
+            let mut datagram = [0; 16];
+            if show.recv(&mut datagram).is_ok_and(|n| &datagram[..n] == b"show\n") {
+                bar.report(format_args!("hotkey-intent t_ns={}", monotonic_ns()));
+                bar.begin_edit();
+            }
+        }
     }
 }
 fn main() -> Result<()> {
-    run()
+    let args: Vec<_> = env::args().skip(1).collect();
+    match args.as_slice() {
+        [] => run(false),
+        [flag] if flag == "--catalog" => run(true),
+        [flag, runtime, display, pid] if flag == "--private-show" => {
+            use std::os::unix::fs::FileTypeExt as _;
+            let root = Path::new(runtime);
+            let _authenticated = lab_connection(root, display, pid.parse()?)?;
+            let socket = root.join("native-show.sock");
+            if !fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket()
+                && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o777 == 0o600) {
+                return Err("missing private native show socket".into());
+            }
+            UnixDatagram::unbound()?.send_to(b"show\n", socket)?;
+            Ok(())
+        }
+        _ => Err("expected --catalog or --private-show RUNTIME DISPLAY COMPOSITOR_PID".into()),
+    }
 }
 
 #[cfg(test)]
@@ -1007,12 +1104,12 @@ mod tests {
     fn rendered_cpu_pixels_and_query_results_change() {
         let mut ui = Ui::default();
         assert_eq!(ui.selected(), Some(("SHOW", "show")));
-        let original = pixels(&ui, 640, 1);
+        let original = pixels(&ui, 640, 1, ui.selected().map(|(label, _)| label));
         assert_eq!(original.len(), 640 * 40 * 4);
         ui.editing = true;
         ui.focused = true;
         ui.query.push('R');
         assert_eq!(ui.selected(), Some(("RELOAD", "reload")));
-        assert_ne!(original, pixels(&ui, 640, 1));
+        assert_ne!(original, pixels(&ui, 640, 1, ui.selected().map(|(label, _)| label)));
     }
 }

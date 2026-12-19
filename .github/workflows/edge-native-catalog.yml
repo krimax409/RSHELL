@@ -1,0 +1,96 @@
+name: RSHELL isolated native catalog and F10
+on:
+  push:
+    branches: ["research/edge-native-catalog"]
+permissions:
+  contents: read
+
+concurrency:
+  group: rshell-native-catalog-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    env:
+      CARGO_INCREMENTAL: "0"
+      BASE_SHA: 29639e7d1328c1b574e731df70516e4b01437361
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Pinned inputs and isolated compositor tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            sway swaybg grim wtype foot fonts-dejavu-core python3-pil libwayland-dev libxkbcommon-dev
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          test "$(git rev-parse "$BASE_SHA")" = "$BASE_SHA"
+          git worktree add --detach "$RUNNER_TEMP/rshell-native-baseline" "$BASE_SHA"
+          mkdir -p .rshell-native-catalog
+          {
+            echo "baseline=$BASE_SHA"
+            echo "candidate=$(git rev-parse HEAD)"
+            echo "compositor=Sway with Pixman, headless: not physical scanout or GPU/VRAM"
+            sway --version
+            lscpu | grep -E "Model name|^CPU\("
+            dpkg-query -W sway swaybg grim wtype
+            rustc -vV
+          } > .rshell-native-catalog/environment.txt
+      - name: Build exact fixture and catalog clients
+        id: binaries
+        run: |
+          m=crates/rshell-native-shm-spike/Cargo.toml
+          dir="$RUNNER_TEMP/rshell-native-target"
+          base="$RUNNER_TEMP/rshell-native-baseline"
+          end="$RUNNER_TEMP/rshell-native-old"
+          mkdir -p "$end/examples"
+          cargo build --locked --release --manifest-path "$base/$m" --target-dir "$dir" \
+            --bin rshell-native-shm-spike --example vpointer
+          install -m755 "$dir/release/rshell-native-shm-spike" "$end/rshell-native-shm-spike"
+          install -m755 "$dir/release/examples/vpointer" "$end/examples/vpointer"
+          cargo test --locked --manifest-path "$m" --target-dir "$dir"
+          cargo build --locked --release --manifest-path "$m" --target-dir "$dir" \
+            --bin rshell-native-shm-spike --example vpointer
+          sha256sum "$end/rshell-native-shm-spike" "$end/examples/vpointer" \
+            "$dir/release/rshell-native-shm-spike" "$dir/release/examples/vpointer" \
+            > .rshell-native-catalog/elf.txt
+      - name: Same VM AB then BA, same 80 ms dwell
+        run: |
+          set -o pipefail
+          failed=0
+          native_old() {
+            local round="$1"
+            /usr/bin/python3 -B crates/rshell-native-shm-spike/smoke-native.py \
+              --tools /usr/bin --binaries "$RUNNER_TEMP/rshell-native-old" --dwell 80 --count 10 \
+              --report "$PWD/.rshell-native-catalog/fixture-$round.json" \
+              2>&1 | tee ".rshell-native-catalog/fixture-$round.log"
+          }
+          native_catalog() {
+            local round="$1"
+            /usr/bin/python3 -B crates/rshell-native-shm-spike/smoke-catalog.py \
+              --tools /usr/bin --binaries "$RUNNER_TEMP/rshell-native-target/release" \
+              --repeat 18 --early-f10 --report "$PWD/.rshell-native-catalog/catalog-$round.json" \
+              2>&1 | tee ".rshell-native-catalog/catalog-$round.log"
+          }
+          native_old 1 || failed=1
+          native_catalog 1 || failed=1
+          native_catalog 2 || failed=1
+          native_old 2 || failed=1
+          exit "$failed"
+      - name: Short 125 percent compositor compatibility check, not a fractional viewport
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' }}
+        run: |
+          /usr/bin/python3 -B crates/rshell-native-shm-spike/smoke-catalog.py \
+            --tools /usr/bin --binaries "$RUNNER_TEMP/rshell-native-target/release" \
+            --output-percent 125 --repeat 6 --early-f10 --report "$PWD/.rshell-native-catalog/catalog-125.json"
+      - name: Save actual captured pixels, input, and process data
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: always()
+        with:
+          name: isolated-native-catalog
+          path: .rshell-native-catalog/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30

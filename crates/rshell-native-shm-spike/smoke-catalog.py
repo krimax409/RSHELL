@@ -1,0 +1,328 @@
+"""Private native catalogue smoke: real Wayland input + external Exec witness."""
+import argparse
+import io
+import json
+import os
+import pathlib
+import re
+import shlex
+import subprocess
+import tempfile
+import time
+from contextlib import ExitStack
+from PIL import Image
+
+BACKGROUND = (0x21, 0x42, 0x63)
+BAR = (0x38, 0x66, 0xA8)
+
+
+def wait(f, description, timeout=5):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if result := f():
+            return result
+        time.sleep(0.005)
+    raise RuntimeError(f"timeout waiting for {description}")
+
+
+def run(tools, binaries, runtime, stack, diagnostics, output_percent, repeats, early_f10):
+    for folder in ("catalog", "catalog/applications", "home", "empty", "state", "state/rshell", "bin"):
+        (runtime / folder).mkdir(mode=0o700)
+    for app, display_name in (("report", "Report"), ("writer", "Writer")):
+        executable = runtime / "bin" / app
+        executable.write_text(
+            "#!/bin/sh\n"
+            f'printf "%s:%s\\n" "{app}" "$1" >> "$XDG_RUNTIME_DIR/launched"\n'
+        )
+        executable.chmod(0o700)
+        (runtime / "catalog/applications" / f"{app}.desktop").write_text(
+            f'[Desktop Entry]\nType=Application\nName={display_name}\n'
+            f'Comment=Native fixture {display_name}\nExec="{executable}" "verified argument"\n')
+    # A host-like absolute Exec is parsed but cannot launch or appear in results.
+    (runtime / "catalog/applications/reject.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Rejected Host Command\nExec=/bin/false\n")
+    (runtime / "state/rshell/start-menu.json").write_text(
+        json.dumps({"version": 3, "pinned": ["writer"], "recent": []}))
+    env = {k: v for k, v in os.environ.items() if not k.startswith(
+        ("WAYLAND_", "WLR_", "SWAY", "XDG_", "DISPLAY", "DBUS_", "I3SOCK"))}
+    env.update(XDG_RUNTIME_DIR=str(runtime), WLR_BACKENDS="headless", WLR_RENDERER="pixman",
+               WLR_HEADLESS_OUTPUTS="1", WLR_LIBINPUT_NO_DEVICES="1")
+    env.pop("LD_PRELOAD", None)
+
+    def launch(label, args, custom_env=None):
+        output = stack.enter_context((runtime / f"{label}.log").open("w+b", buffering=0))
+        proc = subprocess.Popen(args, env=custom_env or env, stdout=output, stderr=output)
+
+        def stop():
+            if proc.poll() is None:
+                proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        stack.callback(stop)
+        return proc, output
+
+    def tool(name):
+        return str(tools / name)
+
+    config = runtime / "sway.conf"
+    mode = "640x480" if output_percent == 100 else "800x600"
+    scale = output_percent / 100
+    config.write_text(f"xwayland disable\noutput HEADLESS-1 mode {mode} scale {scale}\n"
+                      "input type:keyboard xkb_layout us\n")
+    sway, sway_log = launch("sway", [tool("sway"), "--config", str(config)])
+
+    def wayland():
+        if sway.poll() is not None:
+            raise RuntimeError(os.pread(sway_log.fileno(), 65536, 0).decode())
+        return next((p.name for p in runtime.glob("wayland-*")
+                     if re.fullmatch(r"wayland-\d+", p.name) and p.is_socket()), None)
+    env.update(WAYLAND_DISPLAY=wait(wayland, "private Wayland"),
+               RSHELL_SHM_SPIKE_COMPOSITOR_PID=str(sway.pid), RSHELL_SHM_SPIKE_TRACE="1")
+    env["SWAYSOCK"] = str(wait(lambda: next(iter(runtime.glob("sway-ipc.*.sock")), None),
+                               "private Sway IPC"))
+    def read_output():
+        outputs = json.loads(subprocess.check_output([tool("swaymsg"), "-r", "-t", "get_outputs"],
+                                                     env=env, timeout=2))
+        return next((output for output in outputs if output["name"] == "HEADLESS-1"
+                     and output["scale"] == scale and output["rect"]["width"] == 640
+                     and output["rect"]["height"] == 480
+                     and output["current_mode"]["width"] == int(640 * scale)
+                     and output["current_mode"]["height"] == int(480 * scale)), None)
+    observed = wait(read_output, "configured logical geometry and Sway scale")
+    diagnostics["output"] = {"sway_scale": observed["scale"], "logical_rect": observed["rect"],
+                             "physical_mode": observed["current_mode"],
+                             "true_fractional_client_viewport": False}
+    launch("background", [tool("swaybg"), "-c", "#214263"])
+    pipe = runtime / "pointer.pipe"
+    os.mkfifo(pipe, 0o600)
+    launch("pointer", [str(binaries / "examples/vpointer"), str(pipe), "640", "480"])
+    wait(lambda: "vpointer: ready" in (runtime / "pointer.log").read_text(), "pointer ready")
+    fifo = os.open(pipe, os.O_WRONLY | os.O_NONBLOCK)
+    stack.callback(os.close, fifo)
+
+    def pointer(command):
+        os.write(fifo, (command + "\n").encode())
+    pointer("abs 30 380")
+    launch("keyboard", [tool("wtype"), "-s", "60000"])
+
+    executable = str(binaries / "rshell-native-shm-spike")
+    actual_env = dict(env, PATH=str(runtime / "bin"), HOME=str(runtime / "home"),
+                      XDG_DATA_HOME=str(runtime / "catalog"), XDG_DATA_DIRS=str(runtime / "empty"),
+                      XDG_CONFIG_HOME=str(runtime / "empty"), XDG_STATE_HOME=str(runtime / "state"))
+    bar, bar_output = launch("bar", [executable, "--catalog"], actual_env)
+
+    def log():
+        text = os.pread(bar_output.fileno(), 1000000, 0).decode(errors="replace")
+        diagnostics["trace"] = text
+        if bar.poll() is not None:
+            raise RuntimeError(text)
+        return text
+
+    def line(starts, since=0):
+        return next((text for text in log()[since:].splitlines() if text.startswith(starts)), None)
+
+    def image(geometry):
+        data = subprocess.check_output([tool("grim"), "-g", geometry, "-"], env=env, timeout=2)
+        return Image.open(io.BytesIO(data)).convert("RGB")
+
+    def color(expected):
+        return image("8,447 1x1").getpixel((0, 0)) == expected
+
+    def result_frame():
+        return image("333,451 150x16").tobytes()
+
+    def timestamp(trace_line):
+        return int(re.search(r" t_ns=(\d+)(?: |$)", trace_line)[1])
+
+    def visible_at():
+        return time.monotonic_ns() if color(BAR) else None
+
+    def observed_change(baseline, since):
+        if result_frame() != baseline and (accepted := line("key", since)):
+            return timestamp(accepted), time.monotonic_ns()
+        return None
+
+    def type_key(*keys):
+        subprocess.run([tool("wtype"), *keys], env=env, timeout=2, check=True)
+
+    def launches():
+        path = runtime / "launched"
+        return path.read_text().splitlines() if path.is_file() else []
+
+    def timeline(tag, expected_prompt):
+        entry = wait(lambda: line("keyboard-enter", tag), expected_prompt)
+        assert "editing=true" in entry, entry
+        return entry
+
+    def idle_effort(pid):
+        proc = pathlib.Path(f"/proc/{pid}")
+        # comm can contain whitespace; count fields only after its final ')'.
+        fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+        status = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines() if ":" in line)
+        return dict(t_ns=time.monotonic_ns(), cpu_ticks=int(fields[11]) + int(fields[12]),
+                    voluntary_switches=int(status["voluntary_ctxt_switches"]),
+                    involuntary_switches=int(status["nonvoluntary_ctxt_switches"]))
+
+    def metrics(pid):
+        children = pathlib.Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+        assert not children, f"unsettled child processes {children}"
+        return {key.rstrip(":"): int(value.split()[0])
+                for key, value in (x.split(maxsplit=1) for x in pathlib.Path(
+                    f"/proc/{pid}/smaps_rollup").read_text().splitlines() if x.startswith(("Pss:", "Rss:")))}
+
+    wait(lambda: line("commit visible=false"), "initial transparent commit")
+    wait(lambda: color(BACKGROUND), "initial calibrated background")
+    diagnostics["hidden_kib"] = metrics(bar.pid)
+    wait(lambda: (runtime / "native-show.sock").is_socket(), "F10 socket")
+    # Reject the same socket/tree if the expected compositor identity is wrong.
+    wrong = subprocess.run([executable, "--private-show", str(runtime), env["WAYLAND_DISPLAY"], str(os.getpid())],
+                           env=env, timeout=2, capture_output=True)
+    assert wrong.returncode != 0 and not line("hotkey-intent")
+    binding = shlex.join([executable, "--private-show", str(runtime), env["WAYLAND_DISPLAY"], str(sway.pid)])
+    subprocess.run([tool("swaymsg"), f"bindsym F10 exec {binding}"],
+                   env=env, timeout=2, check=True, stdout=subprocess.DEVNULL)
+
+    samples = diagnostics.setdefault("latency_samples", [])
+    tag = len(log())
+    f10_req = time.monotonic_ns()
+    type_key("-k", "F10")
+    f10 = wait(lambda: line("hotkey-intent", tag), "actual F10 binder private datagram")
+    first = timeline(tag, "F10 gets real keyboard focus")
+    f10_seen = wait(visible_at, "F10 visible pixels")
+    writer = result_frame()
+    diagnostics["editing_kib"] = metrics(bar.pid)
+    tag = len(log())
+    key_request = time.monotonic_ns()
+    type_key("r")
+    accepted, glyph_seen = wait(lambda: observed_change(writer, tag),
+                                "real key changes native search pixels")
+    samples.append(dict(kind="F10", request_ns=f10_req, intent_ns=timestamp(f10),
+                        search_focus_ns=timestamp(first), bar_seen_ns=f10_seen,
+                        first_key_request_ns=key_request, first_key_accepted_ns=accepted, result_seen_ns=glyph_seen))
+    report_frame = result_frame()
+    type_key("-k", "Return")
+    wait(lambda: launches() == ["report:verified argument"], "external desktop Exec from Enter")
+    wait(lambda: color(BACKGROUND), "return to hidden after hotkey Search")
+
+    tag = len(log())
+    pointer("abs 18 479")
+    enter = wait(lambda: line("pointer-enter", tag), "real pointer edge enter")
+    edge_seen = wait(visible_at, "edge reveals real native bar")
+    assert line("keyboard-enter", tag) is None, "edge dwell stole keyboard"
+    pointer("click left")
+    click = wait(lambda: line("pointer-start", tag), "first START click")
+    second = timeline(tag, "START gets real keyboard focus")
+    # Report is now the most recent result. Find Writer again, then click its
+    # actual rendered result; the second action must use the changed selection.
+    wait(lambda: result_frame() == report_frame, "START shows initial recent Report")
+    tag = len(log())
+    key_request = time.monotonic_ns()
+    type_key("w")
+    accepted, glyph_seen = wait(lambda: observed_change(report_frame, tag), "START search renders Writer")
+    assert result_frame() == writer
+    samples.append(dict(kind="START", edge_enter_ns=timestamp(enter), bar_seen_ns=edge_seen,
+                        click_ns=timestamp(click), search_focus_ns=timestamp(second),
+                        first_key_request_ns=key_request, first_key_accepted_ns=accepted, result_seen_ns=glyph_seen))
+    pointer("abs 360 461")
+    pointer("click left")
+    wait(lambda: launches() == ["report:verified argument", "writer:verified argument"],
+         "external desktop Exec from first result click")
+    pointer("abs 18 380")
+    wait(lambda: color(BACKGROUND), "return to hidden after pointer launch")
+    idle0 = idle_effort(bar.pid)
+    time.sleep(4)
+    idle1 = idle_effort(bar.pid)
+    diagnostics["hidden_idle"] = dict(begin=idle0, end=idle1, ticks_per_second=os.sysconf("SC_CLK_TCK"))
+    diagnostics["hidden_kib_4s_after_launches"] = metrics(bar.pid)
+    for i in range(repeats):
+        tag = len(log())
+        if i % 2:
+            pointer("abs 18 479")
+            enter = wait(lambda: line("pointer-enter", tag), "repeat edge enter")
+            visible = wait(visible_at, "repeat edge pixels")
+            assert line("keyboard-enter", tag) is None
+            pointer("click left")
+            click = wait(lambda: line("pointer-start", tag), "repeat START click")
+            sample = dict(kind="START", edge_enter_ns=timestamp(enter),
+                          bar_seen_ns=visible, click_ns=timestamp(click))
+        else:
+            requested = time.monotonic_ns()
+            type_key("-k", "F10")
+            intent = wait(lambda: line("hotkey-intent", tag), "repeat F10")
+            sample = dict(kind="F10", request_ns=requested, intent_ns=timestamp(intent),
+                          bar_seen_ns=wait(visible_at, "repeat F10 pixels"))
+        focused = timeline(tag, "repeat actual focus")
+        wait(lambda: result_frame() == writer, "repeat initial recent Writer")
+        tag = len(log())
+        key_request = time.monotonic_ns()
+        type_key("r")
+        accepted, glyph_seen = wait(lambda: observed_change(writer, tag), "repeat actual result pixels")
+        assert result_frame() == report_frame
+        sample.update(search_focus_ns=timestamp(focused), first_key_request_ns=key_request,
+                      first_key_accepted_ns=accepted,
+                      result_seen_ns=glyph_seen)
+        samples.append(sample)
+        type_key("-k", "Escape")
+        pointer("abs 18 380")
+        wait(lambda: color(BACKGROUND), "repeat Escape and hidden")
+    for _ in range(3 if early_f10 else 0):
+        tag = len(log())
+        request = time.monotonic_ns()
+        # One virtual keyboard and a prescribed delay. In particular do not
+        # wait for wl_keyboard.enter before submitting the first character.
+        type_key("-k", "F10", "-s", "33", "r")
+        intent = wait(lambda: line("hotkey-intent", tag), "early F10 binder")
+        focused = timeline(tag, "early F10 actual focus")
+        seen = wait(visible_at, "early F10 pixels")
+        accepted = None
+        observed = None
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline:
+            key = line("key", tag)
+            if key and "decoded=Letter('R')" in key:
+                accepted = timestamp(key)
+                if result_frame() == report_frame:
+                    observed = time.monotonic_ns()
+                    break
+            time.sleep(0.005)
+        diagnostics.setdefault("early_f10", []).append(dict(request_ns=request, intent_ns=timestamp(intent),
+            key_delay_requested_ms=33, bar_seen_ns=seen, search_focus_ns=timestamp(focused),
+            accepted_key_ns=accepted, result_seen_ns=observed, miss=observed is None))
+        type_key("-k", "Escape")
+        wait(lambda: color(BACKGROUND), "early F10 Escape returns hidden")
+    commits = [s for s in log().splitlines() if s.startswith("commit")]
+    assert len({line.split("surface=")[1] for line in commits}) == 1
+    diagnostics["output"]["integer_client_buffer_scales"] = sorted({
+        int(re.search(r" scale=(\d+)", line)[1]) for line in commits})
+    diagnostics.update(launches=launches(), single_surface=True, compositor="Sway/pixman",
+                       f10=f10, f10_first_keyboard_enter=first, pointer_enter=enter,
+                       start_click=click, start_first_keyboard_enter=second)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tools", type=pathlib.Path, required=True)
+    parser.add_argument("--binaries", type=pathlib.Path, required=True)
+    parser.add_argument("--report", type=pathlib.Path, required=True)
+    parser.add_argument("--output-percent", type=int, choices=(100, 125), default=100)
+    parser.add_argument("--repeat", type=int, choices=range(21), default=0,
+                        help="additional alternated F10/START input probes, not extra launches")
+    parser.add_argument("--early-f10", action="store_true", help="separate unpaced 33 ms first-key probe")
+    args = parser.parse_args()
+    diagnostics = {}
+    try:
+        # Keep socket paths short even in a deeply nested runner checkout.
+        with tempfile.TemporaryDirectory(prefix="rshell-shm-lab-", dir="/tmp") as tmp, ExitStack() as stack:
+            run(args.tools.resolve(), args.binaries.resolve(), pathlib.Path(tmp), stack, diagnostics, args.output_percent, args.repeat, args.early_f10)
+    except Exception as exc:
+        diagnostics["failure"] = str(exc)
+        raise
+    finally:
+        args.report.write_text(json.dumps(diagnostics, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    main()
