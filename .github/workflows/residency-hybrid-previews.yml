@@ -1,0 +1,88 @@
+name: RSHELL hidden bar live-preview retention
+on:
+  push:
+    branches: ["research/residency-budget/hybrid-ready"]
+permissions:
+  contents: read
+
+concurrency:
+  group: rshell-hidden-hybrid-preview-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preview:
+    if: ${{ contains(github.event.head_commit.message, '[hybrid-preview]') }}
+    name: Identical binary, controlled preview policy, same Wayland VM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CANDIDATE_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+        with:
+          enable_kvm: false
+      - name: Fetch pinned capture-capable Sway from the binary cache
+        run: |
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          echo "SWAY_PKGS=github:NixOS/nixpkgs/$rev" >> "$GITHUB_ENV"
+          nix build --no-link --max-jobs 0 \
+            "github:NixOS/nixpkgs/$rev#sway" "github:NixOS/nixpkgs/$rev#grim" \
+            "github:NixOS/nixpkgs/$rev#wayland-utils"
+      - name: Install system build and software-rendering dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev libwayland-dev \
+            libxkbcommon-dev libxcb1-dev libegl1 libvulkan1 mesa-vulkan-drivers \
+            vulkan-tools dbus-daemon fonts-dejavu-core
+      - name: Build exact diagnostic ELF and real Wayland fixtures
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          target="$RUNNER_TEMP/rshell-hybrid-preview"
+          cargo build --locked --release --target-dir "$target" -p start-menu \
+            --features residency-diagnostics --bin start-menu --example live-preview-target \
+            --example vpointer --example vkeyboard --example gridlines_tray
+          icd="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$icd"
+          echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
+          mkdir -p .rshell-hybrid-previews
+          (
+            cd "$target/release"
+            sha256sum start-menu examples/{live-preview-target,vpointer,vkeyboard,gridlines_tray}
+          ) | tee .rshell-hybrid-previews/binaries.sha256
+      - name: Measure hidden real-preview retention at 1x, 125% and 2x
+        run: |
+          export XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/rshell-preview-vulkan.XXXXXX")"
+          trap 'rmdir "$XDG_RUNTIME_DIR" 2>/dev/null || true' EXIT
+          release="$RUNNER_TEMP/rshell-hybrid-preview/release"
+          nix shell --max-jobs 0 "$SWAY_PKGS#sway" "$SWAY_PKGS#grim" "$SWAY_PKGS#wayland-utils" --command \
+            python3 -B scripts/bench_compact_preview.py --binary "$release/start-menu" \
+              --pointer "$release/examples/vpointer" --keyboard "$release/examples/vkeyboard" \
+              --tray "$release/examples/gridlines_tray" --fixture "$release/examples/live-preview-target" \
+              --app-sha "$CANDIDATE_SHA" --pairs 4 --scales 1 1.25 2 --cache-snapshot \
+              --out .rshell-hybrid-previews/hidden
+      - name: Check that the real live preview changes color without losing focus
+        if: ${{ !cancelled() }}
+        run: |
+          export XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/rshell-preview-vulkan.XXXXXX")"
+          trap 'rmdir "$XDG_RUNTIME_DIR" 2>/dev/null || true' EXIT
+          release="$RUNNER_TEMP/rshell-hybrid-preview/release"
+          test -x "$release/start-menu"
+          nix shell --max-jobs 0 "$SWAY_PKGS#sway" "$SWAY_PKGS#grim" "$SWAY_PKGS#wayland-utils" --command \
+            python3 -B scripts/ui_compact_preview.py --binary "$release/start-menu" \
+              --pointer "$release/examples/vpointer" --keyboard "$release/examples/vkeyboard" \
+              --fixture "$release/examples/live-preview-target" --app-sha "$CANDIDATE_SHA" --pairs 2 \
+              --out .rshell-hybrid-previews/live
+      - name: Preserve exact maps, retained bytes and Wayland frames
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: hybrid-thumbnails-${{ github.run_attempt }}
+          path: .rshell-hybrid-previews/
+          include-hidden-files: true
+          retention-days: 30
+          if-no-files-found: ignore
