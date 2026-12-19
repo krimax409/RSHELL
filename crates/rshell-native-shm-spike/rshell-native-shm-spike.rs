@@ -2,15 +2,14 @@
 #[allow(dead_code)]
 #[path = "../start-menu/src/apps.rs"]
 mod apps;
-#[allow(dead_code)]
-#[path = "../start-menu/src/icons.rs"]
-mod icons;
+use rshell_tray_core::icons;
 #[allow(dead_code)]
 #[path = "../start-menu/src/state.rs"]
 mod state;
 #[path = "../start-menu/src/search.rs"]
 mod search;
 mod native_catalog;
+mod native_tray;
 
 use std::{
     env,
@@ -199,6 +198,7 @@ struct Bar {
     runtime: PathBuf,
     action: PathBuf,
     catalog: Option<native_catalog::Catalog>,
+    tray: Option<native_tray::NativeTray>,
     ui: Ui,
     dirty: bool,
     trace: bool,
@@ -382,7 +382,17 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Bar {
                     && st.ui.visible && st.ui.editing && st.ui.inside
                     && (SEARCH_END..RESULT_END).contains(&st.ui.x)
                     && (0.0..HEIGHT as f64).contains(&st.ui.y) => st.submit(),
-                Hit::None => (),
+                Hit::None => {
+                    if st.ui.visible && st.ui.inside && !st.ui.editing
+                        && let Some(tray) = &mut st.tray
+                    {
+                        match tray.activate(st.width, st.ui.x, st.ui.y) {
+                            Ok(Some(id)) => st.report(format_args!("tray-activate request_id={id} serial={serial} t_ns={}", monotonic_ns())),
+                            Err(err) => st.failure = Some(err.to_string()),
+                            Ok(None) => {}
+                        }
+                    }
+                }
                 Hit::Start => {
                     st.report(format_args!("pointer-start serial={serial} t_ns={}", monotonic_ns()));
                     if st.catalog.is_some() {
@@ -605,6 +615,20 @@ impl Bar {
         self.ui.end_edit(Instant::now());
         self.dirty = true;
     }
+    fn drain_tray(&mut self) -> Result<()> {
+        if let Some(tray) = self.tray.as_mut() {
+            let (changed, activation) = tray.drain()?;
+            let revision = tray.revision;
+            if changed {
+                self.report(format_args!("tray-snapshot revision={revision} visible={} t_ns={}", self.ui.visible, monotonic_ns()));
+                self.dirty |= self.ui.visible;
+            }
+            if let Some(id) = activation {
+                self.report(format_args!("tray-terminal request_id={id} root=None t_ns={}", monotonic_ns()));
+            }
+        }
+        Ok(())
+    }
     fn draw(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
         if !self.dirty || self.width == 0 || self.pending_buffers >= 2 {
             return Ok(());
@@ -634,7 +658,7 @@ impl Bar {
             } else {
                 self.ui.selected().map(|(label, _)| label)
             };
-            file.write_all(&pixels(&self.ui, self.width, self.scale, result))?;
+            file.write_all(&render(&self.ui, self.width, self.scale, result, self.tray.as_ref()))?;
         }
         let pool = self.shm.create_pool(file.as_fd(), bytes as i32, qh, ());
         let buf = pool.create_buffer(
@@ -677,7 +701,12 @@ impl Bar {
         Ok(())
     }
 }
-fn pixels(ui: &Ui, logical_width: u32, scale: u32, result: Option<&str>) -> Vec<u8> {
+#[cfg(test)]
+fn pixels(ui: &Ui, logical_width:u32, scale:u32, result: Option<&str>) -> Vec<u8> {
+    render(ui, logical_width, scale, result, None)
+}
+
+fn render(ui: &Ui, logical_width: u32, scale: u32, result: Option<&str>, tray: Option<&native_tray::NativeTray>) -> Vec<u8> {
     let w = (logical_width * scale) as usize;
     let mut image = vec![0; w * (HEIGHT * scale) as usize * 4];
     let mut rect = |x: u32, y: u32, rw: u32, rh: u32, rgb: u32| {
@@ -724,6 +753,9 @@ fn pixels(ui: &Ui, logical_width: u32, scale: u32, result: Option<&str>) -> Vec<
         let bitmap_name: String = result.chars().take(24)
             .map(|c| if c.is_ascii_alphabetic() { c.to_ascii_uppercase() } else { ' ' }).collect();
         label(&mut rect, 335, 13, &bitmap_name);
+    }
+    if !ui.editing && let Some(tray) = tray {
+        tray.paint(logical_width, &mut rect);
     }
     image
 }
@@ -807,7 +839,7 @@ fn verify_peer(stream: &UnixStream, expected: i32) -> Result<()> {
     }
     Ok(())
 }
-fn poll_wayland(conn: &Connection, deadline: Option<Instant>, show: Option<&UnixDatagram>) -> Result<bool> {
+fn poll_wayland(conn: &Connection, deadline: Option<Instant>, show: Option<&UnixDatagram>, tray_fd: Option<i32>) -> Result<bool> {
     let timeout = deadline.map_or(-1, |d| {
         d.saturating_duration_since(Instant::now())
             .as_millis()
@@ -833,8 +865,9 @@ fn poll_wayland(conn: &Connection, deadline: Option<Instant>, show: Option<&Unix
             revents: 0,
         },
         libc::pollfd { fd: show.map_or(-1, AsRawFd::as_raw_fd), events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: tray_fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
     ];
-    // Negative fd is ignored in fixture mode; both sources block without polling at idle.
+    // Disabled sources use a negative fd; all others block until actual I/O or a UI deadline.
     let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
     if ready < 0 {
         let err = io::Error::last_os_error();
@@ -869,12 +902,13 @@ fn lab_connection(root: &Path, display: &str, pid: i32) -> Result<UnixStream> {
     Ok(stream)
 }
 
-fn run(catalog_mode: bool) -> Result<()> {
+fn run(catalog_mode: bool, tray_mode: bool) -> Result<()> {
     let root = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("missing lab runtime")?);
     let display = env::var("WAYLAND_DISPLAY")?;
     let pid: i32 = env::var("RSHELL_SHM_SPIKE_COMPOSITOR_PID")?.parse()?;
     let stream = lab_connection(&root, &display, pid)?;
     let catalog = catalog_mode.then(|| native_catalog::Catalog::from_lab(&root, &display)).transpose()?;
+    let tray = tray_mode.then(|| native_tray::NativeTray::from_lab(&root)).transpose()?;
     let show = if catalog_mode {
         use std::os::unix::fs::PermissionsExt as _;
         let path = root.join("native-show.sock");
@@ -924,6 +958,7 @@ fn run(catalog_mode: bool) -> Result<()> {
         keyboard_mode: layer::KeyboardInteractivity::None,
         action: root.join("action.sock"),
         catalog,
+        tray,
         runtime: root,
         ui: Ui::default(),
         dirty: false,
@@ -935,6 +970,7 @@ fn run(catalog_mode: bool) -> Result<()> {
     };
     loop {
         queue.dispatch_pending(&mut bar)?;
+        bar.drain_tray()?;
         if let Some(reason) = bar.failure.take() {
             return Err(reason.into());
         }
@@ -945,7 +981,7 @@ fn run(catalog_mode: bool) -> Result<()> {
         }
         bar.dirty |= bar.ui.tick(now);
         bar.draw(&qh)?;
-        if poll_wayland(&conn, bar.ui.next_deadline(), show.as_ref())?
+        if poll_wayland(&conn, bar.ui.next_deadline(), show.as_ref(), bar.tray.as_ref().map(native_tray::NativeTray::wake_fd))?
             && let Some(show) = &show
         {
             let mut datagram = [0; 16];
@@ -959,8 +995,9 @@ fn run(catalog_mode: bool) -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
-        [] => run(false),
-        [flag] if flag == "--catalog" => run(true),
+        [] => run(false, false),
+        [flag] if flag == "--catalog" => run(true, false),
+        [flag] if flag == "--catalog-tray" => run(true, true),
         [flag, runtime, display, pid] if flag == "--private-show" => {
             use std::os::unix::fs::FileTypeExt as _;
             let root = Path::new(runtime);
@@ -973,7 +1010,7 @@ fn main() -> Result<()> {
             UnixDatagram::unbound()?.send_to(b"show\n", socket)?;
             Ok(())
         }
-        _ => Err("expected --catalog or --private-show RUNTIME DISPLAY COMPOSITOR_PID".into()),
+        _ => Err("expected --catalog, --catalog-tray or --private-show RUNTIME DISPLAY COMPOSITOR_PID".into()),
     }
 }
 

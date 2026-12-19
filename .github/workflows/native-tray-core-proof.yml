@@ -1,0 +1,60 @@
+name: RSHELL isolated SNI transport proof
+on:
+  workflow_dispatch:
+  push:
+    branches: ["research/native-tray-core"]
+permissions:
+  contents: read
+
+jobs:
+  tray-core-proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Record input versions
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dbus-daemon dbus-bin
+          mkdir -p .rshell-tray-proof
+          {
+            git rev-parse HEAD
+            uname -a
+            lscpu | grep -E "Model name|^CPU\("
+            dbus-daemon --version
+            rustc -vV
+          } > .rshell-tray-proof/environment.txt
+      - name: Build transport and exact shared fixture without GPUI
+        run: |
+          cargo tree --locked -p rshell-tray-core > .rshell-tray-proof/dep-tree.txt
+          if grep -Ei 'gpui|wayland-client|wgpu|vulkan' .rshell-tray-proof/dep-tree.txt; then exit 1; fi
+          cargo test --locked -p rshell-tray-core
+          cargo clippy --locked -p rshell-tray-core --all-targets
+          cargo build --locked --release -p rshell-tray-core --examples
+          sha256sum target/release/examples/{sni_probe,gridlines_tray} > .rshell-tray-proof/elf.txt
+      - name: Same ELF same VM ABBA, four seconds each
+        run: |
+          set -o pipefail
+          failed=0
+          i=0
+          for mode in control transport transport control; do
+            i=$((i + 1))
+            python3 crates/rshell-tray-core/sni-proof.py \
+              --mode "$mode" --idle-seconds 4 --examples target/release/examples \
+              --report ".rshell-tray-proof/$i-$mode.json" 2>&1 \
+              | tee ".rshell-tray-proof/$i-$mode.log" || failed=1
+          done
+          exit "$failed"
+      - name: Save SNI evidence
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v7.0.1
+        if: always()
+        with:
+          name: isolated-sni-transport
+          path: .rshell-tray-proof/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30

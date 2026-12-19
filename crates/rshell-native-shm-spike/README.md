@@ -139,3 +139,31 @@ is intentionally sent after real keyboard enter; the observation is not a
 claim that earlier keys could not be lost. Bare smoke samples are not a
 paired p95 benchmark. The report also includes idle PSS/RSS four seconds
 after both launches and a confirmed hidden frame.
+
+### Private combined catalogue + shared SNI proof
+
+`--catalog-tray` keeps the same permanent Wayland layer as `--catalog`,
+but also uses the exact shared `rshell-tray-core` backend in-process. It
+requires the existing native catalogue fixture guard, and a connected
+`sni-bus` socket in that canonical private runtime, owned by the current
+UID and served by the explicitly expected private D-Bus PID. It never
+falls back to the real session bus. The same worker that queues tray
+events notifies a nonblocking fd; hidden NewIcon updates do not draw.
+The compositor event loop has no new periodic timer. The visual proof
+renders just the real 16×16 Item0 pixmap and sends one left Activate.
+It intentionally omits native DBusMenu/right-click, other SNI items,
+path icons, previews and production UX parity.
+
+Build the existing fixture without GPUI with
+`cargo build --locked --release -p rshell-tray-core --example gridlines_tray`.
+Run `smoke-catalog.py --catalog-tray-fixture /abs/path/to/gridlines_tray`
+for the combined trial, or add `--without-tray` for a matched control:
+the same build, private D-Bus and watcher run, but the client stays in
+`--catalog` without starting its SNI backend. With neither flag the
+standalone catalog-only smoke still works as before. Both keep real F10/START and checked private desktop actions.
+The combined case also checks a hidden NewIcon causes no commit, exact
+changed/restored SNI pixels, physical click serial and one external
+D-Bus activation count, and four seconds of post-use hidden idle with
+no child processes or further Wayland commits. Do not compare it with
+the software GPUI runtime or real hardware VRAM without a separate
+coordinated experiment.

@@ -14,6 +14,11 @@ from PIL import Image
 
 BACKGROUND = (0x21, 0x42, 0x63)
 BAR = (0x38, 0x66, 0xA8)
+TRAY_BOUNDS = "620,456 8x8"
+ORIGINAL_TRAY = (117, 194, 181)
+CHANGED_TRAY = (238, 40, 250)
+TRAY_DEST = "org.kde.StatusNotifierWatcher"
+TRAY_IFACE = "org.kde.StatusNotifierItem"
 
 
 def wait(f, description, timeout=5):
@@ -25,7 +30,7 @@ def wait(f, description, timeout=5):
     raise RuntimeError(f"timeout waiting for {description}")
 
 
-def run(tools, binaries, runtime, stack, diagnostics, output_percent, repeats, early_f10):
+def run(tools, binaries, runtime, stack, diagnostics, output_percent, repeats, early_f10, tray_fixture, without_tray):
     for folder in ("catalog", "catalog/applications", "home", "empty", "state", "state/rshell", "bin"):
         (runtime / folder).mkdir(mode=0o700)
     for app, display_name in (("report", "Report"), ("writer", "Writer")):
@@ -107,6 +112,7 @@ def run(tools, binaries, runtime, stack, diagnostics, output_percent, repeats, e
         background_argv = [tool("swaybg"), "-c", "#214263"]
     background, background_log = launch("background", background_argv)
 
+
     def capture(geometry=None):
         args = [tool("grim")]
         if geometry:
@@ -161,7 +167,42 @@ def run(tools, binaries, runtime, stack, diagnostics, output_percent, repeats, e
     actual_env = dict(env, PATH=str(runtime / "bin"), HOME=str(runtime / "home"),
                       XDG_DATA_HOME=str(runtime / "catalog"), XDG_DATA_DIRS=str(runtime / "empty"),
                       XDG_CONFIG_HOME=str(runtime / "empty"), XDG_STATE_HOME=str(runtime / "state"))
-    bar, bar_output = launch("bar", [executable, "--catalog"], actual_env)
+    with_tray = bool(tray_fixture and not without_tray)
+    diagnostics["mode"] = "catalog-tray" if with_tray else "catalog"
+    diagnostics["same_environment_private_sni_fixture"] = bool(tray_fixture)
+    def tray_call(method, *args):
+        return subprocess.check_output(
+            [tool("dbus-send"), f"--bus={bus_address}", "--print-reply", "--reply-timeout=2000",
+             f"--dest={TRAY_DEST}", "/Item0", f"{TRAY_IFACE}.{method}", *args],
+            env=env, stderr=subprocess.PIPE, text=True, timeout=3,
+        )
+    if tray_fixture:
+        bus_path = runtime / "sni-bus"
+        bus_address = f"unix:path={bus_path}"
+        bus, bus_log = launch("sni-bus", [tool("dbus-daemon"), "--session", "--nofork", f"--address={bus_address}"])
+        def socket_ready():
+            if bus.poll() is not None:
+                raise RuntimeError(os.pread(bus_log.fileno(), 4096, 0).decode())
+            return bus_path.is_socket()
+        wait(socket_ready, "strict private SNI D-Bus socket")
+        actual_env.update(DBUS_SESSION_BUS_ADDRESS=bus_address, RSHELL_SHM_SPIKE_DBUS_PID=str(bus.pid))
+        watcher_env = dict(env, DBUS_SESSION_BUS_ADDRESS=bus_address, GRIDLINES_PRIVATE_BUS="1")
+        fixture, fixture_log = launch("sni-fixture", [str(tray_fixture), "8", "--serve"], watcher_env)
+        def watcher_ready():
+            if fixture.poll() is not None:
+                raise RuntimeError(os.pread(fixture_log.fileno(), 4096, 0).decode())
+            try:
+                return "uint32 0" in tray_call("BenchActivations")
+            except subprocess.CalledProcessError:
+                return False
+        wait(watcher_ready, "registered private fixture before combined client")
+        refused = subprocess.run([executable, "--catalog-tray"],
+                                 env=dict(actual_env, RSHELL_SHM_SPIKE_DBUS_PID=str(os.getpid())),
+                                 timeout=2, capture_output=True)
+        assert refused.returncode != 0 and b"server peer" in refused.stderr
+        assert not (runtime / "native-show.sock").exists()
+        diagnostics["sni_rejected_wrong_dbus_pid"] = True
+    bar, bar_output = launch("bar", [executable, f"--{diagnostics['mode']}"], actual_env)
 
     def log():
         text = os.pread(bar_output.fileno(), 1000000, 0).decode(errors="replace")
@@ -229,7 +270,8 @@ def run(tools, binaries, runtime, stack, diagnostics, output_percent, repeats, e
                     involuntary_switches=int(status["nonvoluntary_ctxt_switches"]))
 
     def metrics(pid):
-        children = pathlib.Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+        children = {child for task in pathlib.Path(f"/proc/{pid}/task").iterdir()
+                    for child in (task / "children").read_text().split()}
         assert not children, f"unsettled child processes {children}"
         return {key.rstrip(":"): int(value.split()[0])
                 for key, value in (x.split(maxsplit=1) for x in pathlib.Path(
@@ -294,11 +336,44 @@ def run(tools, binaries, runtime, stack, diagnostics, output_percent, repeats, e
          "external desktop Exec from first result click")
     pointer("abs 18 380")
     wait(lambda: color(BACKGROUND), "return to hidden after pointer launch")
+    if with_tray:
+        wait(lambda: line("tray-snapshot revision=1"), "transport delivered initial actual SNI pixmap")
+        tag = len(log())
+        tray_call("BenchSetIcon", "boolean:true")
+        hidden_changed = wait(lambda: line("tray-snapshot revision=2 visible=false", tag),
+                              "hidden real SNI NewIcon updates retained state")
+        assert color(BACKGROUND, TRAY_BOUNDS), "hidden pixels changed after real NewIcon"
+        assert not line("commit", tag), "NewIcon triggered a hidden redraw"
+        pointer("abs 624 479")
+        tray_enter = wait(lambda: line("pointer-enter", tag), "tray edge reaches existing native layer")
+        wait(lambda: color(CHANGED_TRAY, TRAY_BOUNDS), "actual changed SNI pixmap RGB in first visible frame")
+        pointer("abs 624 460")
+        pointer("click left")
+        tray_click = wait(lambda: line("tray-activate request_id=1 ", tag), "first real left tray click")
+        assert int(re.search(r" serial=(\d+)", tray_click)[1]) > 0
+        terminal = wait(lambda: line("tray-terminal request_id=1 root=None ", tag),
+                        "matching terminal D-Bus Activate response")
+        assert "uint32 1" in tray_call("BenchActivations"), "fixture did not receive exactly one Activate"
+        tray_call("BenchSetIcon", "boolean:false")
+        visible_changed = wait(lambda: line("tray-snapshot revision=3 visible=true", tag),
+                               "visible real SNI NewIcon triggers native redraw")
+        wait(lambda: color(ORIGINAL_TRAY, TRAY_BOUNDS), "exact original SNI pixmap RGB restored")
+        diagnostics["sni"] = dict(hidden_new_icon=hidden_changed, reveal=tray_enter, click=tray_click,
+                                  terminal=terminal, visible_new_icon=visible_changed, fixture_activations=1,
+                                  rendered_rgb=[CHANGED_TRAY, ORIGINAL_TRAY])
+        pointer("abs 18 380")
+        wait(lambda: color(BACKGROUND) and color(BACKGROUND, TRAY_BOUNDS), "bar actually hidden after tray use")
+    idle_tag = len(log())
     idle0 = idle_effort(bar.pid)
     time.sleep(4)
     idle1 = idle_effort(bar.pid)
-    diagnostics["hidden_idle"] = dict(begin=idle0, end=idle1, ticks_per_second=os.sysconf("SC_CLK_TCK"))
+    assert not line("commit", idle_tag), "spurious Wayland commits during four-second settled hidden idle"
+    diagnostics["hidden_idle"] = dict(begin=idle0, end=idle1, ticks_per_second=os.sysconf("SC_CLK_TCK"),
+                                      wayland_commits=0, tree_processes=1, after_tray=with_tray)
     diagnostics["hidden_kib_4s_after_launches"] = metrics(bar.pid)
+    if tray_fixture and not with_tray:
+        assert not line("tray-snapshot"), "catalog-only control unexpectedly used SNI"
+        assert "uint32 0" in tray_call("BenchActivations")
     for i in range(repeats):
         tag = len(log())
         if i % 2:
@@ -375,14 +450,21 @@ def main():
     parser.add_argument("--repeat", type=int, choices=range(21), default=0,
                         help="additional alternated F10/START input probes, not extra launches")
     parser.add_argument("--early-f10", action="store_true", help="separate unpaced 33 ms first-key probe")
+    parser.add_argument("--catalog-tray-fixture", type=pathlib.Path,
+                        help="absolute compiled shared gridlines_tray binary; enables the private combined trial")
+    parser.add_argument("--without-tray", action="store_true",
+                        help="matched control: start identical private bus and fixture, but do not start tray in the client")
     args = parser.parse_args()
+    if args.without_tray and not args.catalog_tray_fixture:
+        parser.error("--without-tray requires --catalog-tray-fixture for a matched environment")
     diagnostics = {}
     try:
         # Keep socket paths short even in a deeply nested runner checkout.
         with tempfile.TemporaryDirectory(prefix="rshell-shm-lab-", dir="/tmp") as tmp, ExitStack() as stack:
             try:
                 run(args.tools.resolve(), args.binaries.resolve(), pathlib.Path(tmp), stack, diagnostics,
-                    args.output_percent, args.repeat, args.early_f10)
+                    args.output_percent, args.repeat, args.early_f10,
+                    args.catalog_tray_fixture.resolve() if args.catalog_tray_fixture else None, args.without_tray)
             except Exception:
                 if grab := diagnostics.get("_capture_failure"):
                     try:

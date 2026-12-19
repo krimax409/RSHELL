@@ -1,0 +1,14 @@
+[package]
+name = "rshell-tray-core"
+version = "0.1.0"
+license.workspace = true
+edition.workspace = true
+publish = false
+description = "Renderer-independent RSHELL StatusNotifierItem and DBusMenu transport"
+
+[dependencies]
+async-io = "2"
+futures = { version = "0.3.34", default-features = false, features = ["std", "executor"] }
+qoi = "0.4.1"
+serde = { version = "1.0.230", features = ["derive"] }
+zbus = { version = "5.19", default-features = false, features = ["async-io"] }
