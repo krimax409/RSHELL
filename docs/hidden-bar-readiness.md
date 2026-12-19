@@ -288,3 +288,50 @@ verification](https://github.com/krimax409/RSHELL/actions/runs/50467118528)
 checks actual first character at 100%, dual 125% primary and secondary,
 and rejects any trace of speculative preparation. That held-out replay
 does not rewrite the old three-arm measurements.
+
+### Held-out result: retain the ordinary launcher
+
+[Passed verification](https://github.com/krimax409/RSHELL/actions/runs/50467118528/artifacts/17302041702), exact implementation
+`385027a`: same release ELF on one Intel Xeon 6975P-C / Sway / software
+runner, both resident policies, six first and six repeat attempts per
+profile and policy. **Both accepted all 36 early first letters.** The
+hybrid recorded no speculative preparation. This is separate from the
+earlier EPYC three-arm run; do not compare absolute values across them.
+
+Times below are **p50/p95 in ms**: ordinary → selected hybrid.
+
+| Profile and wake | Edge → bar | Edge → first observed letter |
+| --- | ---: | ---: |
+| 1 screen, 100%, key at 16 ms, first | 97.0/97.2 → 97.0/97.2 | 150.1/150.3 → 150.3/150.4 |
+| 1 screen, 100%, key at 16 ms, repeat | 97.1/97.1 → 97.0/97.2 | 150.0/150.4 → 149.8/150.5 |
+| 2 screens, primary 125%, key at 33 ms, first | 99.2/99.5 → 99.5/99.8 | 168.3/169.8 → 168.7/169.2 |
+| 2 screens, primary 125%, key at 33 ms, repeat | 99.2/99.4 → 99.1/99.3 | 168.6/169.4 → 168.5/169.1 |
+| 2 screens, secondary 125%, key at 33 ms, first | 98.9/99.3 → 99.0/99.2 | 167.8/168.5 → 167.9/168.5 |
+| 2 screens, secondary 125%, key at 33 ms, repeat | 98.8/99.2 → 99.1/99.5 | 167.4/168.9 → 168.0/169.1 |
+
+Observed hybrid edge-to-bar p95 was **97.2–99.8 ms** in these three
+profiles. First-letter p95 was **150.4–150.5 ms** at 100% and
+**168.5–169.2 ms** at 125%, within 0.6 ms of the same-runner ordinary
+policy. The full 150 ms target is **not met**; the prepared policy's
+input loss does not reproduce. These are capture-observation upper
+bounds with six observations per cold/repeat subgroup, not guaranteed
+display latency.
+
+The following first-wake memory figures are medians, in MiB PSS/RSS.
+Wake peak is the median of sampled maxima. CPU values are percentages
+of one core, hidden idle / visible idle / active on the selected hybrid.
+This input fixture does not exercise the separate eight-window thumbnail
+retention workload.
+
+| Profile | Hidden, ordinary → hybrid | Hybrid visible | Hybrid wake peak | Hybrid CPU % |
+| --- | ---: | ---: | ---: | ---: |
+| 1 screen, 100%, key at 16 ms | 162.85/168.88 → 162.52/168.64 | 159.59/165.89 | 169.92/183.06 | 0.053/1.388/53.122 |
+| 2 screens, primary 125%, key at 33 ms | 167.53/174.47 → 166.63/173.56 | 170.36/177.43 | 185.67/203.59 | 0.038/1.625/66.657 |
+| 2 screens, secondary 125%, key at 33 ms | 168.59/175.53 → 168.47/175.39 | 170.94/177.86 | 183.78/201.69 | 0.045/0.088/65.627 |
+
+Recommendation: keep the ordinary resident launcher and optional
+background-thumbnail compaction. Keep the unmap/prepare path behind its
+second research flag rather than selling speed at the cost of the first
+key. Neither resident option establishes a 50 MiB floor. Hyprland blur
+rules, physical GPU/VRAM, mixed-DPI layouts and a physical scanout check
+were not measured in these jobs.
