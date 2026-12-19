@@ -5,13 +5,12 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: rshell-hidden-hybrid-preview-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   preview:
     if: ${{ contains(github.event.head_commit.message, '[hybrid-preview]') || contains(github.event.head_commit.message, '[hybrid-last-seen]') }}
+    concurrency:
+      group: rshell-hidden-hybrid-preview-${{ github.ref }}
+      cancel-in-progress: false
     name: Identical binary, controlled preview policy, same Wayland VM
     runs-on: ubuntu-24.04
     timeout-minutes: 45
