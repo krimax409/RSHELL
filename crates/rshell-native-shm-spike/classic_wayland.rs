@@ -1355,7 +1355,9 @@ impl Classic {
                     o.dirty |= o.visibility.shown;
                 }
             }
-        } else if wanted {
+        } else {
+            // Output removal can make `wanted` false before this iteration.
+            // Never leave an expired visible clock deadline in a hidden wait loop.
             self.clock = None;
         }
         if self.changed {
@@ -1379,11 +1381,20 @@ impl Classic {
     }
 
     fn draw(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
+        let bar_ready = |o: &Output| o.dirty && o.layer.configured();
+        let menu_ready = |m: &Menu| m.dirty && m.layer.configured() && m.pending < 2;
+        if !self.outputs.values().any(bar_ready) && !self.menu.as_ref().is_some_and(menu_ready) {
+            return self.draw_popup(qh);
+        }
         let source = self.data.snapshot();
         let pointer = self.pointer_at;
-        let targets = self
-            .tray
-            .entries()
+        let needs_tray = self
+            .outputs
+            .values()
+            .any(|o| bar_ready(o) && o.visibility.shown);
+        let targets = needs_tray
+            .then(|| self.tray.entries())
+            .unwrap_or_default()
             .iter()
             .enumerate()
             .map(|(i, item)| {
@@ -2068,7 +2079,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
                     if let SurfaceId::Bar(i) = id
                         && let Some(o) = st.outputs.get_mut(&i)
                     {
-                        o.lab_edge_ns = None;
+                        if let Some(enter_ns) = o.lab_edge_ns.take() {
+                            println!(
+                                "classic-dwell-abort enter_ns={enter_ns} leave_ns={}",
+                                monotonic_ns()
+                            );
+                        }
                         o.visibility.leave(now);
                     }
                     if let Some(p) = &mut st.popup {
@@ -2096,6 +2112,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
                     st.pointer_at = Some((id, x, y));
                     match id {
                         SurfaceId::Bar(i) => {
+                            if st
+                                .pending_popup
+                                .as_ref()
+                                .is_some_and(|p| p.output == i && !p.anchor.contains(x, y))
+                            {
+                                st.close_popup();
+                            }
                             if let Some(o) = st.outputs.get_mut(&i).filter(|o| o.visibility.shown) {
                                 // Redraw only on hover-cell transitions.
                                 let index =

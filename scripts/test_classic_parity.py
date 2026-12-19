@@ -76,6 +76,7 @@ class Parity(unittest.TestCase):
     def test_native_budgets_are_strict_and_do_not_hide_missing_samples(self):
         def row(pss, ms):
             return {"role": "native", "hidden": {"pss_kib_median_sampled": pss},
+                    "warm_hidden": {"pss_kib_median_sampled": pss},
                     "events": [{"lane": "START", "edge_request_ns": 10_000_000,
                                 "bar": {"capture_end_ns": 10_000_000 + ms * 1_000_000}}]}
         passing = native_budget([row(20 * 1024, 99)], 1, 1)
@@ -84,6 +85,11 @@ class Parity(unittest.TestCase):
         failing = native_budget([row(20 * 1024 + 1, 100)], 1, 1)
         self.assertFalse(failing["hidden_pss_kib"]["pass"])
         self.assertFalse(failing["edge_p95_ms"]["pass"])
+        after = row(12 * 1024, 80)
+        after["warm_hidden"] = {"pss_kib_median_sampled": 21 * 1024}
+        self.assertFalse(native_budget([after], 1, 1)["hidden_pss_kib"]["pass"])
+        del after["warm_hidden"]
+        self.assertFalse(native_budget([after], 1, 1)["hidden_pss_kib"]["pass"])
         missing = native_budget([row(None, 80)], 1, 2)
         self.assertFalse(missing["hidden_pss_kib"]["pass"])
         self.assertFalse(missing["edge_p95_ms"]["pass"])

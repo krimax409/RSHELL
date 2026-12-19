@@ -334,6 +334,40 @@ def tray_menu_action(lab, pointer, move, x, y, scale, bar):
         bench.write_json(path, proof)
 
 
+ABORTED_EDGE = re.compile(r"^classic-dwell-abort enter_ns=(\d+) leave_ns=(\d+)$", re.M)
+
+
+def short_edge_check(lab, move, edge, away, bar, start_in, native):
+    """Real pointer visits below dwell, followed by observation inside the hide deadline."""
+    attempts = []
+    for pause_ms in (20, 35, 20):
+        start = bench.monotonic()
+        move(*edge)
+        time.sleep(pause_ms / 1000)
+        move(*away)
+        end = bench.monotonic()
+        # If a brief visit accidentally revealed the bar, it stays revealed
+        # through this capture: even the proper hide timeout is 450 ms.
+        time.sleep(.105)
+        evidence = lab.run("grim", "-g", bar, "-", capture_output=True).stdout
+        seen = bench.monotonic()
+        attempts.append(dict(start_ns=start, submitted_leave_ns=end, capture_end_ns=seen,
+                             unexpected_bar=start_in(decode_png(evidence))))
+        (lab.directory / f"short-edge-{len(attempts)}.png").write_bytes(evidence)
+    observed = [(int(a), int(b)) for a,b in ABORTED_EDGE.findall(
+        (lab.directory / "daemon.log").read_text(errors="replace"))] if native else []
+    for p in attempts:
+        fits = [(a,b) for a,b in observed if p["start_ns"] <= a <= b <= p["capture_end_ns"]]
+        if len(fits) == 1:
+            p["wayland_dwell_ms"] = (fits[0][1] - fits[0][0]) / 1e6
+        p["submitted_dwell_ms"] = (p["submitted_leave_ns"] - p["start_ns"]) / 1e6
+        p["captured_before_hide"] = p["capture_end_ns"] - p["submitted_leave_ns"] < 450_000_000
+    return {"attempts": attempts, "pass": all(
+        not p["unexpected_bar"] and p["captured_before_hide"]
+        and 0 <= p.get("wayland_dwell_ms", 999 if native else p["submitted_dwell_ms"]) < 80
+        for p in attempts)}
+
+
 PRESENTED_EDGE = re.compile(r"^classic-edge-presentation clock=monotonic enter_ns=(\d+) present_ns=(\d+)(?: |$)", re.M)
 
 
@@ -428,12 +462,15 @@ def trial(args, arm, n, cfg):
             observed(lab, region["menu-badge"], lambda p: not paper(p))
             observed(lab, region["bar"], lambda p: not start_in(p))
 
-        hidden()
+        def settled_hidden():
+            hidden()
+            a = bench_proc.sample(group, exe.pid)
+            time.sleep(args.idle_s)
+            b = bench_proc.sample(group, exe.pid)
+            return bench.phase_metrics(a, b, [a, b])
+
+        result["hidden"] = settled_hidden()
         state_artifacts(lab, "hidden", whole)
-        a = bench_proc.sample(group, exe.pid)
-        time.sleep(args.idle_s)
-        b = bench_proc.sample(group, exe.pid)
-        result["hidden"] = bench.phase_metrics(a, b, [a, b])
         # First deliberate activation is recorded; later untimed coordinate
         # calibration cannot reduce the official cold request lifetime.
         requested = bench.monotonic()
@@ -508,6 +545,10 @@ def trial(args, arm, n, cfg):
                     bench.write_json(destination / "partial.json", result)
                 bench_input.key(lab, keys=["Escape", "Escape"])
                 hidden()
+        result["short_edge"] = short_edge_check(lab, move, edge, away, region["bar"], start_in, arm == "native")
+        bench.write_json(destination / "partial.json", result)
+        if not result["short_edge"]["pass"]:
+            raise RuntimeError("could not prove that a short genuine edge visit stays hidden")
         if args.sni_action:
             move(*edge)
             observed(lab, region["bar"], start_in)
@@ -520,9 +561,12 @@ def trial(args, arm, n, cfg):
             result["sni_menu"] = tray_menu_action(lab, pointer, move, x, y, args.scale, region["bar"])
             hidden()
             bench.write_json(destination / "partial.json", result)
+        # Do not let a cold hidden sample stand in for residency after fonts,
+        # launcher, application icons and real SNI state were touched.
+        result["warm_hidden"] = settled_hidden()
         if arm == "native":
             correlate_presentation(result, (lab.directory / "daemon.log").read_text(errors="replace"))
-            bench.write_json(destination / "partial.json", result)
+        bench.write_json(destination / "partial.json", result)
     return result
 
 
@@ -538,8 +582,9 @@ def summary(rows):
         summary["first_edge_submit_to_content_ms"] = bench.numeric_summary(
             (r["first_edge"]["capture_end_ns"] - r["first_edge"]["request_ns"]) / 1e6
             for r in rr if "first_edge" in r)
-        for k in ("pss_kib_median_sampled", "rss_kib_median_sampled", "cpu_tree_cores"):
-            summary["hidden." + k] = bench.numeric_summary(r.get("hidden", {}).get(k) for r in rr)
+        for phase in ("hidden", "warm_hidden"):
+            for k in ("pss_kib_median_sampled", "rss_kib_median_sampled", "cpu_tree_cores"):
+                summary[f"{phase}.{k}"] = bench.numeric_summary(r.get(phase, {}).get(k) for r in rr)
         for k in ("pss_kib", "rss_kib"):
             summary["visible." + k] = bench.numeric_summary(r.get("visible_sample", {}).get(k) for r in rr)
         for lane in ("START", "F10", "toggle"):
@@ -569,8 +614,11 @@ def summary(rows):
 def native_budget(rows, blocks, repeats):
     '''Missing measurements fail the budget instead of being treated as zero.'''
     native = [r for r in rows if r["role"] == "native"]
-    idle = [r.get("hidden", {}).get("pss_kib_median_sampled") for r in native]
-    measured_idle = [v for v in idle if isinstance(v, (int, float)) and math.isfinite(v) and v >= 0]
+    def measured_idle(phase):
+        values = [r.get(phase, {}).get("pss_kib_median_sampled") for r in native]
+        return [v for v in values if isinstance(v, (int, float)) and math.isfinite(v) and v >= 0]
+    initial = measured_idle("hidden")
+    warmed = measured_idle("warm_hidden")
     starts = [e for row in native for e in row.get("events", []) if e["lane"] == "START"]
     complete = [e for e in starts if not e.get("miss") and "edge_request_ns" in e
                 and "capture_end_ns" in e.get("bar", {})]
@@ -584,10 +632,10 @@ def native_budget(rows, blocks, repeats):
     expected_edges = blocks * repeats
     return {
         "source": "native whole-tree sampled smaps PSS and edge submission including dwell to Wayland presentation when correlated, otherwise to independently matched readback upper bound",
-        "hidden_pss_kib": {"samples": len(measured_idle), "expected": blocks,
-                           "worst": max(measured_idle, default=None), "limit": 20 * 1024,
-                           "pass": len(native) == len(measured_idle) == blocks
-                               and all(v <= 20 * 1024 for v in measured_idle)},
+        "hidden_pss_kib": {"startup_samples": len(initial), "warm_samples": len(warmed), "expected_each": blocks,
+                           "startup_worst": max(initial, default=None), "warm_worst": max(warmed, default=None),
+                           "limit": 20 * 1024, "pass": len(native) == len(initial) == len(warmed) == blocks
+                               and all(v <= 20 * 1024 for v in initial + warmed)},
         "edge_p95_ms": {**ranks, "expected": expected_edges, "limit_exclusive": 100,
                         "with_wayland_presentation": len(presented),
                         "with_readback_only": len(complete) - len(presented),
@@ -602,11 +650,15 @@ def visual_report(out, blocks, min_match, min_coverage):
         for state, crops in (("hidden", ["bar-all"]), ("bar", ["bar-all"]),
                              ("home", ["launcher-all", "search-field"]),
                              ("search", ["launcher-all", "search-field", "search-results"])):
+            try:
+                pair = [[read_png(out/f"block-{n:03}"/a/f"pair-{state}-{i}.png") for i in range(3)]
+                        for a in ("gpui", "native")]
+            except (OSError, ValueError) as err:
+                ret.extend(dict(block=n, state=state, crop=crop, error=str(err)) for crop in crops)
+                continue
             for crop in crops:
                 r = dict(block=n, state=state, crop=crop)
                 try:
-                    pair = [[read_png(out/f"block-{n:03}"/a/f"pair-{state}-{i}.png") for i in range(3)]
-                            for a in ("gpui", "native")]
                     r.update(visual_score(*pair, BASE_REGIONS[VISUAL_CROPS[crop]]))
                     r["passes_budget"] = (r["stable_coverage"] >= min_coverage and
                                           r["stable_match"] is not None and r["stable_match"] >= min_match)
