@@ -48,6 +48,8 @@ const REVEAL_DWELL: Duration = Duration::from_millis(80);
 const HIDE_DELAY: Duration = Duration::from_millis(450);
 /// How long a keyboard focus jump keeps an auto-hidden bar on screen.
 const PEEK_DURATION: Duration = Duration::from_millis(1600);
+// A failed configure must not keep an initial peek pending indefinitely.
+const INITIAL_PEEK_FRAME_TIMEOUT: Duration = Duration::from_secs(4);
 const TIP_DELAY: Duration = Duration::from_millis(500);
 const TIP_WARM: Duration = Duration::from_millis(800);
 /// The pointer rests on a taskbar icon this long before its preview card opens.
@@ -390,6 +392,8 @@ pub struct Bars {
     menu_open: bool,
     /// Keyboard focus jumps keep the bar up until this instant.
     peek_until: Option<Instant>,
+    /// Confirmed cold edge wake, held until a usable bar layout starts the ordinary peek timer.
+    initial_peek_until: Option<Instant>,
     /// Bumped on every peek so an older expiry timer cannot hide a newer peek.
     peek_gen: u64,
     /// Open popup menus; the bar stays up while any is open.
@@ -409,6 +413,17 @@ pub struct Bars {
 
 struct BarsGlobal(Entity<Bars>);
 impl Global for BarsGlobal {}
+
+/// Re-read installed UI objects in the same GPUI transaction as a sleep request.
+pub(crate) fn live_sleep_idle(cx: &App) -> bool {
+    if !crate::live_sleep::ready() || cx.displays().len() != 1 {
+        return false;
+    }
+    let Some(model) = global_bars(cx) else { return false };
+    let model = model.read(cx);
+    let [(_, bar)] = model.windows.as_slice() else { return false };
+    model.opening_windows.is_empty() && bar.read(cx).is_ok_and(|view| view.sleeper_idle(model, cx))
+}
 
 fn global_bars(cx: &App) -> Option<Entity<Bars>> {
     cx.try_global::<BarsGlobal>().map(|g| g.0.clone())
@@ -439,6 +454,7 @@ pub fn peek(cx: &mut App) {
     let Some(bars) = global_bars(cx) else { return };
     let deadline = Instant::now() + PEEK_DURATION;
     let generation = bars.update(cx, |b, cx| {
+        b.initial_peek_until = None;
         b.peek_until = Some(deadline);
         b.peek_gen += 1;
         cx.notify();
@@ -465,7 +481,7 @@ pub fn reload_config(cx: &mut App) {
 }
 
 /// Starts the bars on every output and everything that feeds them.
-pub fn start(shell: &Entity<Shell>, cx: &mut App) {
+pub fn start(shell: &Entity<Shell>, initial_peek: bool, cx: &mut App) {
     theme::load_fonts(cx);
     let config = BarConfig::load();
     MENU_MARGIN.store((if config.autohide { BAR_H } else { 0. }).to_bits(), Ordering::Relaxed);
@@ -501,6 +517,7 @@ pub fn start(shell: &Entity<Shell>, cx: &mut App) {
             clock_gen: 0,
             menu_open: false,
             peek_until: None,
+            initial_peek_until: initial_peek.then(|| Instant::now() + INITIAL_PEEK_FRAME_TIMEOUT),
             peek_gen: 0,
             holds: 0,
             tray: Vec::new(),
@@ -513,6 +530,17 @@ pub fn start(shell: &Entity<Shell>, cx: &mut App) {
         }
     });
     cx.set_global(BarsGlobal(bars.clone()));
+    if initial_peek {
+        let weak = bars.downgrade();
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(INITIAL_PEEK_FRAME_TIMEOUT).await;
+            let _ = weak.update(cx, |bars, cx| {
+                if bars.initial_peek_until.take().is_some() {
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
     sync_windows(&bars, cx);
     follow_hyprland(&bars, cx);
     follow_tray(&bars, cx);
@@ -857,6 +885,9 @@ fn tray_name(item: &TrayItem) -> String {
 /// Opens a bar on every output that has none and closes bars of removed outputs.
 fn sync_windows(bars: &Entity<Bars>, cx: &mut App) {
     let displays = cx.displays();
+    if crate::live_sleep::ready() && displays.len() != 1 {
+        crate::live_sleep::publish(false);
+    }
     let ids: Vec<DisplayId> = displays.iter().map(|d| d.id()).collect();
     let stale: Vec<WindowHandle<BarView>> = bars.update(cx, |b, cx| {
         let (keep, stale): (Vec<_>, Vec<_>) = b.windows.drain(..).partition(|(id, _)| ids.contains(id));
@@ -872,7 +903,7 @@ fn sync_windows(bars: &Entity<Bars>, cx: &mut App) {
         let bars = bars.read(cx);
         bars.windows.iter().map(|(id, _)| *id).chain(bars.opening_windows.iter().copied()).collect()
     };
-    let autohide = bars.read(cx).config.autohide;
+    let autohide = bars.read(cx).config.autohide || crate::live_sleep::speculative();
     for display in displays {
         let id = display.id();
         if open.contains(&id) {
@@ -1088,6 +1119,7 @@ impl Bars {
 enum Input {
     Full,
     Edge,
+    Suppressed,
 }
 
 impl Input {
@@ -1098,6 +1130,7 @@ impl Input {
         let height = match self {
             Self::Full => size.height,
             Self::Edge => px(HOT_EDGE).min(size.height),
+            Self::Suppressed => return None,
         };
         Some(Bounds {
             origin: point(px(0.), size.height - height),
@@ -1233,7 +1266,7 @@ impl BarView {
             model,
             display_id,
             wheel_target: None,
-            shown: !autohide,
+            shown: !autohide && !crate::live_sleep::speculative(),
             hovered: false,
             hover_gen: 0,
             armed: false,
@@ -1350,6 +1383,19 @@ impl BarView {
         .detach();
     }
 
+    fn sleeper_idle(&self, model: &Bars, cx: &App) -> bool {
+        model.snap.monitors.len() == 1
+            && model.config.autohide
+            && !self.shown && !self.hovered && !self.armed
+            && self.input.is_some_and(|(input, size)| input == Input::Edge && input.region(size).is_some())
+            && !model.menu_open && model.holds == 0 && !model.drawer_open && model.tray_menu.is_none()
+            && !model.peek_until.is_some_and(|until| until > Instant::now())
+            && !model.initial_peek_until.is_some_and(|until| until > Instant::now())
+            && self.preview.is_none() && self.preview_card.is_none() && self.live.is_none()
+            && !self.preview_held && self.tip.is_none()
+            && !popup::has_open_or_pending() && model.shell.read(cx).live_sleep_idle()
+    }
+
     fn monitor<'a>(&self, snap: &'a Snapshot, cx: &App) -> Option<&'a hypr::Monitor> {
         let origin = cx.displays().into_iter().find(|display| display.id() == self.display_id)?.bounds().origin;
         snap.monitors
@@ -1410,18 +1456,19 @@ impl BarView {
     /// Updates the bar visibility and the input region for the current state.
     fn settle(&mut self, fullscreen: bool, held: bool, window: &mut Window, cx: &mut Context<Self>) {
         let config = &self.model.read(cx).config;
-        let autohide = config.autohide;
+        let preparing = crate::live_sleep::speculative();
+        let autohide = config.autohide || preparing;
         if self.zone != Some(autohide) {
             window.set_exclusive_zone(px(if autohide { 0. } else { BAR_H }));
             self.zone = Some(autohide);
         }
-        let want = bar_shown(autohide, fullscreen, self.armed, held);
+        let want = !preparing && bar_shown(autohide, fullscreen, self.armed, held);
         if std::env::var_os("START_MENU_DEBUG").is_some() && want != self.shown {
             eprintln!("bar: shown -> {want} (autohide {autohide}, fullscreen {fullscreen}, armed {}, hovered {}, held {held})", self.armed, self.hovered);
         }
         self.shown = want;
 
-        let input = if want { Input::Full } else { Input::Edge };
+        let input = if preparing { Input::Suppressed } else if want { Input::Full } else { Input::Edge };
         let size = window.viewport_size();
         if self.input != Some((input, size)) {
             // An oversized layer can cover the entire output. Reassert the bar height
@@ -2069,13 +2116,39 @@ impl Render for BarView {
         let model = self.model.read(cx);
         let snap = model.snap.clone();
         let menu_open = model.menu_open;
-        let held = menu_open
+        let initial_peek = model.initial_peek_until.is_some_and(|until| until > Instant::now())
+            && cx.displays().len() == 1;
+        let held = menu_open || initial_peek
             || model.holds > 0
             || self.preview.is_some()
             || model.peek_until.is_some_and(|until| until > Instant::now());
         let monitor = self.monitor(&snap, cx).cloned();
         let fullscreen = monitor.as_ref().is_some_and(|m| snap.active_fullscreen_on(m));
         self.settle(fullscreen, held, window, cx);
+        if initial_peek && self.shown
+            && self.input.is_some_and(|(input, size)| input == Input::Full && input.region(size).is_some())
+        {
+            window.defer(cx, |_, cx| {
+                if global_bars(cx).is_some_and(|bars| bars.read(cx).initial_peek_until.is_some()) {
+                    // Start the full dwell-independent peek duration at usable layout, not process spawn.
+                    peek(cx);
+                }
+            });
+        }
+        if crate::live_sleep::active() {
+            let model = self.model.read(cx);
+            let one_output = snap.monitors.len() == 1 && cx.displays().len() == 1 && monitor.is_some();
+            let configured = self.input.is_some_and(|(input, size)| {
+                let check = if input == Input::Suppressed { Input::Edge } else { input };
+                check.region(size).is_some()
+            });
+            if (one_output && configured) || crate::live_sleep::ready() {
+                let idle = one_output && configured && self.sleeper_idle(model, cx);
+                if crate::live_sleep::needs_publish(idle) {
+                    window.defer(cx, move |_, _| crate::live_sleep::publish(idle));
+                }
+            }
+        }
 
         let root = div()
             .id("bar")

@@ -166,6 +166,7 @@ class Lab:
         self.directory, self.env, self.stack = directory, env, stack
         self.binary, self.size = binary, size
         self.services = {}
+        self.shutdown_argv = [str(binary), "quit"]
 
     def spawn(self, name, *command, pass_fds=()):
         if name in self.services:
@@ -196,7 +197,7 @@ class Lab:
         if proc is None or proc.poll() is not None or not is_socket(self.ipc):
             status = None if proc is None else proc.returncode
             raise RuntimeError(f"RSHELL daemon stopped before quit (exit {status})")
-        self.run(self.binary, "quit")
+        self.run(*self.shutdown_argv)
         if proc.wait(timeout=6) != 0 or self.ipc.exists():
             raise RuntimeError("quit did not shut down the daemon and unlink its socket")
 
@@ -205,7 +206,8 @@ class Lab:
 def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=None,
              pointer, keyboard, tray=None, tray_count=4, artifacts=None,
              defer_daemon=False, extra_apps=None, events=None, output_scale=1,
-             second_output=False, prepare_fixture=None):
+             second_output=False, prepare_fixture=None, keyboard_preload=False,
+             compositor_wrapper=None):
     if os.getuid() == 0:
         raise RuntimeError("run as a regular user; sway will not run as root")
     for tool in (binary, "sway", "grim", "dbus-daemon", pointer, keyboard, tray):
@@ -251,7 +253,14 @@ def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=N
                 lab = Lab(directory, env, stack, binary, size)
                 lab.spawn("dbus", "dbus-daemon", "--nofork", f"--config-file={bus}")
                 lab.wait("private D-Bus", lambda: is_socket(runtime / "bus"))
-                lab.spawn("sway", "sway", "--config", sway)
+                if compositor_wrapper is None:
+                    lab.spawn("sway", "sway", "--config", sway)
+                else:
+                    # Explicit private-lab adapter. Prepare before it forks
+                    # the fake Hyprland service; it must exec into Sway.
+                    if prepare_fixture is not None:
+                        prepare_fixture(lab, mock)
+                    lab.spawn("sway", *compositor_wrapper(lab, mock, sway))
                 display = lab.wait("private Wayland", lambda: next(
                     (path.name for path in runtime.glob("wayland-*") if DISPLAY.fullmatch(path.name)
                      and is_socket(path)), None))
@@ -279,9 +288,10 @@ def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=N
 
                 active_outputs = lab.wait("configured private Sway outputs", configured_outputs)
                 (directory / "configured-outputs.log").write_text(json.dumps(active_outputs) + "\n")
-                if prepare_fixture is not None:
-                    prepare_fixture(lab, mock)
-                lab.spawn("hypr", "python3", "-B", ROOT / "scripts/fake-hyprland.py", mock)
+                if compositor_wrapper is None:
+                    if prepare_fixture is not None:
+                        prepare_fixture(lab, mock)
+                    lab.spawn("hypr", "python3", "-B", ROOT / "scripts/fake-hyprland.py", mock)
                 fake = runtime / "hypr" / SIGNATURE / ".socket.sock"
                 lab.wait("mock Hyprland", lambda: is_socket(fake))
 
@@ -292,7 +302,8 @@ def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=N
                     lab.wait("virtual pointer", lambda: "vpointer: ready" in
                              (directory / "pointer.log").read_text())
                 keyboard_socket = directory / "keyboard.sock"
-                lab.spawn("keyboard", keyboard, keyboard_socket)
+                lab.spawn("keyboard", keyboard, keyboard_socket,
+                          *(("--preload-ascii",) if keyboard_preload else ()))
                 lab.wait("persistent virtual keyboard", lambda: is_socket(keyboard_socket))
                 if tray is not None:
                     # Do not wrap the daemon: it must be stopped/tested independently.

@@ -1,0 +1,53 @@
+# Experimental persistent native edge (not a replacement for RSHELL)
+Standalone, one-output Linux Wayland client with the same dependencies as
+the old residency-edge / live listener. Builds no RSHELL or GPU runtime and
+spawns no children. Only accepts a disposable private directory named
+`rshell-shm-lab-*` and requires the actual Wayland socket peer to be the
+expected test compositor (Linux SO_PEERCRED checks PID and UID).
+
+A single permanent overlay layer and surface with a fixed 40 logical px frame
+are created once. Its sparse transparent hidden buffer accepts input only
+in the lowest 2 px. Real pointer entry starts the ordinary 80 ms dwell; a
+brief brush cancels it. After dwell, actual CPU-rasterized pixels, a 40 px input
+region, and OnDemand keyboard focus are submitted in one commit on that
+same surface. It switches back after 450 ms out, stays put while editing,
+doesn't reserve desktop space, and doesn't create, replay, or share a
+Wayland pointer serial. A click delivered before reveal is not replayed.
+State is a bounded ASCII query, booleans, a deadline, and three static action
+records. One Wayland fd blocks until an event or actual dwell/hide deadline;
+no periodic timer. CPU buffer allocation is bounded to two pending immutable
+submissions, and uses integer output scale.
+
+START sends `show\n` to *the isolated fixture's* private `action.sock`;
+SEARCH accepts keyboard input from compositor-granted focus and filters SHOW,
+HIDE, or RELOAD; Enter sends the selected action to the same endpoint. The
+protocol words are RSHELL-compatible, but the spike intentionally cannot
+control the real RSHELL socket. Smoke verifies reception, not a GPUI menu
+opening. This does **not** implement GPUI UI parity, SNI/DBusMenu activation,
+settings, tasks, previews, launch, icons, app catalog, fractional DPI, multiple
+outputs or desktop input methods. Keyboard letters are US evdev only;
+no release, shortcut, repeat, keymap handling, or IME parity is claimed.
+Same layer/client is necessary but not sufficient for pixel continuity,
+correct rapid clicks, or coexistence with actual menu/tray popup grabs.
+
+## Run tests
+```sh
+cargo test --locked
+cargo build --locked --bin rshell-native-shm-spike --example vpointer
+python3 smoke-native.py --tools /usr/bin --binaries target/debug --report evidence.json
+```
+Headless Sway/Pixman, grim, wtype and Python Pillow required. vpointer is
+reused from the existing RSHELL UI lab. All tools get a separately created
+private runtime, input goes through a genuine compositor, and no existing
+display or application socket is used. Retain the report for individual
+samples, exact focus/click serial evidence, same layer surface identity,
+readback, and process PSS/RSS/idle ticks. Native trace is observed from
+the subprocess fd (an upper bound, not a compositor presentation timestamp).
+Screen-probe timing includes the grim request, compositor readback, process
+overhead and PNG decode; raw sub-100ms measurement on a given host requires
+evidence. The fixture launch/readback checks no visual flicker only at
+sampled points, not globally. Keep score separate from formal single-VM A/B.
+
+Current cloud sandbox could build and lint the client but disallowed
+opening the private Wayland socket before any real input/frame test. Do not
+interpret unit tests as compositor measurements.

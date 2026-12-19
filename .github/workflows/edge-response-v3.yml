@@ -1,0 +1,147 @@
+name: RSHELL isolated hidden wake A/B
+on:
+  push:
+    branches: ["research/edge-response-v3"]
+permissions:
+  contents: read
+
+concurrency:
+  group: rshell-edge-response-v3-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUST_BACKTRACE: "1"
+      BASE_SHA: ab01678548e328849db9110ec582e042ff2cca4e
+      CANDIDATE_SHA: ${{ github.sha }}
+      FULL: ${{ contains(github.event.head_commit.message, '[full-edge]') }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install system build, Wayland and software rendering dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev libwayland-dev \
+            libxkbcommon-dev libxcb1-dev libegl1 libvulkan1 mesa-vulkan-drivers \
+            sway grim wtype python3-pil vulkan-tools dbus-daemon fonts-dejavu-core
+          sway --version
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          test "$(git rev-parse "$BASE_SHA")" = "$BASE_SHA"
+          git worktree add --detach "$RUNNER_TEMP/rshell-edge-stock" "$BASE_SHA"
+      - name: Restore dependency downloads
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/registry/src
+          key: rshell-edge-registry-v1-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Check protocol, CLI, statistics and fixture isolation
+        run: |
+          mkdir -p .rshell-wake
+          git rev-parse "$BASE_SHA" "$CANDIDATE_SHA" | tee .rshell-wake/sources.txt
+          rustc -vV > .rshell-wake/rustc.txt
+          python3 -B scripts/test_ui_lab.py
+          python3 -B scripts/test_bench_live_edge_gate.py
+          python3 -B scripts/test_bench_github.py
+          python3 -B scripts/bench_live_edge_gate.py --help
+          cargo test --locked --manifest-path crates/rshell-live-sleeper/Cargo.toml \
+            --target-dir "$RUNNER_TEMP/rshell-sidecars"
+          cargo test --locked --manifest-path crates/rshell-live-sleeper/Cargo.toml \
+            --target-dir "$RUNNER_TEMP/rshell-sidecars" -- --ignored
+          cargo test --locked --manifest-path crates/rshell-native-shm-spike/Cargo.toml \
+            --target-dir "$RUNNER_TEMP/rshell-sidecars"
+      - name: Native SHM proof of concept (not application parity)
+        id: native
+        continue-on-error: true
+        run: |
+          side="$RUNNER_TEMP/rshell-sidecars"
+          cargo build --locked --release --manifest-path crates/rshell-native-shm-spike/Cargo.toml \
+            --target-dir "$side" --bin rshell-native-shm-spike --example vpointer
+          count=8; if [ "$FULL" = true ]; then count=24; fi
+          /usr/bin/python3 -B crates/rshell-native-shm-spike/smoke-native.py \
+            --tools /usr/bin --binaries "$side/release" --count "$count" \
+            --report "$PWD/.rshell-wake/native-only.json" 2>&1 | tee .rshell-wake/native.log
+      - name: Build exact release control, candidate, and shared probes
+        run: |
+          set -o pipefail
+          target="$RUNNER_TEMP/rshell-gpui"
+          side="$RUNNER_TEMP/rshell-sidecars"
+          cargo build --locked --release --target-dir "$target" -p start-menu --bin start-menu \
+            --example vpointer --example vkeyboard --example gridlines_tray
+          install -m755 "$target/release/start-menu" "$RUNNER_TEMP/rshell-guarded"
+          cargo build --locked --release --target-dir "$target" --manifest-path \
+            "$RUNNER_TEMP/rshell-edge-stock/Cargo.toml" -p start-menu --bin start-menu
+          install -m755 "$target/release/start-menu" "$RUNNER_TEMP/rshell-stock"
+          cargo build --locked --release --manifest-path crates/rshell-live-sleeper/Cargo.toml \
+            --target-dir "$side" --bin rshell-live-sleeper
+          cmp -s "$RUNNER_TEMP/rshell-stock" "$RUNNER_TEMP/rshell-guarded" && exit 1
+          sha256sum "$RUNNER_TEMP/rshell-stock" "$RUNNER_TEMP/rshell-guarded" \
+            "$side/release/rshell-live-sleeper" > .rshell-wake/elf.txt
+      - name: Same VM repeated edge and launcher, exact search glyph and tray
+        id: crossover
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          vulkaninfo --summary > .rshell-wake/vulkan.txt 2>&1 || true
+          /usr/bin/python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          path = Path(os.environ["RUNNER_TEMP"])
+          stock, worker = str(path / "rshell-stock"), str(path / "rshell-guarded")
+          side = str(path / "rshell-sidecars/release/rshell-live-sleeper")
+          def arm(mode, dwell=80):
+              return dict(launch=[side, worker], hotkey=[worker, "toggle"],
+                          live_guard=True, expect_off=mode != "hot",
+                          env={"RSHELL_LIVE_SLEEP_POLICY": mode,
+                               "RSHELL_LIVE_SLEEP_DWELL_MS": str(dwell),
+                               "RSHELL_LIVE_SLEEP_TRACE": "1"})
+          core = {"stock": dict(launch=[stock, "daemon"], hotkey=[stock, "toggle"]),
+                  "control80": arm("control"), "direct80": arm("direct"),
+                  "early80": arm("early"), "direct60": arm("direct",60),
+                  "direct40": arm("direct",40), "hot80": arm("hot")}
+          if os.environ["FULL"] != "true":
+              core = {k:core[k] for k in ("control80","direct80","early80","hot80")}
+          early = {k:core[k] for k in ("control80","direct80","early80","hot80")}
+          for name, cfg in [("arms",core), ("first-key-arms",early)]:
+              Path(f".rshell-wake/{name}.json").write_text(json.dumps(cfg, indent=2))
+          PY
+          opts=(--compositor-wrapper "$PWD/scripts/rshell-live-lab-compositor.py"
+                --pointer "$RUNNER_TEMP/rshell-gpui/release/examples/vpointer"
+                --keyboard "$RUNNER_TEMP/rshell-gpui/release/examples/vkeyboard"
+                --tray "$RUNNER_TEMP/rshell-gpui/release/examples/gridlines_tray")
+          if [ "$FULL" = true ]; then
+            python3 -B scripts/bench_live_edge_gate.py "${opts[@]}" --config .rshell-wake/arms.json \
+              --pairs 4 --repeats 5 --brush-ms 15 --brush-ms 35 --brush-ms 55 --brush-ms 75 \
+              --out .rshell-wake/crossover
+          else
+            python3 -B scripts/bench_live_edge_gate.py "${opts[@]}" --config .rshell-wake/arms.json \
+              --pairs 2 --repeats 2 --brush-ms 15 --brush-ms 55 --idle-s 2 \
+              --out .rshell-wake/crossover
+          fi
+      - name: Early first-key check on the same VM
+        if: ${{ !cancelled() && env.FULL == 'true' && steps.crossover.outcome != 'skipped' }}
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          python3 -B scripts/bench_live_edge_gate.py --config .rshell-wake/first-key-arms.json \
+            --compositor-wrapper "$PWD/scripts/rshell-live-lab-compositor.py" \
+            --pointer "$RUNNER_TEMP/rshell-gpui/release/examples/vpointer" \
+            --keyboard "$RUNNER_TEMP/rshell-gpui/release/examples/vkeyboard" --idle-s 2 \
+            --pairs 2 --repeats 3 --first-key-delay-ms 33 --out .rshell-wake/early-input
+      - name: Save actual bytes, clock samples, CPU, frame and input diagnostics
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: isolated-edge-crossover
+          path: .rshell-wake/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30

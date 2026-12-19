@@ -198,6 +198,13 @@ thread_local! {
     static POPUPS: RefCell<PopupState> = RefCell::new(PopupState::new());
 }
 
+pub(crate) fn has_open_or_pending() -> bool {
+    POPUPS.with(|state| {
+        let state = state.borrow();
+        !state.open.is_empty() || !state.pending.is_empty()
+    })
+}
+
 /// Closes every open menu and cancels every in-flight popup request.
 pub fn close_all(cx: &mut App) {
     let (open, pending) = POPUPS.with(|state| {

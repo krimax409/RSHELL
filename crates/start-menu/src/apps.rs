@@ -457,6 +457,11 @@ fn with_app_env(mut cmd: Command, working_dir: Option<&str>) -> Command {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
     cmd.current_dir(working_dir.unwrap_or(&home))
         .env_remove("LD_LIBRARY_PATH")
+        .env_remove("RSHELL_LIVE_SLEEP_DIR")
+        .env_remove("RSHELL_LIVE_SLEEP_SUPERVISOR_PID")
+        .env_remove("RSHELL_LIVE_SLEEP_HYPRLAND_PID")
+        .env_remove("RSHELL_LIVE_SLEEP_INITIAL_INTENT")
+        .env_remove("RSHELL_LIVE_SLEEP_SPECULATIVE")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

@@ -1,0 +1,162 @@
+"""Private one-output Wayland smoke, never connects to an inherited session."""
+import argparse, io, json, os, pathlib, re, select, socket, statistics, subprocess, tempfile, time
+from contextlib import ExitStack
+from PIL import Image
+
+def wait(fn, timeout=4):
+    until = time.monotonic() + timeout
+    while time.monotonic() < until:
+        result = fn()
+        if result is not None and result is not False:
+            return result
+        time.sleep(.005)
+    raise RuntimeError(f"timeout: {fn!r}")
+
+def probe(bin_dir, binaries, runtime, stack, count):
+    env = {k:v for k,v in os.environ.items() if not k.startswith(("WAYLAND_", "WLR_", "SWAY", "XDG_", "DISPLAY", "DBUS_", "I3SOCK"))}
+    env.update(XDG_RUNTIME_DIR=str(runtime), WLR_BACKENDS="headless", WLR_RENDERER="pixman", WLR_HEADLESS_OUTPUTS="1", WLR_LIBINPUT_NO_DEVICES="1")
+    def tool(name):
+        return str(bin_dir / name)
+    def spawn(name, argv, **kwargs):
+        log = stack.enter_context((runtime / f"{name}.log").open("w+"))
+        proc = subprocess.Popen(argv, env=env, stderr=log, **kwargs)
+        def reap():
+            if proc.poll() is None: proc.terminate()
+            try: proc.wait(timeout=2)
+            except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+        stack.callback(reap)
+        return proc, log
+    config = runtime / "sway.conf"
+    config.write_text("xwayland disable\noutput HEADLESS-1 mode 640x480\ninput type:keyboard xkb_layout us\n")
+    sway, sway_log = spawn("sway", [tool("sway"), "--config", str(config)])
+    def display():
+        if sway.poll() is not None:
+            sway_log.seek(0)
+            raise RuntimeError(sway_log.read())
+        return next((p.name for p in runtime.glob("wayland-*") if re.fullmatch(r"wayland-\d+",p.name) and p.is_socket()), None)
+    env.update(WAYLAND_DISPLAY=wait(display), RSHELL_SHM_SPIKE_COMPOSITOR_PID=str(sway.pid), RSHELL_SHM_SPIKE_TRACE="1")
+    pipe = runtime / "pointer.pipe"
+    os.mkfifo(pipe)
+    pointer, log = spawn("pointer", [str(binaries / "examples/vpointer"), str(pipe), "640", "480"])
+    wait(lambda: "vpointer: ready" in (runtime / "pointer.log").read_text())
+    fifo = os.open(pipe, os.O_WRONLY | os.O_NONBLOCK)
+    stack.callback(os.close, fifo)
+    def input_(command):
+        os.write(fifo, (command+"\n").encode())
+    input_("abs 30 380")
+    keyboard, _ = spawn("keyboard", [tool("wtype"), "-s", "60000"])
+    action = stack.enter_context(socket.socket(socket.AF_UNIX))
+    action.bind(str(runtime / "action.sock"))
+    action.listen()
+    action.settimeout(2)
+    bar, _ = spawn("bar", [str(binaries / "rshell-native-shm-spike")], stdout=subprocess.PIPE)
+    assert bar.stdout is not None
+    os.set_blocking(bar.stdout.fileno(), False)
+    buffered = b""
+    trace = []
+    def pump():
+        nonlocal buffered
+        if not select.select([bar.stdout], [], [], 0)[0]:
+            return
+        buffered += os.read(bar.stdout.fileno(), 16384)
+        while b"\n" in buffered:
+            line, buffered = buffered.split(b"\n", 1)
+            trace.append((time.monotonic_ns(), line.decode()))
+    def next_line(prefix, since=0):
+        pump()
+        if bar.poll() is not None:
+            raise RuntimeError((runtime / "bar.log").read_text())
+        return next(((ts, line) for ts,line in trace[since:] if line.startswith(prefix)), None)
+    def cmd_received():
+        with action.accept()[0] as peer:
+            return peer.makefile("r").readline().strip()
+    def snap():
+        png = subprocess.check_output([tool("grim"), "-g", "8,445 1x1", "-"], env=env, stderr=subprocess.DEVNULL, timeout=2)
+        return Image.open(io.BytesIO(png)).convert("RGB").getpixel((0,0))
+    def seen(color):
+        return snap() == color
+    hidden = wait(lambda: next_line("commit visible=false"))[1]
+    expected_surface = hidden.split("surface=")[1]
+    def metrics():
+        proc = pathlib.Path("/proc") / str(bar.pid)
+        stats = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+        maps = {}
+        for line in (proc / "smaps_rollup").read_text().splitlines():
+            if line.startswith(("Pss:", "Rss:")):
+                k, n, _ = line.split()
+                maps[k[:-1] + "_kib"] = int(n)
+        maps["cpu_ticks"] = int(stats[11]) + int(stats[12])
+        return maps
+    idle_before = metrics()
+    time.sleep(1)
+    idle_after = metrics()
+    bg = snap()
+    expected = (0x38,0x66,0xa8)
+    assert bg != expected, bg
+    # Short contact must never reveal or dispatch.
+    input_("abs 18 479")
+    wait(lambda: next_line("pointer-enter"))
+    input_("abs 18 380")
+    time.sleep(.11)
+    assert snap() == bg and next_line("commit visible=true") is None
+    commit_ms, pixel_ms, click_ms, shown_metrics = [], [], [], []
+    for _ in range(count):
+        pump()
+        since = len(trace)
+        edge = time.monotonic_ns()
+        input_("abs 18 479")
+        def frame():
+            pump()
+            matches = seen(expected)
+            now = time.monotonic_ns()
+            pump()
+            return now if matches else None
+        pixel = wait(frame)
+        ts, commit = wait(lambda: next_line("commit visible=true", since))
+        assert commit.split("surface=")[1] == expected_surface
+        stamp = time.monotonic_ns()
+        input_("click left")
+        assert cmd_received() == "show"
+        click_ms.append((time.monotonic_ns()-stamp)/1e6)
+        _, event = wait(lambda: next_line("pointer-start serial=", since))
+        assert int(event.rsplit("=",1)[1]) > 0
+        commit_ms.append((ts-edge)/1e6)
+        pixel_ms.append((pixel-edge)/1e6)
+        shown_metrics.append(metrics())
+        input_("abs 18 380")
+        wait(lambda: next_line("commit visible=false", since))
+        wait(lambda: seen(bg))
+    # One real pointer click plus one R and one Enter, no retries.
+    pump()
+    since = len(trace)
+    input_("abs 130 479")
+    wait(lambda: seen(expected))
+    input_("click left")
+    wait(lambda: next_line("pointer-search serial=", since))
+    wait(lambda: next_line("keyboard-enter serial=", since))
+    subprocess.run([tool("wtype"), "r", "-k", "Return"], env=env, check=True, timeout=2)
+    assert cmd_received() == "reload"
+    wait(lambda: next_line("key serial=", since))
+    def stats(x):
+        return {"n": len(x), "median": round(statistics.median(x),3), "p95_nearest_rank": round(sorted(x)[(95*len(x)+99)//100 - 1],3), "samples": [round(v,3) for v in x]}
+    return {"edge_to_commit_trace_upper_bound_ms":stats(commit_ms), "edge_to_grim_readback_upper_bound_ms":stats(pixel_ms), "click_to_fixture_ipc_ms":stats(click_ms), "same_surface":expected_surface, "first_click_verified":count, "short_contact_cancelled":True, "search_pointer_keyboard_focus_single_shot":"reload", "idle_start_1s":idle_before, "idle_end_1s":idle_after, "proc_clk_tck":os.sysconf("SC_CLK_TCK"), "shown_process_metrics":shown_metrics, "trace":trace}
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--tools", type=pathlib.Path, required=True)
+    p.add_argument("--binaries", type=pathlib.Path, required=True)
+    p.add_argument("--count", type=int, default=20)
+    p.add_argument("--report", type=pathlib.Path, required=True)
+    args = p.parse_args()
+    with tempfile.TemporaryDirectory(prefix="rshell-shm-lab-") as directory, ExitStack() as stack:
+        root = pathlib.Path(directory)
+        try:
+            result = probe(args.tools.resolve(), args.binaries.resolve(), root, stack,args.count)
+        except Exception:
+            for log in root.glob("*.log"):
+                print(log.name, log.read_text())
+            raise
+        args.report.write_text(json.dumps(result, indent=2)+"\n")
+        print(json.dumps({k:v for k,v in result.items() if k != "trace"}, indent=2))
+if __name__ == "__main__":
+    main()

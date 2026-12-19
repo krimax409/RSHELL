@@ -34,6 +34,7 @@ pub enum Command {
     /// Briefly reveal the auto-hidden bar (keyboard focus jumps).
     Peek,
     Quit,
+    SleepIfIdle,
     /// Re-read the bar config.
     Reload,
 }
@@ -58,6 +59,7 @@ impl Command {
             Self::Hide => "hide",
             Self::Peek => "peek",
             Self::Quit => "quit",
+            Self::SleepIfIdle => "sleep-if-idle",
             Self::Reload => "reload",
         }
     }
@@ -111,6 +113,9 @@ pub(crate) fn runtime_dir() -> io::Result<PathBuf> {
 }
 
 pub fn socket_path() -> io::Result<PathBuf> {
+    if let Some(path) = crate::live_sleep::socket_path() {
+        return Ok(path);
+    }
     let dir = runtime_dir()?;
     let display = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".into());
     if display.is_empty() || display.contains('/') || display.contains('\0') {
@@ -301,11 +306,16 @@ pub fn send_wait(cmd: Command, timeout: Duration) -> Result<(), SendError> {
 }
 
 fn handle_client(mut stream: UnixStream, tx: &UnboundedSender<Command>) {
-    if stream.set_write_timeout(Some(SERVER_WRITE_TIMEOUT)).is_err() {
+    if !crate::live_sleep::allows_client(&stream) || stream.set_write_timeout(Some(SERVER_WRITE_TIMEOUT)).is_err() {
         return;
     }
     let Ok(line) = read_line(&mut stream, MAX_LINE_BYTES, SERVER_READ_TIMEOUT) else { return };
-    let Some(cmd) = Command::parse(&line) else { return };
+    let cmd = if crate::live_sleep::active() && line == "sleep-if-idle\n" {
+        Command::SleepIfIdle
+    } else {
+        let Some(cmd) = Command::parse(&line) else { return };
+        cmd
+    };
     if tx.unbounded_send(cmd).is_ok() {
         let _ = stream.write_all(ACK);
     }
@@ -407,6 +417,16 @@ mod tests {
         handle_client(daemon, &tx);
         assert_eq!(rx.try_recv().expect("queued command"), Command::Show);
         assert_eq!(read_line(&mut client, 16, ACK_READ_TIMEOUT).expect("ack").as_bytes(), ACK);
+    }
+
+    #[test]
+    fn sleep_command_is_not_public() {
+        let (mut client, daemon) = UnixStream::pair().expect("socket pair");
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        client.write_all(b"sleep-if-idle\n").expect("write command");
+        handle_client(daemon, &tx);
+        assert!(Command::parse("sleep-if-idle").is_none());
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
