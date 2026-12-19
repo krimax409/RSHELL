@@ -210,6 +210,11 @@ pub struct Shell {
 }
 
 impl Shell {
+    pub(crate) fn live_sleep_idle(&self) -> bool {
+        self.menu.is_none()
+            && !self.visibility.desired && self.visibility.opening.is_none()
+    }
+
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     pub fn reclaim_heap(&mut self, delay: Duration, cx: &App) {
         let timer = cx.background_executor().timer(delay);

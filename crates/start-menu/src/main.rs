@@ -18,6 +18,7 @@ mod bar;
 mod capture;
 mod hypr;
 mod icons;
+mod live_sleep;
 mod player;
 mod popup;
 mod power;
@@ -112,6 +113,14 @@ fn main() {
         Cli::Command(cmd) => (env_no_bar, Some(cmd)),
     };
 
+    let initial_intent = match live_sleep::init(no_bar, command.is_some()) {
+        Ok(intent) => intent,
+        Err(err) => {
+            eprintln!("start-menu: live sleeper rejected: {err}");
+            std::process::exit(2);
+        }
+    };
+
     let mut retry_cmd = None;
     match command {
         Some(cmd) => {
@@ -156,7 +165,8 @@ fn main() {
         }
         _ => {}
     }
-    let show_now = matches!(command, Some(Command::Toggle | Command::Show));
+    let show_now = matches!(command, Some(Command::Toggle | Command::Show))
+        || initial_intent.is_some_and(live_sleep::InitialIntent::opens_launcher);
 
     let (tx, mut rx) = futures::channel::mpsc::unbounded();
     if let Err(err) = ipc::listen(tx) {
@@ -181,7 +191,10 @@ fn main() {
             let shell = cx.new(|_| ui::Shell::new());
             ui::reload_catalog(&shell, show_now, cx);
             if !no_bar {
-                bar::start(&shell, cx);
+                bar::start(&shell, initial_intent == Some(live_sleep::InitialIntent::Peek), cx);
+            }
+            if let Some(intent) = initial_intent {
+                live_sleep::acknowledge_initial_intent(intent);
             }
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             shell.update(cx, |shell, cx| shell.reclaim_heap(Duration::from_secs(1), cx));
@@ -189,10 +202,12 @@ fn main() {
                 while let Some(cmd) = rx.next().await {
                     let quit = cx.update(|cx| match cmd {
                         Command::Toggle => {
+                            live_sleep::commit_preparation();
                             ui::toggle(&shell, cx);
                             false
                         }
                         Command::Show => {
+                            live_sleep::commit_preparation();
                             ui::show(&shell, cx);
                             false
                         }
@@ -201,6 +216,7 @@ fn main() {
                             false
                         }
                         Command::Peek => {
+                            live_sleep::commit_preparation();
                             bar::peek(cx);
                             false
                         }
@@ -209,10 +225,37 @@ fn main() {
                             false
                         }
                         Command::Quit => true,
+                        Command::SleepIfIdle => bar::live_sleep_idle(cx),
                     });
+                    if cmd == Command::SleepIfIdle && !quit {
+                        live_sleep::refuse_sleep();
+                        continue;
+                    }
                     if quit {
-                        if !cx.background_spawn(async { state::State::flush(Duration::from_millis(1500)) }).await {
+                        let flushed = cx.background_spawn(async { state::State::flush(Duration::from_millis(1500)) }).await;
+                        if !flushed {
                             eprintln!("start-menu: state save failed or timed out");
+                            if cmd == Command::SleepIfIdle {
+                                live_sleep::refuse_sleep();
+                                continue;
+                            }
+                        }
+                        if cmd == Command::SleepIfIdle {
+                            // New pointer/menu activity can arrive while state is being flushed.
+                            // Commit to exit in the same UI update that rechecks live state.
+                            let asleep = cx.update(|cx| {
+                                if !bar::live_sleep_idle(cx) {
+                                    return false;
+                                }
+                                ipc::cleanup();
+                                cx.quit();
+                                true
+                            });
+                            if asleep {
+                                return;
+                            }
+                            live_sleep::refuse_sleep();
+                            continue;
                         }
                         break;
                     }
@@ -280,10 +323,10 @@ fn tray_dump() {
         while menus.len() < expected_menus && Instant::now() < menus_deadline {
             let remaining = menus_deadline.saturating_duration_since(Instant::now());
             match recv_tray_event(&mut events_rx, remaining).await {
-                Some(tray::TrayEvent::Menu { request_id, key: _, root }) => {
+                Some(tray::TrayEvent::Menu { request_id, key: _, root: Some(root) }) => {
                     menus.insert(request_id, root);
                 }
-                Some(tray::TrayEvent::Items(_)) => {}
+                Some(tray::TrayEvent::Menu { root: None, .. } | tray::TrayEvent::Items(_)) => {}
                 None => break,
             }
         }

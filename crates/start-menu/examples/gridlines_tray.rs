@@ -21,6 +21,7 @@ impl Watcher {
 struct Item {
     index: usize,
     changed: bool,
+    activations: u32,
 }
 
 #[zbus::interface(name = "org.kde.StatusNotifierItem")]
@@ -57,6 +58,14 @@ impl Item {
             })
             .collect();
         vec![(16, 16, pixels)]
+    }
+
+    fn activate(&mut self, _x: i32, _y: i32) {
+        self.activations += 1;
+    }
+
+    fn bench_activations(&self) -> u32 {
+        self.activations
     }
 
     // The benchmark uses the fixture's private bus to exercise the tray's real refresh path.
@@ -98,7 +107,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     // Keep the trailing item when going from one to eight icons: it should not move.
     for i in NAMES.len() - count..NAMES.len() {
         let path = format!("/Item{i}");
-        builder = builder.serve_at(path.clone(), Item { index: i, changed: false })?;
+        builder = builder.serve_at(path.clone(), Item { index: i, changed: false, activations: 0 })?;
         keys.push(format!("{BUS}{path}"));
     }
     let _service = builder.serve_at("/StatusNotifierWatcher", Watcher(keys))?.build().await?;

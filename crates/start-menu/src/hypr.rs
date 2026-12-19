@@ -36,7 +36,7 @@ fn validate_instance_signature(sig: &str) -> std::io::Result<()> {
 /// The private Hyprland socket directory `$XDG_RUNTIME_DIR/hypr/<signature>`. Fails closed
 /// instead of falling back to `/tmp`; the directory must be owned by the current user and
 /// not writable by group or other.
-fn socket_dir() -> std::io::Result<PathBuf> {
+pub(crate) fn socket_dir() -> std::io::Result<PathBuf> {
     let runtime = runtime_dir()?;
     let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").map_err(|_| {
         std::io::Error::other(

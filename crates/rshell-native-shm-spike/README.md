@@ -1,0 +1,88 @@
+# Experimental persistent native edge (not a replacement for RSHELL)
+Standalone, one-output Linux Wayland client with the same dependencies as
+the old residency-edge / live listener. Builds no RSHELL or GPU runtime and
+spawns no children. Only accepts a disposable private directory named
+`rshell-shm-lab-*` and requires the actual Wayland socket peer to be the
+expected test compositor (Linux SO_PEERCRED checks PID and UID).
+
+A single permanent overlay layer and surface with a fixed 40 logical px frame
+are created once. Its sparse transparent hidden buffer accepts input only
+in the lowest 2 px. Real pointer entry starts the ordinary 80 ms dwell; a
+brief brush cancels it. After dwell, actual CPU-rasterized pixels, a 40 px input
+region, and keyboard focus only after a deliberate Search click are submitted in one commit on that
+same surface. It switches back after 450 ms out, stays put while editing,
+doesn't reserve desktop space, and doesn't create, replay, or share a
+Wayland pointer serial. A click delivered before reveal is not replayed.
+State is a bounded ASCII query, booleans, a deadline, and three static action
+records. One Wayland fd blocks until an event or actual dwell/hide deadline;
+no periodic timer. CPU buffer allocation is bounded to two pending immutable
+submissions, and uses integer output scale.
+
+START sends `show\n` to *the isolated fixture's* private `action.sock`;
+SEARCH accepts keyboard input from compositor-granted focus and filters SHOW,
+HIDE, or RELOAD; Enter sends the selected action to the same endpoint. The
+protocol words are RSHELL-compatible, but the spike intentionally cannot
+control the real RSHELL socket. Smoke verifies reception, not a GPUI menu
+opening. This does **not** implement GPUI UI parity, SNI/DBusMenu activation,
+settings, tasks, previews, launch, icons, app catalog, fractional DPI, multiple
+outputs or desktop input methods. It honors the compositor’s XKB keymap and
+modifiers, then accepts ASCII letters for its small command vocabulary;
+no shortcut, repeat, compose, or IME parity is claimed.
+Same layer/client is necessary but not sufficient for pixel continuity,
+correct rapid clicks, or coexistence with actual menu/tray popup grabs.
+
+## Run tests
+```sh
+cargo test --locked
+cargo build --locked --bin rshell-native-shm-spike --example vpointer
+python3 smoke-native.py --tools /usr/bin --binaries target/debug --report evidence.json
+```
+Headless Sway/Pixman, grim, wtype, libxkbcommon development files, and Python Pillow required. vpointer is
+reused from the existing RSHELL UI lab. All tools get a separately created
+private runtime, input goes through a genuine compositor, and no existing
+display or application socket is used. Retain the report for individual
+samples, exact focus/click serial evidence, same layer surface identity,
+readback, and process PSS/RSS/idle ticks. Native trace is observed from
+the subprocess fd (an upper bound, not a compositor presentation timestamp).
+Screen-probe timing includes the grim request, compositor readback, process
+overhead and PNG decode; raw sub-100ms measurement on a given host requires
+evidence. The fixture launch/readback checks no visual flicker only at
+sampled points, not globally. Keep score separate from formal single-VM A/B.
+
+Current cloud sandbox could build and lint the client but disallowed
+opening the private Wayland socket before any real input/frame test. Do not
+interpret unit tests as compositor measurements.
+
+For the pixel proof also install `swaybg`. The test calibrates an explicit
+solid #214263 Wayland background before starting the bar; a single grim crop
+covers a control pixel outside the layer and a target pixel inside START.
+On failure the report contains the recent RGB samples and native monotonic
+pointer/commit/buffer trace; neighboring .probe.png and .output.png files
+preserve the last comparison and a best-effort full screencopy. A restored
+background is required after every hidden commit, and every reveal still
+requires the first actual Wayland click without retry.
+
+Repeated identical role configures are acknowledged without scheduling a
+redraw. Keyboard interactivity stays off while hidden or showing the
+ordinary bar, becomes exclusive only after a real Search click, and is
+released after selection, Escape or actual focus loss. The smoke checks
+zero extra commits in settled hidden and visible idle, no focus before
+Search, same-surface activation, a one-click/one-key-sequence search and
+focus release. Even on a later failure the JSON keeps completed START
+click/hide timings separately from Search.
+
+The focus smoke also needs `foot` (and an installed monospace font). A
+floating `rshell-proof-focus` terminal at the top of the private Sway
+output is a real xdg-toplevel outside the bar/probe. Its raw PTY must
+receive exactly `a` before Search, `b` after selecting RELOAD, and `c`
+after cancelling a separate Search with Escape. Tests require the same
+Sway tree container to regain focus and actual compositor keyboard
+delivery: there is no scripted focus restoration or click on the terminal.
+
+While Search is active, a compositor keyboard leave may be immediately
+followed by enter on the same surface when a keyboard/keymap changes. A
+single 18 ms event-loop deadline permits the matching enter without
+discarding the query; actual sustained focus loss cancels Search. It is
+not a periodic timer, accepts no keys while unfocused, and does not
+delay explicit Enter/Escape teardown. The smoke distinguishes a transient
+leave from the actual leave after the keyboard mode is released.

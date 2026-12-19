@@ -21,6 +21,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import sys
 import threading
 import time
@@ -88,6 +89,7 @@ schedule = None
 initial = None
 state = {}
 batch = {"running": False, "sent": 0, "snapshot_after_burst": False}
+prebound = None
 
 
 def cleanup(*_):
@@ -109,13 +111,28 @@ runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "")
 sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
 try:
     base, root, sockets = resolve_instance(runtime_dir, sig)
-    if os.path.exists(root):
-        raise ValueError(f"instance root already exists: {root}")
+    if sys.argv[2:3] == ["--prebound"] and len(sys.argv) == 5:
+        mode = os.lstat(root)
+        if not stat.S_ISDIR(mode.st_mode) or mode.st_uid != os.geteuid() or stat.S_IMODE(mode.st_mode) != 0o700:
+            raise ValueError("prebound sockets require our private instance directory")
+        prebound = []
+        for path, number in zip(sockets.values(), sys.argv[3:], strict=True):
+            srv = socket.socket(fileno=int(number))
+            meta = os.lstat(path)
+            if (srv.family != socket.AF_UNIX or srv.type != socket.SOCK_STREAM
+                    or not srv.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+                    or srv.getsockname() != path or meta.st_uid != os.geteuid()
+                    or not stat.S_ISSOCK(meta.st_mode)):
+                raise ValueError("wrong prebound listener")
+            prebound.append(srv)
+    elif len(sys.argv) != 2 or os.path.exists(root):
+        raise ValueError(f"instance root already exists or arguments are invalid: {root}")
     with open(sys.argv[1]) as f:
         state = json.load(f)
 except (ValueError, OSError, json.JSONDecodeError) as err:
     sys.exit(f"refusing: {err}")
-os.makedirs(root)
+if prebound is None:
+    os.makedirs(root)
 owns_root = True
 schedule = state.get("events")
 initial = copy.deepcopy(state) if schedule is not None else None
@@ -205,23 +222,31 @@ def reply(cmd):
         return "unknown request"
 
 
-def serve_requests():
-    path = os.path.join(root, ".socket.sock")
+def server(index, name):
+    if prebound is not None:
+        return prebound[index]
     srv = socket.socket(socket.AF_UNIX)
-    srv.bind(path)
+    srv.bind(sockets[name])
     srv.listen(16)
+    return srv
+
+
+def serve_requests():
+    srv = server(0, ".socket.sock")
     while True:
         conn, _ = srv.accept()
         with conn:
-            data = conn.recv(65536).decode()
-            conn.sendall(reply(data.strip()).encode())
+            try:
+                data = conn.recv(65536)
+                # The guarded worker also connects solely to verify SO_PEERCRED.
+                if data:
+                    conn.sendall(reply(data.decode().strip()).encode())
+            except (ConnectionError, UnicodeDecodeError):
+                continue
 
 
 def serve_events():
-    path = os.path.join(root, ".socket2.sock")
-    srv = socket.socket(socket.AF_UNIX)
-    srv.bind(path)
-    srv.listen(16)
+    srv = server(1, ".socket2.sock")
     while True:
         conn, _ = srv.accept()
         conn.settimeout(0.1)
