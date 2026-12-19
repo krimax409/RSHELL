@@ -11,6 +11,7 @@ use std::time::Duration;
 use futures::future::{Either, select};
 
 use zbus::zvariant::OwnedValue;
+pub use rshell_tray_core::media_state::{Command, State};
 
 const DEST: &str = "org.mpris.MediaPlayer2.spotify";
 const PATH: &str = "/org/mpris/MediaPlayer2";
@@ -26,55 +27,6 @@ async fn within<T>(timeout: Duration, operation: impl Future<Output = T>) -> Opt
         Either::Left((result, _)) => Some(result),
         Either::Right(_) => None,
     }
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct State {
-    pub playing: bool,
-    pub can_play: bool,
-    pub can_pause: bool,
-    pub can_next: bool,
-    pub can_previous: bool,
-    pub title: String,
-    pub artist: String,
-}
-
-impl State {
-    /// Merges the properties a PropertiesChanged signal carries. Metadata arrives as a
-    /// whole a{sv} value; the rest are plain strings and booleans.
-    pub fn apply(&mut self, changed: &HashMap<String, OwnedValue>) {
-        if let Some(value) = changed.get("PlaybackStatus")
-            && let Ok(status) = <&str>::try_from(value)
-        {
-            self.playing = status == "Playing";
-        }
-        self.can_play = boolean(changed, "CanPlay").unwrap_or(self.can_play);
-        self.can_pause = boolean(changed, "CanPause").unwrap_or(self.can_pause);
-        self.can_next = boolean(changed, "CanGoNext").unwrap_or(self.can_next);
-        self.can_previous = boolean(changed, "CanGoPrevious").unwrap_or(self.can_previous);
-
-        // Metadata is a complete replacement property, not a patch: fields omitted by a
-        // new track must be cleared instead of keeping the previous track's values.
-        let Some(metadata) = changed.get("Metadata") else { return };
-        let Ok(cloned) = metadata.try_clone() else { return };
-        let Ok(metadata) = HashMap::<String, OwnedValue>::try_from(cloned) else { return };
-        self.title = metadata.get("xesam:title").and_then(text).unwrap_or_default().to_string();
-        self.artist = metadata.get("xesam:artist").and_then(artists).unwrap_or_default();
-    }
-}
-
-fn boolean(properties: &HashMap<String, OwnedValue>, key: &str) -> Option<bool> {
-    properties.get(key).and_then(|value| bool::try_from(value).ok())
-}
-
-fn text(value: &OwnedValue) -> Option<&str> {
-    <&str>::try_from(value).ok()
-}
-
-fn artists(value: &OwnedValue) -> Option<String> {
-    let cloned = value.try_clone().ok()?;
-    let names = Vec::<String>::try_from(cloned).ok()?;
-    Some(names.join(", "))
 }
 
 pub struct Player {
@@ -130,39 +82,6 @@ impl Player {
 
     pub fn connection(&self) -> &zbus::Connection {
         &self.conn
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Command {
-    PlayPause,
-    Next,
-    Previous,
-}
-
-impl Command {
-    /// Whether the player currently advertises this command as available. The UI uses
-    /// the same check for the disabled look and for gating clicks.
-    pub fn available(self, state: &State) -> bool {
-        match self {
-            Self::PlayPause => {
-                if state.playing {
-                    state.can_pause
-                } else {
-                    state.can_play
-                }
-            }
-            Self::Next => state.can_next,
-            Self::Previous => state.can_previous,
-        }
-    }
-
-    fn method(self) -> &'static str {
-        match self {
-            Self::PlayPause => "PlayPause",
-            Self::Next => "Next",
-            Self::Previous => "Previous",
-        }
     }
 }
 

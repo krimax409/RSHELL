@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - 'ci-lab/native-feature-*'
+      - 'ci-lab/native-center-system-*'
   pull_request:
     paths:
       - ".github/workflows/classic-parity.yml"
@@ -58,6 +59,7 @@ jobs:
       NATIVE_MOTION_AB: ${{ inputs.native_motion_ab }}
       DEFAULT_GATE: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
       FEATURE_ONLY: ${{ github.event_name == 'push' }}
+      CENTER_ONLY: ${{ startsWith(github.ref, 'refs/heads/ci-lab/native-center-system-') }}
       OLD_NATIVE_SHA: b7258cf7801e08d85dedb569ba2c779aae41f401
       CARGO_INCREMENTAL: "0"
     steps:
@@ -521,7 +523,7 @@ jobs:
           retention-days: 30
       - name: Build genuine private input-method and preview target clients
         id: feature-clients
-        if: ${{ !cancelled() && env.DEFAULT_GATE == 'true' && env.NATIVE_SHA != '' && steps.gpui-build.outcome == 'success' }}
+        if: ${{ !cancelled() && env.DEFAULT_GATE == 'true' && env.CENTER_ONLY != 'true' && env.NATIVE_SHA != '' && steps.gpui-build.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -555,11 +557,35 @@ jobs:
               --ime-peer "$RUNNER_TEMP/classic-helpers/ime-peer" --preview-target "$helpers/live-preview-target" \
               --out .classic-parity/native-feature-proof --cases ime notifications tray preview preview-static
       - name: Publish real native feature logs and screenshots
-        if: ${{ always() && env.DEFAULT_GATE == 'true' }}
+        if: ${{ always() && env.DEFAULT_GATE == 'true' && env.CENTER_ONLY != 'true' }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: native-classic-feature-proof
           path: .classic-parity/native-feature-proof/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30
+      - name: System and Tasks with real Wayland frames and private proc fixtures
+        if: ${{ !cancelled() && env.CENTER_ONLY == 'true' && steps.gpui-build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          pkgs="github:NixOS/nixpkgs/$rev"
+          helpers="$RUNNER_TEMP/classic-gpui/release/examples"
+          nix shell --max-jobs 0 "$pkgs#sway" "$pkgs#grim" "$pkgs#wayland-utils" --command \
+            python3 -B scripts/ui_classic_center_smoke.py \
+              --cli "$RUNNER_TEMP/classic-default/bin/start-menu" \
+              --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --out .classic-center-proof
+      - name: Publish Center System and Tasks frames and event receipts
+        if: ${{ always() && env.CENTER_ONLY == 'true' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-classic-center-system-proof
+          path: |
+            .classic-center-proof/
+            .classic-parity/sources.txt
+            .classic-parity/default-nix-closure.txt
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 30
