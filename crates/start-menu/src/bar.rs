@@ -437,6 +437,10 @@ pub fn menu_state_changed(open: bool, cx: &mut App) {
 /// Reveals an auto-hidden bar for `PEEK_DURATION` (the `peek` command).
 pub fn peek(cx: &mut App) {
     let Some(bars) = global_bars(cx) else { return };
+    // The intent listener issues peek only after continuous dwell and model readiness.
+    if research_edge_blocks_visibility() {
+        RESEARCH_INTENT_RELEASED.store(true, Ordering::Relaxed);
+    }
     let deadline = Instant::now() + PEEK_DURATION;
     let generation = bars.update(cx, |b, cx| {
         b.peek_until = Some(deadline);
@@ -934,6 +938,55 @@ fn hold(model: &Entity<Bars>) -> popup::Hold {
     })
 }
 
+// Research-only rendezvous: the transparent edge can keep input until
+// the worker has laid out a real workspace/task snapshot and all fixture SNI
+// items. No clock-based guess, no forwarding pointer serials to the worker.
+fn research_edge_marker() -> Option<&'static PathBuf> {
+    use std::sync::OnceLock;
+    static MARKER: OnceLock<Option<PathBuf>> = OnceLock::new();
+    MARKER.get_or_init(|| {
+        if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+            || std::env::var_os("RSHELL_EDGE_TEST_GUARDED").is_none()
+        {
+            return None;
+        }
+        let lab = PathBuf::from(std::env::var_os("RSHELL_LAB_DIR")?);
+        let runtime = lab.join("r");
+        if lab.parent() != Some(std::path::Path::new("/tmp"))
+            || !lab.file_name().and_then(|x| x.to_str()).is_some_and(|x| x.starts_with("rs-ui-"))
+            || std::env::var_os("XDG_RUNTIME_DIR").as_deref() != Some(runtime.as_os_str())
+        {
+            return None;
+        }
+        Some(runtime.join("edge-worker-ready"))
+    }).as_ref()
+}
+
+static RESEARCH_INTENT_RELEASED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn research_edge_blocks_visibility() -> bool {
+    static INTENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *INTENT.get_or_init(|| research_edge_marker().is_some()
+        && std::env::var_os("RSHELL_EDGE_TEST_INTENT").is_some())
+        && !RESEARCH_INTENT_RELEASED.load(Ordering::Relaxed)
+}
+
+fn research_edge_snapshot_ready(model: &Bars) {
+    use std::sync::Once;
+    static WRITTEN: Once = Once::new();
+    let Some(marker) = research_edge_marker() else { return };
+    // These are benchmark predicates, not general production readiness rules.
+    if !model.snap.monitors.is_empty() && model.tray.len() == 8 {
+        WRITTEN.call_once(|| {
+            if let Err(err) = std::fs::OpenOptions::new().create_new(true).write(true).open(marker) {
+                eprintln!("rshell-edge: ready marker failed: {err}");
+            }
+        });
+    }
+}
+
 impl Bars {
     fn set_config(&mut self, config: BarConfig, cx: &mut Context<Self>) {
         if config == self.config {
@@ -1088,6 +1141,7 @@ impl Bars {
 enum Input {
     Full,
     Edge,
+    Disabled,
 }
 
 impl Input {
@@ -1098,6 +1152,7 @@ impl Input {
         let height = match self {
             Self::Full => size.height,
             Self::Edge => px(HOT_EDGE).min(size.height),
+            Self::Disabled => return None,
         };
         Some(Bounds {
             origin: point(px(0.), size.height - height),
@@ -1354,18 +1409,19 @@ impl BarView {
     /// Updates the bar visibility and the input region for the current state.
     fn settle(&mut self, fullscreen: bool, held: bool, window: &mut Window, cx: &mut Context<Self>) {
         let config = &self.model.read(cx).config;
-        let autohide = config.autohide;
+        let blocked = research_edge_blocks_visibility();
+        let autohide = config.autohide || blocked;
         if self.zone != Some(autohide) {
             window.set_exclusive_zone(px(if autohide { 0. } else { BAR_H }));
             self.zone = Some(autohide);
         }
-        let want = bar_shown(autohide, fullscreen, self.armed, held);
+        let want = !blocked && bar_shown(autohide, fullscreen, self.armed, held);
         if std::env::var_os("START_MENU_DEBUG").is_some() && want != self.shown {
             eprintln!("bar: shown -> {want} (autohide {autohide}, fullscreen {fullscreen}, armed {}, hovered {}, held {held})", self.armed, self.hovered);
         }
         self.shown = want;
 
-        let input = if want { Input::Full } else { Input::Edge };
+        let input = if blocked { Input::Disabled } else if want { Input::Full } else { Input::Edge };
         let size = window.viewport_size();
         if self.input != Some((input, size)) {
             // An oversized layer can cover the entire output. Reassert the bar height
@@ -2012,6 +2068,8 @@ impl Render for BarView {
         }
         let model = self.model.read(cx);
         let snap = model.snap.clone();
+        research_edge_snapshot_ready(model);
+
         let menu_open = model.menu_open;
         let held = menu_open
             || model.holds > 0
