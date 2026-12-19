@@ -889,9 +889,18 @@ fn poll_wayland(conn: &Connection, deadline: Option<Instant>, show: Option<&Unix
             return Err(err.into());
         }
     }
-    if fds[0].revents & libc::POLLIN != 0 {
-        read.read()?;
-    } else if fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+    let wayland_events = fds[0].revents;
+    if wayland_events & libc::POLLIN != 0 {
+        match read.read() {
+            Ok(_) => {}
+            // Readable can still mean a partial message, or only an internally
+            // handled wl_display event (e.g. delete_id after buffer destruction).
+            Err(wayland_client::backend::WaylandError::Io(err))
+                if err.kind() == io::ErrorKind::WouldBlock => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    if wayland_events & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
         return Err("compositor disconnected".into());
     }
     Ok(fds[1].revents & libc::POLLIN != 0)
@@ -1080,6 +1089,101 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use wayland_client::protocol::wl_callback;
+
+    #[derive(Default)]
+    struct Callbacks(Vec<u32>);
+
+    impl Dispatch<wl_callback::WlCallback, ()> for Callbacks {
+        fn event(
+            st: &mut Self,
+            _: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_callback::Event::Done { callback_data } = event {
+                st.0.push(callback_data);
+            }
+        }
+    }
+
+    fn callback_packet(id: u32, opcode: u16, argument: u32) -> Vec<u8> {
+        [id, (12 << 16) | u32::from(opcode), argument]
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect()
+    }
+
+    fn poll_deadline() -> Option<Instant> {
+        Some(Instant::now() + Duration::from_secs(1))
+    }
+
+    #[test]
+    fn wayland_delete_id_does_not_stop_polling_or_drop_ipc() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(client).unwrap();
+        let mut events = conn.new_event_queue();
+        let mut received = Callbacks::default();
+
+        let first = conn.display().sync(&events.handle(), ()).id().protocol_id();
+        conn.flush().unwrap();
+        server.write_all(&callback_packet(first, 0, 41)).unwrap();
+        assert!(!poll_wayland(&conn, poll_deadline(), None, None).unwrap());
+        events.dispatch_pending(&mut received).unwrap();
+        assert_eq!(received.0, [41]);
+
+        // A whole wl_display.delete_id is backend bookkeeping, not a queued event.
+        // Deliver it alone, as a compositor can do after a buffer is destroyed.
+        server.write_all(&callback_packet(1, 1, first)).unwrap();
+        let (wake, send) = UnixDatagram::pair().unwrap();
+        send.send(b"toggle").unwrap();
+        assert!(poll_wayland(&conn, poll_deadline(), Some(&wake), None)
+            .expect("delete_id must not turn a nonblocking read into a fatal error"));
+        let mut command = [0; 6];
+        assert_eq!(wake.recv(&mut command).unwrap(), 6);
+        assert_eq!(&command, b"toggle");
+
+        let next = conn.display().sync(&events.handle(), ()).id().protocol_id();
+        assert_eq!(next, first, "the release was processed and recycled the protocol ID");
+        conn.flush().unwrap();
+        server.write_all(&callback_packet(next, 0, 42)).unwrap();
+        assert!(!poll_wayland(&conn, poll_deadline(), None, None).unwrap());
+        events.dispatch_pending(&mut received).unwrap();
+        assert_eq!(received.0, [41, 42]);
+    }
+
+    #[test]
+    fn wayland_partial_message_is_delivered_after_the_next_poll() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(client).unwrap();
+        let mut events = conn.new_event_queue();
+        let mut received = Callbacks::default();
+        let callback = conn.display().sync(&events.handle(), ()).id().protocol_id();
+        conn.flush().unwrap();
+
+        let packet = callback_packet(callback, 0, 73);
+        server.write_all(&packet[..4]).unwrap();
+        assert!(!poll_wayland(&conn, poll_deadline(), None, None).unwrap());
+        events.dispatch_pending(&mut received).unwrap();
+        assert!(received.0.is_empty());
+
+        server.write_all(&packet[4..]).unwrap();
+        assert!(!poll_wayland(&conn, poll_deadline(), None, None).unwrap());
+        events.dispatch_pending(&mut received).unwrap();
+        assert_eq!(received.0, [73]);
+    }
+
+    #[test]
+    fn wayland_hangup_with_unread_data_still_fails() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(client).unwrap();
+        server.write_all(&1u32.to_ne_bytes()).unwrap();
+        drop(server);
+        assert!(poll_wayland(&conn, poll_deadline(), None, None).is_err());
+    }
     #[test]
     fn live_peek_does_not_focus_and_expires() {
         let now = Instant::now();
