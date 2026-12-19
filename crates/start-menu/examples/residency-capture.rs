@@ -309,8 +309,8 @@ impl Capture {
         // XRGB/ARGB8888 use native-endian word order. Whole-crop counts are independent of Y_INVERT.
         Ok(pixels
             .chunks_exact(stride as usize)
-            .flat_map(|row| row[..w as usize * 4].chunks_exact(4))
-            .filter(|pixel| u32::from_ne_bytes((*pixel).try_into().unwrap()) & 0x00ff_ffff == p.rgb)
+            .flat_map(|row| row[..w as usize * 4].as_chunks::<4>().0.iter())
+            .filter(|pixel| u32::from_ne_bytes(**pixel) & 0x00ff_ffff == p.rgb)
             .count())
     }
     fn wait(&mut self, p: &Request) -> Result<Value> {

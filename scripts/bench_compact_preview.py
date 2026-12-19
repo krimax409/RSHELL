@@ -98,6 +98,9 @@ def trial(args, scale, pair, side):
         lab.env.pop("RSHELL_HIDDEN_BAR_MODE", None)
         if enabled:
             lab.env["RSHELL_HIDDEN_BAR_MODE"] = "hybrid"
+        lab.env.pop("RSHELL_BENCH_PREVIEW_SNAPSHOT", None)
+        if args.cache_snapshot:
+            lab.env["RSHELL_BENCH_PREVIEW_SNAPSHOT"] = "1"
         # Keep identical debug mode in both arms: the per-window capture traces
         # are how we confirm that prewarm happened, outside the UI state guesses.
         daemon, _, boot = bench.gated_launch(lab, group, membership)
@@ -138,11 +141,32 @@ def trial(args, scale, pair, side):
         metrics = bench.phase_metrics(start, end, sampler.raw)
         if metrics["pss_kib_median_sampled"] is None or metrics["cpu_tree_ms"] is None:
             raise RuntimeError("missing complete PSS or CPU accounting")
+        cache_snapshot = None
+        if args.cache_snapshot:
+            # Leave both the time series and final smaps observation pristine.
+            offset = log.stat().st_size
+            prefix = "rshell-preview-cache-snapshot: "
+            bench.require_ack(lab.ipc, "preview-cache-snapshot")
+
+            def read_snapshot():
+                for line in log.read_bytes()[offset:].decode(errors="replace").splitlines():
+                    if line.startswith(prefix):
+                        return json.loads(line[len(prefix):])
+                return None
+
+            cache_snapshot = lab.wait("preview cache snapshot", read_snapshot)
+            if (cache_snapshot["windows"] != 1
+                    or cache_snapshot["sampled_windows"] != 1
+                    or cache_snapshot["shown_windows"] != 0
+                    or cache_snapshot["raw_count"] + cache_snapshot["packed_count"] < 4):
+                raise RuntimeError(f"incomplete hidden thumbnail cache: {cache_snapshot}")
+            if not enabled and cache_snapshot["packed_count"]:
+                raise RuntimeError("unpatched policy unexpectedly retains packed thumbnails")
         return {"scale": scale, "pair": pair, "role": side, "prewarm_enabled": True, "compaction_enabled": enabled,
                 "source_rectangles": [{k: c[k] for k in ("at", "size", "stableId")} for c in seen],
                 "successful_windows": len(captures), "nth_capture_log_lines": len(captured),
                 "raw_thumb_payload_bytes_formula": sum(w * h * 4 for w, h in captures.values()),
-                "capture_dimensions": captures, "metrics": metrics,
+                "capture_dimensions": captures, "metrics": metrics, "cache_snapshot": cache_snapshot,
                 "raw_memory_samples": sampler.raw, "mapping_at_end": breakdown,
                 "binary_sha256": bench.file_digest(args.binary)}
 
@@ -184,6 +208,8 @@ def main():
     parser.add_argument("--app-sha", required=True)
     parser.add_argument("--scales", nargs="+", type=float, choices=(1.0, 1.25, 2.0), default=(1.0, 1.25, 2.0))
     parser.add_argument("--pairs", type=int, choices=range(1, 9), default=PAIRS)
+    parser.add_argument("--cache-snapshot", action="store_true",
+                        help="read retained last-seen bytes after all memory and timing samples")
     args = parser.parse_args()
     args.renderer = "software-lavapipe"
     bench.hosted_only()
@@ -197,6 +223,7 @@ def main():
         "app_sha": args.app_sha, "binary_sha256": bench.file_digest(args.binary),
         "pairs_per_scale": args.pairs, "scales": args.scales, "window_count": SOURCES, "quiet_idle_s": IDLE_SECONDS,
         "workload": "Autohidden bar, menu warmed and closed, no hover; live prewarm enabled in both arms. Identical low-rate animated source windows in both arms.",
+        "cache_snapshot_after_measurement": args.cache_snapshot,
         "debug": "Same debug enabled both arms; nonzero capture logging overhead possible during CPU observation.",
         "formula": "Last captured dimensions × 4 bytes per unique window; not a direct allocation counter.",
     })

@@ -468,6 +468,53 @@ pub fn reload_config(cx: &mut App) {
     }
 }
 
+/// One on-demand diagnostics record after benchmark sampling. No IDs or pixel
+/// contents are emitted, and neither cache age nor view invalidation changes.
+#[cfg(feature = "residency-diagnostics")]
+pub(crate) fn trace_preview_cache(cx: &mut App) {
+    let Some(bars) = global_bars(cx) else { return };
+    let windows = bars.read(cx).windows.clone();
+    let mut raw_count = 0;
+    let mut raw_bytes = 0;
+    let mut raw_capacity_bytes = 0;
+    let mut packed_count = 0;
+    let mut packed_bytes = 0;
+    let mut sampled_windows = 0;
+    let mut shown_windows = 0;
+    for (_, window) in &windows {
+        let _ = window.update(cx, |bar, _, _| {
+            sampled_windows += 1;
+            shown_windows += usize::from(bar.shown);
+            for entry in bar.preview_cache.values() {
+                match &entry.thumb {
+                    CachedThumbnail::Raw(thumb) => {
+                        raw_count += 1;
+                        raw_bytes += thumb.bgra.len();
+                        raw_capacity_bytes += thumb.bgra.capacity();
+                    }
+                    CachedThumbnail::Packed(bytes) => {
+                        packed_count += 1;
+                        packed_bytes += bytes.len();
+                    }
+                }
+            }
+        });
+    }
+    eprintln!(
+        "rshell-preview-cache-snapshot: {}",
+        serde_json::json!({
+            "windows": windows.len(),
+            "sampled_windows": sampled_windows,
+            "shown_windows": shown_windows,
+            "raw_count": raw_count,
+            "raw_bytes": raw_bytes,
+            "raw_capacity_bytes": raw_capacity_bytes,
+            "packed_count": packed_count,
+            "packed_bytes": packed_bytes,
+        })
+    );
+}
+
 /// Starts the bars on every output and everything that feeds them.
 pub fn start(shell: &Entity<Shell>, cx: &mut App) {
     theme::load_fonts(cx);

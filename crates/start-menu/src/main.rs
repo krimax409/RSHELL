@@ -208,6 +208,13 @@ fn main() {
                             bar::reload_config(cx);
                             false
                         }
+                        #[cfg(feature = "residency-diagnostics")]
+                        Command::PreviewCacheSnapshot => {
+                            if std::env::var("RSHELL_BENCH_PREVIEW_SNAPSHOT").as_deref() == Ok("1") {
+                                bar::trace_preview_cache(cx);
+                            }
+                            false
+                        }
                         Command::Quit => true,
                     });
                     if quit {
