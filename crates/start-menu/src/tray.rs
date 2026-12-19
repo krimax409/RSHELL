@@ -648,9 +648,18 @@ impl Backend {
         }
         self.in_flight.remove(&outcome.key);
         match outcome.kind {
-            ReadKind::Found(entry) => {
+            ReadKind::Found(mut entry) => {
                 self.retry_reads.remove(&outcome.key);
                 if self.order.iter().any(|key| key == &outcome.key) {
+                    if let Some(old) = self.entries.get(&outcome.key)
+                        && let (TrayIcon::Pixmap(old), TrayIcon::Pixmap(new)) =
+                            (&old.item.icon, &mut entry.item.icon)
+                        && old == new
+                    {
+                        // The GPUI bar keeps its existing cache on equal updates. Keep
+                        // the same allocation here too, not a byte-equal duplicate.
+                        *new = Arc::clone(old);
+                    }
                     self.entries.insert(outcome.key.clone(), *entry);
                     self.emit();
                 }
@@ -2247,6 +2256,29 @@ mod tests {
             items.iter().map(|item| item.key.as_str()).collect::<Vec<_>>(),
             ["b", "a"]
         );
+    }
+
+    #[test]
+    fn reuses_equal_tray_pixel_sources_across_reads_but_not_reshapes() {
+        let (tx, _rx) = unbounded();
+        let mut backend = Backend::new(tx);
+        backend.order = vec!["k".into()];
+        let icon = |w, h| Arc::new(crate::raster::TrayPixels::new(w, h, vec![255; 512 * 32 * 4]));
+        let first = icon(512, 32);
+        let same = icon(512, 32);
+        let reshaped = icon(32, 512);
+        assert!(!Arc::ptr_eq(&first, &same));
+        for (incoming, expected) in [(first.clone(), &first), (same, &first), (reshaped.clone(), &reshaped)] {
+            let mut entry = test_entry("k");
+            entry.item.icon = TrayIcon::Pixmap(incoming);
+            backend.handle_read(ReadOutcome {
+                key: "k".into(), generation: 0, kind: ReadKind::Found(Box::new(entry)),
+            });
+            let TrayIcon::Pixmap(ref stored) = backend.entries["k"].item.icon else {
+                panic!("expected tray pixmap")
+            };
+            assert!(Arc::ptr_eq(stored, expected));
+        }
     }
 
     #[test]
