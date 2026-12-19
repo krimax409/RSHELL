@@ -50,6 +50,87 @@ def capture(lab, name, region):
     return read_png(path)
 
 
+def check_focus_target(lab, fixture, target_name, x0, away, edge, click_at, tight, plate, menu, search):
+    """Check compositor tree AND actual keyboard delivery, outside timing."""
+    control = lab.directory / "focus-target-color"
+    control.write_text("A\n")
+    lab.env["RSHELL_TEST_WL_KEYBOARD_FOCUS"] = "1"
+    try:
+        proc = lab.spawn("focus-target", fixture, control)
+    finally:
+        lab.env.pop("RSHELL_TEST_WL_KEYBOARD_FOCUS", None)
+    log = lab.directory / "focus-target.log"
+
+    def node():
+        reply = lab.run("swaymsg", "-t", "get_tree", "-r", capture_output=True, text=True)
+        todo = [json.loads(reply.stdout)]
+        while todo:
+            current = todo.pop()
+            if current.get("app_id") == "rshell-live-preview-target" and current.get("pid") == proc.pid:
+                return current
+            todo.extend(current.get("nodes", ()))
+            todo.extend(current.get("floating_nodes", ()))
+        return None
+
+    def trace():
+        return [s.removeprefix("focus-probe: ") for s in log.read_text().splitlines()
+                if s.startswith("focus-probe: ")]
+
+    ident = lab.wait("xdg test toplevel in Sway tree", node)["id"]
+    for command in ("floating enable", "border none", f"move container to output {target_name}",
+                    f"move absolute position {x0+28} px 343 px", "focus"):
+        reply = lab.run("swaymsg", "-r", f"[con_id={ident}] {command}", capture_output=True, text=True)
+        if not all(row.get("success") for row in json.loads(reply.stdout)):
+            raise RuntimeError(f"Sway rejected placement/focus command: {reply.stdout}")
+    positioned = lab.wait("fixture kept away from menu probes and bar",
+                          lambda: (n := node()) and x0 <= n["rect"]["x"] < x0 + 100
+                          and n["rect"]["y"] >= 330 and n["rect"]["y"] + n["rect"]["height"] < 749
+                          and n)
+
+    def verify_key(stage):
+        focused = node()
+        if not focused or not focused.get("focused"):
+            raise RuntimeError(f"{stage}: ordinary test app is not focused in Sway tree")
+        prior = trace().count("press")
+        bench_input.key(lab, keys=["F8"])
+        lab.wait(f"{stage}: real F8 delivered to xdg toplevel", lambda: trace().count("press") > prior, timeout=2)
+
+    move(lab, *away)
+    lab.wait("keyboard entered ordinary fixture", lambda: "enter" in trace())
+    verify_key("before edge")
+    parked_trace = trace().count("leave")
+    wait_frame(lab, menu, lambda rows: not bench.color_plate(rows))
+    wait_frame(lab, search, lambda rows: not bench.green_icon(rows))
+    move(lab, *edge)
+    wait_frame(lab, tight, plate)
+    if trace().count("leave") != parked_trace:
+        raise RuntimeError("dwell/parked overlay stole real Wayland keyboard focus before click")
+    verify_key("after edge, before START")
+    capture(lab, "focus-proof-before-start", f"{x0},0 1152x800")
+    move(lab, *click_at)
+    pointer_command(lab.directory / "pointer.pipe", ("click", "left"))
+    wait_frame(lab, menu, bench.color_plate)
+    lab.wait("keyboard left ordinary fixture after real START click",
+             lambda: trace().count("leave") > parked_trace, timeout=2)
+    bench_input.key(lab, text="telegram")
+    wait_frame(lab, search, bench.green_icon)
+    capture(lab, "focus-proof-menu-search", f"{x0},0 1152x800")
+    before_close = trace().count("enter")
+    bench_input.key(lab, keys=["Escape", "Escape"])
+    wait_frame(lab, menu, lambda rows: not bench.color_plate(rows))
+    lab.wait("Wayland keyboard returned to ordinary fixture",
+             lambda: trace().count("enter") > before_close, timeout=2)
+    verify_key("after Escape")
+    capture(lab, "focus-proof-restored", f"{x0},0 1152x800")
+    move(lab, *away)
+    control.write_text("quit\n")
+    if proc.wait(timeout=3):
+        raise RuntimeError("focus fixture exited unsuccessfully")
+    lab.services.pop("focus-target")
+    return {"node_id": ident, "geometry": positioned["rect"], "output": target_name,
+            "keyboard_trace": trace(), "test": "the ordinary xdg receives F8 before/after edge and after Escape"}
+
+
 def scenario(args, role, block):
     binary = getattr(args, f"{role}_app", None) or getattr(args, f"{role}_edge")
     worker = getattr(args, f"{role}_worker", None)
@@ -58,6 +139,10 @@ def scenario(args, role, block):
     broad_bar = f"{x0},{height-46} {width}x46"
     menu = f"{x0+220},8 400x130"
     search = f"{x0+576},130 288x172"
+    # Stable tiny crops identified from 24 actual frames of the Classic preset.
+    # Require the positives and their preceding negatives anew during calibration.
+    timed_menu = f"{x0+325},45 16x16" if args.tight_menu else menu
+    timed_search = f"{x0+731},234 16x16" if args.tight_menu else search
 
     def prepare(lab, fixture):
         info = json.loads(fixture.read_text())
@@ -115,6 +200,39 @@ def scenario(args, role, block):
             raise RuntimeError(f"unexpected compositor output topology: {active}")
         if active[args.target_output]["rect"]["x"] != x0:
             raise RuntimeError(f"unexpected target output geometry: {active[args.target_output]}")
+        target_name = active[args.target_output]["name"]
+        focus = lab.run("swaymsg", "-r", "focus", "output", target_name,
+                        capture_output=True, text=True)
+        if not all(item.get("success") for item in json.loads(focus.stdout)):
+            raise RuntimeError(f"Sway rejected focus output {target_name}: {focus.stdout}")
+        def workspace_focus():
+            status = lab.run("swaymsg", "-t", "get_workspaces", "-r",
+                             capture_output=True, text=True)
+            return any(w["focused"] and w["output"] == target_name for w in json.loads(status.stdout))
+        lab.wait(f"Sway focus on target output {target_name}", workspace_focus)
+        probe_socket = lab.directory / "r/frame-probe"
+        if args.frame_probe:
+            lab.spawn("frame-probe", args.frame_probe, probe_socket)
+            lab.wait("persistent capture socket", lambda: bench.is_socket(probe_socket))
+
+        def paced(region, test, *, color, minimum, timeout=1.5, evidence):
+            if not args.frame_probe:
+                return wait_frame(lab, region, test, timeout=timeout, evidence=evidence)
+            x, y, w, h = [int(n) for n in region.replace(",", " ").replace("x", " ").split()]
+            began = bench.monotonic()
+            try:
+                payload = json.loads(bench.ready_request(
+                    probe_socket, f"wait {target_name} {x-x0} {y} {w} {h} {color} "
+                                  f"{minimum} {int(timeout*1000)} ge"))
+                if "error" in payload:
+                    raise RuntimeError(payload["error"])
+                observed = int(payload["observed_frame_ns"])
+                if not began <= observed <= bench.monotonic():
+                    raise RuntimeError("native capture timestamp outside the request interval")
+                return dict(payload, capture_end_ns=observed, probe_request_ns=began)
+            except (OSError, ValueError, KeyError) as err:
+                raise RuntimeError(f"persistent frame probe failed; no timed fallback: {err}") from err
+
         # Calibrate once and retain the reference frame; a moving START will
         # not be followed after the clock starts. No click retries.
         before_cal = bench.monotonic()
@@ -131,11 +249,18 @@ def scenario(args, role, block):
 
         if not plate(capture(lab, "reference-start", tight)):
             raise RuntimeError("START probe not supported by calibrated reference")
+        if args.tight_menu:
+            wait_frame(lab, timed_menu, lambda r: not bench.color_plate(r))
         move(lab, *click_at)
         pointer_command(pointer, ("click", "left"))
         wait_frame(lab, menu, bench.color_plate)
+        if args.tight_menu:
+            wait_frame(lab, timed_menu, bench.color_plate)
+            wait_frame(lab, timed_search, lambda r: not bench.green_icon(r))
         bench_input.key(lab, text="telegram")
         wait_frame(lab, search, bench.green_icon)
+        if args.tight_menu:
+            wait_frame(lab, timed_search, bench.green_icon)
         bench_input.key(lab, keys=["Escape", "Escape"])
         move(lab, *away)
         wait_frame(lab, menu, lambda rows: not bench.color_plate(rows))
@@ -143,6 +268,9 @@ def scenario(args, role, block):
             wait_frame(lab, f"{i*width},{height-46} {width}x46", lambda rows: not bench.color_plate(rows))
 
         attempts = []
+        log_path = lab.directory / "daemon.log"
+        def trace_offset():
+            return log_path.stat().st_size if args.require_prepared and role == "improved" else None
         for wake in range(args.wakes):
             if (role == "v1" or (role == "improved" and args.improved_control)) and wake == 0:
                 bench.require_ack(control, "sleep")
@@ -158,34 +286,44 @@ def scenario(args, role, block):
             evidence = []
             event = {"wake": wake, "hidden_idle": bench.phase_metrics(idle0, idle1, [idle0, idle1]),
                      "hidden_maps": maps, "click_at": click_at, "edge_at": edge}
+            trace_before = trace_offset()
             try:
                 event["edge_ns"] = bench.monotonic()
                 move(lab, *edge)
                 event["edge_fifo_return_ns"] = bench.monotonic()
-                ch = wait_frame(lab, tight, plate, evidence=evidence)
+                ch = paced(tight, plate, color="ecebe6", minimum=118, evidence=evidence)
                 event["first_start_pixels"] = ch
                 move(lab, *click_at)
                 event["click_ns"] = bench.monotonic()
                 pointer_command(pointer, ("click", "left"))
                 event["click_fifo_return_ns"] = bench.monotonic()
-                event["first_menu_pixels"] = wait_frame(lab, menu, bench.color_plate, timeout=1.5, evidence=evidence)
+                event["first_menu_pixels"] = paced(timed_menu, bench.color_plate, color="ecebe6", minimum=61, evidence=evidence)
                 event["keyboard_ns"] = bench.monotonic()
                 bench_input.key(lab, text="telegram")
                 event["keyboard_helper_ack_ns"] = bench.monotonic()
-                event["first_confirmed_search_pixels"] = wait_frame(lab, search, bench.green_icon, timeout=1.5, evidence=evidence)
+                event["first_confirmed_search_pixels"] = paced(timed_search, bench.green_icon, color="08f582", minimum=61, evidence=evidence)
                 event["miss"] = None
             except RuntimeError as err:
                 event["miss"] = str(err)
             finally:
                 final = sampler.sample("wake:after")
                 sampler.close()
+            if trace_before is not None:
+                with log_path.open("rb") as stream:
+                    stream.seek(trace_before)
+                    event["prepared_trace"] = [line.decode(errors="replace") for line in stream
+                                               if line.startswith(b"rshell-hidden: prepared ")]
+                event["prepared_activated"] = any("prepared activate " in line
+                                                  for line in event["prepared_trace"])
             for i, raw in enumerate(evidence):
                 (lab.directory / f"wake-{wake}-first-{i}.png").write_bytes(raw)
             event["active"] = bench.phase_metrics(initial, final, sampler.raw)
             event["active_samples"] = sampler.raw
             capture(lab, f"wake-{wake}-menu-or-miss", f"{x0},0 {width}x{height}")
             bench_input.key(lab, keys=["Escape", "Escape"])
-            move(lab, *click_at)
+            # Hold the bar visible without hovering the START plate, whose
+            # hover tint would otherwise invalidate the exact RGB predicate.
+            move(lab, *edge)
             # Sample observed ready-visible idle separately (never fold into wake).
             try:
                 wait_frame(lab, tight, plate, timeout=1.5)
@@ -203,8 +341,126 @@ def scenario(args, role, block):
             wait_frame(lab, broad_bar, lambda rows: not bench.color_plate(rows))
             attempts.append(event)
             bench.write_json(out / "partial.json", attempts)
+        tray_probe = None
+        if args.tray_probe:
+            # This fixture implements NewIcon, not a clickable DBusMenu.
+            move(lab, *edge)
+            wait_frame(lab, tight, plate)
+            changed_rgb = (238, 40, 250)
+            magenta = lambda rows: sum(p[:3] == changed_rgb for row in rows for p in row) > 8
+            def change_tray(changed):
+                lab.run("busctl", f"--address={lab.env['DBUS_SESSION_BUS_ADDRESS']}",
+                        "--timeout=2s", "call", "org.kde.StatusNotifierWatcher", "/Item7",
+                        "org.kde.StatusNotifierItem", "BenchSetIcon", "b", str(changed).lower(),
+                        capture_output=True, text=True)
+            wait_frame(lab, broad_bar, lambda pixels: not magenta(pixels))
+            change_tray(True)
+            changed = wait_frame(lab, broad_bar, magenta)
+            capture(lab, "tray-proof-changed", broad_bar)
+            change_tray(False)
+            restored = wait_frame(lab, broad_bar, lambda pixels: not magenta(pixels))
+            tray_probe = {"observed_change": changed, "observed_restore": restored}
+            move(lab, *away)
+            wait_frame(lab, broad_bar, lambda pixels: not bench.color_plate(pixels))
+
+        brush = None
+        if args.brush_probe:
+            if role == "v1" or (role == "improved" and args.improved_control):
+                bench.require_ack(control, "sleep")
+                lab.wait("worker absent before brush replay", lambda: not lab.ipc.exists())
+            sampler = bench.Samples(group, daemon.pid, "software-lavapipe")
+            initial = sampler.sample("brush:before")
+            try:
+                begin = bench.monotonic()
+                move(lab, *edge)
+                time.sleep(.022)
+                send_leave = bench.monotonic()
+                move(lab, *away)
+                deadline = time.monotonic() + .35
+                while time.monotonic() < deadline:
+                    _, _, frame = bench.frame_at(lab, tight)
+                    sampler.sample("brush:observation")
+                    if plate(frame):
+                        raise RuntimeError("brush replay exposed START")
+                final = sampler.sample("brush:after")
+            finally:
+                sampler.close()
+            brush = {"submitted_dwell_ms": (send_leave-begin)/1e6,
+                     "metrics": bench.phase_metrics(initial, final, sampler.raw),
+                     "pid_samples": [r["pids"] for r in sampler.raw],
+                     "scope": "sampled repetition, may miss a transient between captures"}
+
+        focus_target = None
+        if args.focus_target:
+            if role == "v1" or (role == "improved" and args.improved_control):
+                bench.require_ack(control, "sleep")
+                lab.wait("worker absent before focus QA", lambda: not lab.ipc.exists())
+            focus_target = check_focus_target(lab, args.focus_target, target_name, x0,
+                                              away, edge, click_at, tight, plate, menu, search)
+            wait_frame(lab, broad_bar, lambda pixels: not bench.color_plate(pixels))
+        popup_probe = None
+        if args.popup_probe:
+            # START is 40 logical px wide, followed by a 6 px gap and the
+            # 44 px first task cell. The fixture's visible tasks keep source order.
+            task_at = (click_at[0] + 20 + 6 + 22, height - 23)
+            popup_crop = f"{max(x0, task_at[0]-242)},520 484x229"
+            has_popup = lambda pixels: sum(p[:3] == INK for line in pixels for p in line) > 400
+            move(lab, *edge)
+            wait_frame(lab, tight, plate)
+            wait_frame(lab, popup_crop, lambda pixels: not has_popup(pixels))
+            move(lab, *task_at)
+            pointer_command(pointer, ("click", "right"))
+            opened = wait_frame(lab, popup_crop, has_popup, timeout=2)
+            capture(lab, "task-context-grabbed", popup_crop)
+            bench_input.key(lab, keys=["Escape"])
+            closed = wait_frame(lab, popup_crop, lambda pixels: not has_popup(pixels), timeout=2)
+            capture(lab, "task-context-dismissed", popup_crop)
+            # Verify safe task activation, not any popup command that can close
+            # a window. This log belongs to the lab's private fake Hyprland.
+            expected = 'dispatch hl.dsp.focus({window = "address:0xc00"})'
+            dispatch_log = lab.directory / "hypr.log"
+            prior = dispatch_log.read_text().splitlines().count(expected)
+            move(lab, *task_at)
+            pointer_command(pointer, ("click", "left"))
+            lab.wait("left click sent the expected task focus dispatch",
+                     lambda: dispatch_log.read_text().splitlines().count(expected) == prior + 1,
+                     timeout=2)
+            popup_probe = {"task_position": task_at, "popup": opened, "escape": closed,
+                           "focus_dispatch": expected, "kind": "task context popup, not tray"}
+            move(lab, *away)
+            wait_frame(lab, broad_bar, lambda pixels: not bench.color_plate(pixels))
+        visual_trace = None
+        if args.audit_frames:
+            # Separate sequence: never run broad capture/decode alongside the
+            # paced input path or count its capture time as application latency.
+            if role == "v1" or (role == "improved" and args.improved_control):
+                bench.require_ack(control, "sleep")
+                lab.wait("worker absent before visual audit", lambda: not lab.ipc.exists())
+            began = bench.monotonic()
+            move(lab, *edge)
+            recorded = []
+            for i in range(args.audit_frames):
+                before = bench.monotonic()
+                raw = subprocess.run(("grim", "-g", broad_bar, "-"), env=lab.env,
+                                     check=True, capture_output=True, timeout=4).stdout
+                after = bench.monotonic()
+                rows = decode_png(raw)
+                recorded.append((before, after, bench.color_plate(rows), raw))
+            first = next((i for i, frame in enumerate(recorded) if frame[2]), len(recorded))
+            visual_trace = {"edge_request_ns": began,
+                "observations": [{"capture_begin_ns": pre, "capture_end_ns": post, "has_bar": has_bar}
+                                 for pre, post, has_bar, _ in recorded],
+                "sampled_blank_after_first": sum(not frame[2] for frame in recorded[first:]),
+                "first_visible_observed": first < len(recorded)}
+            for i, (_, _, _, raw) in enumerate(recorded):
+                (lab.directory / f"visual-audit-{i:02d}.png").write_bytes(raw)
+            move(lab, *away)
+            wait_frame(lab, broad_bar, lambda rows: not bench.color_plate(rows))
         return {"role": role, "block": block, "boot": boot, "outputs": active,
-                "calibration_edge_ns": before_cal, "calibration_first_bar": first_cal, "wakes": attempts}
+                "calibration_edge_ns": before_cal, "calibration_first_bar": first_cal,
+                "wakes": attempts, "visual_trace": visual_trace,
+                "tray_probe": tray_probe, "brush": brush, "focus_target": focus_target,
+                "popup_probe": popup_probe}
 
 
 def summary(rows):
@@ -214,6 +470,8 @@ def summary(rows):
         for wake in sorted({i["wake"] for r in rows for i in r["wakes"]}):
             events = [i for r in rows if r["role"] == role for i in r["wakes"] if i["wake"] == wake]
             measures = {"n": len(events), "misses": sum(bool(e["miss"]) for e in events)}
+            if any("prepared_activated" in e for e in events):
+                measures["prepared_activated"] = sum(e.get("prepared_activated", False) for e in events)
             for end in ("first_start_pixels", "first_menu_pixels", "first_confirmed_search_pixels"):
                 measures[end + "_since_edge_ms"] = bench.numeric_summary(
                     [(e[end]["capture_end_ns"] - e["edge_ns"]) / 1e6 for e in events if end in e])
@@ -232,10 +490,25 @@ def main():
                  "improved-worker", "pointer", "keyboard", "tray", "out"):
         parser.add_argument(f"--{name}", type=lambda value: Path(value).resolve(),
                             required=name not in {"improved-app", "improved-edge", "improved-worker"})
+    parser.add_argument("--focus-target", type=lambda value: Path(value).resolve(),
+                        help="opt-in untimed real xdg keyboard test; build the patched live-preview-target fixture")
+    parser.add_argument("--tight-menu", action="store_true", help="calibrated 16px probes for menu/search, separate from broad profile")
+    parser.add_argument("--frame-probe", type=lambda value: Path(value).resolve(),
+                        help="optional persistent screencopy helper (only 1×); no timed fallback")
     parser.add_argument("--improved-env", action="append", default=[], metavar="KEY=VALUE")
     parser.add_argument("--improved-control", action="store_true", help="use explicit edge-control sleep on candidate")
     parser.add_argument("--pairs", type=int, default=6, choices=range(1, 25))
+    parser.add_argument("--fail-improved-miss", action="store_true",
+                        help="report all data, then fail if improved missed a first click or search")
+    parser.add_argument("--require-prepared", action="store_true",
+                        help="record prepared/fallback wake route; fail if none used the opt-in prepared path")
     parser.add_argument("--wakes", type=int, default=2, choices=range(1, 9))
+    parser.add_argument("--popup-probe", action="store_true",
+                        help="outside timing: real first-task context popup, Escape, safe mock focus dispatch")
+    parser.add_argument("--tray-probe", action="store_true", help="prove live SNI icon refresh in an untimed phase")
+    parser.add_argument("--brush-probe", action="store_true", help="sample separate short dwell cancellation")
+    parser.add_argument("--audit-frames", type=int, default=0, choices=range(0, 61),
+                        metavar="0..60", help="separate wide-capture visual audit, not a latency sample")
     parser.add_argument("--idle-s", type=float, default=4)
     parser.add_argument("--visible-idle-s", type=float, default=1)
     parser.add_argument("--scale", type=float, choices=(1., 1.25), default=1)
@@ -246,6 +519,8 @@ def main():
         parser.error("require an existing output and 1–120 s idle")
     if bool(args.improved_app) == bool(args.improved_edge) or bool(args.improved_edge) != bool(args.improved_worker):
         parser.error("pass --improved-app OR (--improved-edge AND --improved-worker)")
+    if args.frame_probe and args.scale != 1:
+        parser.error("persistent screencopy parity is not established at fractional scale; use grim")
     settings = [item.split("=", 1) for item in args.improved_env]
     if any(len(pair) != 2 or not pair[0].startswith(("RSHELL_", "START_MENU_")) for pair in settings):
         parser.error("use only RSHELL_ or START_MENU_ candidate options")
@@ -264,17 +539,35 @@ def main():
         "blocks": args.pairs, "order": ORDERS, "wakes": args.wakes, "hidden_idle_s": args.idle_s,
         "meaning": "edge→search includes paced tester screenshots and helper IPC; capture-end is an upper bound. FIFO-return and keyboard-helper ack are not compositor delivery timestamps.",
         "visible_idle_s": args.visible_idle_s,
+        "visual_audit_frames": args.audit_frames,
+        "tray_probe": args.tray_probe, "brush_probe": args.brush_probe,
+        "popup_probe": args.popup_probe,
+        "improved_explicit_sleep": args.improved_control,
+        "frame_probe": "persistent screencopy" if args.frame_probe else "grim",
+        "menu_probe_profile": "tight-calibrated" if args.tight_menu else "standard-broad",
+        "first_frame_artifacts": "raw timed first PNGs under grim; native helper provides timestamps, with separate diagnostic PNGs",
+
         "limits": "sampled frames cannot prove absence of all sub-capture-period flicker; START pixels alone are not readiness",
     })
     rows = []
     for block in range(1, args.pairs + 1):
         for role in ORDERS[(block - 1) % len(ORDERS)]:
             print(f"edge profile {args.outputs}x {args.scale}: block {block}/{args.pairs} {role}", flush=True)
-            row = scenario(args, role, block)
+            try:
+                row = scenario(args, role, block)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as err:
+                # A fixture failure (wrong output, unsupported scale, init)
+                # cannot be turned into good latency, but preserve all other arms.
+                row = {"role": role, "block": block, "wakes": [], "setup_error": str(err)}
+                print(f"{role} block {block}: trial incomplete: {err}", flush=True)
             rows.append(row)
             with (args.out / "trials.jsonl").open("a") as out:
                 out.write(json.dumps(row, allow_nan=False) + "\n")
-    bench.write_json(args.out / "summary.json", summary(rows))
+    failed = [dict(block=r["block"], role=r["role"], error=r["setup_error"])
+              for r in rows if "setup_error" in r]
+    result = summary(rows)
+    result["incomplete_trials"] = failed
+    bench.write_json(args.out / "summary.json", result)
     visual = []
     for block in range(1, args.pairs + 1):
         for wake in range(args.wakes):
@@ -289,6 +582,16 @@ def main():
                     visual.append({"block": block, "wake": wake, "against": role,
                                    "unavailable": "a settled frame is missing"})
     bench.write_json(args.out / "visual.json", visual)
+    if failed:
+        raise SystemExit(1)
+    if args.require_prepared and not any(event.get("prepared_activated") and not event["miss"]
+                                         for row in rows if row["role"] == "improved"
+                                         for event in row["wakes"]):
+        print("No successful timed wake used an activated prepared launcher", flush=True)
+        raise SystemExit(3)
+    if args.fail_improved_miss and any(event["miss"] for r in rows if r["role"] == "improved"
+                                       for event in r["wakes"]):
+        raise SystemExit(2)
 
 
 if __name__ == "__main__":
