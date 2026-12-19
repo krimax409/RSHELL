@@ -559,6 +559,102 @@ impl HomeRow {
     }
 }
 
+// Keep each logical row in the same ScrollHandle slot, but only build its tiles
+// after scrolling, resizing, and keyboard reveal have resolved the actual clip.
+struct AllRow {
+    menu: Entity<Menu>,
+    catalog: Arc<Catalog>,
+    row: usize,
+    apps: std::ops::Range<usize>,
+}
+
+fn all_row_visible(row: Bounds<Pixels>, clip: Bounds<Pixels>) -> bool {
+    clip.size.width > px(0.) && clip.size.height > px(0.)
+        && row.origin.y < clip.bottom() && row.bottom() > clip.origin.y
+        && row.origin.x < clip.right() && row.right() > clip.origin.x
+}
+
+impl gpui::IntoElement for AllRow {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl gpui::Element for AllRow {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<AnyElement>;
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, ()) {
+        let row = div().mx(sp(32.)).h(sp(TILE_H)).flex_none();
+        (row.into_any_element().request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        if !all_row_visible(bounds, window.content_mask().bounds) {
+            return None;
+        }
+        let mut row = self.menu.update(cx, |menu, cx| {
+            div()
+                .w(bounds.size.width)
+                .h(bounds.size.height)
+                .flex()
+                .children(self.apps.clone().enumerate().map(|(c, i)| {
+                    menu.tile(self.row, c, i, &self.catalog, cx)
+                }))
+                .into_any_element()
+        });
+        row.prepaint_as_root(
+            bounds.origin,
+            gpui::size(
+                gpui::AvailableSpace::Definite(bounds.size.width),
+                gpui::AvailableSpace::Definite(bounds.size.height),
+            ),
+            window,
+            cx,
+        );
+        Some(row)
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        row: &mut Option<AnyElement>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(row) = row {
+            row.paint(window, cx);
+        }
+    }
+}
+
 /// A pin resolved against the catalog. Apps that are no longer installed are skipped.
 #[derive(Clone)]
 enum PinView {
@@ -1999,12 +2095,12 @@ impl Menu {
                         )
                         .into_any_element()
                 }
-                HomeRow::Tiles(apps) => div()
-                    .mx(sp(32.))
-                    .flex()
-                    .flex_none()
-                    .children(apps.iter().enumerate().map(|(c, &i)| self.tile(r, c, i, &catalog, cx)))
-                    .into_any_element(),
+                HomeRow::Tiles(apps) => AllRow {
+                    menu: cx.entity(),
+                    catalog: catalog.clone(),
+                    row: r,
+                    apps: apps[0]..apps[0] + apps.len(),
+                }.into_any_element(),
             };
             children.push(el);
         }
@@ -2803,6 +2899,38 @@ mod tests {
         assert_eq!(normalize_selection(2, Some("x"), &["c", "a"]), 1);
         assert_eq!(normalize_selection(5, None, &[]), 0);
         assert_eq!(normalize_selection(0, Some("a"), &["a", "b"]), 0);
+    }
+
+    #[test]
+    fn all_rows_are_built_only_for_the_current_scroll_clip() {
+        let bounds = |y, h| Bounds {
+            origin: point(px(32.), px(y)),
+            size: gpui::size(px(576.), px(h)),
+        };
+        let row = bounds(100., TILE_H);
+        assert!(all_row_visible(row, bounds(101., 20.)));
+        assert!(all_row_visible(row, bounds(187.75, 20.)));
+        assert!(!all_row_visible(row, bounds(188., 20.)));
+        assert!(!all_row_visible(row, bounds(80., 20.)));
+        assert!(!all_row_visible(row, bounds(102., 0.)));
+        assert!(!all_row_visible(row, bounds(88_000., 200.)));
+        assert!(all_row_visible(bounds(88_000., TILE_H), bounds(87_999., 200.)));
+    }
+
+    #[test]
+    fn all_rows_keep_scroll_indices_for_empty_single_and_partial_last_rows() {
+        for n in [0, 1, 6, 7, 240, 1_003] {
+            let ids: Vec<_> = (0..n).map(|i| format!("test-{i}")).collect();
+            let refs: Vec<_> = ids.iter().map(String::as_str).collect();
+            let catalog = catalog(&refs);
+            let rows = home_rows_for(&catalog, &state(Vec::new()), false);
+            let first = Menu::all_header_row(&rows).unwrap() + 1;
+            let grid = &rows[first..rows.len() - 1];
+            assert_eq!(grid.len(), n.div_ceil(GRID_COLS));
+            assert_eq!(next_item_row(&rows, first as isize, 1), (n != 0).then_some(first));
+            assert_eq!(grid.iter().flat_map(|row| row.items().unwrap().0.iter().copied())
+                .collect::<Vec<_>>(), (0..n).collect::<Vec<_>>());
+        }
     }
 
     fn has_end_zone(rows: &[HomeRow]) -> bool {
