@@ -16,6 +16,7 @@ use crate::{
     classic_popup_timing::PopupTiming,
     classic_popup_transport::{AnchorRect, LogicalSize, Popup, PopupId},
     classic_power::{PowerChoice, PowerView, external_panel},
+    classic_raster_pages::RasterPages,
     classic_task_popup::{TaskAction, TaskPopup, launcher_for_window},
     classic_tray::{ClassicTray, TrayMenuReply, TrayRequest, TrayTarget},
     live_native::Command,
@@ -197,28 +198,39 @@ impl Animation {
 
 #[derive(Default)]
 struct Raster {
-    bytes: Vec<u8>,
+    pages: Option<RasterPages>,
     size: (u32, u32),
 }
 
 impl Raster {
+    fn bytes(&self) -> &[u8] {
+        self.pages
+            .as_ref()
+            .expect("raster was prepared before attach")
+            .bytes()
+    }
+
     fn begin(
         &mut self,
         size: (u32, u32),
         logical: (f32, f32),
         damage: Option<Rect>,
     ) -> Result<(Canvas<'_>, Option<Pixels>)> {
-        let same = self.size == size;
-        let fresh = self.bytes.is_empty();
-        let full = !same || damage.is_none();
+        let same = self.size == size && self.pages.is_some();
         if !same {
-            self.bytes.resize(rgba_size(size.0, size.1)?, 0);
+            self.pages = Some(RasterPages::zeroed(rgba_size(size.0, size.1)?)?);
             self.size = size;
         }
-        if full && !fresh {
-            self.bytes.fill(0);
+        let full = !same || damage.is_none();
+        let bytes = self
+            .pages
+            .as_mut()
+            .expect("raster pages were provided")
+            .bytes_mut();
+        if full && same {
+            bytes.fill(0);
         }
-        let mut canvas = Canvas::new(&mut self.bytes, size.0, size.1, logical.0, logical.1)
+        let mut canvas = Canvas::new(bytes, size.0, size.1, logical.0, logical.1)
             .ok_or("invalid Classic canvas dimensions")?;
         let pixels = damage
             .filter(|_| !full)
@@ -1974,7 +1986,7 @@ impl Classic {
                     qh,
                     bw,
                     bh,
-                    Some(&o.raster.bytes),
+                    Some(o.raster.bytes()),
                     DrawBuffer::Bar(id),
                 )?;
                 o.pending += 1;
@@ -2122,7 +2134,7 @@ impl Classic {
                 qh,
                 size.0,
                 size.1,
-                Some(&m.raster.bytes),
+                Some(m.raster.bytes()),
                 DrawBuffer::Panel(m.generation),
             )?;
             let seq = serial(&mut self.frame_sequence);

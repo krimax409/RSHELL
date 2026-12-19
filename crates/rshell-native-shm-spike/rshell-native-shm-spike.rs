@@ -34,6 +34,7 @@ mod classic_popup_model;
 mod classic_popup_timing;
 mod classic_popup_transport;
 mod classic_power;
+mod classic_raster_pages;
 mod classic_task_popup;
 mod classic_text;
 mod classic_tray;
