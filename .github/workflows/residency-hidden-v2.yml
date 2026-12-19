@@ -1,0 +1,123 @@
+name: RSHELL hidden bar wake comparison
+on:
+  push:
+    branches: ["research/residency-budget/edge-v2"]
+permissions:
+  contents: read
+
+concurrency:
+  group: rshell-hidden-v2-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    if: ${{ contains(github.event.head_commit.message, '[edge-smoke]') || contains(github.event.head_commit.message, '[edge-full]') }}
+    name: Resident bar, guarded sleeper and wake candidate on one VM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      CARGO_INCREMENTAL: "0"
+      STOCK_SHA: a2171af667d4df24920c6ef3185ae9408da16b3b
+      V1_SHA: 43666fd844ca675812b3d036c87b236e6d2d022c
+      CANDIDATE_SHA: ${{ github.sha }}
+      EDGE_FULL: ${{ contains(github.event.head_commit.message, '[edge-full]') }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: System build and headless rendering dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev libwayland-dev \
+            libxkbcommon-dev libxcb1-dev libegl1 libvulkan1 mesa-vulkan-drivers \
+            vulkan-tools sway grim dbus-daemon fonts-dejavu-core
+      - name: Sanity check the harness and exact sources
+        run: |
+          python3 -B scripts/test_bench_proc.py
+          python3 -B scripts/test_bench_input.py
+          python3 -B scripts/bench_edge_v2.py --help
+          python3 -B scripts/bench_github.py --preflight
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          git fetch --no-tags --depth=1 origin "$STOCK_SHA" "$V1_SHA"
+          test "$(git rev-parse "$STOCK_SHA")" = "$STOCK_SHA"
+          test "$(git rev-parse "$V1_SHA")" = "$V1_SHA"
+          git worktree add --detach "$RUNNER_TEMP/rshell-edge-stock" "$STOCK_SHA"
+          git worktree add --detach "$RUNNER_TEMP/rshell-edge-v1" "$V1_SHA"
+      - name: Restore dependency downloads
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/registry/src
+          key: rshell-edge-registry-v1-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Build each release binary in an isolated target
+        run: |
+          build() {
+            local dir="$1" arm="$2"
+            shift 2
+            cargo build --locked --release --manifest-path "$dir/Cargo.toml" \
+              --target-dir "$RUNNER_TEMP/rshell-target-$arm" -p start-menu "$@"
+          }
+          build "$RUNNER_TEMP/rshell-edge-stock" stock --bin start-menu
+          build "$RUNNER_TEMP/rshell-edge-v1" v1 --bin start-menu
+          build "$RUNNER_TEMP/rshell-edge-v1" v1 --example residency-edge
+          build "$GITHUB_WORKSPACE" new --bin start-menu
+          build "$GITHUB_WORKSPACE" new --example residency-edge --example vpointer \
+            --example vkeyboard --example gridlines_tray
+          mkdir -p .rshell-edge-v2
+          (
+            cd "$RUNNER_TEMP"
+            sha256sum rshell-target-{stock,v1,new}/release/start-menu \
+              rshell-target-{v1,new}/release/examples/residency-edge
+          ) | tee .rshell-edge-v2/binaries.sha256
+          all=("$RUNNER_TEMP"/rshell-target-{stock,v1,new}/release/start-menu)
+          for pair in 0:1 0:2 1:2; do
+            if cmp -s "${all[${pair%:*}]}" "${all[${pair#*:}]}"; then
+              echo "::error::unexpected identical application ELFs"; exit 1
+            fi
+          done
+          if cmp -s "$RUNNER_TEMP"/rshell-target-{v1,new}/release/examples/residency-edge; then
+            echo "::error::unexpected identical edge ELFs"; exit 1
+          fi
+      - name: Observe actual pointer, menu focus and screenshot paths
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          export XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/edge-v2-vk.XXXXXX")"
+          trap 'rmdir "$XDG_RUNTIME_DIR" 2>/dev/null || true' EXIT
+          helpers="$RUNNER_TEMP/rshell-target-new/release/examples"
+          options=(--stock-app "$RUNNER_TEMP/rshell-target-stock/release/start-menu"
+                   --v1-edge "$RUNNER_TEMP/rshell-target-v1/release/examples/residency-edge"
+                   --v1-worker "$RUNNER_TEMP/rshell-target-v1/release/start-menu"
+                   --improved-edge "$helpers/residency-edge"
+                   --improved-worker "$RUNNER_TEMP/rshell-target-new/release/start-menu"
+                   --improved-env RSHELL_EDGE_TEST_GUARDED=1 --improved-env RSHELL_EDGE_TEST_INTENT=1
+                   --improved-control
+                   --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --tray "$helpers/gridlines_tray")
+          profiles=(1:1:0 2:1.25:0 2:1.25:1)
+          pairs=1
+          wakes=2
+          if [[ "$EDGE_FULL" == true ]]; then
+            pairs=12
+            profiles=(1:1:0 1:1.25:0 2:1:0 2:1:1 2:1.25:0 2:1.25:1)
+          fi
+          failed=0
+          for cell in "${profiles[@]}"; do
+            IFS=: read -r outputs scale target <<< "$cell"
+            python3 -B scripts/bench_edge_v2.py "${options[@]}" --pairs "$pairs" --wakes "$wakes" \
+              --outputs "$outputs" --scale "$scale" --target-output "$target" \
+              --out ".rshell-edge-v2/$outputs-output-$scale-scale-$target" || failed=1
+          done
+          exit "$failed"
+      - name: Save real frames, input events and process maps
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: edge-v2-${{ github.run_attempt }}
+          path: .rshell-edge-v2/
+          include-hidden-files: true
+          retention-days: 30
+          if-no-files-found: ignore
