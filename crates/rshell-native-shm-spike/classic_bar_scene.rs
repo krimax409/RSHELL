@@ -245,9 +245,11 @@ pub(crate) fn paint_bar(
             } else if hovered(frame.pointer, r, left_clip) {
                 canvas.fill(r, g::HOVER);
             }
+            // The stock tracked digits use individual line cells. Keep the
+            // ink offset separate from the active pill and its hit target.
             painter.label(
                 canvas,
-                r,
+                Rect::new(r.x - 1., r.y + 1., r.w, r.h),
                 Align::Center,
                 &format!("{id:02}"),
                 11.,
@@ -388,7 +390,7 @@ pub(crate) fn paint_bar(
             let name = app.map_or_else(|| class_name(class), |a| a.name.as_str());
             painter.label(
                 canvas,
-                icon,
+                Rect::new(icon.x, icon.y + 1., icon.w, icon.h),
                 Align::Center,
                 &monogram(name),
                 9.,
@@ -422,7 +424,7 @@ pub(crate) fn paint_bar(
         }
         painter.label(
             canvas,
-            cell,
+            Rect::new(cell.x, cell.y + 1., cell.w, cell.h),
             Align::Center,
             &format!("+{}", omitted.len()),
             11.,
@@ -473,7 +475,12 @@ fn paint_right(
     } else {
         0.
     };
-    let clock_w = tw.max(dw) + 20.;
+    let inner = tw.max(dw);
+    // The shaped tracked run is slightly wider than the stock flex cells.
+    // Keep the 10 px right inset and adjust only the leading allocation.
+    const CLOCK_LEADING: f32 = 8.5;
+    const CLOCK_TRAILING: f32 = 10.;
+    let clock_w = inner + CLOCK_LEADING + CLOCK_TRAILING;
     let current = f.snapshot.current_layout();
     let mut codes: Vec<_> = if p.minimal {
         Vec::new()
@@ -521,11 +528,10 @@ fn paint_right(
         }
         target(hits, cell, clip, BarHit::Clock);
     }
-    let inner = cell.w - 20.;
     let top = (h - 14. - 2. - 10.5) / 2.;
     painter.label(
         canvas,
-        Rect::new(cell.x + 10., top, inner, 14.),
+        Rect::new(cell.x + CLOCK_LEADING, top, inner, 14.),
         Align::Right,
         &f.clock.time,
         13.,
@@ -535,7 +541,7 @@ fn paint_right(
     );
     painter.label(
         canvas,
-        Rect::new(cell.x + 10., top + 16., inner, 10.5),
+        Rect::new(cell.x + CLOCK_LEADING, top + 16., inner, 10.5),
         Align::Right,
         &f.clock.date,
         8.5,
