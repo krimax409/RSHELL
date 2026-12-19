@@ -1,0 +1,64 @@
+name: RSHELL hidden edge research
+on:
+  push:
+    branches: ["research/residency-budget/edge"]
+permissions:
+  contents: read
+
+concurrency:
+  group: rshell-edge-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    name: Resident vs unloaded hidden renderer (one hosted VM)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: "0"
+      ORIGINAL_SHA: 0e35fd1aed27c971c3fc1c995447fdadfe9fc35c
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: System build and headless dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev libwayland-dev \
+            libxkbcommon-dev libxcb1-dev libegl1 libvulkan1 mesa-vulkan-drivers \
+            vulkan-tools sway grim dbus-daemon fonts-dejavu-core
+      - name: Verify the worker and build release programs
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git fetch --no-tags --depth=1 origin "$ORIGINAL_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$ORIGINAL_SHA"
+          git diff --exit-code "$ORIGINAL_SHA" HEAD -- crates/start-menu/src crates/third-party Cargo.lock Cargo.toml
+          python3 -B scripts/test_bench_input.py
+          python3 -B scripts/bench_github.py --preflight
+          cargo build --locked --release -p start-menu --bin start-menu
+          cargo build --locked --release -p start-menu --example residency-edge \
+            --example vpointer --example vkeyboard --example gridlines_tray
+      - name: Alternate warmed ordinary and unloaded hidden bars
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          export XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/rshell-vulkan.XXXXXX")"
+          trap 'rmdir "$XDG_RUNTIME_DIR" 2>/dev/null || true' EXIT
+          for n in 1 2; do
+            pairs=2
+            if [[ "$n" = 1 ]]; then pairs=4; fi
+            python3 -B scripts/bench_idle_edge.py --worker target/release/start-menu \
+              --edge target/release/examples/residency-edge --pointer target/release/examples/vpointer \
+              --keyboard target/release/examples/vkeyboard --tray target/release/examples/gridlines_tray \
+              --out ".rshell-idle-edge/${n}-output" --outputs "$n" --pairs "$pairs"
+          done
+      - name: Save maps, raw timings and test frames
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: idle-edge-${{ github.run_attempt }}
+          path: .rshell-idle-edge/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 30
