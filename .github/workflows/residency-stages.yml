@@ -1,0 +1,56 @@
+name: RSHELL staged residency research
+on:
+  push:
+    branches: ["research/residency-budget/stages"]
+permissions:
+  contents: read
+
+concurrency:
+  group: rshell-stages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    name: Optional secondary cache expiry (A/B on one VM)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: System build and headless dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev libwayland-dev \
+            libxkbcommon-dev libxcb1-dev libegl1 libvulkan1 mesa-vulkan-drivers \
+            vulkan-tools sway grim dbus-daemon fonts-dejavu-core
+      - name: Verify the harness and build the measured release
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -B scripts/test_bench_proc.py
+          python3 -B scripts/test_bench_residency.py
+          python3 -B scripts/bench_github.py --preflight
+          cargo test --locked --release -p start-menu --bin start-menu a_secondary_icon_cannot_demote_an_existing_ready_key
+          cargo build --locked --release -p start-menu --bin start-menu
+          cargo build --locked --release -p start-menu --example vpointer --example vkeyboard --example gridlines_tray
+      - name: Alternate same-binary normal and delayed expiry arms
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          export XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/rshell-vulkan.XXXXXX")"
+          trap 'rmdir "$XDG_RUNTIME_DIR" 2>/dev/null || true' EXIT
+          python3 -B scripts/bench_idle_stages.py --binary target/release/start-menu \
+            --pointer target/release/examples/vpointer --keyboard target/release/examples/vkeyboard \
+            --tray target/release/examples/gridlines_tray --out .rshell-idle-stages --pairs 4
+      - name: Save phases, full maps and frames
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: staged-idle-${{ github.run_attempt }}
+          path: .rshell-idle-stages/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 30
