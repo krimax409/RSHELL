@@ -60,7 +60,20 @@ jobs:
           test -f "$VK_DRIVER_FILES"
           r="$RUNNER_TEMP/noctalia-rshell-target/release"
           python3 -B scripts/bench_github.py --preflight
-          python3 -B scripts/noctalia_preflight.py --rshell "$RUNNER_TEMP/start-menu-base" \
+          mkdir -p "$RUNNER_TEMP/empty-system-app-catalog"
+          test -z "$(ls -A "$RUNNER_TEMP/empty-system-app-catalog")"
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,VK_DRIVER_FILES \
+            unshare --mount --propagation private bash -euc '
+              empty=$1; uid=$2; gid=$3; shift 3
+              for apps in /usr/local/share/applications /usr/share/applications; do
+                if test -d "$apps"; then
+                  mount --bind "$empty" "$apps"
+                  mount -o remount,bind,ro "$apps"
+                fi
+              done
+              exec setpriv --reuid="$uid" --regid="$gid" --init-groups -- "$@"
+            ' _ "$RUNNER_TEMP/empty-system-app-catalog" "$(id -u)" "$(id -g)" \
+            python3 -B scripts/noctalia_preflight.py --rshell "$RUNNER_TEMP/start-menu-base" \
             --candidate "$RUNNER_TEMP/start-menu-candidate" --candidate-sha "$RSHELL_CANDIDATE_SHA" \
             --keyboard "$r/examples/vkeyboard" --tray "$r/examples/gridlines_tray" \
             --noctalia "$NOCTALIA" --egl "$NOCTALIA_EGL" --egl-dri "$NOCTALIA_DRI" \

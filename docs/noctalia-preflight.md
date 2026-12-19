@@ -44,3 +44,17 @@ readiness. Do not rank IPC ACK times: RSHELL and Noctalia implement distinct
 protocols. Default-private Noctalia may paint wallpaper before its bar; no
 cold bar time is emitted for that arm. RSHELL uses Ubuntu Mesa while Noctalia
 uses pinned Nix Mesa, and neither uses a physical GPU here.
+
+## Desktop catalog isolation
+
+Native Noctalia v5.8.0 [scans canonical system data directories even with
+XDG_DATA_DIRS set](https://github.com/noctalia-dev/noctalia/blob/v5.8.0/src/system/desktop_entry.cpp#L512-L541).
+In the initial three-way run it rendered system desktop entries the RSHELL
+fixture did not include. Do not treat those competitor numbers as matched.
+
+The follow-up masks only the two canonical `applications` directories with
+empty read-only bind mounts inside a private GitHub runner mount namespace.
+Applications run as the normal runner user; packages, fonts, icons, and the
+host/global directories are unchanged. The script confirms mount isolation
+and records and compares all 51 desktop-entry content hashes across trials.
+The graphics mappings are additional diagnostic context, not adapter proof.

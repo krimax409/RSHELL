@@ -1,6 +1,8 @@
 """Private, screenshot-gated competitor smoke. Capture-observed frame timings; no GPU scan-out or RPC-latency claim."""
 import argparse
+import hashlib
 import json
+import os
 import re
 import shlex
 import socket
@@ -59,6 +61,45 @@ def compare(a, c, threshold=10):
                for row, other in zip(a, c) for p, q in zip(row, other))
 
 
+SYSTEM_CATALOGS = (Path("/usr/local/share/applications"), Path("/usr/share/applications"))
+
+
+def verify_catalog_isolation():
+    if os.getuid() == 0 or os.geteuid() == 0:
+        raise RuntimeError("comparison applications must run unprivileged")
+    mount_info = {line.split()[4]: line.split()[5].split(",")
+                  for line in Path("/proc/self/mountinfo").read_text().splitlines()}
+    result = {}
+    for catalog in SYSTEM_CATALOGS:
+        if catalog.exists():
+            if "ro" not in mount_info.get(str(catalog), ()) or any(catalog.iterdir()):
+                raise RuntimeError(f"unmasked system desktop catalog: {catalog}")
+            result[str(catalog)] = "empty read-only mount"
+        else:
+            result[str(catalog)] = "absent"
+    return result
+
+
+def catalog_manifest(env):
+    source = Path(env["XDG_DATA_HOME"]) / "applications"
+    roots = {Path(p) / "applications" for p in env["XDG_DATA_DIRS"].split(":") if p}
+    if roots != {source}:
+        raise RuntimeError("XDG desktop entry roots do not match the fixture")
+    entries = {}
+    home = Path(env["HOME"])
+    for entry in sorted(source.glob("*.desktop")):
+        canonical = []
+        for line in entry.read_text().splitlines():
+            if line.startswith("Icon="):
+                icon = Path(line.removeprefix("Icon="))
+                line = f"Icon={icon.relative_to(home)}; sha256={b.file_digest(icon)}"
+            canonical.append(line)
+        entries[entry.name] = hashlib.sha256("\n".join(canonical).encode()).hexdigest()
+    if len(entries) != 51:
+        raise RuntimeError(f"expected exactly 51 fixture desktop entries, found {len(entries)}")
+    return entries
+
+
 def trial(args, role, directory):
     is_noc = role.startswith("noc-")
     binary = args.candidate if role == "rshell-candidate" else args.rshell
@@ -83,6 +124,7 @@ def trial(args, role, directory):
                 pending.extend(node.get("floating_nodes", ()))
 
         verify_empty_workspace()
+        catalog = catalog_manifest(lab.env)
         lab.env["PIPEWIRE_RUNTIME_DIR"] = lab.env["XDG_RUNTIME_DIR"]
         lab.env["PULSE_SERVER"] = "unix:" + lab.env["XDG_RUNTIME_DIR"] + "/unavailable-pulse"
         if is_noc:
@@ -249,7 +291,12 @@ def trial(args, role, directory):
             closed_again = frame("closed-before-warm", menuregion)
             warm_frame = observe_open(closed_again, "warm-reopened")
             lab.capture(lab.directory / "warm-reopened-full.png")
-            return {"role": role, "fresh": fresh, "open": opened, "retained": retained,
+            if catalog_manifest(lab.env) != catalog:
+                raise RuntimeError("desktop catalog changed during trial")
+            graphics_maps = sorted({line.split()[-1] for line in Path(f"/proc/{proc.pid}/maps").read_text().splitlines()
+                                    if any(mark in line for mark in ("libvulkan_lvp", "libEGL", "libGLES", "libLLVM", "_dri.so", "libgallium"))})
+            return {"role": role, "catalog": catalog, "graphics_mappings_not_adapter_proof": graphics_maps,
+                    "fresh": fresh, "open": opened, "retained": retained,
                     "timing": {"first_bar": first_bar, "first_open_frame": open_frame, "warm_reopen_frame": warm_frame, "exec_gate": boot},
                     "idle_cpu": {"window_ns": elapsed_ns, "usec": cpu_end - cpu_start,
                                  "percent_one_core": (cpu_end - cpu_start) * 1e5 / elapsed_ns},
@@ -272,6 +319,7 @@ def main():
         p.error("candidate requires an immutable SHA")
     b.hosted_only()
     args.out.mkdir()
+    isolation = verify_catalog_isolation()
     b.write_json(args.out / "metadata.json", {
         "scope": "capture-observed intervals, not input readiness, GPU presentation or RPC metrics; inspect frames",
         "renderer": "Sway/Pixman; distinct Ubuntu Vulkan/EGL and nixpkgs Mesa GLES software builds",
@@ -285,8 +333,10 @@ def main():
         "fixture": "same 1152x800 Sway/Pixman, one empty workspace, 0 xdg windows, 51 desktop entries, 4 SNI items",
         "default_limits": "offline/plugins off/polkit off; first-run marker; private buses and audio; no real devices/services",
         "native_gpu": False,
+        "system_catalogs": isolation,
         "hashes": {role: b.file_digest(getattr(args, role)) for role in ("rshell", "candidate", "noctalia")},
     })
+    expected_catalog = None
     for profile in ("noc-bar-launcher", "noc-default-private"):
         orders = list(itertools.permutations(("rshell-base", "rshell-candidate", profile)))
         for i in range(args.pairs):
@@ -295,6 +345,10 @@ def main():
                 label = f"{profile}-pair-{i + 1}-{role}"
                 print(label, flush=True)
                 record = trial(args, role, args.out / label)
+                if expected_catalog is None:
+                    expected_catalog = record["catalog"]
+                elif record["catalog"] != expected_catalog:
+                    raise RuntimeError("desktop entry contents differ across trial filesystems")
                 record.update(profile=profile, block=i + 1, position=position + 1)
                 with (args.out / "raw.jsonl").open("a") as f:
                     f.write(json.dumps(record, allow_nan=False) + "\n")
