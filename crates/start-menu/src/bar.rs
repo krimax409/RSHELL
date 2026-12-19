@@ -654,7 +654,7 @@ fn tray_image(icon: &TrayIcon, logical: f32) -> Option<ImageSource> {
     match icon {
         TrayIcon::None => None,
         TrayIcon::Path(path) => Some(raster::file(path.clone(), logical)),
-        TrayIcon::Pixmap { width, height, bgra } => Some(raster::pixmap(*width, *height, bgra.clone(), logical)),
+        TrayIcon::Pixmap(pixels) => Some(raster::pixmap(pixels.clone(), logical)),
     }
 }
 
@@ -663,7 +663,7 @@ fn forget_icon(icon: &TrayIcon, cx: &mut App) {
     match icon {
         TrayIcon::None => {}
         TrayIcon::Path(path) => raster::forget_file(path, cx),
-        TrayIcon::Pixmap { bgra, .. } => raster::forget_pixmap(bgra, cx),
+        TrayIcon::Pixmap(pixels) => raster::forget_pixmap(pixels, cx),
     }
 }
 
@@ -818,7 +818,7 @@ fn same_icon(a: &TrayIcon, b: &TrayIcon) -> bool {
     match (a, b) {
         (TrayIcon::None, TrayIcon::None) => true,
         (TrayIcon::Path(x), TrayIcon::Path(y)) => x == y,
-        (TrayIcon::Pixmap { bgra: x, .. }, TrayIcon::Pixmap { bgra: y, .. }) => Arc::ptr_eq(x, y) || x == y,
+        (TrayIcon::Pixmap(x), TrayIcon::Pixmap(y)) => Arc::ptr_eq(x, y) || x == y,
         _ => false,
     }
 }
@@ -827,7 +827,7 @@ fn same_icon(a: &TrayIcon, b: &TrayIcon) -> bool {
 fn same_raster(a: &TrayIcon, b: &TrayIcon) -> bool {
     match (a, b) {
         (TrayIcon::Path(x), TrayIcon::Path(y)) => x == y,
-        (TrayIcon::Pixmap { bgra: x, .. }, TrayIcon::Pixmap { bgra: y, .. }) => Arc::ptr_eq(x, y),
+        (TrayIcon::Pixmap(x), TrayIcon::Pixmap(y)) => Arc::ptr_eq(x, y),
         _ => false,
     }
 }
