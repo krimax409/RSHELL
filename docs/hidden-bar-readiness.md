@@ -75,8 +75,27 @@ this draft's application path.
   A task popup is not a tray DBusMenu test. No physical scanout, GPU utilization
   or VRAM claims follow from the software-rendering harness.
 
-The [initial hybrid smoke](https://github.com/krimax409/RSHELL/actions/runs/50456908702)
-and [thumbnail job](https://github.com/krimax409/RSHELL/actions/runs/50457314874)
-are separate runs. Use the full crossover for the final candidate and keep
-latencies from different capture observers separate. Neither an unverified
-p95 below target nor a light bar that silently loses interactions is accepted.
+## Mapped-hybrid smoke (superseded)
+
+[One block and two wakes per profile; raw samples and process maps](https://github.com/krimax409/RSHELL/actions/runs/50456908702/artifacts/17297511883).
+This first hybrid (`599d832`) still presented an empty buffer while preparing.
+It took the prepared path 6/6 and all 18 searches across the three arms
+succeeded. Against stock, it lost a frame on edge→bar; the data do not support
+the 100 ms goal or consistently faster search. The latest candidate avoids
+mapping a speculative buffer and did not use this dataset to claim a win.
+Numbers below are cold samples, **not percentiles**.
+
+| Topology | Edge → bar: stock / sleep / mapped hybrid, ms | Edge → confirmed search, ms | Hidden whole-tree PSS, MiB |
+| --- | ---: | ---: | ---: |
+| 1 screen, 100% | 98.1 / 290.4 / 115.3 | 183.3 / 442.8 / 185.0 | 162.26 / 0.92 / 162.36 |
+| 2 screens, primary 125% | 99.4 / 355.5 / 118.2 | 272.5 / 534.8 / 290.3 | 167.00 / 0.95 / 170.74 |
+| 2 screens, secondary 125% | 99.4 / 339.8 / 117.5 | 273.4 / 531.6 / 289.0 | 168.33 / 0.93 / 169.92 |
+
+The additional Wayland test failed identically on all three arms because it
+targeted a tray icon collapsed into the overflow drawer. The corrected probe
+tracks the original pixels of a visible item through NewIcon and restoration.
+Focus, tray, popup and frame/intent tests run independently so one broken
+fixture cannot hide the others' results. The [live
+thumbnail job](https://github.com/krimax409/RSHELL/actions/runs/50457314874)
+is independent. Use the full crossover for the final candidate and keep
+different capture observers distinct.
