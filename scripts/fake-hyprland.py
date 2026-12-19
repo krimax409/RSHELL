@@ -187,13 +187,39 @@ def reply(cmd):
         return "unknown request"
 
 
+def notification_fixture_reply(conn, cmd):
+    """Emit only fixed toast layer events in the hosted private notification lab."""
+    import struct
+    runtime = os.path.realpath(os.environ.get("XDG_RUNTIME_DIR", ""))
+    lab = os.path.dirname(runtime)
+    if (os.environ.get("GITHUB_ACTIONS") != "true"
+            or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+            or os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") != "agent-fake-ui"
+            or runtime != os.path.join(lab, "r")
+            or os.path.dirname(lab) != "/tmp"
+            or not os.path.basename(lab).startswith("rs-ui-")
+            or not os.path.isfile(os.path.join(lab, "notification-noctalia"))):
+        return "denied"
+    owner = os.stat(lab)
+    _, uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    if uid != os.getuid() or owner.st_uid != uid or owner.st_mode & 0o777 != 0o700:
+        return "denied"
+    actions = {"bench/notification/open": "openlayer>>noctalia-notification",
+               "bench/notification/close": "closelayer>>noctalia-notification"}
+    if cmd not in actions:
+        return "unknown request"
+    with lock:
+        return "ok" if emit(actions[cmd]) else "no listener"
+
+
 def answer_request(conn):
     try:
         data = conn.recv(65536).decode().strip()
         # SO_PEERCRED callers legitimately connect, inspect and close without
         # making a Hyprland request. A disappearing client is not a server fault.
         if data:
-            conn.sendall(reply(data).encode())
+            out = notification_fixture_reply(conn, data) if data.startswith("bench/notification/") else reply(data)
+            conn.sendall(out.encode())
     except (BrokenPipeError, ConnectionResetError, UnicodeDecodeError):
         pass
 

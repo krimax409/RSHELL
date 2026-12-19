@@ -1,0 +1,193 @@
+use super::*;
+use wayland_protocols::wp::text_input::zv3::client::{
+    zwp_text_input_manager_v3 as manager, zwp_text_input_v3 as input,
+};
+
+#[derive(Default)]
+pub(super) struct Ime {
+    pub(super) wire: Option<input::ZwpTextInputV3>,
+    surface: Option<wl_surface::WlSurface>,
+    epoch: Option<u32>,
+    serial: u32,
+    sent: String,
+    cursor_rect: Option<(i32, i32, i32, i32)>,
+    defer: bool,
+    batch: Batch,
+}
+#[derive(Default)]
+struct Batch {
+    preedit: String,
+    commit: String,
+    before: u32,
+    after: u32,
+}
+impl Ime {
+    pub(super) fn sync(&mut self, mut menu: Option<&mut Menu>) {
+        let Some(wire) = &self.wire else { return };
+        if let Some(m) = menu.as_deref_mut().filter(|m| m.power.is_some()) {
+            Self::cancel_preedit(m);
+        }
+        let menu = menu.filter(|m| {
+            m.focused && m.power.is_none() && self.surface.as_ref() == Some(&m.layer.surface)
+        });
+        let Some(menu) = menu else {
+            if self.epoch.take().is_some() && self.surface.is_some() {
+                wire.disable();
+                wire.commit();
+                self.serial = self.serial.wrapping_add(1);
+            }
+            self.batch = Batch::default();
+            self.defer = false;
+            return;
+        };
+        let enabling = self.epoch.is_none();
+        let cursor_rect = menu.placement.map(|p| {
+            (
+                (p.rect.x + 75. * p.zoom).round() as i32,
+                (p.rect.y + 67. * p.zoom).round() as i32,
+                1,
+                (18. * p.zoom).round().max(1.) as i32,
+            )
+        });
+        if self.defer
+            || (!enabling && self.sent == menu.state.query() && self.cursor_rect == cursor_rect)
+        {
+            return;
+        }
+        if enabling {
+            wire.enable();
+            wire.set_content_type(input::ContentHint::None, input::ContentPurpose::Normal);
+        }
+        self.sent.clear();
+        // Protocol messages are capped at 4000 bytes. This field's cursor is at its end.
+        let query = menu.state.query();
+        let mut start = query.len().saturating_sub(4000);
+        while !query.is_char_boundary(start) {
+            start += 1;
+        }
+        self.sent.push_str(&query[start..]);
+        let cursor = self.sent.len() as i32;
+        wire.set_surrounding_text(self.sent.clone(), cursor, cursor);
+        if let Some((x, y, w, h)) = cursor_rect {
+            wire.set_cursor_rectangle(x, y, w, h);
+        }
+        self.cursor_rect = cursor_rect;
+        wire.commit();
+        self.serial = self.serial.wrapping_add(1);
+        if enabling {
+            self.epoch = Some(self.serial);
+        }
+    }
+
+    pub(super) fn cancel_preedit(menu: &mut Menu) {
+        if !menu.state.preedit().is_empty() {
+            menu.state.set_preedit(String::new());
+            menu.dirty = true;
+        }
+    }
+}
+
+delegate_noop!(Classic: ignore manager::ZwpTextInputManagerV3);
+
+impl Dispatch<input::ZwpTextInputV3, ()> for Classic {
+    fn event(
+        st: &mut Self,
+        _: &input::ZwpTextInputV3,
+        event: input::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            input::Event::Enter { surface } => {
+                if let Some(menu) = st.menu.as_mut() {
+                    Ime::cancel_preedit(menu);
+                }
+                st.ime.epoch = None;
+                st.ime.batch = Batch::default();
+                st.ime.defer = false;
+                st.ime.surface = Some(surface);
+            }
+            input::Event::Leave { surface } if st.ime.surface.as_ref() == Some(&surface) => {
+                if let Some(menu) = st.menu.as_mut() {
+                    Ime::cancel_preedit(menu);
+                }
+                st.ime.surface = None;
+                st.ime.epoch = None;
+                st.ime.batch = Batch::default();
+                st.ime.defer = false;
+            }
+            input::Event::PreeditString { text, .. } => {
+                st.ime.batch.preedit = text.unwrap_or_default()
+            }
+            input::Event::CommitString { text } => st.ime.batch.commit = text.unwrap_or_default(),
+            input::Event::DeleteSurroundingText {
+                before_length,
+                after_length,
+            } => {
+                st.ime.batch.before = before_length;
+                st.ime.batch.after = after_length;
+            }
+            input::Event::Done { serial } => {
+                let b = std::mem::take(&mut st.ime.batch);
+                let Some(epoch) = st.ime.epoch else { return };
+                if !current_focus_serial(epoch, st.ime.serial, serial) {
+                    return;
+                }
+                let Some(m) = st.menu.as_mut().filter(|m| {
+                    m.focused
+                        && m.power.is_none()
+                        && st.ime.surface.as_ref() == Some(&m.layer.surface)
+                }) else {
+                    return;
+                };
+                st.ime.defer = serial != st.ime.serial;
+                // Do not apply byte offsets against changed surrounding text.
+                let before = if m.state.query() == st.ime.sent {
+                    b.before
+                } else {
+                    0
+                };
+                let deleted = before != 0
+                    && b.after == 0
+                    && m.state
+                        .query()
+                        .len()
+                        .checked_sub(before as usize)
+                        .is_some_and(|i| m.state.query().is_char_boundary(i));
+                let edited = m.state.ime_edit(&st.catalog, before, b.after, &b.commit);
+                let painted = m.state.set_preedit(b.preedit);
+                m.search_engaged |= edited && !m.state.query().is_empty();
+                m.dirty |= edited || painted;
+                if let Some(target) = m.state.take_scroll_target() {
+                    m.scroll.apply(&m.state, target);
+                }
+                if st.lab && (edited || painted) {
+                    println!(
+                        "classic-ime-done committed={} deleted={}",
+                        edited && !b.commit.is_empty(),
+                        deleted
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn current_focus_serial(enabled: u32, sent: u32, received: u32) -> bool {
+    received.wrapping_sub(enabled) < 1 << 31 && sent.wrapping_sub(received) < 1 << 31
+}
+
+#[cfg(test)]
+mod tests {
+    use super::current_focus_serial;
+    #[test]
+    fn rejects_other_focus_or_future_serials_even_after_wrap() {
+        assert!(!current_focus_serial(12, 14, 11));
+        assert!(current_focus_serial(12, 14, 13));
+        assert!(!current_focus_serial(12, 14, 15));
+        assert!(current_focus_serial(u32::MAX, 1, 0));
+        assert!(!current_focus_serial(u32::MAX, 1, u32::MAX - 1));
+    }
+}

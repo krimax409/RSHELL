@@ -22,6 +22,9 @@ use crate::{
     live_native::Command,
     monotonic_ns, read_keymap,
 };
+#[path = "classic_ime.rs"]
+mod ime;
+use ime::Ime;
 use rshell_tray_core::tray::{MenuNode, Status, TrayIcon};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -446,6 +449,7 @@ impl SettingsPopup {
 }
 
 enum PopupView {
+    Preview(crate::capture::Thumbnail),
     Tasks(TaskPopup),
     Tray(PopupModel),
     Settings(SettingsPopup),
@@ -460,6 +464,7 @@ enum PopupView {
 impl PopupView {
     fn size(&self) -> (u32, u32) {
         match self {
+            Self::Preview(_) => (360, 204),
             Self::Tasks(m) => m.with_menu(classic_bar_popup_scene::preferred_size),
             Self::Settings(m) => m.with_menu(classic_bar_popup_scene::preferred_size),
             Self::Tray(m) | Self::Context { model: m, .. } => {
@@ -498,6 +503,8 @@ struct BarPopup {
     opened: bool,
     dirty: bool,
     pending_buffers: u8,
+    keyboard_focused: bool,
+    keyboard_lost: bool,
     timing: PopupTiming,
     scroll: f32,
     hover: Option<usize>,
@@ -631,6 +638,9 @@ struct Classic {
     wm: Option<xdg_wm_base::XdgWmBase>,
     popup: Option<BarPopup>,
     pending_popup: Option<PendingPopup>,
+    preview: crate::classic_preview::Preview,
+    preview_target: Option<(u32, String)>,
+    preview_started: bool,
     outputs: BTreeMap<u32, Output>,
     bare_outputs: Option<BTreeMap<u32, BareOutput>>,
     menu: Option<Menu>,
@@ -640,6 +650,8 @@ struct Classic {
     edge_dwell: Duration,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    ime: Ime,
+    compose: Option<Option<xkb::compose::State>>,
     xkb: Option<xkb::State>,
     pointer_at: Option<(SurfaceId, f64, f64)>,
     last_bar: Option<u32>,
@@ -975,6 +987,8 @@ impl Classic {
 
     fn close_menu(&mut self) {
         if let Some(m) = self.menu.take() {
+            self.ime.sync(None);
+            self.compose = None;
             if self
                 .pointer_at
                 .is_some_and(|x| x.0 == SurfaceId::Menu(m.generation))
@@ -1182,8 +1196,10 @@ impl Classic {
     }
 
     fn keyboard_departed(&mut self) {
+        self.compose = None;
         if let Some(m) = self.menu.as_mut().filter(|m| m.focused) {
             m.focused = false;
+            Ime::cancel_preedit(m);
             m.dirty |= m.search_engaged;
             m.focus_loss = Some(Instant::now() + FOCUS_GRACE);
         }
@@ -1313,7 +1329,9 @@ impl Classic {
                             self.show_popup(i, anchor, PopupView::Tasks(view), qh);
                         }
                     }
-                    Some(BarHit::Notifications) if !self.lab => external_panel("notifications"),
+                    Some(BarHit::Notifications) => {
+                        let _ = self.data.action(BarAction::OpenNotifications);
+                    }
                     Some(BarHit::Clock) if !self.lab => external_panel("calendar"),
                     Some(BarHit::Panel) if !self.lab => external_panel("home"),
                     _ => {}
@@ -1383,9 +1401,29 @@ impl Classic {
     }
 
     fn close_popup(&mut self) {
+        if self
+            .popup
+            .as_ref()
+            .is_some_and(|p| matches!(p.view, PopupView::Preview(_)))
+        {
+            self.preview.stop();
+            if self.lab {
+                println!("classic-preview-stop");
+            }
+        }
+
         self.pending_popup = None;
         self.tray.cancel_pending();
         if let Some(p) = self.popup.take() {
+            if p.opened
+                && p.view.request().is_some()
+                && let Some(o) = self.outputs.get(&p.output)
+            {
+                o.layer
+                    .role
+                    .set_keyboard_interactivity(layer::KeyboardInteractivity::None);
+                o.layer.surface.commit();
+            }
             if p.opened
                 && let Some(request) = p.view.request()
             {
@@ -1444,6 +1482,8 @@ impl Classic {
                 opened: false,
                 dirty: true,
                 pending_buffers: 0,
+                keyboard_focused: false,
+                keyboard_lost: false,
                 timing: PopupTiming::new(Instant::now(), POPUP_PREPARE),
                 scroll: 0.,
                 hover: None,
@@ -1544,6 +1584,129 @@ impl Classic {
         }
     }
 
+    fn tray_focus_surface(&self, surface: &wl_surface::WlSurface) -> bool {
+        self.popup.as_ref().is_some_and(|p| {
+            p.opened
+                && p.view.request().is_some()
+                && (&p.transport.surface == surface
+                    || self
+                        .outputs
+                        .get(&p.output)
+                        .is_some_and(|o| &o.layer.surface == surface))
+        })
+    }
+
+    fn tray_select(&mut self, child: Option<&[usize]>) {
+        let Some(p) = self.popup.as_mut() else { return };
+        let PopupView::Context { model, .. } = &p.view else {
+            return;
+        };
+        model.with_menu(|menu| {
+            p.hover = child
+                .and_then(|path| {
+                    menu.entries.iter().position(|row| matches!(
+                row, crate::classic_bar_popup_scene::PopupEntry::Item(row)
+                    if row.enabled && matches!(row.primary,
+                        Some(PopupAction::OpenSubmenu { path: target, .. }) if target == path)
+            ))
+                })
+                .or_else(|| classic_bar_popup_scene::step_enabled(menu, None, 1));
+            if let (Some(i), Some(size)) = (p.hover, p.size) {
+                p.scroll = classic_bar_popup_scene::reveal_index(
+                    menu,
+                    Rect::new(0., 0., size.width as f32, size.height as f32),
+                    p.scroll,
+                    i,
+                );
+            }
+        });
+        p.dirty = true;
+    }
+
+    fn tray_key(&mut self, key: &Key) -> bool {
+        let Some(p) = self.popup.as_mut().filter(|p| p.keyboard_focused) else {
+            return false;
+        };
+        let PopupView::Context { model, path, .. } = &p.view else {
+            return false;
+        };
+        let back = |path: &[usize]| {
+            path.get(..path.len().saturating_sub(1))
+                .unwrap_or_default()
+                .to_vec()
+        };
+        match key {
+            Key::Escape | Key::Left if !path.is_empty() => {
+                let parent = back(path);
+                let child = path.clone();
+                self.popup_level(parent);
+                self.tray_select(Some(&child));
+            }
+            Key::Escape => self.close_popup(),
+            Key::Up | Key::Down | Key::Home | Key::End => {
+                let current = if matches!(key, Key::Home | Key::End) {
+                    None
+                } else {
+                    p.hover
+                };
+                let dir = if matches!(key, Key::Up | Key::End) {
+                    -1
+                } else {
+                    1
+                };
+                model.with_menu(|menu| {
+                    p.hover = classic_bar_popup_scene::step_enabled(menu, current, dir);
+                    if let (Some(i), Some(size)) = (p.hover, p.size) {
+                        p.scroll = classic_bar_popup_scene::reveal_index(
+                            menu,
+                            Rect::new(0., 0., size.width as f32, size.height as f32),
+                            p.scroll,
+                            i,
+                        );
+                    }
+                });
+                p.dirty = true;
+            }
+            key if matches!(key, Key::Right | Key::Enter)
+                || matches!(key, Key::Text(s) if s == " ") =>
+            {
+                let action =
+                    model.with_menu(|menu| match p.hover.and_then(|i| menu.entries.get(i)) {
+                        Some(crate::classic_bar_popup_scene::PopupEntry::Item(row))
+                            if row.enabled =>
+                        {
+                            row.primary.cloned()
+                        }
+                        _ => None,
+                    });
+                if let Some(action) = action.filter(|a| a.is_current(&self.tray, p.view.request()))
+                {
+                    match action {
+                        PopupAction::OpenSubmenu { path, .. } => {
+                            self.popup_level(path);
+                            self.tray_select(None);
+                        }
+                        PopupAction::SniClick { request, id } if !matches!(key, Key::Right) => {
+                            self.tray.menu_clicked(&request, id);
+                            self.close_popup();
+                        }
+                        PopupAction::SetHidden { id, hidden, .. } if !matches!(key, Key::Right) => {
+                            self.settings.tray_hidden.retain(|entry| entry != &id);
+                            if hidden {
+                                self.settings.tray_hidden.push(id);
+                            }
+                            self.close_popup();
+                            self.changed = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
     fn popup_click(&mut self, id: PopupId, x: f64, y: f64, secondary: bool) {
         let Some(p) = self.popup.as_ref().filter(|p| p.id == id) else {
             return;
@@ -1615,7 +1778,9 @@ impl Classic {
                         let _ = self.data.action(BarAction::NextLayout);
                     }
                     SettingsAction::Panel if !self.lab => external_panel("home"),
-                    SettingsAction::Notifications if !self.lab => external_panel("notifications"),
+                    SettingsAction::Notifications => {
+                        let _ = self.data.action(BarAction::OpenNotifications);
+                    }
                     _ => {}
                 }
                 self.changed = true;
@@ -1654,6 +1819,9 @@ impl Classic {
         }
         let SurfaceId::Bar(id) = at else { return };
         match self.bar_hit(id, x, y) {
+            Some((_, BarHit::Notifications)) => {
+                let _ = self.data.action(BarAction::ToggleDnd);
+            }
             Some((anchor, BarHit::Tray(index))) => {
                 if let Some(target) = self
                     .outputs
@@ -1683,6 +1851,98 @@ impl Classic {
                     }),
                     qh,
                 );
+            }
+        }
+    }
+
+    fn update_preview(&mut self, qh: &QueueHandle<Self>) {
+        use crate::classic_bar_data::LivePreview;
+        let candidate = (|| {
+            if self.menu.is_some()
+                || self.pending_popup.is_some()
+                || self
+                    .popup
+                    .as_ref()
+                    .is_some_and(|p| !matches!(p.view, PopupView::Preview(_)))
+                || self.settings.live_preview == LivePreview::Never
+            {
+                return None;
+            }
+            let (SurfaceId::Bar(output), x, y) = self.pointer_at? else {
+                return None;
+            };
+            let (anchor, BarHit::Task(address)) = self.bar_hit(output, x, y)? else {
+                return None;
+            };
+            let bar = self.outputs.get(&output)?;
+            if !bar.visibility.shown {
+                return None;
+            }
+            let snapshot = self.data.snapshot();
+            let info = snapshot.output_info(&bar.name)?;
+            if snapshot.hypr.active_fullscreen_on(info.monitor) {
+                return None;
+            }
+            let client = snapshot.hypr.clients.iter().find(|c| {
+                c.address == address && c.mapped && !c.hidden && !c.stable_id.is_empty()
+            })?;
+            Some((output, anchor, client.stable_id.clone()))
+        })();
+        let next = candidate
+            .as_ref()
+            .map(|(output, _, key)| (*output, key.clone()));
+        if next != self.preview_target {
+            // Drop old pixels before starting the next source, even if a pending
+            // compositor frame never arrives.
+            if self
+                .popup
+                .as_ref()
+                .is_some_and(|p| matches!(p.view, PopupView::Preview(_)))
+            {
+                self.close_popup();
+            } else if self.preview_started {
+                self.preview.stop();
+                if self.lab {
+                    println!("classic-preview-stop");
+                }
+            }
+            self.preview_target = next;
+            self.preview_started = false;
+        }
+        let thumbnail = self.preview.next_frame();
+        let Some((output, anchor, key)) = candidate else {
+            return;
+        };
+        if self.preview.live_ended() {
+            if self
+                .popup
+                .as_ref()
+                .is_some_and(|p| matches!(p.view, PopupView::Preview(_)))
+            {
+                self.close_popup();
+            } else {
+                self.preview.stop();
+            }
+            return;
+        }
+        if !self.preview_started {
+            let static_only = !self.lab
+                && self.settings.live_preview == LivePreview::Auto
+                && crate::preview_power::on_battery();
+            self.preview_started = self
+                .preview
+                .begin(key, self.lab, if static_only { 0 } else { 30 })
+                .unwrap_or(true);
+        }
+        if let Some(frame) = thumbnail {
+            if self.lab {
+                println!("classic-preview-frame");
+            }
+            if let Some(p) = self.popup.as_mut() {
+                p.view = PopupView::Preview(frame);
+                p.dirty = true;
+            } else {
+                self.show_popup(output, anchor, PopupView::Preview(frame), qh);
             }
         }
     }
@@ -1731,6 +1991,19 @@ impl Classic {
                 .collect()
         }
         p.hits = match &p.view {
+            PopupView::Preview(thumb) => {
+                canvas.fill(bounds, [16, 16, 23, 255]);
+                let scale = (bounds.w - 8.) / thumb.width as f32;
+                let scale = scale.min((bounds.h - 8.) / thumb.height as f32);
+                let (w, h) = (thumb.width as f32 * scale, thumb.height as f32 * scale);
+                canvas.thumbnail(
+                    Rect::new((bounds.w - w) / 2., (bounds.h - h) / 2., w, h),
+                    thumb.width,
+                    thumb.height,
+                    &thumb.bgra,
+                );
+                Vec::new()
+            }
             PopupView::Tasks(model) => model.with_menu(|menu| {
                 paint(
                     menu,
@@ -1795,6 +2068,14 @@ impl Classic {
             integer,
         );
         if !p.opened {
+            // Context requests originate from a direct click in this process.
+            // Use the owning layer's scoped focus; no async reuse of a grab serial.
+            if p.view.request().is_some() {
+                out.layer
+                    .role
+                    .set_keyboard_interactivity(layer::KeyboardInteractivity::Exclusive);
+                out.layer.surface.commit();
+            }
             p.opened = true;
             p.timing.attached();
         }
@@ -1881,6 +2162,11 @@ impl Classic {
     }
 
     fn update(&mut self, now: Instant) {
+        // Leave followed by Enter on another surface of this popup can arrive
+        // in the same Wayland dispatch batch. Only close after that batch.
+        if self.popup.as_ref().is_some_and(|p| p.keyboard_lost) {
+            self.close_popup();
+        }
         if self
             .popup
             .as_ref()
@@ -2074,10 +2360,6 @@ impl Classic {
                         tray: &targets,
                         menu_open: has_menu,
                         visual: Visual { sample, pointer },
-                        notifications: self.lab.then_some(classic_bar_scene::NotificationState {
-                            dnd: false,
-                            unread: false,
-                        }),
                         external_actions: true,
                     },
                 );
@@ -2167,7 +2449,38 @@ impl Classic {
                 damage,
             );
             if self.lab {
+                if o.visibility.shown
+                    && let Some((bell, _)) = o
+                        .hits
+                        .iter()
+                        .find(|(_, hit)| matches!(hit, BarHit::Notifications))
+                {
+                    let n = source.notifications;
+                    let dnd = match n.dnd {
+                        Some(true) => "on",
+                        Some(false) => "off",
+                        None => "unknown",
+                    };
+                    println!(
+                        "classic-notifications dnd={dnd} unread={} bell_x={} bell_y={} bell_w={} bell_h={} output={}",
+                        n.unread, bell.x, bell.y, bell.w, bell.h, o.name
+                    );
+                }
                 trace_frame("bar", &o.name, seq, phase, reason, size, damage);
+                for (rect, hit) in &o.hits {
+                    if let BarHit::Task(address) = hit
+                        && source
+                            .hypr
+                            .clients
+                            .iter()
+                            .any(|c| &c.address == address && !c.stable_id.is_empty())
+                    {
+                        println!(
+                            "classic-preview-target x={} y={} w={} h={}",
+                            rect.x, rect.y, rect.w, rect.h
+                        );
+                    }
+                }
                 let stamp = monotonic_ns();
                 let (workspace, tasks) = source.output_info(&o.name).map_or((-1, 0), |out| {
                     (out.monitor.active_workspace.id, out.tasks(&source).count())
@@ -2224,7 +2537,7 @@ impl Classic {
                 MenuStyle {
                     user: &self.menu_settings.user,
                     opacity: self.menu_settings.opacity,
-                    caret: m.focused && m.search_engaged,
+                    caret: m.focused && (m.search_engaged || !m.state.preedit().is_empty()),
                     visual: Visual { sample, pointer },
                 },
             );
@@ -2306,6 +2619,10 @@ impl Classic {
             m.dirty = false;
             if self.lab {
                 trace_frame("menu", output_name, seq, phase, reason, size, damage);
+                println!(
+                    "classic-ime-frame preedit={}",
+                    !m.state.preedit().is_empty()
+                );
                 println!(
                     "classic-search-frame query_empty={} caret={}",
                     m.state.query().is_empty(),
@@ -2751,6 +3068,13 @@ impl Dispatch<wl_seat::WlSeat, ()> for Classic {
             if cap.contains(wl_seat::Capability::Keyboard) {
                 st.keyboard.get_or_insert_with(|| seat.get_keyboard(qh, ()));
             } else if let Some(k) = st.keyboard.take() {
+                if st
+                    .popup
+                    .as_ref()
+                    .is_some_and(|p| p.view.request().is_some())
+                {
+                    st.close_popup();
+                }
                 if k.version() >= 3 {
                     k.release();
                 }
@@ -2975,6 +3299,22 @@ fn rotate(len: usize, current: Option<usize>, direction: i32) -> Option<usize> {
     ))
 }
 
+fn compose_state() -> Option<xkb::compose::State> {
+    let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .find(|value| !value.is_empty())
+        .unwrap_or_else(|| "C".into());
+    let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let table =
+        xkb::compose::Table::new_from_locale(&context, &locale, xkb::compose::COMPILE_NO_FLAGS)
+            .ok()?;
+    Some(xkb::compose::State::new(
+        &table,
+        xkb::compose::STATE_NO_FLAGS,
+    ))
+}
+
 fn classic_key(map: &xkb::State, key: u32) -> Option<Key> {
     let code = xkb::Keycode::new(key.checked_add(8)?);
     let mods = |name| map.mod_name_is_active(name, xkb::STATE_MODS_EFFECTIVE);
@@ -3034,6 +3374,15 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Classic {
                 }
             }
             wl_keyboard::Event::Enter { surface, .. } => {
+                if st.tray_focus_surface(&surface)
+                    && let Some(p) = st.popup.as_mut()
+                {
+                    p.keyboard_focused = true;
+                    p.keyboard_lost = false;
+                    if st.lab {
+                        println!("classic-tray-keyboard focused=true");
+                    }
+                }
                 if let Some(m) = st.menu.as_mut().filter(|m| m.layer.surface == surface) {
                     if !m.focused && st.motion_enabled {
                         m.animation.begin_pulse("focus");
@@ -3051,6 +3400,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Classic {
                 }
             }
             wl_keyboard::Event::Leave { surface, .. } => {
+                if st.tray_focus_surface(&surface)
+                    && let Some(p) = st.popup.as_mut()
+                {
+                    p.keyboard_lost |= p.keyboard_focused;
+                    p.keyboard_focused = false;
+                }
                 if st.menu.as_ref().is_some_and(|m| m.layer.surface == surface) {
                     st.keyboard_departed();
                 }
@@ -3072,8 +3427,43 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Classic {
                     key.checked_add(8)
                         .is_some_and(|code| map.get_keymap().key_repeats(xkb::Keycode::new(code)))
                 });
-                if let Some(decoded) = st.xkb.as_ref().and_then(|map| classic_key(map, key)) {
-                    if repeatable
+                // A tray that actually owns Wayland keyboard focus must
+                // handle its navigation before any launcher/IME fallback.
+                let direct = st.xkb.as_ref().and_then(|map| classic_key(map, key));
+                if direct.as_ref().is_some_and(|decoded| st.tray_key(decoded)) {
+                    return;
+                }
+                let mut composed = None;
+                if st
+                    .menu
+                    .as_ref()
+                    .is_some_and(|m| m.focused && m.power.is_none() && m.state.preedit().is_empty())
+                    && let Some(map) = &st.xkb
+                    && let Some(code) = key.checked_add(8)
+                {
+                    if st.compose.is_none() {
+                        st.compose = Some(compose_state());
+                    }
+                    if let Some(Some(state)) = st.compose.as_mut() {
+                        state.feed(map.key_get_one_sym(xkb::Keycode::new(code)));
+                        match state.status() {
+                            xkb::compose::Status::Composing => {
+                                st.repeat = None;
+                                return;
+                            }
+                            xkb::compose::Status::Composed => {
+                                composed = state.utf8().map(Key::Text);
+                                state.reset();
+                            }
+                            xkb::compose::Status::Cancelled => state.reset(),
+                            _ => {}
+                        }
+                    }
+                }
+                let composed_input = composed.is_some();
+                if let Some(decoded) = composed.or(direct) {
+                    if !composed_input
+                        && repeatable
                         && !matches!(decoded, Key::Enter | Key::Escape | Key::Tab)
                         && st.menu.as_ref().is_some_and(|m| m.focused)
                         && let Some((delay, rate)) = st.repeat_settings
@@ -3099,7 +3489,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Classic {
 
 /// Preserve the nonblocking read semantics from the fixed prototype. Notifications
 /// share the blocking poll; no interval timer runs while every bar is hidden.
-fn poll(conn: &Connection, deadline: Option<Instant>, notifications: [RawFd; 4]) -> Result<()> {
+fn poll(conn: &Connection, deadline: Option<Instant>, notifications: &[RawFd]) -> Result<()> {
+    const MAX_NOTIFY_FDS: usize = 5;
+    if notifications.len() > MAX_NOTIFY_FDS {
+        return Err("too many Classic notification descriptors".into());
+    }
     let Some(read) = conn.prepare_read() else {
         return Ok(());
     };
@@ -3118,12 +3512,13 @@ fn poll(conn: &Connection, deadline: Option<Instant>, notifications: [RawFd; 4])
         fd: -1,
         events: libc::POLLIN,
         revents: 0,
-    }; 5];
+    }; 1 + MAX_NOTIFY_FDS];
+    let fds = &mut fds[..1 + notifications.len()];
     fds[0].fd = read.connection_fd().as_raw_fd();
     if writable {
         fds[0].events |= libc::POLLOUT;
     }
-    for (entry, fd) in fds[1..].iter_mut().zip(notifications) {
+    for (entry, &fd) in fds[1..].iter_mut().zip(notifications) {
         entry.fd = fd;
     }
     // SAFETY: array storage remains live through poll and its length matches nfds.
@@ -3182,8 +3577,13 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
     if globals.iter().filter(|g| g.interface == "wl_seat").count() != 1 {
         return Err("Classic requires one active Wayland seat".into());
     }
-    let _seat: wl_seat::WlSeat = registry.bind(&qh, 1..=7, ())?;
+    let seat: wl_seat::WlSeat = registry.bind(&qh, 1..=7, ())?;
     let blank = buffer(&shm, &qh, 1, 1, None, DrawBuffer::Blank)?;
+    let text_input = registry.bind::<wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3, _, _>(&qh, 1..=1, ()).ok().map(|manager| {
+        let input = manager.get_text_input(&seat, &qh, ());
+        manager.destroy();
+        input
+    });
     let mut st = Classic {
         compositor,
         subcompositor,
@@ -3196,6 +3596,9 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
         wm: registry.bind(&qh, 1..=1, ()).ok(),
         popup: None,
         pending_popup: None,
+        preview: crate::classic_preview::Preview::new()?,
+        preview_target: None,
+        preview_started: false,
         outputs: BTreeMap::new(),
         bare_outputs: no_bar.then(BTreeMap::new),
         menu: None,
@@ -3209,6 +3612,8 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
         ),
         pointer: None,
         keyboard: None,
+        ime: Ime::default(),
+        compose: None,
         xkb: None,
         pointer_at: None,
         last_bar: None,
@@ -3232,6 +3637,7 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
         failure: None,
         clock: None,
     };
+    st.ime.wire = text_input;
     if st.lab {
         println!("classic-edge-policy dwell_ms={}", st.edge_dwell.as_millis());
     }
@@ -3241,6 +3647,7 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
     if st.outputs.is_empty() && st.bare_outputs.as_ref().is_none_or(BTreeMap::is_empty) {
         return Err("Classic has no Wayland outputs".into());
     }
+    let mut task_revision = 0;
     loop {
         queue.dispatch_pending(&mut st)?;
         if let Some(reason) = st.failure.take() {
@@ -3271,13 +3678,16 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
             return Ok(());
         }
         if st.data.drain() {
-            if st
-                .popup
-                .as_ref()
-                .is_some_and(|p| matches!(p.view, PopupView::Tasks(_)))
+            let revision = st.data.task_revision();
+            if revision != task_revision
+                && st
+                    .popup
+                    .as_ref()
+                    .is_some_and(|p| matches!(p.view, PopupView::Tasks(_)))
             {
                 st.close_popup();
             }
+            task_revision = revision;
             st.changed = true;
         }
         let tray = st.tray.drain()?;
@@ -3298,7 +3708,9 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
         {
             st.changed = true;
         }
+        st.ime.sync(st.menu.as_mut());
         st.update(Instant::now());
+        st.update_preview(&qh);
         st.draw(&qh)?;
         // Do not start filesystem icon work ahead of the submitted first frame.
         match conn.flush() {
@@ -3328,11 +3740,12 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
         poll(
             &conn,
             st.next_deadline(),
-            [
+            &[
                 ipc.wake.as_raw_fd(),
                 st.tray.wake_fd(),
                 st.data.wake_fd(),
                 st.icons.as_ref().map_or(-1, |w| w.wake.as_raw_fd()),
+                st.preview.fd(),
             ],
         )?;
     }

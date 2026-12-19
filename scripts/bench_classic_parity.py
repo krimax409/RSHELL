@@ -282,7 +282,7 @@ def first_menu_leaf(before, pixels, scale):
     return (round((min(band)+max(band))/(2*scale)), round(y0/scale)+45)
 
 
-def tray_menu_action(lab, pointer, move, x, y, scale, bar):
+def tray_menu_action(lab, pointer, move, x, y, scale, bar, *, keyboard=False):
     """Real tray right-click -> popup -> first visible enabled leaf."""
     base, changed = (117, 194, 181), (238, 40, 250)
     path = lab.directory / "dbus-menu-proof.log"
@@ -331,18 +331,40 @@ def tray_menu_action(lab, pointer, move, x, y, scale, bar):
                 raise RuntimeError("first visible leaf lies outside popup capture")
             proof["stage"] = "dbusmenu-layout"
             lab.wait("actual root GetLayout from right click", lambda: counts()["requests"] > before["requests"], timeout=2)
-            move(x+crop[0]+leaf_x,y+crop[1]+leaf_y)
-            proof["stage"] = "first-leaf"
-            pointer_command(pointer, ("click","left"))
-            lab.wait("actual DBusMenu first leaf Event", lambda: counts()["clicked"] > before["clicked"], timeout=2)
+            if keyboard:
+                trace = lab.directory / "daemon.log"
+                lab.wait("scoped tray keyboard focus",
+                         lambda: "classic-tray-keyboard focused=true" in trace.read_text())
+                proof["stage"] = "keyboard-nested-leaf"
+                # Root: 1 enabled, 2 disabled, 3 enabled, 4 submenu, 6 invisible.
+                # Down must skip disabled 2; Right must enter 4, not activate it.
+                for key in ("Home", "Down", "Down", "Right", "Home", "Return"):
+                    bench_input.key(lab, keys=[key])
+                expected_leaf = 5
+            else:
+                move(x+crop[0]+leaf_x,y+crop[1]+leaf_y)
+                proof["stage"] = "first-leaf"
+                pointer_command(pointer, ("click","left"))
+                expected_leaf = 1
+            lab.wait("actual DBusMenu leaf Event", lambda: counts()["clicked"] > before["clicked"], timeout=2)
             after = counts()
-            if after["clicked"] != before["clicked"] + 1 or after["last_id"] != 1:
+            if after["clicked"] != before["clicked"] + 1 or after["last_id"] != expected_leaf:
                 raise RuntimeError("clicked a different/duplicate DBusMenu node")
             proof["events"] = {k: after[k]-before[k] for k in ("requests","opened","closed","clicked")}
             proof["node"] = after["last_id"]
             proof["stage"] = "dismissal"
             gone = observed(lab, region, lambda rows: first_menu_leaf(closed_frame, rows, scale) is None, timeout=2)
             proof["dismissal"] = commit_png(lab, "sni-menu-popup-dismissed", gone)
+            if keyboard:
+                move(x+icon_x,y+icon_y)
+                pointer_command(pointer, ("click", "right"))
+                observed(lab, region, lambda rows: first_menu_leaf(closed_frame, rows, scale) is not None)
+                bench_input.key(lab, keys=["Escape"])
+                observed(lab, region, lambda rows: first_menu_leaf(closed_frame, rows, scale) is None)
+                bench_input.key(lab, keys=["Return"])
+                if counts()["clicked"] != after["clicked"]:
+                    raise RuntimeError("stale DBusMenu activated after Escape")
+                proof["stale_after_escape"] = False
             proof["stage"] = "verified"
         finally:
             move(x+W//2,y+H-1)

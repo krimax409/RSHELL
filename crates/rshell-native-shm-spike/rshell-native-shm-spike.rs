@@ -19,6 +19,13 @@ mod hypr;
 #[allow(dead_code)]
 #[path = "../start-menu/src/ipc.rs"]
 mod ipc;
+#[allow(dead_code)]
+#[path = "../start-menu/src/capture.rs"]
+mod capture;
+#[allow(dead_code)]
+#[path = "../start-menu/src/power.rs"]
+mod preview_power;
+mod classic_preview;
 mod classic_alpha;
 mod classic_bar_data;
 mod classic_bar_popup_scene;
@@ -29,6 +36,7 @@ mod classic_icons;
 mod classic_menu_model;
 mod classic_menu_scene;
 mod classic_motion;
+mod classic_notifications;
 mod classic_painter;
 mod classic_popup_model;
 mod classic_popup_timing;

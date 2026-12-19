@@ -427,6 +427,41 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Sample bounded straight-alpha BGRA from a window thumbnail.
+    pub fn thumbnail(&mut self, r: Rect, width: u32, height: u32, source: &[u8]) {
+        if width == 0
+            || height == 0
+            || width > 448
+            || height > 250
+            || r.w <= 0.
+            || r.h <= 0.
+            || source.len() != 4 * width as usize * height as usize
+        {
+            return;
+        }
+        let p = self.pixels(r);
+        for y in p.y..p.y + p.h {
+            let sy = (((y as f32 + 0.5) / self.sy - r.y) / r.h * height as f32)
+                .clamp(0., (height - 1) as f32) as usize;
+            for x in p.x..p.x + p.w {
+                let sx = (((x as f32 + 0.5) / self.sx - r.x) / r.w * width as f32)
+                    .clamp(0., (width - 1) as f32) as usize;
+                let start = 4 * (sy * width as usize + sx);
+                let px = &source[start..start + 4];
+                let dst = self.stride * y + 4 * x;
+                over(
+                    &mut self.bytes[dst..dst + 4],
+                    [
+                        mul8(px[0], px[3]),
+                        mul8(px[1], px[3]),
+                        mul8(px[2], px[3]),
+                        px[3],
+                    ],
+                );
+            }
+        }
+    }
+
     /// Sample premultiplied square art with clipping; geometry is logical, input bytes physical.
     pub fn icon(&mut self, rect: Rect, side: u32, source: &[u8]) {
         let side = side as usize;
@@ -464,6 +499,17 @@ impl<'a> Canvas<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rectangular_window_thumbnail_paints_pixels_and_rejects_bad_geometry() {
+        let mut pixels = vec![0; 8];
+        let mut canvas = Canvas::new(&mut pixels, 2, 1, 2., 1.).unwrap();
+        let bounds = Rect::new(0., 0., 2., 1.);
+        canvas.thumbnail(bounds, 2, 1, &[1, 2, 3]);
+        assert_eq!(&*canvas.bytes, &[0; 8]);
+        canvas.thumbnail(bounds, 2, 1, &[1, 2, 3, 255, 40, 20, 10, 128]);
+        assert_eq!(&*canvas.bytes, &[1, 2, 3, 255, 20, 10, 5, 128]);
+    }
+
     #[test]
     fn damaged_redraw_matches_full_frame_while_retaining_other_pixels_at_fractional_scale() {
         fn paint(c: &mut Canvas<'_>, changed: bool) {

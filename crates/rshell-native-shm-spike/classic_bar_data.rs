@@ -1,6 +1,7 @@
 //! Event-driven, authenticated Hyprland data for the native Classic bar.
 #![allow(dead_code)]
 
+use crate::classic_notifications::{Noctalia, NotificationState};
 use crate::{hypr, live_native::Session};
 use std::collections::BTreeSet;
 use std::fs;
@@ -166,6 +167,7 @@ pub(crate) struct BarSnapshot {
     pub connected: bool,
     pub hypr: hypr::Snapshot,
     pub urgent: BTreeSet<String>,
+    pub notifications: NotificationState,
 }
 
 impl BarSnapshot {
@@ -241,6 +243,8 @@ pub(crate) enum BarAction {
     Focus(String),
     Close(String),
     NextLayout,
+    OpenNotifications,
+    ToggleDnd,
 }
 
 fn valid_address(s: &str) -> bool {
@@ -380,8 +384,14 @@ impl Endpoint {
     }
 }
 
+#[derive(Default)]
+struct PublishedBarData {
+    snapshot: Arc<BarSnapshot>,
+    task_revision: u64,
+}
+
 pub(crate) struct ClassicBarData {
-    current: Arc<Mutex<Arc<BarSnapshot>>>,
+    current: Arc<Mutex<PublishedBarData>>,
     wake: UnixDatagram,
     commands: SyncSender<BarAction>,
     command_wake: UnixDatagram,
@@ -420,11 +430,10 @@ fn drain(fd: &UnixDatagram) -> bool {
 impl ClassicBarData {
     pub fn live(session: &Session) -> io::Result<Self> {
         // Session::open already checked the trusted installed Wayland executable.
-        Self::start(Endpoint::new(
-            &session.runtime,
-            session.compositor_pid,
+        Self::start(
+            Endpoint::new(&session.runtime, session.compositor_pid, false)?,
             false,
-        )?)
+        )
     }
 
     pub fn lab(runtime: &Path, expected_fake_pid: i32) -> io::Result<Self> {
@@ -448,24 +457,33 @@ impl ClassicBarData {
                 "Classic fake compositor is restricted to the private UI lab",
             ));
         }
-        Self::start(Endpoint::new(runtime, expected_fake_pid, true)?)
+        Self::start(Endpoint::new(runtime, expected_fake_pid, true)?, true)
     }
 
-    fn start(endpoint: Endpoint) -> io::Result<Self> {
+    fn start(endpoint: Endpoint, lab: bool) -> io::Result<Self> {
         // Subscribe first so changes during the first snapshot are not missed.
         let events = endpoint.connect(".socket2.sock")?;
         events.set_nonblocking(true)?;
         let (wake, notify) = datagrams()?;
         let (command_wake, inbox) = datagrams()?;
         let (commands, rx) = mpsc::sync_channel(32);
-        let current = Arc::new(Mutex::new(Arc::new(BarSnapshot::default())));
+        let current = Arc::new(Mutex::new(PublishedBarData::default()));
         let out = current.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         std::thread::Builder::new()
             .name("classic-hypr-events".into())
             .spawn(move || {
-                worker(endpoint, events, rx, inbox, notify, out, stopped);
+                worker(
+                    endpoint,
+                    events,
+                    rx,
+                    inbox,
+                    notify,
+                    out,
+                    stopped,
+                    Noctalia::new(lab),
+                );
             })?;
         Ok(Self {
             current,
@@ -486,7 +504,16 @@ impl ClassicBarData {
         self.current
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .snapshot
             .clone()
+    }
+
+    /// Notification-only publications wake the UI but do not invalidate task popups.
+    pub fn task_revision(&self) -> u64 {
+        self.current
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .task_revision
     }
 
     pub fn action(&self, action: BarAction) -> io::Result<()> {
@@ -505,10 +532,17 @@ impl Drop for ClassicBarData {
     }
 }
 
-fn publish(out: &Mutex<Arc<BarSnapshot>>, notify: &UnixDatagram, value: &BarSnapshot) {
+fn publish(out: &Mutex<PublishedBarData>, notify: &UnixDatagram, value: &BarSnapshot) {
     let mut slot = out.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.as_ref() != value {
-        *slot = Arc::new(value.clone());
+    let previous = slot.snapshot.as_ref();
+    let tasks_changed = previous.connected != value.connected
+        || previous.hypr != value.hypr
+        || previous.urgent != value.urgent;
+    if tasks_changed || previous.notifications != value.notifications {
+        if tasks_changed {
+            slot.task_revision = slot.task_revision.wrapping_add(1);
+        }
+        slot.snapshot = Arc::new(value.clone());
         drop(slot);
         let _ = signal(notify);
     }
@@ -527,12 +561,25 @@ fn refresh(endpoint: &Endpoint, snap: &mut BarSnapshot) {
     }
 }
 
-fn event_line(line: &[u8], snap: &mut BarSnapshot) -> bool {
+#[derive(Debug, Default)]
+struct ToastBurst {
+    refresh_dnd: bool,
+    opened: u8,
+}
+
+fn event_line(line: &[u8], snap: &mut BarSnapshot, toasts: &mut ToastBurst) -> bool {
     let Ok(line) = std::str::from_utf8(line) else {
         return false;
     };
     match hypr::parse_event(line.trim_end_matches('\r')) {
         Some(hypr::Event::Changed) => true,
+        Some(hypr::Event::Layer { namespace, open }) if namespace.starts_with("noctalia") => {
+            toasts.refresh_dnd = true;
+            if open && namespace == "noctalia-notification" {
+                toasts.opened = toasts.opened.saturating_add(1);
+            }
+            false
+        }
         Some(hypr::Event::Layout(map)) => {
             snap.hypr.keymap = map;
             false
@@ -553,8 +600,9 @@ fn collect_events(
     events: &mut UnixStream,
     pending: &mut Vec<u8>,
     snap: &mut BarSnapshot,
-) -> io::Result<bool> {
+) -> io::Result<(bool, ToastBurst)> {
     let mut refresh = false;
+    let mut toasts = ToastBurst::default();
     let mut buf = [0; 8192];
     // Service at most one bounded burst before queued actions get a turn.
     for _ in 0..16 {
@@ -571,12 +619,12 @@ fn collect_events(
             }
             pending.extend_from_slice(part);
             if pending.last() == Some(&b'\n') {
-                refresh |= event_line(&pending[..pending.len() - 1], snap);
+                refresh |= event_line(&pending[..pending.len() - 1], snap, &mut toasts);
                 pending.clear();
             }
         }
     }
-    Ok(refresh)
+    Ok((refresh, toasts))
 }
 
 fn worker(
@@ -585,12 +633,15 @@ fn worker(
     actions: Receiver<BarAction>,
     inbox: UnixDatagram,
     notify: UnixDatagram,
-    out: Arc<Mutex<Arc<BarSnapshot>>>,
+    out: Arc<Mutex<PublishedBarData>>,
     stop: Arc<AtomicBool>,
+    noctalia: Noctalia,
 ) {
     let mut snap = BarSnapshot::default();
     let mut pending = Vec::new();
     refresh(&endpoint, &mut snap);
+    publish(&out, &notify, &snap);
+    snap.notifications.dnd = noctalia.query();
     publish(&out, &notify, &snap);
     while !stop.load(Ordering::Acquire) {
         let mut fds = [
@@ -621,8 +672,15 @@ fn worker(
         }
         if fds[0].revents & libc::POLLIN != 0 {
             match collect_events(&mut events, &mut pending, &mut snap) {
-                Ok(true) => refresh(&endpoint, &mut snap),
-                Ok(false) => {}
+                Ok((needs_refresh, toasts)) => {
+                    if needs_refresh {
+                        refresh(&endpoint, &mut snap);
+                    }
+                    if toasts.refresh_dnd {
+                        snap.notifications.dnd = noctalia.query();
+                    }
+                    snap.notifications.toasts(toasts.opened);
+                }
                 Err(_) => break,
             }
             publish(&out, &notify, &snap);
@@ -631,6 +689,18 @@ fn worker(
             drain(&inbox);
             while !stop.load(Ordering::Acquire) {
                 match actions.try_recv() {
+                    Ok(BarAction::OpenNotifications) => {
+                        if noctalia.open() {
+                            snap.notifications.opened();
+                            publish(&out, &notify, &snap);
+                        }
+                    }
+                    Ok(BarAction::ToggleDnd) => {
+                        if let Some(dnd) = noctalia.toggle() {
+                            snap.notifications.dnd = Some(dnd);
+                            publish(&out, &notify, &snap);
+                        }
+                    }
                     Ok(action) => {
                         if let Some(cmd) = action_command(&action, &snap) {
                             if endpoint.request(&cmd).is_err() {
@@ -653,6 +723,42 @@ fn worker(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn notification_only_publications_do_not_invalidate_tasks() {
+        let current = Arc::new(Mutex::new(PublishedBarData::default()));
+        let (wake, notify) = datagrams().unwrap();
+        let (command_wake, _inbox) = datagrams().unwrap();
+        let (commands, _rx) = mpsc::sync_channel(1);
+        let data = ClassicBarData {
+            current: current.clone(),
+            wake,
+            commands,
+            command_wake,
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+
+        let mut next = BarSnapshot::default();
+        publish(&current, &notify, &next);
+        assert!(!data.drain());
+        assert_eq!(data.task_revision(), 0);
+
+        next.notifications.dnd = Some(false);
+        next.notifications.toasts(2);
+        publish(&current, &notify, &next);
+        assert!(data.drain());
+        assert_eq!(data.snapshot().notifications, next.notifications);
+        assert_eq!(data.task_revision(), 0);
+
+        next.connected = true;
+        publish(&current, &notify, &next);
+        next.hypr.active_window = "0xabc".into();
+        publish(&current, &notify, &next);
+        next.urgent.insert("0xdef".into());
+        publish(&current, &notify, &next);
+        assert!(data.drain()); // Multiple coalesced updates still invalidate.
+        assert_eq!(data.task_revision(), 3);
+    }
 
     fn sample() -> BarSnapshot {
         BarSnapshot {
@@ -709,6 +815,7 @@ mod tests {
                 ..Default::default()
             },
             urgent: BTreeSet::new(),
+            notifications: NotificationState::default(),
         }
     }
 
@@ -774,10 +881,10 @@ mod tests {
         let mut snap = sample();
         let mut pending = Vec::new();
         server.write_all(b"activelayout>>keyboard,English (")?;
-        assert!(!collect_events(&mut client, &mut pending, &mut snap)?);
+        assert!(!collect_events(&mut client, &mut pending, &mut snap)?.0);
         assert_eq!(snap.current_layout(), "RU");
         server.write_all(b"US)\nurgent>>abc\nwindowtitlev2>>abc,title\n")?;
-        assert!(collect_events(&mut client, &mut pending, &mut snap)?);
+        assert!(collect_events(&mut client, &mut pending, &mut snap)?.0);
         assert_eq!(snap.current_layout(), "EN");
         assert!(snap.urgent.contains("0xabc"));
         assert!(pending.is_empty());

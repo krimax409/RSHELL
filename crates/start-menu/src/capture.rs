@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::channel::{mpsc, oneshot};
+#[path = "capture/resample.rs"]
 mod resample;
 
 use resample::Filter;
@@ -458,6 +459,10 @@ struct Ctx {
 impl Ctx {
     fn new() -> Result<Self, String> {
         let conn = Connection::connect_to_env().map_err(|e| format!("no Wayland connection: {e}"))?;
+        Self::from_connection(conn)
+    }
+
+    fn from_connection(conn: Connection) -> Result<Self, String> {
         let (globals, mut queue) = registry_queue_init::<State>(&conn).map_err(|e| format!("registry: {e}"))?;
         let qh = queue.handle();
         let list: ExtForeignToplevelListV1 =
@@ -678,7 +683,17 @@ fn live_worker(
     let result = if poll {
         poll_frames(&mut ctx, &stable_id, max, fps, &latest, &mut wake, &stop)
     } else {
-        stream_frames(&mut ctx, &stable_id, max, fps, &latest, &mut wake, &stop)
+        stream_frames(
+            &mut ctx,
+            &stable_id,
+            max,
+            fps,
+            &latest,
+            &mut || {
+                let _ = wake.try_send(());
+            },
+            &stop,
+        )
     };
     match result {
         Ok(()) => {
@@ -696,6 +711,27 @@ fn live_worker(
     }
 }
 
+/// Runs capture on an already authenticated connection. The caller retains a
+/// duplicate of the fd to wake a stalled initial roundtrip on cancellation. A zero
+/// frame rate requests only one frame (native battery policy).
+#[allow(dead_code)]
+pub fn stream_verified(
+    socket: std::os::unix::net::UnixStream,
+    stable_id: &str,
+    max: (u32, u32),
+    fps: u32,
+    latest: &Latest,
+    stop: &AtomicBool,
+    mut wake: impl FnMut(),
+) -> Result<(), String> {
+    let conn = Connection::from_socket(socket).map_err(|err| err.to_string())?;
+    let mut ctx = Ctx::from_connection(conn)?;
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    stream_frames(&mut ctx, stable_id, max, fps, latest, &mut wake, stop)
+}
+
 /// One session for the whole hover: the compositor keeps sending frames for a window
 /// that is on screen.
 fn stream_frames(
@@ -704,7 +740,7 @@ fn stream_frames(
     max: (u32, u32),
     fps: u32,
     latest: &Latest,
-    wake: &mut mpsc::Sender<()>,
+    wake: &mut dyn FnMut(),
     stop: &AtomicBool,
 ) -> Result<(), String> {
     let handle = ctx.source(stable_id)?;
@@ -728,7 +764,21 @@ fn stream_frames(
         while !stop.load(Ordering::Acquire) {
             let started = Instant::now();
             ctx.capture_frame(&session, &buffer, Some(stop), FRAME_TIMEOUT)?;
-            publish_frame(session.width, session.height, &buffer, max, latest, wake)?;
+            let thumbnail = thumbnail_from_bgra(
+                session.width,
+                session.height,
+                buffer.bytes(),
+                buffer.format,
+                max,
+            )
+            .ok_or("cannot scale captured frame")?;
+            if !stop.load(Ordering::Acquire) {
+                latest.publish(thumbnail);
+                wake();
+            }
+            if fps == 0 {
+                break;
+            }
             pace(started, interval, stop);
         }
         Ok(())

@@ -73,6 +73,7 @@ pub(crate) enum Key {
 
 pub(crate) struct ClassicMenu {
     query: String,
+    preedit: String,
     pins: Vec<Item>,
     rows: Vec<Row>,
     all_header: usize,
@@ -110,6 +111,7 @@ impl ClassicMenu {
             .collect();
         let mut menu = Self {
             query: String::new(),
+            preedit: String::new(),
             pins,
             rows: Vec::new(),
             all_header: 0,
@@ -125,6 +127,47 @@ impl ClassicMenu {
         menu.rebuild_rows(catalog.entries().len());
         menu
     }
+    pub fn preedit(&self) -> &str {
+        &self.preedit
+    }
+
+    pub fn set_preedit(&mut self, text: String) -> bool {
+        let next: String = text
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(512)
+            .collect();
+        if self.preedit == next {
+            return false;
+        }
+        self.preedit = next;
+        true
+    }
+
+    pub fn ime_edit(&mut self, catalog: &Catalog, before: u32, after: u32, text: &str) -> bool {
+        let cursor = self.query.len();
+        let start = cursor.checked_sub(before as usize);
+        let mut edited = if let Some(start) = start
+            .filter(|&start| after == 0 && self.query.is_char_boundary(start) && start != cursor)
+        {
+            self.query.truncate(start);
+            true
+        } else {
+            false
+        };
+        for ch in text.chars().filter(|ch| !ch.is_control()).take(1024) {
+            if self.query.len() + ch.len_utf8() > 4000 {
+                break;
+            }
+            self.query.push(ch);
+            edited = true;
+        }
+        if edited {
+            self.update_query(catalog);
+        }
+        edited
+    }
+
     pub fn query(&self) -> &str {
         &self.query
     }
@@ -385,6 +428,9 @@ impl ClassicMenu {
             Key::Text(text) => {
                 let mut changed = false;
                 for ch in text.chars().filter(|ch| !ch.is_control()) {
+                    if self.query.len() + ch.len_utf8() > 4000 {
+                        break;
+                    }
                     if ch == ' ' && self.query.is_empty() {
                         continue;
                     }
@@ -458,6 +504,20 @@ impl ClassicMenu {
 mod tests {
     use super::*;
     use crate::apps::AppEntry;
+
+    #[test]
+    fn ime_keeps_preedit_out_of_query_and_rejects_split_character_deletion() {
+        let catalog = fixture();
+        let mut menu = ClassicMenu::new(&catalog);
+        assert!(menu.set_preedit("に".into()));
+        assert!(menu.query().is_empty());
+        assert!(menu.ime_edit(&catalog, 0, 0, "日本"));
+        assert!(!menu.ime_edit(&catalog, 1, 0, ""));
+        assert!(!menu.ime_edit(&catalog, 3, 1, ""));
+        assert_eq!(menu.query(), "日本");
+        assert!(menu.ime_edit(&catalog, 3, 0, "語"));
+        assert_eq!(menu.query(), "日語");
+    }
 
     fn fixture() -> Catalog {
         let apps = (0..1000)

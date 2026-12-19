@@ -397,6 +397,24 @@ fn band(
         INK,
         0.,
     );
+    let advance = if menu.preedit().is_empty() {
+        advance
+    } else {
+        let x = (field.x + advance).min(field.right() - 1.);
+        let composition = Rect::new(x, field.y, field.right() - x, field.h);
+        let composed = p.label(
+            c,
+            composition,
+            Align::Left,
+            bounded(menu.preedit()),
+            15.,
+            Weight::Regular,
+            ACCENT,
+            0.,
+        );
+        c.fill(Rect::new(x, 86., composed.min(composition.w), 1.), ACCENT);
+        advance + composed
+    };
     c.clip = clip;
     if style.caret {
         let x = (field.x + advance).min(field.right() - 1.);

@@ -5,6 +5,7 @@ on:
     paths:
       - ".github/workflows/classic-parity.yml"
       - "scripts/bench_classic_parity.py"
+      - "scripts/ui_classic_feature_parity.py"
       - "scripts/bench_classic_motion.py"
       - "scripts/test_classic_parity.py"
       - "scripts/ui_lab.py"
@@ -75,7 +76,7 @@ jobs:
       - name: Wayland, render and font dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends             pkg-config libfontconfig1-dev libfreetype-dev libwayland-dev             libxkbcommon-dev libxcb1-dev libegl1 libvulkan1 mesa-vulkan-drivers             vulkan-tools sway grim wayland-utils dbus-daemon fonts-dejavu-core
+          sudo apt-get install -y --no-install-recommends             pkg-config libfontconfig1-dev libfreetype-dev libwayland-dev libwayland-bin             libxkbcommon-dev libxcb1-dev libegl1 libvulkan1 mesa-vulkan-drivers             vulkan-tools sway grim wayland-utils dbus-daemon fonts-dejavu-core
           mkdir -p .classic-parity
           fc-list | LC_ALL=C sort > .classic-parity/fonts.txt
           sway --version > .classic-parity/sway.txt
@@ -510,6 +511,42 @@ jobs:
             .classic-parity/
             !.classic-parity/native-motion/
           include-hidden-files: true
+          retention-days: 30
+      - name: Build genuine private input-method and preview target clients
+        id: feature-clients
+        if: ${{ !cancelled() && env.DEFAULT_GATE == 'true' && env.NATIVE_SHA != '' && steps.gpui-build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          build="$RUNNER_TEMP/classic-helpers"
+          mkdir -p "$build"
+          wayland-scanner client-header scripts/fixtures/input-method-unstable-v2.xml "$build/input-method-v2.h"
+          wayland-scanner private-code scripts/fixtures/input-method-unstable-v2.xml "$build/input-method-v2.c"
+          cc -Wall -Wextra -Werror -I"$build" scripts/fixtures/classic-ime-peer.c "$build/input-method-v2.c" \
+            $(pkg-config --cflags --libs wayland-client) -o "$build/ime-peer"
+          cargo build --locked --release --example live-preview-target -p start-menu \
+            --manifest-path "$RUNNER_TEMP/classic-gpui-src/Cargo.toml" --target-dir "$RUNNER_TEMP/classic-gpui"
+      - name: Native private parity with real Sway clients at 100 and 125 percent
+        if: ${{ !cancelled() && steps.feature-clients.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          pkgs="github:NixOS/nixpkgs/$rev"
+          helpers="$RUNNER_TEMP/classic-gpui/release/examples"
+          nix shell --max-jobs 0 "$pkgs#sway" "$pkgs#grim" "$pkgs#wayland-utils" --command \
+            python3 -B scripts/ui_classic_feature_parity.py --config .classic-parity/arms.json \
+              --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --tray "$helpers/gridlines_tray" \
+              --ime-peer "$RUNNER_TEMP/classic-helpers/ime-peer" --preview-target "$helpers/live-preview-target" \
+              --out .classic-parity/native-feature-proof --cases ime notifications tray preview
+      - name: Publish real native feature logs and screenshots
+        if: ${{ always() && env.DEFAULT_GATE == 'true' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-classic-feature-proof
+          path: .classic-parity/native-feature-proof/
+          include-hidden-files: true
+          if-no-files-found: warn
           retention-days: 30
       - name: Keep the packaged smoke a required, independent gate
         if: ${{ !cancelled() && env.DEFAULT_GATE == 'true' && env.NATIVE_SHA != '' }}

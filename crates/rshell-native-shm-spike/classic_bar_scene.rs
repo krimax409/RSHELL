@@ -44,12 +44,6 @@ pub(crate) struct TrayCell<'a> {
     pub attention: bool,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct NotificationState {
-    pub dnd: bool,
-    pub unread: bool,
-}
-
 pub(crate) struct BarFrame<'a> {
     pub snapshot: &'a BarSnapshot,
     pub output: &'a str,
@@ -59,7 +53,6 @@ pub(crate) struct BarFrame<'a> {
     pub tray: &'a [TrayCell<'a>],
     pub menu_open: bool,
     pub visual: Visual,
-    pub notifications: Option<NotificationState>,
     pub external_actions: bool,
 }
 
@@ -549,21 +542,34 @@ fn paint_right(
     if !p.minimal {
         let cell = reserve(&mut right, 34.);
         {
-            let n = f.notifications.unwrap_or(NotificationState {
-                dnd: false,
-                unread: false,
-            });
+            let n = f.snapshot.notifications;
             if f.external_actions {
                 canvas.fill(cell, f.visual.background(cell.intersection(clip), false));
             }
-            let (icon, color) = if n.dnd {
+            let (icon, color) = if n.dnd == Some(true) {
                 (BELL_OFF_GLYPH, g::INK3)
             } else {
                 (BELL_GLYPH, g::INK2)
             };
             painter.glyph(canvas, centered(cell, 16.), icon, color);
-            if n.unread && !n.dnd {
-                canvas.fill(Rect::new(cell.right() - 14., 11., 5., 5.), g::ACCENT);
+            if n.unread > 0 && n.dnd != Some(true) {
+                let badge = Rect::new(cell.right() - 19., 4., 17., 11.);
+                let score = if n.unread == 100 {
+                    "99+".into()
+                } else {
+                    n.unread.to_string()
+                };
+                canvas.fill(badge, g::ACCENT);
+                painter.label(
+                    canvas,
+                    badge,
+                    Align::Center,
+                    &score,
+                    8.,
+                    Weight::Medium,
+                    [20, 20, 20, 255],
+                    0.,
+                );
             }
             if f.external_actions {
                 target(hits, cell, clip, BarHit::Notifications);
