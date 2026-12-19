@@ -130,11 +130,14 @@ def trial(args, role, number):
         events = []
         order = ("click", "key") if number % 2 else ("key", "click")
         for repeat in range(args.repeats + 1):
-            for kind in (order if repeat % 2 == 0 else order[::-1]):
+            kinds = order if repeat % 2 == 0 else order[::-1]
+            for index, kind in enumerate(kinds):
                 time.sleep(args.pause)
                 result = verify_input_path(lab, kind, pointer, position)
                 if repeat:
-                    events.append(result)
+                    events.append(result | {"menu_state": "reopen"})
+                elif index == 0:
+                    events.append(result | {"menu_state": "first-with-visible-bar"})
         return {"pair": number, "role": role, "start_position": position,
                 "outputs": active, "events": events}
 
@@ -144,15 +147,18 @@ def summarize(trials):
     for role in ("base", "candidate"):
         for path in ("click", "key"):
             found = [e for t in trials if t["role"] == role for e in t["events"] if e["path"] == path]
-            for metric in ("first_visible", "first_actionable_upper_bound"):
-                xs = sorted(e[metric]["latency_ms"] for e in found)
-                if xs:
-                    report[f"{role}:{path}:{metric}"] = {
-                        "n": len(xs), "p50": statistics.median(xs),
-                        "p95": xs[math.ceil(0.95 * len(xs)) - 1],
-                        "p99": xs[math.ceil(0.99 * len(xs)) - 1],
-                        "p99_tail_supported": len(xs) >= 100,
-                    }
+            for state in ("reopen", "first-with-visible-bar"):
+                prefix = "" if state == "reopen" else f"{state}:"
+                for metric in ("first_visible", "first_actionable_upper_bound"):
+                    xs = sorted(e[metric]["latency_ms"] for e in found
+                                if e.get("menu_state", "reopen") == state)
+                    if xs:
+                        report[f"{prefix}{role}:{path}:{metric}"] = {
+                            "n": len(xs), "p50": statistics.median(xs),
+                            "p95": xs[math.ceil(0.95 * len(xs)) - 1],
+                            "p99": xs[math.ceil(0.99 * len(xs)) - 1],
+                            "p99_tail_supported": len(xs) >= 100,
+                        }
     return report
 
 

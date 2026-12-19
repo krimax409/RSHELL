@@ -259,6 +259,26 @@ def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=N
                 sway_ipc = lab.wait("private Sway IPC", lambda: next(
                     (str(path) for path in runtime.glob("sway-ipc.*.sock") if is_socket(path)), None))
                 env["SWAYSOCK"] = sway_ipc
+
+                def configured_outputs():
+                    # The IPC socket can exist before Sway has committed its
+                    # headless output configuration. Don't launch the app
+                    # with an empty registry or measure this bootstrap.
+                    try:
+                        result = lab.run("swaymsg", "-t", "get_outputs", "-r",
+                                         capture_output=True, text=True)
+                        outputs = [o for o in json.loads(result.stdout) if o["active"]]
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        return None
+                    if len(outputs) != 1 + second_output:
+                        return None
+                    return outputs if all(
+                        o["rect"]["width"] == width and o["rect"]["height"] == height
+                        and abs(o["scale"] - output_scale) < 0.01 for o in outputs
+                    ) else None
+
+                active_outputs = lab.wait("configured private Sway outputs", configured_outputs)
+                (directory / "configured-outputs.log").write_text(json.dumps(active_outputs) + "\n")
                 if prepare_fixture is not None:
                     prepare_fixture(lab, mock)
                 lab.spawn("hypr", "python3", "-B", ROOT / "scripts/fake-hyprland.py", mock)
