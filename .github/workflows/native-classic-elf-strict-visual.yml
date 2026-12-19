@@ -1,0 +1,84 @@
+name: Native Classic ELF exact bar pixels in one minute
+on:
+  push:
+    branches:
+      - 'ci-lab/native-elf-pixels-*'
+permissions:
+  contents: read
+jobs:
+  visual_only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        proof: [relr, fat]
+    env:
+      CARGO_INCREMENTAL: "0"
+      METHOD: ${{ matrix.proof }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Pin inputs and install only isolated lab linker dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD:crates)" = 97a52d3fafc684559fa53b065f832f6788214f49
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev dbus-daemon fonts-dejavu-core
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build exact packages and only standalone input/tray fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=.classic-elf-visual
+          mkdir -p "$out"
+          helpers="$RUNNER_TEMP/native-elf-visual-helpers"
+          (
+            cargo build --jobs 2 --locked --release --example vpointer --example vkeyboard --example gridlines_tray \
+              --manifest-path scripts/fixtures/classic-rust/Cargo.toml --target-dir "$helpers"
+          ) > "$out/fixtures-build.log" 2>&1 &
+          fixtures=$!
+          (
+            nix build --no-write-lock-file --out-link "$RUNNER_TEMP/elf-visual-default" .#default
+            nix build --no-write-lock-file --out-link "$RUNNER_TEMP/elf-visual-alternate" ".#native-$METHOD-proof"
+          ) > "$out/packages-build.log" 2>&1 &
+          packages=$!
+          ok=0
+          wait "$fixtures" || ok=1
+          wait "$packages" || ok=1
+          if [[ "$ok" != 0 ]]; then
+            tail -70 "$out/fixtures-build.log" "$out/packages-build.log"
+            exit 1
+          fi
+          base="$(readlink -f "$RUNNER_TEMP/elf-visual-default/bin/start-menu")"
+          candidate="$(readlink -f "$RUNNER_TEMP/elf-visual-alternate/bin/start-menu")"
+          sha256sum "$base" "$candidate" > "$out/visual-executable.sha256"
+          test "$(sha256sum "$base" | cut -d' ' -f1)" = 856bf63db83bbc72edc562f8a2382c4c3076f9ec4e2c332d564807e5ab66a0e7
+          if [[ "$METHOD" == relr ]]; then
+            test "$(sha256sum "$candidate" | cut -d' ' -f1)" = 00211765acac8746576b4fd70f703a3087e79b799f7e963c7acc37fb53bb0aa0
+          fi
+      - name: Strict full-bar pixels with naturally identical clock minutes
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=.classic-elf-visual
+          helpers="$RUNNER_TEMP/native-elf-visual-helpers/release/examples"
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          pkgs="github:NixOS/nixpkgs/$rev"
+          nix shell --max-jobs 0 "$pkgs#sway" "$pkgs#grim" "$pkgs#wayland-utils" --command \
+            python3 -B scripts/ui_classic_same_minute.py \
+              --baseline "$RUNNER_TEMP/elf-visual-default/bin/start-menu" \
+              --candidate "$RUNNER_TEMP/elf-visual-alternate/bin/start-menu" \
+              --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --tray "$helpers/gridlines_tray" \
+              --out "$out/visual"
+      - name: Publish original bar PNGs and full strict RGB results
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-classic-elf-visual-${{ matrix.proof }}
+          path: .classic-elf-visual/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30

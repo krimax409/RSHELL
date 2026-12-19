@@ -97,6 +97,11 @@
             RUSTFLAGS = ((old.env or { }).RUSTFLAGS or "") + " -C link-arg=-Wl,-z,pack-relative-relocs";
           };
         });
+        native-fat-proof = nativeDefault.overrideAttrs (old: {
+          env = (old.env or { }) // {
+            CARGO_PROFILE_RELEASE_LTO = "fat";
+          };
+        });
         inherit native-test gpui;
       };
 
