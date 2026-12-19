@@ -129,8 +129,10 @@ def notifications(lab, pointer, move):
     pointer_command(pointer, ("click", "right"))
     row("on", 0)
     queries = calls("notification-dnd-status")
+    # The fixture reads DND before recording the query. Wait for this
+    # single notification to be processed under confirmed DND, rather
+    # than racing a second layer event with the provider error below.
     event("open")
-    event("close")
     lab.wait("visible DND resynchronized from the provider", lambda: calls("notification-dnd-status") > queries)
     row("on", 0)
     state_path.write_text(json.dumps({"dnd": True, "query_error": True, "toggle_error": True}))
@@ -317,7 +319,9 @@ def run(args, cfg, case, scale):
                 result = tray_menu_action(lab, pointer, move, 0, 0, scale, region, keyboard=True)
             else:
                 result = preview(lab, group, daemon, source, move, one_shot=case == "preview-static")
-        bench.write_json(output / "result.json", {"case": case, "scale": scale, **result})
+    # `open_lab` creates the artifact directory and copies observations
+    # at exit. Only publish success after its orderly daemon shutdown.
+    bench.write_json(output / "result.json", {"case": case, "scale": scale, **result})
 
 
 def main():

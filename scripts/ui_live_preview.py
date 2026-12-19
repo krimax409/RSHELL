@@ -60,11 +60,15 @@ def prepare_source(lab, mock, fixture):
     rect = node["rect"]
     contents = json.loads(mock.read_text())
     workspace = {"id": 1, "name": "1"}
-    contents["workspaces"] = [dict(workspace, monitor="HEADLESS-1", windows=1)]
+    # The fixture starts from arbitrary bar/workspace snapshots. Place its
+    # real Wayland target on the snapshot's active workspace as well.
+    monitor = next(m for m in contents["monitors"] if m["name"] == "HEADLESS-1")
+    monitor["activeWorkspace"] = workspace
+    contents["workspaces"] = [dict(workspace, monitor=monitor["name"], windows=1)]
     contents["clients"] = [{
         "address": "0xcafe", "mapped": True, "hidden": False, "class": TARGET,
         "initialClass": TARGET, "title": node["name"], "stableId": node["foreign_toplevel_identifier"],
-        "workspace": workspace, "monitor": 0, "fullscreen": 0, "pid": node["pid"],
+        "workspace": workspace, "monitor": monitor["id"], "fullscreen": 0, "pid": node["pid"],
         "at": [rect["x"], rect["y"]], "size": [rect["width"], rect["height"]],
     }]
     contents["activewindow"] = "0xcafe"

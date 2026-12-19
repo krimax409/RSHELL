@@ -1,11 +1,15 @@
 name: Classic GPUI / native paired lab
 
 on:
+  push:
+    branches:
+      - 'ci-lab/native-feature-*'
   pull_request:
     paths:
       - ".github/workflows/classic-parity.yml"
       - "scripts/bench_classic_parity.py"
       - "scripts/ui_classic_feature_parity.py"
+      - "scripts/ui_live_preview.py"
       - "scripts/bench_classic_motion.py"
       - "scripts/test_classic_parity.py"
       - "scripts/ui_lab.py"
@@ -46,13 +50,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      GPUI_SHA: ${{ github.event.pull_request.base.sha || inputs.gpui_sha }}
+      GPUI_SHA: ${{ github.event.pull_request.base.sha || inputs.gpui_sha || 'feeafd019bc9b507330a2e090539d1963498ab3d' }}
       REQUESTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
-      NATIVE_SHA: ${{ inputs.native_sha }}
+      NATIVE_SHA: ${{ (github.event_name == 'push' && github.sha) || inputs.native_sha }}
       FULL: ${{ inputs.full }}
       STRICT_VISUAL: "false"
       NATIVE_MOTION_AB: ${{ inputs.native_motion_ab }}
-      DEFAULT_GATE: ${{ github.event_name == 'pull_request' }}
+      DEFAULT_GATE: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+      FEATURE_ONLY: ${{ github.event_name == 'push' }}
       OLD_NATIVE_SHA: b7258cf7801e08d85dedb569ba2c779aae41f401
       CARGO_INCREMENTAL: "0"
     steps:
@@ -448,6 +453,7 @@ jobs:
         run: bash "$RUNNER_TEMP/rshell-classic-lane" --default-entry-smoke --scale 1.0 --out .classic-parity/default-entry-smoke
       - name: Compare 100% primary on this VM
         id: primary
+        if: ${{ env.FEATURE_ONLY != 'true' }}
         shell: bash
         continue-on-error: true
         run: bash "$RUNNER_TEMP/rshell-classic-lane" --scale 1.0 --out .classic-parity/scale-1.0
@@ -467,6 +473,7 @@ jobs:
           include-hidden-files: true
           retention-days: 30
       - name: Compare 125%, first key, and real tray on the same VM
+        if: ${{ env.FEATURE_ONLY != 'true' }}
         shell: bash
         env:
           PRIMARY_OUTCOME: ${{ steps.primary.outcome }}
@@ -503,7 +510,7 @@ jobs:
         run: |
           test "$PRIMARY" = success && test "$FRACTIONAL" = success
       - name: Publish raw screenshots, timing records and visual scores
-        if: always()
+        if: ${{ always() && env.FEATURE_ONLY != 'true' }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: classic-pair-evidence
