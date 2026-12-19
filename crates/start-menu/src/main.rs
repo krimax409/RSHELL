@@ -323,10 +323,10 @@ fn tray_dump() {
         while menus.len() < expected_menus && Instant::now() < menus_deadline {
             let remaining = menus_deadline.saturating_duration_since(Instant::now());
             match recv_tray_event(&mut events_rx, remaining).await {
-                Some(tray::TrayEvent::Menu { request_id, key: _, root }) => {
+                Some(tray::TrayEvent::Menu { request_id, key: _, root: Some(root) }) => {
                     menus.insert(request_id, root);
                 }
-                Some(tray::TrayEvent::Items(_)) => {}
+                Some(tray::TrayEvent::Menu { root: None, .. } | tray::TrayEvent::Items(_)) => {}
                 None => break,
             }
         }

@@ -367,7 +367,31 @@ def trial(args, arm, n, config):
             edge.capture(lab, "gate-tray-restored", bar)
             result["tray"]["restored"] = restored
             bench.write_json(run_dir / "gate-partial.json", result)
-            hidden()
+            if args.tray_residency_proof:
+                # The checkpoint starts on the same real pointer-away action
+                # for every arm. Do not wait for off before sampling it.
+                left_ns = bench.monotonic()
+                edge.move(lab, *away)
+                deadline = left_ns + 4_000_000_000
+                time.sleep(max(0, (deadline - bench.monotonic()) / 1e9))
+                sample = bench_proc.sample(group, daemon.pid)
+                health = scope / "health" if config.get("live_guard") else None
+                health_value = health.read_text().strip() if health and health.is_file() else None
+                frame_begin = bench.monotonic()
+                visible = bench.color_plate(edge.capture(lab, "gate-tray-four-seconds-away", start))
+                worker_off = (health_value == "off" and sample["coverage"]["complete"]
+                              and sample["pids"] == [daemon.pid]) if health else None
+                result["tray"]["four_seconds_away"] = {
+                    "pointer_away_request_ns": left_ns, "deadline_ns": deadline,
+                    "memory_sample_ns": sample["t_ns"], "frame_capture_begin_ns": frame_begin,
+                    "frame_capture_end_ns": bench.monotonic(), "start_visible": visible,
+                    "worker_off": worker_off, "listener_health": health_value,
+                    "pss_kib": sample["pss_kib"], "rss_kib": sample["rss_kib"],
+                    "pids": sample["pids"], "coverage": sample["coverage"], "reasons": sample["reasons"],
+                }
+                bench.write_json(run_dir / "gate-partial.json", result)
+            else:
+                hidden()
 
         # The public START click above is a functional action. For the primary
         # output additionally verify a real non-destructive task action.
@@ -382,6 +406,19 @@ def trial(args, arm, n, config):
             lab.wait("one safe mock task focus", lambda: log.read_text().splitlines().count(expected)
                      == previous + 1, timeout=2)
             result["safe_action"] = expected
+            if args.tray_residency_proof:
+                checkpoint = result["tray"]["four_seconds_away"]
+                woke = bench_proc.sample(group, daemon.pid)
+                checkpoint["safe_replay_pids"] = woke["pids"]
+                checkpoint["safe_replay_worker_present"] = (
+                    woke["coverage"]["complete"] and any(pid != daemon.pid for pid in woke["pids"])
+                    if config.get("live_guard") else None)
+                bench.write_json(run_dir / "gate-partial.json", result)
+                if config.get("require_post_tray_off") and not (
+                        checkpoint["worker_off"] is True and not checkpoint["start_visible"]
+                        and checkpoint["pss_kib"] is not None and checkpoint["rss_kib"] is not None
+                        and checkpoint["safe_replay_worker_present"] is True):
+                    raise RuntimeError("fixed arm failed post-tray off → wake proof (checkpoint preserved)")
         trace = read_trace(lab.directory / "daemon.log")
         result["trace"] = trace
         for ev in [result["fresh"], *result["events"]]:
@@ -420,6 +457,18 @@ def summaries(rows):
     for arm in sorted({r["arm"] for r in rows}):
         rs = [r for r in rows if r["arm"] == arm]
         row = dict(trial_count=len(rs), complete_trials=sum("error" not in r for r in rs))
+        checkpoints = [r["tray"]["four_seconds_away"] for r in rs
+                       if "four_seconds_away" in r.get("tray", {})]
+        if checkpoints:
+            row["post_tray_4s"] = {
+                "checkpoints": len(checkpoints),
+                "start_visible": sum(c["start_visible"] for c in checkpoints),
+                "worker_off": sum(c["worker_off"] is True for c in checkpoints),
+                "worker_status_unavailable": sum(c["worker_off"] is None for c in checkpoints),
+                "safe_task_dispatches": sum(bool(r.get("safe_action")) for r in rs),
+                "pss_kib": bench.numeric_summary(c["pss_kib"] for c in checkpoints),
+                "rss_kib": bench.numeric_summary(c["rss_kib"] for c in checkpoints),
+            }
         row["hidden_idle"] = {
             k: bench.numeric_summary(r.get("idle", {}).get(k) for r in rs)
             for k in ("cpu_tree_cores", "rss_kib_median_sampled", "pss_kib_median_sampled",
@@ -515,11 +564,15 @@ def main():
     parser.add_argument("--first-key-delay-ms", type=int, choices=(0, 8, 16, 33, 50, 67))
     parser.add_argument("--brush-ms", type=int, action="append", default=[])
     parser.add_argument("--visual", action="store_true")
+    parser.add_argument("--tray-residency-proof", action="store_true",
+                        help="focused SNI lane: fixed four-second checkpoint then safe task replay")
     args = parser.parse_args()
     if args.target_output >= args.outputs or not 1 <= args.idle_s <= 120 or not 1 <= args.off_timeout <= 120:
         parser.error("require an existing output and 1–120s idle/off time")
     if args.scale != 1 and args.first_key_delay_ms is not None:
         parser.error("first-glyph pixel calibration is only validated at 1×")
+    if args.tray_residency_proof and (not args.tray or args.outputs != 1 or args.scale != 1):
+        parser.error("--tray-residency-proof requires the 1× primary output and a tray fixture")
     if any(not 1 <= ms <= 200 for ms in args.brush_ms):
         parser.error("brush duration must be in 1..200 ms")
     args.renderer = "software-lavapipe"
@@ -541,6 +594,8 @@ def main():
         log_name = profile.get("dispatch_log", "hypr.log")
         if Path(log_name).name != log_name or not log_name.endswith(".log"):
             parser.error("mock dispatch log must be a private .log basename")
+        if profile.get("require_post_tray_off") and (not args.tray_residency_proof or not profile.get("live_guard")):
+            parser.error("post-tray off requirement only applies to guarded arms in the focused lane")
         if profile.get("live_guard") and args.compositor_wrapper is None:
             parser.error("live guard requires the isolated same-peer compositor wrapper")
     bench.hosted_only()
@@ -560,6 +615,7 @@ def main():
         machine=bench.machine_info(args), hashes=digests, configuration=spec,
         topology=[args.outputs, args.target_output, args.scale], repeats=args.repeats,
         pairs=args.pairs, brush_ms=args.brush_ms, first_key_delay_ms=args.first_key_delay_ms,
+        tray_residency_wait_s=4 if args.tray_residency_proof else None,
         measurement=("one same-job paired crossover; rotated blocks and reversed consecutive order; "
                      "capture-end is a post-readback upper bound; "
                      "actual compositor edge enters only reported with unique listener trace; "
