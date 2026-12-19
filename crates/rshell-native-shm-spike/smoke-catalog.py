@@ -343,6 +343,13 @@ def run(tools, binaries, runtime, stack, diagnostics, output_percent, repeats, e
     pointer("abs 18 380")
     wait(lambda: color(BACKGROUND), "return to hidden after pointer launch")
     if with_tray:
+        # Keep the pointer identically at the edge for baseline and restore,
+        # away from the RGB crop. The actual click necessarily overlaps it.
+        pointer("abs 624 479")
+        wait(lambda: color(ORIGINAL_TRAY, TRAY_BOUNDS), "actual original SNI pixmap RGB before the click")
+        original_pixels = image(TRAY_BOUNDS).tobytes()
+        pointer("abs 18 380")
+        wait(lambda: color(BACKGROUND) and color(BACKGROUND, TRAY_BOUNDS), "original SNI hidden again")
         tag = len(log())
         tray_call("BenchSetIcon", "boolean:true")
         hidden_changed = wait(lambda: line("tray-snapshot revision=2 visible=false", tag),
@@ -359,13 +366,16 @@ def run(tools, binaries, runtime, stack, diagnostics, output_percent, repeats, e
         terminal = wait(lambda: line("tray-terminal request_id=1 root=None ", tag),
                         "matching terminal D-Bus Activate response")
         assert "uint32 1" in tray_call("BenchActivations"), "fixture did not receive exactly one Activate"
+        pointer("abs 624 479")
         tray_call("BenchSetIcon", "boolean:false")
         visible_changed = wait(lambda: line("tray-snapshot revision=3 visible=true", tag),
                                "visible real SNI NewIcon triggers native redraw")
-        wait(lambda: color(ORIGINAL_TRAY, TRAY_BOUNDS), "exact original SNI pixmap RGB restored")
+        wait(lambda: image(TRAY_BOUNDS).tobytes() == original_pixels,
+             "exact original SNI RGB patch restored under matching pointer state")
         diagnostics["sni"] = dict(hidden_new_icon=hidden_changed, reveal=tray_enter, click=tray_click,
                                   terminal=terminal, visible_new_icon=visible_changed, fixture_activations=1,
-                                  rendered_rgb=[CHANGED_TRAY, ORIGINAL_TRAY])
+                                  rendered_rgb=[CHANGED_TRAY, ORIGINAL_TRAY], same_rgb_patch=True,
+                                  matched_patch_rgb_bytes=len(original_pixels))
         pointer("abs 18 380")
         wait(lambda: color(BACKGROUND) and color(BACKGROUND, TRAY_BOUNDS), "bar actually hidden after tray use")
     idle_tag = len(log())
