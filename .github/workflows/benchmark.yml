@@ -198,7 +198,7 @@ jobs:
                    --candidate "$RUNNER_TEMP/rshell-candidate-target/release/start-menu"
                    --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --tray "$helpers/gridlines_tray")
           python3 -B scripts/bench_input.py "${options[@]}" --out .rshell-ci/input --pairs 8 --repeats 13
-          topology=(--out .rshell-ci/2x-fractional --pairs 2 --scale 1.25 --second-output)
+          topology=(--out .rshell-ci/2x-fractional --pairs 2 --scale 1.25 --second-output --topology-input)
           python3 -B scripts/bench_input.py "${options[@]}" "${topology[@]}"
       - name: Measure warm visible readiness after four pause intervals
         if: ${{ inputs.residency_delays }}

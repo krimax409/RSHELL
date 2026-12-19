@@ -1,0 +1,65 @@
+# Ready memory and graphics budget
+
+The target is **whole RSHELL tree PSS with the normal visible bar and a
+prewarmed, closed, fast-to-open launcher**. Target: at most 50 MiB, with
+70–80 MiB as a possible intermediate goal. Neither number is verified for that
+profile. Open-menu peaks, a cold `--no-bar` daemon and a deliberately sleeping
+hidden bar are different states. GPU allocations/VRAM are not summed into PSS
+and are not inferred from a Lavapipe test.
+
+Two immutable revisions define the application baseline: previous verified
+residency work `dafbc3c27513a9fb25369c038fd1c8df444c4eb5`, and current Classic
+search/UI from `main` `24e1d038dc1a4550cb562c7b134675c6fc17ada7`. The combined
+baseline is `8439b24db879cda7c422192b96815b939005518d`. That lets the optimization
+comparison hold design fixed and still report a separate comparison against
+main. The bench/ref jobs do not change main or the earlier draft PR.
+
+## Evidence and limits
+
+Do not add savings from different fixtures; their baseline workloads, CPUs
+and frame scopes differ. These were paired within their own dedicated hosted
+VMs, with alternating order.
+
+| Experiment | Measured PSS/RSS or latency | Disposition |
+| --- | --- | --- |
+| [All row virtualization](https://github.com/krimax409/RSHELL/actions/runs/50418066005/artifacts/17281152120), visible bar + open Home | PSS 174.41 → 168.72 MiB at 240 apps, 196.12 → 170.73 at 1,003. RSS 187.18 → 181.54 and 208.97 → 183.49. All 54 RGB crop comparisons and the drag-to-Pinned outcome agree. | Keep after regression gates. These are open-menu figures, not idle and not key-to-first-frame latency. |
+| [Large SNI source storage](https://github.com/krimax409/RSHELL/actions/runs/50417798573/artifacts/17281170879), eight 512px icons | Paired PSS −8.89/−8.49 MiB after settling (solid/patterned alpha), −14.99/−14.63 after NewIcon. All measured crops agree. | This first experiment used a coarse D-Bus + capture delay; it did not establish equivalent update latency. A separate narrow gate monitors first changed pixels, including 32px sources. |
+| [Backend initialization](https://github.com/krimax409/RSHELL/actions/runs/50417452836/artifacts/17280639244), visible, menu warmed and closed | PSS/RSS 160.64/166.70 MiB in ordinary mixed, 138.53/144.16 Vulkan-only, 160.88/166.56 GLES-only. Paired Vulkan PSS delta −22.24 MiB. Software LLVM stayed at ~57.67 MiB. Warm p95 97.3/96.7/90.4 ms respectively. | Both failure fallbacks rendered. Vulkan matched stable pixels; GLES differs by up to 1/255 at a small part of the menu. Keep the ordinary fallback/default. Pure backend figures are software only. |
+| [Delayed secondary menu-cache expiry](https://github.com/krimax409/RSHELL/actions/runs/50417920166/artifacts/17279938730), retained readiness after grouped searches | Paired median −0.70 MiB PSS. First home reopen p95 94.4 → 89.7 ms, but the first search icon p95 48.9 → 97.8 ms (n=4; observed tail). | Reject this expiry policy, even though it doesn't evict bar, tray, home page, fonts or the renderer. Kept in a research-only branch. |
+
+The earlier isolated physical RTX/Vulkan experiment (headless Sway; not a
+running Hyprland session) showed a fresh visible tree around 106 MiB PSS, with
+~37.4 MiB in NVIDIA file mappings, ~23.6 in executable mappings, ~18.0 unnamed,
+~17.9 brk heap and ~9.2 other. The driver plus executable accounted for ~61 MiB
+under those sharing conditions. If those two shares stay fixed, 80/70 MiB
+leaves only ~19/~9 MiB for all other mappings combined; 50 MiB needs a major
+driver/executable reduction first. That is a budget constraint, **not an
+irreducible floor**. File-backed pages are reclaimable/shared, and neither
+anonymous nor heap mappings identify the allocator by themselves. Old physical
+results have not been repeated for this candidate.
+
+## Gates and next work
+
+- `bench/residency/budget` triggers quick development A/B and ordinary Rust and
+  UI checks. `bench/residency/budget-release` explicitly triggers the full
+  comparisons (same VM for base and candidate in each job), stable visual
+  crops, true input paths, and separate 1/10/60/300 s warm intervals. A small
+  sample's p95 or p99 is only an observed tail, not a population estimate.
+- The release preview job uses the pinned protocol-capable Sway and an actual
+  Wayland capture source. It tests color changes without reopening the preview
+  or stealing keyboard focus. It does not simulate native Hyprland offscreen
+  patches or claim physical-GPU readiness.
+- For classic runtime, don't take a memory result that costs more than a frame
+  at p95, changes stable pixels, breaks tray updates, preview, focus, clicks,
+  dragging or fractional/multi-output. Check physical GPU/VRAM separately with
+  the user's permission; source/ABI ranking tests alone cannot establish
+  hybrid-driver operation or device recovery.
+- A SHM edge + restartable GPU worker is a separate **hidden-bar** path. A
+  transparent edge does not stand in for the visible, interactive bar. Count
+  the listener and every live child. Don't replay Wayland serials between
+  clients to make a lost initial click look like a pass. No default sleep.
+- If hardware measurements show the large remaining share is the current
+  graphics/runtime stack, try a narrower backend and measure executable pages
+  before proposing a new renderer. The no-tray native result cannot be fixed by
+  SNI caches alone. Native live previews/focus and device loss remain hard gates
+  for any more invasive architecture.
