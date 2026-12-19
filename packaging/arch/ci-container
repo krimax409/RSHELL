@@ -6,7 +6,7 @@ set -euo pipefail
 [[ -f /.dockerenv && "$EUID" -eq 0 && -f /etc/arch-release ]] ||
     { echo "Run inside the disposable Arch CI container only" >&2; exit 1; }
 
-pacman -Syu --needed --noconfirm rust pkgconf sway grim dbus python
+pacman -Syu --needed --noconfirm rust pkgconf sway grim dbus python libcap
 useradd --create-home builder
 install -d -o builder -g builder /build /evidence
 mkdir -p /release/arch
@@ -38,6 +38,23 @@ desktop=/usr/share/applications/rshell-start-menu.desktop
 test -f "$desktop"
 grep -Fx 'Exec=start-menu show' "$desktop"
 runuser -u builder -- /candidate/packaging/check-installed /usr/bin/start-menu /evidence
+
+# Arch's sway post_install grants CAP_SYS_NICE+ep. The container bounding
+# set intentionally omits CAP_SYS_NICE: execve can reject Sway before main.
+# Headless Pixman needs no realtime scheduling; drop only this optional
+# file capability inside the disposable container. Never add a Docker cap.
+sway_bin=/usr/bin/sway
+before_caps="$(getcap "$sway_bin")"
+printf 'before=%s\n' "${before_caps:-none}" > /evidence/sway-capabilities.txt
+grep '^CapBnd:' /proc/self/status >> /evidence/sway-capabilities.txt
+case "$before_caps" in
+    "$sway_bin cap_sys_nice=ep") setcap -r "$sway_bin" ;;
+    "") ;; # Upstream may stop granting it in a later package.
+    *) echo "Unexpected Sway file capabilities: $before_caps" >&2; exit 1 ;;
+esac
+test -z "$(getcap "$sway_bin")"
+printf 'after=none\n' >> /evidence/sway-capabilities.txt
+runuser -u builder -- "$sway_bin" --version > /evidence/sway-version.txt
 runuser -u builder -- python3 -B /candidate/packaging/smoke-installed.py \
     --cli /usr/bin/start-menu --out /evidence/wayland
 cp /evidence/.SRCINFO /release/SRCINFO

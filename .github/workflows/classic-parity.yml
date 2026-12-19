@@ -531,6 +531,14 @@ jobs:
           wayland-scanner private-code scripts/fixtures/input-method-unstable-v2.xml "$build/input-method-v2.c"
           cc -Wall -Wextra -Werror -I"$build" scripts/fixtures/classic-ime-peer.c "$build/input-method-v2.c" \
             $(pkg-config --cflags --libs wayland-client) -o "$build/ime-peer"
+          # Only overlay the test example; the exact stock application remains
+          # the previously built immutable control, with no runtime source edits.
+          preview_source=crates/start-menu/examples/live-preview-target.rs
+          cp "$preview_source" "$RUNNER_TEMP/classic-gpui-src/$preview_source"
+          git -C "$RUNNER_TEMP/classic-gpui-src" diff --exit-code -- crates/start-menu/src Cargo.toml Cargo.lock
+          mkdir -p .classic-parity/native-feature-proof
+          sha256sum "$preview_source" scripts/fixtures/classic-ime-peer.c \
+            > .classic-parity/native-feature-proof/feature-helper-sources.sha256
           cargo build --locked --release --example live-preview-target -p start-menu \
             --manifest-path "$RUNNER_TEMP/classic-gpui-src/Cargo.toml" --target-dir "$RUNNER_TEMP/classic-gpui"
       - name: Native private parity with real Sway clients at 100 and 125 percent

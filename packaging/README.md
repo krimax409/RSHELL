@@ -53,7 +53,7 @@ competing providers of `start-menu`.
    checked-out source SHA and separate Git tree IDs for all crates and the
    native crate. It also records the exact source checksum, installed ELF,
    lock files/Nix closure, Arch base image digest and Arch package inventory.
-   The optional Arch image digest pins the base image; Arch mirrors are rolling,
+   The workflow pins the Arch base image digest by default (or accepts an explicit override); Arch mirrors are rolling,
    so this does not promise bit-identical binaries across repository updates.
 2. Expect two green gates. Nix must verify default closure, private-launch
    rejection and real Wayland CLI, then verify native → GPUI → native in one
