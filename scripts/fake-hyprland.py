@@ -105,24 +105,6 @@ def cleanup(*_):
         os._exit(0)
 
 
-runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "")
-sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
-try:
-    base, root, sockets = resolve_instance(runtime_dir, sig)
-    if os.path.exists(root):
-        raise ValueError(f"instance root already exists: {root}")
-    with open(sys.argv[1]) as f:
-        state = json.load(f)
-except (ValueError, OSError, json.JSONDecodeError) as err:
-    sys.exit(f"refusing: {err}")
-os.makedirs(root)
-owns_root = True
-schedule = state.get("events")
-initial = copy.deepcopy(state) if schedule is not None else None
-signal.signal(signal.SIGTERM, cleanup)
-signal.signal(signal.SIGINT, cleanup)
-
-
 def emit(line):  # callers hold lock
     sent = False
     for conn in list(listeners):
@@ -205,6 +187,17 @@ def reply(cmd):
         return "unknown request"
 
 
+def answer_request(conn):
+    try:
+        data = conn.recv(65536).decode().strip()
+        # SO_PEERCRED callers legitimately connect, inspect and close without
+        # making a Hyprland request. A disappearing client is not a server fault.
+        if data:
+            conn.sendall(reply(data).encode())
+    except (BrokenPipeError, ConnectionResetError, UnicodeDecodeError):
+        pass
+
+
 def serve_requests():
     path = os.path.join(root, ".socket.sock")
     srv = socket.socket(socket.AF_UNIX)
@@ -213,8 +206,7 @@ def serve_requests():
     while True:
         conn, _ = srv.accept()
         with conn:
-            data = conn.recv(65536).decode()
-            conn.sendall(reply(data.strip()).encode())
+            answer_request(conn)
 
 
 def serve_events():
@@ -241,6 +233,28 @@ def serve_events():
         threading.Thread(target=later, daemon=True).start()
 
 
-threading.Thread(target=serve_events, daemon=True).start()
-print("fake hyprland at", root, flush=True)
-serve_requests()
+def main():
+    global root, base, sockets, owns_root, schedule, initial, state
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "")
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+    try:
+        base, root, sockets = resolve_instance(runtime_dir, sig)
+        if os.path.exists(root):
+            raise ValueError(f"instance root already exists: {root}")
+        with open(sys.argv[1]) as f:
+            state = json.load(f)
+    except (ValueError, OSError, json.JSONDecodeError) as err:
+        sys.exit(f"refusing: {err}")
+    os.makedirs(root)
+    owns_root = True
+    schedule = state.get("events")
+    initial = copy.deepcopy(state) if schedule is not None else None
+    signal.signal(signal.SIGTERM, cleanup)
+    signal.signal(signal.SIGINT, cleanup)
+    threading.Thread(target=serve_events, daemon=True).start()
+    print("fake hyprland at", root, flush=True)
+    serve_requests()
+
+
+if __name__ == "__main__":
+    main()

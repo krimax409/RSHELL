@@ -1,0 +1,1223 @@
+//! Classic panel scene, entirely in panel-local logical pixels.
+#![allow(clippy::too_many_arguments)] // Drawing helpers keep painter, clip, and source explicit.
+use crate::classic_motion::{Visual, color_mix, faded, glow};
+use crate::{
+    classic_geometry::{
+        ACCENT, Canvas, Color, INK, INK2, INK3, ON_PAPER, RULE, Rect, STRONG, TILE_HEIGHT,
+        TILE_WIDTH, ground,
+    },
+    classic_menu_model::{ClassicMenu, FOLDER_COLS, Item, Row, ScrollTarget, Section, View},
+    classic_painter::{Align, Painter},
+    classic_text::Weight,
+    native_catalog::Catalog,
+    state::Pin,
+};
+use std::borrow::Cow;
+
+const PANEL: Rect = Rect::new(0., 0., 640., 720.);
+const HOME: Rect = Rect::new(1., 99., 638., 564.);
+const SEARCH_LIST: Rect = Rect::new(33., 113., 272., 534.);
+const CARD: Rect = Rect::new(319., 113., 288., 534.);
+const FOLDER_TOP: f32 = 100.;
+const FOLDER_TILE_TOP: f32 = FOLDER_TOP + 81.;
+const FOLDER_BODY_MAX: f32 = 720. - FOLDER_TILE_TOP - 17.;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MenuHit {
+    Item(Item),
+    Pin(usize),
+    Power,
+    Expand,
+    DismissFolder,
+}
+#[derive(Clone, Copy)]
+pub(crate) struct MenuStyle<'a> {
+    pub user: &'a str,
+    pub opacity: f32,
+    pub caret: bool,
+    pub visual: Visual,
+}
+
+#[derive(Default)]
+pub(crate) struct ScrollState {
+    home: f32,
+    search: f32,
+    folder: f32,
+}
+fn height(row: Row) -> f32 {
+    match row {
+        Row::Gap(h) => f32::from(h),
+        Row::Header(_) => 30.,
+        Row::EndZone => 18.,
+        Row::EmptyPins => 44.,
+        Row::Pins { .. } | Row::Apps { .. } => TILE_HEIGHT,
+    }
+}
+fn home_total(menu: &ClassicMenu) -> f32 {
+    menu.home_rows().iter().map(|r| height(*r)).sum()
+}
+fn search_total(menu: &ClassicMenu) -> f32 {
+    match menu.results().len() {
+        0 => 0.,
+        1 => 85.,
+        n => 110. + 40. * (n - 1) as f32,
+    }
+}
+fn folder_total(menu: &ClassicMenu) -> f32 {
+    menu.folder_items().len().div_ceil(FOLDER_COLS) as f32 * TILE_HEIGHT
+}
+fn clamp_offset(offset: f32, total: f32, available: f32) -> f32 {
+    offset.clamp(0., (total - available).max(0.))
+}
+fn reveal(offset: f32, top: f32, height: f32, room: f32) -> f32 {
+    if top < offset {
+        top
+    } else if top + height > offset + room {
+        top + height - room
+    } else {
+        offset
+    }
+}
+impl ScrollState {
+    pub fn apply(&mut self, menu: &ClassicMenu, target: ScrollTarget) {
+        match target {
+            ScrollTarget::Top => match menu.view() {
+                View::Home => self.home = 0.,
+                View::Search => self.search = 0.,
+                View::Folder(_) => self.folder = 0.,
+            },
+            ScrollTarget::HomeRow(index) => {
+                let rows = menu.home_rows();
+                if let Some(row) = rows.get(index).copied() {
+                    let y = rows[..index].iter().map(|r| height(*r)).sum();
+                    self.home = if let Row::Header(Section::All) = row {
+                        y
+                    } else {
+                        reveal(self.home, y, height(row), HOME.h)
+                    };
+                }
+            }
+            ScrollTarget::SearchRow(index) if index >= 3 => {
+                self.search = reveal(
+                    self.search,
+                    110. + 40. * (index - 3) as f32,
+                    40.,
+                    SEARCH_LIST.h,
+                );
+            }
+            ScrollTarget::SearchRow(_) => self.search = 0.,
+            ScrollTarget::FolderRow(index) => {
+                self.folder = reveal(
+                    self.folder,
+                    TILE_HEIGHT * index as f32,
+                    TILE_HEIGHT,
+                    FOLDER_BODY_MAX,
+                );
+            }
+        }
+        self.limit(menu);
+    }
+    /// Positive logical delta scrolls towards later content.
+    pub fn wheel(&mut self, menu: &ClassicMenu, delta: f32) {
+        if !delta.is_finite() {
+            return;
+        }
+        match menu.view() {
+            View::Home => self.home += delta,
+            View::Search => self.search += delta,
+            View::Folder(_) => self.folder += delta,
+        }
+        self.limit(menu);
+    }
+    fn limit(&mut self, menu: &ClassicMenu) {
+        self.home = clamp_offset(self.home, home_total(menu), HOME.h);
+        self.search = clamp_offset(self.search, search_total(menu), SEARCH_LIST.h);
+        self.folder = clamp_offset(self.folder, folder_total(menu), FOLDER_BODY_MAX);
+    }
+}
+
+fn label(
+    p: &mut Painter,
+    c: &mut Canvas,
+    r: Rect,
+    a: Align,
+    t: &str,
+    size: f32,
+    w: Weight,
+    color: Color,
+    track: f32,
+) {
+    if c.painting(r) {
+        p.label(c, r, a, t, size, w, color, track);
+    }
+}
+fn line(c: &mut Canvas, x: f32, y: f32, w: f32) {
+    c.fill(Rect::new(x, y, w, 1.), RULE);
+}
+pub(crate) const FOCUS_RULE: Rect = Rect::new(33., 53., 574., 1.);
+fn hit(hits: &mut Vec<(Rect, MenuHit)>, c: &Canvas, r: Rect, event: MenuHit) {
+    let r = r.intersection(c.clip);
+    if r.w > 0. && r.h > 0. {
+        hits.push((r, event));
+    }
+}
+fn icon(p: &mut Painter, c: &mut Canvas, r: Rect, catalog: &Catalog, index: usize) {
+    if !c.painting(r) {
+        return;
+    }
+    if let Some(path) = catalog
+        .entries()
+        .get(index)
+        .and_then(|a| a.icon_path.as_deref())
+    {
+        p.app_icon(c, r, Some(path));
+    } else {
+        p.glyph(c, r, "icons/app.svg", INK2);
+    }
+}
+fn bounded(text: &str) -> &str {
+    text.char_indices()
+        .nth(512)
+        .map_or(text, |(at, _)| &text[..at])
+}
+fn short<'a>(p: &mut Painter, c: &Canvas, t: &'a str, w: f32, size: f32) -> Cow<'a, str> {
+    let t = bounded(t);
+    if p.measure(c, t, size, Weight::Regular, 0.) <= w {
+        return Cow::Borrowed(t);
+    }
+    let ellipsis = p.measure(c, "…", size, Weight::Regular, 0.);
+    let mut end = 0;
+    for (i, ch) in t.char_indices() {
+        let next = i + ch.len_utf8();
+        if p.measure(c, &t[..next], size, Weight::Regular, 0.) + ellipsis > w {
+            break;
+        }
+        end = next;
+    }
+    Cow::Owned(format!("{}…", t[..end].trim_end()))
+}
+fn tile_text(p: &mut Painter, c: &mut Canvas, r: Rect, name: &str) {
+    if !c.painting(Rect::new(r.x, r.y + 52., r.w, 28.)) {
+        return;
+    }
+    let name = bounded(name);
+    let w = r.w - 8.;
+    let mut end = 0;
+    let mut word = 0;
+    for (i, ch) in name.char_indices() {
+        let next = i + ch.len_utf8();
+        if p.measure(c, &name[..next], 11., Weight::Regular, 0.) > w {
+            break;
+        }
+        end = next;
+        if ch.is_whitespace() {
+            word = i;
+        }
+    }
+    if end < name.len() && word > 0 {
+        end = word;
+    }
+    label(
+        p,
+        c,
+        Rect::new(r.x + 4., r.y + 52., w, 14.),
+        Align::Center,
+        name[..end].trim_end(),
+        11.,
+        Weight::Regular,
+        INK,
+        0.,
+    );
+    if end < name.len() {
+        let second = short(p, c, name[end..].trim_start(), w, 11.);
+        label(
+            p,
+            c,
+            Rect::new(r.x + 4., r.y + 66., w, 14.),
+            Align::Center,
+            &second,
+            11.,
+            Weight::Regular,
+            INK,
+            0.,
+        );
+    }
+}
+fn folder_glyph(p: &mut Painter, c: &mut Canvas, catalog: &Catalog, r: Rect, apps: &[String]) {
+    if !r.intersects(c.clip) {
+        return;
+    }
+    c.fill(r, [0, 0, 0, 64]);
+    c.frame(r, 1., STRONG);
+    for (i, index) in apps
+        .iter()
+        .filter_map(|id| catalog.entries().iter().position(|a| &a.id == id))
+        .take(4)
+        .enumerate()
+    {
+        icon(
+            p,
+            c,
+            Rect::new(
+                r.x + 4. + 13. * (i % 2) as f32,
+                r.y + 4. + 13. * (i / 2) as f32,
+                11.,
+                11.,
+            ),
+            catalog,
+            index,
+        );
+    }
+}
+fn tile(
+    p: &mut Painter,
+    c: &mut Canvas,
+    catalog: &Catalog,
+    r: Rect,
+    item: Item,
+    ordinal: usize,
+    selected: bool,
+    style: &MenuStyle<'_>,
+) {
+    c.fill(r, style.visual.background(r, selected));
+    let number = format!("{ordinal:02}");
+    label(
+        p,
+        c,
+        Rect::new(r.x + 8., r.y + 8., 24., 10.),
+        Align::Left,
+        &number,
+        8.,
+        Weight::Regular,
+        if selected { ACCENT } else { INK3 },
+        0.,
+    );
+    let image = Rect::new(r.mid_x() - 16., r.y + 13., 32., 32.);
+    let name = match item {
+        Item::App(index) => {
+            icon(p, c, image, catalog, index);
+            catalog.entries().get(index).map(|a| a.name.as_str())
+        }
+        Item::Folder(index) => match catalog.pins().get(index) {
+            Some(Pin::Folder { name, apps }) => {
+                folder_glyph(p, c, catalog, image, apps);
+                Some(name.as_str())
+            }
+            _ => None,
+        },
+    };
+    if let Some(name) = name {
+        tile_text(p, c, r, name);
+    }
+    if selected {
+        c.brackets(r, 7., 1., INK);
+        c.fill(Rect::new(r.right() - 6., r.y + 2., 4., 4.), ACCENT);
+    }
+}
+
+fn band(
+    p: &mut Painter,
+    c: &mut Canvas,
+    menu: &ClassicMenu,
+    catalog: &Catalog,
+    style: &MenuStyle<'_>,
+) {
+    line(c, 1., 44., 638.);
+    let tag = Rect::new(33., 11., 52., 22.);
+    c.fill(tag, INK);
+    label(
+        p,
+        c,
+        tag,
+        Align::Center,
+        "START",
+        9.,
+        Weight::Semibold,
+        ON_PAPER,
+        1.2,
+    );
+    c.fill(Rect::new(tag.right() - 2., tag.y - 2., 4., 4.), ACCENT);
+    label(
+        p,
+        c,
+        Rect::new(99., 11., 120., 22.),
+        Align::Left,
+        "ARCHIVE",
+        9.,
+        Weight::Regular,
+        INK3,
+        1.5,
+    );
+    label(
+        p,
+        c,
+        Rect::new(460., 11., 147., 22.),
+        Align::Right,
+        "LOCAL INDEX",
+        8.,
+        Weight::Regular,
+        INK3,
+        1.2,
+    );
+
+    let search = Rect::new(33., 53., 574., 46.);
+    c.fill(search, [0, 0, 0, 58]);
+    c.frame(search, 1., ACCENT);
+    glow(c, FOCUS_RULE, style.visual.pulse());
+    p.glyph(
+        c,
+        Rect::new(45., 66.5, 19., 19.),
+        "icons/search.svg",
+        ACCENT,
+    );
+    let count = if menu.query().is_empty() {
+        catalog.entries().len()
+    } else {
+        menu.results().len()
+    };
+    let count = format!("{count:02}");
+    let cw = p.measure(c, &count, 9., Weight::Regular, 1.1);
+    let count_rect = Rect::new(595. - cw, 53., cw, 46.);
+    let text = if menu.query().is_empty() {
+        "Поиск приложений"
+    } else {
+        bounded(menu.query())
+    };
+    let field = Rect::new(75., 53., count_rect.x - 91., 46.);
+    let clip = c.clip;
+    c.clip = clip.intersection(field);
+    let advance = p.label(
+        c,
+        field,
+        Align::Left,
+        text,
+        15.,
+        Weight::Regular,
+        if menu.query().is_empty() { INK2 } else { INK },
+        0.,
+    );
+    c.clip = clip;
+    if style.caret {
+        let x = (field.x + advance).min(field.right() - 1.);
+        c.fill(Rect::new(x, 67., 1., 18.), INK);
+    }
+    label(
+        p,
+        c,
+        count_rect,
+        Align::Right,
+        &count,
+        9.,
+        Weight::Regular,
+        INK2,
+        1.1,
+    );
+}
+
+fn footer(p: &mut Painter, c: &mut Canvas, style: &MenuStyle<'_>, hits: &mut Vec<(Rect, MenuHit)>) {
+    c.fill(Rect::new(1., 663., 638., 56.), [0, 0, 0, 38]);
+    line(c, 1., 663., 638.);
+    c.fill(Rect::new(33., 678., 26., 26.), INK);
+    let initial = style
+        .user
+        .chars()
+        .next()
+        .map(|ch| ch.to_uppercase().collect::<String>())
+        .unwrap_or_default();
+    label(
+        p,
+        c,
+        Rect::new(33., 678., 26., 26.),
+        Align::Center,
+        &initial,
+        11.,
+        Weight::Semibold,
+        ON_PAPER,
+        0.,
+    );
+    label(
+        p,
+        c,
+        Rect::new(69., 678., 280., 11.),
+        Align::Left,
+        "SESSION",
+        9.,
+        Weight::Regular,
+        INK3,
+        1.2,
+    );
+    label(
+        p,
+        c,
+        Rect::new(69., 689., 280., 15.),
+        Align::Left,
+        bounded(style.user),
+        11.,
+        Weight::Regular,
+        INK,
+        0.,
+    );
+    let r = Rect::new(536., 677., 71., 28.);
+    c.fill(r, style.visual.background(r, false));
+    c.frame(r, 1., color_mix(RULE, STRONG, style.visual.level(r)));
+    p.glyph(c, Rect::new(545., 685., 12., 12.), "icons/power.svg", INK2);
+    label(
+        p,
+        c,
+        Rect::new(564., 677., 36., 28.),
+        Align::Left,
+        "POWER",
+        9.,
+        Weight::Regular,
+        INK2,
+        1.1,
+    );
+    hit(hits, c, r, MenuHit::Power);
+}
+
+fn home(
+    p: &mut Painter,
+    c: &mut Canvas,
+    m: &ClassicMenu,
+    cat: &Catalog,
+    scroll: &ScrollState,
+    s: &MenuStyle<'_>,
+    hits: &mut Vec<(Rect, MenuHit)>,
+) {
+    let clip = c.clip;
+    c.clip = clip.intersection(HOME);
+    let mut y = HOME.y - clamp_offset(scroll.home, home_total(m), HOME.h);
+    for (index, row) in m.home_rows().iter().copied().enumerate() {
+        let r = Rect::new(1., y, 638., height(row));
+        y += r.h;
+        if r.y >= HOME.bottom() {
+            break;
+        }
+        if !r.intersects(c.clip) {
+            continue;
+        }
+        match row {
+            Row::Header(section) => {
+                let (number, text, count) = match section {
+                    Section::Pinned => (
+                        "01",
+                        "PINNED",
+                        cat.pins()
+                            .iter()
+                            .filter(|pin| match pin {
+                                Pin::App(id) => cat.entries().iter().any(|a| &a.id == id),
+                                Pin::Folder { apps, .. } => apps
+                                    .iter()
+                                    .any(|id| cat.entries().iter().any(|a| &a.id == id)),
+                            })
+                            .count(),
+                    ),
+                    Section::All => ("02", "ALL APPLICATIONS", cat.entries().len()),
+                };
+                label(
+                    p,
+                    c,
+                    Rect::new(33., r.y, 12., 30.),
+                    Align::Left,
+                    number,
+                    8.,
+                    Weight::Regular,
+                    INK3,
+                    0.,
+                );
+                c.fill(Rect::new(54., r.mid_y(), 14., 1.), STRONG);
+                label(
+                    p,
+                    c,
+                    Rect::new(77., r.y, 270., 30.),
+                    Align::Left,
+                    text,
+                    9.,
+                    Weight::Medium,
+                    INK2,
+                    1.3,
+                );
+                let mut right = 607.;
+                if section == Section::Pinned && count > 12 {
+                    let expanded = m
+                        .home_rows()
+                        .iter()
+                        .map(|r| match r {
+                            Row::Pins { len, .. } => *len,
+                            _ => 0,
+                        })
+                        .sum::<usize>()
+                        > 12;
+                    let button = Rect::new(554., r.y + 4.5, 53., 21.);
+                    c.fill(button, s.visual.background(button, false));
+                    c.frame(button, 1., RULE);
+                    label(
+                        p,
+                        c,
+                        Rect::new(561., button.y, 29., 21.),
+                        Align::Left,
+                        if expanded { "LESS" } else { "ALL" },
+                        9.,
+                        Weight::Regular,
+                        INK2,
+                        1.,
+                    );
+                    p.glyph(
+                        c,
+                        Rect::new(590., button.y + 6., 9., 9.),
+                        if expanded {
+                            "icons/chevron-up.svg"
+                        } else {
+                            "icons/chevron-down.svg"
+                        },
+                        INK2,
+                    );
+                    hit(hits, c, button, MenuHit::Expand);
+                    right = 544.;
+                }
+                label(
+                    p,
+                    c,
+                    Rect::new(right - 50., r.y, 50., 30.),
+                    Align::Right,
+                    &format!("{count:02}"),
+                    8.,
+                    Weight::Regular,
+                    INK3,
+                    0.,
+                );
+                line(c, 1., r.bottom() - 1., 638.);
+            }
+            Row::EmptyPins => {
+                let inset = Rect::new(33., r.y, 574., r.h);
+                c.frame(inset, 1., RULE);
+                label(
+                    p,
+                    c,
+                    Rect::new(48., r.y, 545., r.h),
+                    Align::Left,
+                    "Перетащите сюда приложение или закрепите его через правый клик.",
+                    11.,
+                    Weight::Regular,
+                    INK3,
+                    0.,
+                );
+            }
+            Row::Pins { start, len } | Row::Apps { start, len } => {
+                for col in 0..len {
+                    if let Some(item) = m.home_item(index, col) {
+                        let r =
+                            Rect::new(33. + TILE_WIDTH * col as f32, r.y, TILE_WIDTH, TILE_HEIGHT);
+                        tile(
+                            p,
+                            c,
+                            cat,
+                            r,
+                            item,
+                            start + col + 1,
+                            m.home_selection() == Some((index, col)),
+                            s,
+                        );
+                        hit(hits, c, r, MenuHit::Item(item));
+                    }
+                }
+            }
+            Row::Gap(_) | Row::EndZone => {}
+        }
+    }
+    c.clip = clip;
+}
+
+fn sheet_header(p: &mut Painter, c: &mut Canvas, r: Rect, name: &str, tag: &str) {
+    c.fill(r, INK);
+    label(
+        p,
+        c,
+        Rect::new(r.x + 11., r.y, r.w - 22., r.h),
+        Align::Left,
+        name,
+        11.,
+        Weight::Medium,
+        ON_PAPER,
+        0.,
+    );
+    label(
+        p,
+        c,
+        Rect::new(r.x + 11., r.y, r.w - 22., r.h),
+        Align::Right,
+        tag,
+        9.,
+        Weight::Regular,
+        ON_PAPER,
+        1.1,
+    );
+}
+
+fn search_row(
+    p: &mut Painter,
+    c: &mut Canvas,
+    cat: &Catalog,
+    r: Rect,
+    index: usize,
+    pos: usize,
+    selected: bool,
+    s: &MenuStyle<'_>,
+    hits: &mut Vec<(Rect, MenuHit)>,
+) {
+    if !r.intersects(c.clip) {
+        return;
+    }
+    let Some(app) = cat.entries().get(index) else {
+        return;
+    };
+    let big = pos == 0;
+    c.fill(r, s.visual.background(r, selected));
+    label(
+        p,
+        c,
+        Rect::new(r.x + 9., r.y, 17., r.h),
+        Align::Left,
+        &format!("{:02}", pos + 1),
+        8.,
+        Weight::Regular,
+        if selected { ACCENT } else { INK3 },
+        0.,
+    );
+    let side = if big { 30. } else { 22. };
+    icon(
+        p,
+        c,
+        Rect::new(r.x + 35., r.mid_y() - side / 2., side, side),
+        cat,
+        index,
+    );
+    let text = Rect::new(r.x + 44. + side, r.y, r.w - 53. - side, r.h);
+    let name = short(p, c, &app.name, text.w, if big { 13. } else { 11. });
+    label(
+        p,
+        c,
+        text,
+        Align::Left,
+        &name,
+        if big { 13. } else { 11. },
+        if big { Weight::Medium } else { Weight::Regular },
+        INK,
+        0.,
+    );
+    if selected {
+        c.brackets(r, 6., 1., INK);
+    }
+    hit(hits, c, r, MenuHit::Item(Item::App(index)));
+}
+fn caption(p: &mut Painter, c: &mut Canvas, r: Rect, text: &str) {
+    if !r.intersects(c.clip) {
+        return;
+    }
+    label(
+        p,
+        c,
+        Rect::new(r.x + 9., r.y, r.w - 18., r.h),
+        Align::Left,
+        text,
+        9.,
+        Weight::Medium,
+        INK3,
+        1.3,
+    );
+    line(c, r.x, r.bottom() - 1., r.w);
+}
+fn preview_card(
+    p: &mut Painter,
+    c: &mut Canvas,
+    cat: &Catalog,
+    index: usize,
+    s: &MenuStyle<'_>,
+    hits: &mut Vec<(Rect, MenuHit)>,
+) {
+    let Some(app) = cat.entries().get(index) else {
+        return;
+    };
+    c.fill(CARD, [0, 0, 0, 38]);
+    c.frame(CARD, 1., STRONG);
+    sheet_header(
+        p,
+        c,
+        Rect::new(CARD.x + 1., CARD.y + 1., CARD.w - 2., 28.),
+        "APPLICATION",
+        "PREVIEW",
+    );
+    icon(
+        p,
+        c,
+        Rect::new(CARD.mid_x() - 28., 166., 56., 56.),
+        cat,
+        index,
+    );
+    let name = short(p, c, &app.name, CARD.w - 28., 13.);
+    label(
+        p,
+        c,
+        Rect::new(CARD.x + 14., 233., CARD.w - 28., 18.),
+        Align::Center,
+        &name,
+        13.,
+        Weight::Medium,
+        INK,
+        0.,
+    );
+    label(
+        p,
+        c,
+        Rect::new(CARD.x + 14., 260., CARD.w - 28., 12.),
+        Align::Center,
+        "APPLICATION",
+        8.,
+        Weight::Regular,
+        INK3,
+        1.2,
+    );
+    line(c, CARD.x + 1., 289., CARD.w - 2.);
+    let pinned = cat.pins().iter().any(|pin| match pin {
+        Pin::App(id) => id == &app.id,
+        Pin::Folder { apps, .. } => apps.contains(&app.id),
+    });
+    let second = (
+        if pinned {
+            "icons/unpin.svg"
+        } else {
+            "icons/pin.svg"
+        },
+        if pinned {
+            "Открепить от начального экрана"
+        } else {
+            "Закрепить на начальном экране"
+        },
+    );
+    for (i, (glyph, name, event)) in [
+        ("icons/open.svg", "Открыть", MenuHit::Item(Item::App(index))),
+        (second.0, second.1, MenuHit::Pin(index)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = Rect::new(CARD.x + 8., 297. + 34. * i as f32, CARD.w - 16., 34.);
+        c.fill(r, s.visual.background(r, false));
+        c.frame(r, 1., faded(ACCENT, s.visual.level(r)));
+        label(
+            p,
+            c,
+            Rect::new(r.x + 9., r.y, 16., r.h),
+            Align::Left,
+            if i == 0 { "01" } else { "02" },
+            8.,
+            Weight::Regular,
+            INK3,
+            0.,
+        );
+        p.glyph(
+            c,
+            Rect::new(r.x + 34., r.mid_y() - 6.5, 13., 13.),
+            glyph,
+            INK2,
+        );
+        let text = short(p, c, name, r.w - 65., 11.);
+        label(
+            p,
+            c,
+            Rect::new(r.x + 56., r.y, r.w - 65., r.h),
+            Align::Left,
+            &text,
+            11.,
+            Weight::Regular,
+            INK,
+            0.,
+        );
+        hit(hits, c, r, event);
+    }
+    if let Some(comment) = &app.comment {
+        let width = CARD.w - 26.;
+        let mut rest = bounded(comment);
+        for row in 0..3 {
+            if rest.is_empty() {
+                break;
+            }
+            let mut end = 0;
+            let mut last_space = 0;
+            for (i, ch) in rest.char_indices() {
+                let next = i + ch.len_utf8();
+                if ch == '\n' || p.measure(c, &rest[..next], 10., Weight::Regular, 0.) > width {
+                    break;
+                }
+                end = next;
+                if ch.is_whitespace() {
+                    last_space = i;
+                }
+            }
+            if end < rest.len() && last_space > 0 {
+                end = last_space;
+            }
+            let text = if row == 2 {
+                short(p, c, rest, width, 10.)
+            } else {
+                Cow::Borrowed(rest[..end].trim_end())
+            };
+            label(
+                p,
+                c,
+                Rect::new(CARD.x + 13., 364. + 14. * row as f32, width, 14.),
+                Align::Left,
+                &text,
+                10.,
+                Weight::Regular,
+                INK3,
+                0.,
+            );
+            if end == 0 {
+                break;
+            }
+            rest = rest[end..].trim_start();
+        }
+    }
+    let y = CARD.bottom() - 33.;
+    line(c, CARD.x + 1., y, CARD.w - 2.);
+    label(
+        p,
+        c,
+        Rect::new(CARD.x + 13., y, 55., 32.),
+        Align::Left,
+        "ENTRY",
+        8.,
+        Weight::Regular,
+        INK3,
+        1.2,
+    );
+    let id = short(p, c, &app.id, CARD.w - 77., 9.);
+    label(
+        p,
+        c,
+        Rect::new(CARD.x + 64., y, CARD.w - 77., 32.),
+        Align::Right,
+        &id,
+        9.,
+        Weight::Regular,
+        INK3,
+        0.,
+    );
+}
+
+fn search(
+    p: &mut Painter,
+    c: &mut Canvas,
+    m: &ClassicMenu,
+    cat: &Catalog,
+    scroll: &ScrollState,
+    s: &MenuStyle<'_>,
+    hits: &mut Vec<(Rect, MenuHit)>,
+) {
+    let results = m.results();
+    if results.is_empty() {
+        label(
+            p,
+            c,
+            Rect::new(33., 124., 574., 13.),
+            Align::Left,
+            "NO MATCHES",
+            9.,
+            Weight::Medium,
+            INK3,
+            1.3,
+        );
+        let text = format!(
+            "Ничего не найдено по запросу «{}»",
+            bounded(m.query().trim())
+        );
+        let text = short(p, c, &text, 574., 12.);
+        label(
+            p,
+            c,
+            Rect::new(33., 146., 574., 18.),
+            Align::Left,
+            &text,
+            12.,
+            Weight::Regular,
+            INK2,
+            0.,
+        );
+        return;
+    }
+    let clip = c.clip;
+    c.clip = clip.intersection(SEARCH_LIST);
+    let y = SEARCH_LIST.y - clamp_offset(scroll.search, search_total(m), SEARCH_LIST.h);
+    let selected = m.search_selection().unwrap_or(0);
+    caption(
+        p,
+        c,
+        Rect::new(SEARCH_LIST.x, y, SEARCH_LIST.w, 25.),
+        "BEST MATCH",
+    );
+    search_row(
+        p,
+        c,
+        cat,
+        Rect::new(SEARCH_LIST.x, y + 25., SEARCH_LIST.w, 60.),
+        results[0],
+        0,
+        selected == 0,
+        s,
+        hits,
+    );
+    if results.len() > 1 {
+        caption(
+            p,
+            c,
+            Rect::new(SEARCH_LIST.x, y + 85., SEARCH_LIST.w, 25.),
+            "APPLICATIONS",
+        );
+    }
+    let first =
+        (((SEARCH_LIST.y - (y + 110.)) / 40.).floor().max(0.) as usize + 1).min(results.len());
+    for (pos, &index) in results.iter().enumerate().skip(first) {
+        let r = Rect::new(
+            SEARCH_LIST.x,
+            y + 110. + 40. * (pos - 1) as f32,
+            SEARCH_LIST.w,
+            40.,
+        );
+        if r.y >= SEARCH_LIST.bottom() {
+            break;
+        }
+        search_row(p, c, cat, r, index, pos, selected == pos, s, hits);
+    }
+    c.clip = clip;
+    preview_card(p, c, cat, results[selected], s, hits);
+}
+
+fn folder(
+    p: &mut Painter,
+    c: &mut Canvas,
+    m: &ClassicMenu,
+    cat: &Catalog,
+    scroll: &ScrollState,
+    s: &MenuStyle<'_>,
+    hits: &mut Vec<(Rect, MenuHit)>,
+    pin: usize,
+) {
+    let Some(Pin::Folder { name, .. }) = cat.pins().get(pin) else {
+        return;
+    };
+    let body = folder_total(m).min(FOLDER_BODY_MAX);
+    let rect = Rect::new(112., FOLDER_TOP, 416., 98. + body);
+    c.fill(PANEL, [0, 0, 0, 102]);
+    hits.clear();
+    for area in [
+        Rect::new(0., 0., 640., rect.y),
+        Rect::new(0., rect.bottom(), 640., 720. - rect.bottom()),
+        Rect::new(0., rect.y, rect.x, rect.h),
+        Rect::new(rect.right(), rect.y, 640. - rect.right(), rect.h),
+    ] {
+        hit(hits, c, area, MenuHit::DismissFolder);
+    }
+    c.fill(rect, [15, 15, 15, 245]);
+    c.frame(rect, 1., STRONG);
+    let ordinal = cat.pins()[..pin]
+        .iter()
+        .filter(|pin| match pin {
+            Pin::App(id) => cat.entries().iter().any(|a| &a.id == id),
+            Pin::Folder { apps, .. } => apps
+                .iter()
+                .any(|id| cat.entries().iter().any(|a| &a.id == id)),
+        })
+        .count()
+        + 1;
+    sheet_header(
+        p,
+        c,
+        Rect::new(rect.x + 1., rect.y + 1., rect.w - 2., 28.),
+        "FOLDER",
+        &format!("{ordinal:02}"),
+    );
+    label(
+        p,
+        c,
+        Rect::new(rect.x + 12., rect.y + 29., rect.w - 24., 36.),
+        Align::Center,
+        bounded(name),
+        11.,
+        Weight::Medium,
+        INK,
+        0.,
+    );
+    line(c, rect.x + 1., rect.y + 64., rect.w - 2.);
+    let clip = c.clip;
+    let viewport = Rect::new(rect.x + 16., FOLDER_TILE_TOP, rect.w - 32., body);
+    c.clip = clip.intersection(viewport);
+    let offset = clamp_offset(scroll.folder, folder_total(m), body);
+    let first = (offset / TILE_HEIGHT).floor() as usize * FOLDER_COLS;
+    for (i, &index) in m.folder_items().iter().enumerate().skip(first) {
+        let r = Rect::new(
+            viewport.x + TILE_WIDTH * (i % FOLDER_COLS) as f32,
+            viewport.y + TILE_HEIGHT * (i / FOLDER_COLS) as f32 - offset,
+            TILE_WIDTH,
+            TILE_HEIGHT,
+        );
+        if r.y >= viewport.bottom() {
+            break;
+        }
+        let item = Item::App(index);
+        tile(
+            p,
+            c,
+            cat,
+            r,
+            item,
+            i + 1,
+            m.folder_selection() == Some(i),
+            s,
+        );
+        hit(hits, c, r, MenuHit::Item(item));
+    }
+    c.clip = clip;
+}
+
+/// Paint one panel-local native surface. Only clipped-in cells are drawn and can
+/// create hit regions or request asynchronous icons.
+pub(crate) fn paint(
+    p: &mut Painter,
+    c: &mut Canvas,
+    menu: &ClassicMenu,
+    catalog: &Catalog,
+    scroll: &ScrollState,
+    style: MenuStyle<'_>,
+) -> Vec<(Rect, MenuHit)> {
+    let mut hits = Vec::new();
+    c.fill(PANEL, ground(style.opacity));
+    c.frame(PANEL, 1., STRONG);
+    band(p, c, menu, catalog, &style);
+    match menu.view() {
+        View::Search => search(p, c, menu, catalog, scroll, &style, &mut hits),
+        View::Home => home(p, c, menu, catalog, scroll, &style, &mut hits),
+        View::Folder(_) => {
+            // Occluded underlying controls remain visible through the scrim.
+            let unhovered = MenuStyle {
+                visual: Visual::default(),
+                ..style
+            };
+            home(p, c, menu, catalog, scroll, &unhovered, &mut hits);
+        }
+    }
+    footer(p, c, &style, &mut hits);
+    if let View::Folder(pin) = menu.view() {
+        folder(p, c, menu, catalog, scroll, &style, &mut hits, pin);
+    }
+    for (x, y) in [(11., 11.), (629., 11.), (11., 709.), (629., 709.)] {
+        c.crosshair(x, y, STRONG);
+    }
+    hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{apps::AppEntry, classic_menu_model::Key};
+    use std::path::PathBuf;
+
+    fn fixture() -> Catalog {
+        Catalog::fixture(
+            (0..1000)
+                .map(|i| AppEntry {
+                    id: format!("item-{i}"),
+                    name: format!("Application {i:04}"),
+                    icon_path: Some(PathBuf::from(format!("/fixture/{i}.svg"))),
+                    ..Default::default()
+                })
+                .collect(),
+            vec![Pin::Folder {
+                name: "Папка".to_owned(),
+                apps: vec!["item-1".to_owned(), "item-2".to_owned()],
+            }],
+        )
+    }
+    fn style() -> MenuStyle<'static> {
+        MenuStyle {
+            user: "Виктор",
+            opacity: 0.78,
+            caret: false,
+            visual: Visual::default(),
+        }
+    }
+
+    #[test]
+    fn only_visible_rows_issue_icons_or_hits_and_end_reveals_final_tile() {
+        let catalog = fixture();
+        let mut menu = ClassicMenu::new(&catalog);
+        let mut scroll = ScrollState::default();
+        let mut painter = Painter::new();
+        let mut data = vec![0; 640 * 720 * 4];
+        let mut c = Canvas::new(&mut data, 640, 720, 640., 720.).unwrap();
+        let hits = paint(&mut painter, &mut c, &menu, &catalog, &scroll, style());
+        assert!(
+            hits.iter()
+                .all(|(r, h)| !matches!(h, MenuHit::Item(_)) || r.intersection(HOME) == *r)
+        );
+        assert!(
+            hits.iter()
+                .filter(|(_, h)| matches!(h, MenuHit::Item(_)))
+                .count()
+                < 60
+        );
+        let requests = painter.take_requests();
+        assert!(!requests.is_empty() && requests.len() < 60);
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.path.as_path() != std::path::Path::new("/fixture/999.svg"))
+        );
+        menu.key(&catalog, Key::End);
+        let target = menu.take_scroll_target().unwrap();
+        scroll.apply(&menu, target);
+        let hits = paint(&mut painter, &mut c, &menu, &catalog, &scroll, style());
+        assert!(
+            hits.iter()
+                .any(|(r, h)| *h == MenuHit::Item(Item::App(999)) && r.intersection(HOME) == *r)
+        );
+    }
+
+    #[test]
+    fn selected_search_card_actions_and_folder_scrim_do_not_overlap() {
+        let catalog = fixture();
+        let mut menu = ClassicMenu::new(&catalog);
+        let scroll = ScrollState::default();
+        let mut painter = Painter::new();
+        let mut data = vec![0; 640 * 720 * 4];
+        let mut c = Canvas::new(&mut data, 640, 720, 640., 720.).unwrap();
+        menu.key(&catalog, Key::Text("application".into()));
+        menu.key(&catalog, Key::Down);
+        let hits = paint(&mut painter, &mut c, &menu, &catalog, &scroll, style());
+        assert!(
+            hits.iter()
+                .any(|(r, h)| *h == MenuHit::Pin(1) && CARD.intersects(*r))
+        );
+        let opens = hits
+            .iter()
+            .filter(|(r, h)| *h == MenuHit::Item(Item::App(1)) && CARD.intersects(*r))
+            .count();
+        assert_eq!(opens, 1);
+        menu.key(&catalog, Key::Escape);
+        menu.activate(&catalog, Item::Folder(0));
+        let hits = paint(&mut painter, &mut c, &menu, &catalog, &scroll, style());
+        let items: Vec<_> = hits
+            .iter()
+            .filter(|(_, h)| matches!(h, MenuHit::Item(_)))
+            .collect();
+        assert_eq!(items.len(), 2);
+        for (r, _) in items {
+            assert!(
+                hits.iter()
+                    .filter(|(_, h)| *h == MenuHit::DismissFolder)
+                    .all(|(d, _)| !d.intersects(*r))
+            );
+        }
+        assert!(!hits.iter().any(|(_, h)| *h == MenuHit::Power));
+    }
+}

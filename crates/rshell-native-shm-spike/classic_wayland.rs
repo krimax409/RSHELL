@@ -1,0 +1,3349 @@
+//! Native Classic: the same connection owns the bar, launcher, seat and their buffers.
+//! A bar keeps an invisible 2 px input edge, not its heavy rendered frame.
+use crate::{
+    Result,
+    classic_bar_data::{BarAction, BarSettings, Clock},
+    classic_bar_popup_scene::{self, PopupEntry, PopupGlyph, PopupItem, PopupMenu},
+    classic_bar_scene::{self, BarFrame, BarHit, TrayCell},
+    classic_endpoint::Endpoint,
+    classic_geometry::{BAR_HEIGHT, Canvas, HOT_EDGE, MenuPlacement, Pixels, Rect},
+    classic_icons::{self, Icon},
+    classic_menu_model::{Action, ClassicMenu, Key},
+    classic_menu_scene::{self, MenuHit, MenuStyle, ScrollState},
+    classic_motion::{Motion, MotionSample, Visual},
+    classic_painter::{IconRequest, Painter},
+    classic_popup_model::{self, PopupAction, PopupModel},
+    classic_popup_timing::PopupTiming,
+    classic_popup_transport::{AnchorRect, LogicalSize, Popup, PopupId},
+    classic_power::{PowerChoice, PowerView, external_panel},
+    classic_raster_pages::RasterPages,
+    classic_task_popup::{TaskAction, TaskPopup, launcher_for_window},
+    classic_tray::{ClassicTray, TrayMenuReply, TrayRequest, TrayTarget},
+    live_native::Command,
+    monotonic_ns, read_keymap,
+};
+use rshell_tray_core::tray::{MenuNode, Status, TrayIcon};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::File,
+    io::{self, Write},
+    os::{
+        fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd},
+        unix::net::UnixDatagram,
+    },
+    sync::mpsc::{self, Receiver, SyncSender},
+    time::{Duration, Instant},
+};
+use wayland_client::{
+    Connection, Dispatch, Proxy, QueueHandle, WEnum,
+    backend::WaylandError,
+    delegate_noop,
+    globals::{GlobalListContents, registry_queue_init},
+    protocol::{
+        wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region,
+        wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
+    },
+};
+use wayland_protocols::wp::{
+    fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1},
+    presentation_time::client::{wp_presentation, wp_presentation_feedback},
+    viewporter::client::{wp_viewport, wp_viewporter},
+};
+use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_wm_base};
+use wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1 as shell, zwlr_layer_surface_v1 as layer,
+};
+use xkbcommon::xkb;
+
+const DEFAULT_EDGE_DWELL: Duration = Duration::ZERO;
+const MAX_EDGE_DWELL_MS: u64 = 2_000;
+const HIDE: Duration = Duration::from_millis(450);
+const PEEK: Duration = Duration::from_millis(1600);
+const FOCUS_GRACE: Duration = Duration::from_millis(18);
+const CARET_BLINK: Duration = Duration::from_millis(530);
+const POPUP_PREPARE: Duration = Duration::from_millis(1400);
+const POPUP_LEAVE: Duration = Duration::from_millis(290);
+const MAX_OUTPUTS: usize = 8;
+const MAX_PIXEL_BYTES: usize = 128 * 1024 * 1024;
+const MAX_ICON_REQUESTS: usize = 48;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SurfaceId {
+    Bar(u32),
+    Menu(u64),
+    Popup(PopupId),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DrawBuffer {
+    Blank,
+    Bar(u32),
+    Panel(u64),
+    Popup(PopupId),
+}
+
+struct PresentationMark {
+    surface: SurfaceId,
+    // Timestamp at delivery of the actual wl_pointer.enter on the hidden bar.
+    edge_ns: Option<i128>,
+    sequence: u64,
+}
+
+#[derive(Clone, Copy)]
+struct FrameTicket {
+    surface: SurfaceId,
+    sequence: u64,
+}
+
+#[derive(Default)]
+struct Animation {
+    model: Motion,
+    previous: Option<MotionSample>,
+    ticket: Option<u64>,
+    due: bool,
+    by_callback: bool,
+    pulse: bool,
+    phase: Option<&'static str>,
+}
+
+impl Animation {
+    fn cancel(&mut self) {
+        // The compositor owns an outstanding callback. Keep its slot until
+        // Done so a hidden/occluded surface never accumulates requests.
+        self.model.reset();
+        self.previous = None;
+        self.due = false;
+        self.by_callback = false;
+        self.pulse = false;
+        self.phase = None;
+    }
+
+    fn target(&mut self, r: Option<Rect>, now: Instant) {
+        if self.model.set_hover(r, now) {
+            self.changed("hover");
+        }
+    }
+
+    fn changed(&mut self, phase: &'static str) {
+        self.phase = Some(phase);
+        self.due = true;
+        self.by_callback = false;
+    }
+
+    fn begin_pulse(&mut self, phase: &'static str) {
+        self.pulse = true;
+        self.changed(phase);
+    }
+
+    fn sample(&mut self, now: Instant, enabled: bool) -> Option<MotionSample> {
+        if !enabled {
+            return None;
+        }
+        if std::mem::take(&mut self.pulse) {
+            self.model.pulse(now);
+        }
+        Some(self.model.sample(now))
+    }
+
+    fn damage(&self, sample: Option<MotionSample>, pulse_rule: Rect) -> Option<Rect> {
+        let mut r = self
+            .previous
+            .iter()
+            .chain(sample.iter())
+            .flat_map(MotionSample::damage_rects)
+            .reduce(Rect::union);
+        if sample.is_some_and(|s| s.pulse != 0)
+            || self.previous.is_some_and(|s| s.pulse != 0)
+            || matches!(self.phase, Some("focus" | "reveal"))
+        {
+            r = Some(r.map_or(pulse_rule, |r| r.union(pulse_rule)));
+        }
+        r.map(|r| Rect::new(r.x - 1., r.y - 1., r.w + 2., r.h + 2.))
+    }
+
+    fn complete(
+        &mut self,
+        sample: Option<MotionSample>,
+        surface: &wl_surface::WlSurface,
+        tag: FrameTicket,
+        qh: &QueueHandle<Classic>,
+    ) {
+        let animate = sample.is_some_and(|s| s.animating)
+            || sample.is_some() && self.model.sample(Instant::now()).animating;
+        if animate && self.ticket.is_none() {
+            self.ticket = Some(tag.sequence);
+            surface.frame(qh, tag);
+        }
+        self.previous = sample;
+        self.due = false;
+        self.by_callback = false;
+        if !animate {
+            self.phase = None;
+        }
+    }
+
+    fn frame_done(&mut self, ticket: u64, now: Instant) {
+        if self.ticket != Some(ticket) {
+            return;
+        }
+        self.ticket = None;
+        // Include the last, exact endpoint when a compositor misses samples.
+        if self.model.sample(now).animating || self.previous.is_some() && self.phase.is_some() {
+            if !self.due {
+                self.by_callback = true;
+            }
+            self.due = true;
+        }
+    }
+}
+
+#[derive(Default)]
+struct Raster {
+    pages: Option<RasterPages>,
+    size: (u32, u32),
+}
+
+impl Raster {
+    fn bytes(&self) -> &[u8] {
+        self.pages
+            .as_ref()
+            .expect("raster was prepared before attach")
+            .bytes()
+    }
+
+    fn begin(
+        &mut self,
+        size: (u32, u32),
+        logical: (f32, f32),
+        damage: Option<Rect>,
+    ) -> Result<(Canvas<'_>, Option<Pixels>)> {
+        let same = self.size == size && self.pages.is_some();
+        if !same {
+            self.pages = Some(RasterPages::zeroed(rgba_size(size.0, size.1)?)?);
+            self.size = size;
+        }
+        let full = !same || damage.is_none();
+        let bytes = self
+            .pages
+            .as_mut()
+            .expect("raster pages were provided")
+            .bytes_mut();
+        if full && same {
+            bytes.fill(0);
+        }
+        let mut canvas = Canvas::new(bytes, size.0, size.1, logical.0, logical.1)
+            .ok_or("invalid Classic canvas dimensions")?;
+        let pixels = damage
+            .filter(|_| !full)
+            .map(|rect| canvas.restrict_damage(rect));
+        Ok((canvas, pixels))
+    }
+}
+
+fn edge_dwell(value: Option<&str>) -> Duration {
+    value
+        .and_then(|ms| ms.parse::<u64>().ok())
+        .filter(|&ms| ms <= MAX_EDGE_DWELL_MS)
+        .map_or(DEFAULT_EDGE_DWELL, Duration::from_millis)
+}
+
+#[derive(Default)]
+struct Visibility {
+    inside: bool,
+    armed: bool,
+    shown: bool,
+    deadline: Option<Instant>,
+}
+impl Visibility {
+    fn enter(&mut self, now: Instant, dwell: Duration) {
+        self.inside = true;
+        self.deadline = (!self.armed && !dwell.is_zero()).then(|| now + dwell);
+    }
+    fn leave(&mut self, now: Instant) {
+        self.inside = false;
+        self.deadline = self.armed.then_some(now + HIDE);
+    }
+    fn settle(&mut self, now: Instant, autohide: bool, fullscreen: bool, held: bool) -> bool {
+        // Zero dwell has no reveal deadline: the poll loop settles it in
+        // this turn, after dispatching the current Wayland input batch. A
+        // leave in that batch wins before drawing; a shown bar still keeps
+        // the ordinary hide grace when the pointer leaves.
+        if self.deadline.is_none_or(|deadline| deadline <= now) {
+            self.deadline = None;
+            self.armed = self.inside;
+        }
+        let visible = fullscreen || !autohide || self.armed || held;
+        if self.shown != visible {
+            self.shown = visible;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct Layer {
+    surface: wl_surface::WlSurface,
+    role: layer::ZwlrLayerSurfaceV1,
+    viewport: Option<wp_viewport::WpViewport>,
+    fraction: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
+    preferred: Option<u32>,
+    width: u32,
+    height: u32,
+}
+impl Layer {
+    fn configured(&self) -> bool {
+        self.width > 0 && self.height > 0
+    }
+    fn destroy(self) {
+        if let Some(fraction) = self.fraction {
+            fraction.destroy();
+        }
+        if let Some(viewport) = self.viewport {
+            viewport.destroy();
+        }
+        self.role.destroy();
+        self.surface.destroy();
+    }
+}
+
+struct Output {
+    proxy: wl_output::WlOutput,
+    name: String,
+    integer_scale: u32,
+    layer: Layer,
+    visibility: Visibility,
+    dirty: bool,
+    pending: u8,
+    hits: Vec<(Rect, BarHit)>,
+    tray_targets: Vec<Option<TrayTarget>>,
+    lab_edge_ns: Option<i128>,
+    animation: Animation,
+    raster: Raster,
+}
+struct Menu {
+    generation: u64,
+    layer: Layer,
+    output: Option<u32>,
+    panel: wl_surface::WlSurface,
+    panel_link: wl_subsurface::WlSubsurface,
+    panel_viewport: Option<wp_viewport::WpViewport>,
+    state: ClassicMenu,
+    scroll: ScrollState,
+    placement: Option<MenuPlacement>,
+    pending: u8,
+    focused: bool,
+    focus_loss: Option<Instant>,
+    caret: bool,
+    caret_due: Option<Instant>,
+    dirty: bool,
+    power: Option<PowerView>,
+    animation: Animation,
+    raster: Raster,
+    overlay: Option<(u32, u32, u32)>,
+    hits: Vec<(Rect, MenuHit)>,
+}
+impl Menu {
+    fn destroy(self) {
+        self.panel_link.destroy();
+        if let Some(viewport) = self.panel_viewport {
+            viewport.destroy();
+        }
+        self.panel.destroy();
+        self.layer.destroy();
+    }
+}
+
+#[derive(Clone)]
+enum BarPopupAction {
+    Task(TaskAction),
+    Tray(PopupAction),
+    Settings(SettingsAction),
+}
+
+#[derive(Clone, Copy)]
+enum SettingsAction {
+    Autohide,
+    Seconds,
+    Layout,
+    Panel,
+    Notifications,
+}
+struct SettingsPopup {
+    autohide: bool,
+    seconds: bool,
+}
+impl SettingsPopup {
+    fn with_menu<R>(&self, render: impl FnOnce(&PopupMenu<'_, SettingsAction>) -> R) -> R {
+        let entry = |label, glyph, check, primary| {
+            PopupEntry::Item(PopupItem {
+                label,
+                glyph,
+                check,
+                enabled: true,
+                submenu: false,
+                primary: Some(primary),
+                secondary: None,
+            })
+        };
+        render(&PopupMenu {
+            title: "Taskbar",
+            tag: "RSHELL",
+            entries: &[
+                entry(
+                    "Auto-hide the taskbar",
+                    PopupGlyph::None,
+                    Some(self.autohide),
+                    &SettingsAction::Autohide,
+                ),
+                entry(
+                    "Seconds on the clock",
+                    PopupGlyph::None,
+                    Some(self.seconds),
+                    &SettingsAction::Seconds,
+                ),
+                PopupEntry::Separator,
+                entry(
+                    "Next keyboard layout",
+                    PopupGlyph::None,
+                    None,
+                    &SettingsAction::Layout,
+                ),
+                entry(
+                    "Control center",
+                    PopupGlyph::Svg(crate::asset_glyphs::BAR_PANEL),
+                    None,
+                    &SettingsAction::Panel,
+                ),
+                entry(
+                    "Notifications",
+                    PopupGlyph::Svg(crate::asset_glyphs::BAR_BELL),
+                    None,
+                    &SettingsAction::Notifications,
+                ),
+            ],
+        })
+    }
+}
+
+enum PopupView {
+    Tasks(TaskPopup),
+    Tray(PopupModel),
+    Settings(SettingsPopup),
+    Context {
+        model: PopupModel,
+        request: TrayRequest,
+        root: Box<MenuNode>,
+        path: Vec<usize>,
+        hidden: bool,
+    },
+}
+impl PopupView {
+    fn size(&self) -> (u32, u32) {
+        match self {
+            Self::Tasks(m) => m.with_menu(classic_bar_popup_scene::preferred_size),
+            Self::Settings(m) => m.with_menu(classic_bar_popup_scene::preferred_size),
+            Self::Tray(m) | Self::Context { model: m, .. } => {
+                m.with_menu(classic_bar_popup_scene::preferred_size)
+            }
+        }
+    }
+
+    fn request(&self) -> Option<&TrayRequest> {
+        match self {
+            Self::Context { request, .. } => Some(request),
+            _ => None,
+        }
+    }
+
+    fn path(&self) -> Option<&[usize]> {
+        match self {
+            Self::Context { path, .. } => Some(path),
+            _ => None,
+        }
+    }
+}
+struct PopupRow {
+    index: usize,
+    rect: Rect,
+    primary: Option<BarPopupAction>,
+    secondary: Option<BarPopupAction>,
+}
+struct BarPopup {
+    id: PopupId,
+    output: u32,
+    anchor: Rect,
+    transport: Popup,
+    view: PopupView,
+    size: Option<LogicalSize>,
+    opened: bool,
+    dirty: bool,
+    pending_buffers: u8,
+    timing: PopupTiming,
+    scroll: f32,
+    hover: Option<usize>,
+    hits: Vec<PopupRow>,
+}
+struct PendingPopup {
+    output: u32,
+    anchor: Rect,
+    request: TrayRequest,
+    expire: Instant,
+}
+
+enum IconWork {
+    Decode(IconRequest),
+    Resolve(Vec<(String, Option<String>)>),
+}
+enum IconOutcome {
+    Decoded(IconRequest, Option<Icon>),
+    Resolved(Vec<(String, Option<std::path::PathBuf>)>),
+}
+struct Icons {
+    wake: UnixDatagram,
+    work: SyncSender<IconWork>,
+    results: Receiver<IconOutcome>,
+    pending: HashSet<IconRequest>,
+}
+impl Icons {
+    fn new() -> io::Result<Self> {
+        let (wake, send) = UnixDatagram::pair()?;
+        wake.set_nonblocking(true)?;
+        send.set_nonblocking(true)?;
+        let (tx, rx) = mpsc::sync_channel::<IconWork>(MAX_ICON_REQUESTS);
+        let (out, results) = mpsc::sync_channel(MAX_ICON_REQUESTS);
+        std::thread::Builder::new()
+            .name("classic-icons".into())
+            .spawn(move || {
+                while let Ok(work) = rx.recv() {
+                    let result = match work {
+                        IconWork::Decode(request) => {
+                            let icon = classic_icons::decode_file(&request.path, request.side);
+                            IconOutcome::Decoded(request, icon)
+                        }
+                        IconWork::Resolve(items) => {
+                            let names: Vec<_> = items
+                                .iter()
+                                .flat_map(|(id, icon)| {
+                                    icon.as_deref().into_iter().chain([id.as_str()])
+                                })
+                                .collect();
+                            let found = crate::icons::resolve(&names);
+                            IconOutcome::Resolved(
+                                items
+                                    .into_iter()
+                                    .map(|(id, icon)| {
+                                        let path = icon
+                                            .as_ref()
+                                            .and_then(|name| found.get(name))
+                                            .or_else(|| found.get(&id))
+                                            .cloned();
+                                        (id, path)
+                                    })
+                                    .collect(),
+                            )
+                        }
+                    };
+                    if out.send(result).is_err() {
+                        break;
+                    }
+                    let _ = send.send(&[1]);
+                }
+            })?;
+        Ok(Self {
+            wake,
+            work: tx,
+            results,
+            pending: HashSet::new(),
+        })
+    }
+
+    fn send(&mut self, requests: Vec<IconRequest>) {
+        for request in requests {
+            if self.pending.len() >= MAX_ICON_REQUESTS {
+                break;
+            }
+            if !self.pending.contains(&request)
+                && self
+                    .work
+                    .try_send(IconWork::Decode(request.clone()))
+                    .is_ok()
+            {
+                self.pending.insert(request);
+            }
+        }
+    }
+
+    fn resolve(&self, catalogue: &crate::native_catalog::Catalog) -> bool {
+        self.work
+            .try_send(IconWork::Resolve(catalogue.icon_seeds()))
+            .is_ok()
+    }
+    fn drain(
+        &mut self,
+        painter: &mut Painter,
+        catalog: &mut crate::native_catalog::Catalog,
+    ) -> bool {
+        let mut b = [0; 64];
+        while self.wake.recv(&mut b).is_ok() {}
+        let mut changed = false;
+        while let Ok(outcome) = self.results.try_recv() {
+            match outcome {
+                IconOutcome::Decoded(request, icon) => {
+                    self.pending.remove(&request);
+                    changed |= painter.remember(request, icon);
+                }
+                IconOutcome::Resolved(paths) => changed |= catalog.receive_icon_paths(paths),
+            }
+        }
+        changed
+    }
+}
+
+struct Classic {
+    compositor: wl_compositor::WlCompositor,
+    subcompositor: wl_subcompositor::WlSubcompositor,
+    shm: wl_shm::WlShm,
+    shell: shell::ZwlrLayerShellV1,
+    viewporter: Option<wp_viewporter::WpViewporter>,
+    fractions: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+    presentation: Option<wp_presentation::WpPresentation>,
+    presentation_clock: Option<u32>,
+    wm: Option<xdg_wm_base::XdgWmBase>,
+    popup: Option<BarPopup>,
+    pending_popup: Option<PendingPopup>,
+    outputs: BTreeMap<u32, Output>,
+    menu: Option<Menu>,
+    generation: u64,
+    frame_sequence: u64,
+    motion_enabled: bool,
+    edge_dwell: Duration,
+    pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    xkb: Option<xkb::State>,
+    pointer_at: Option<(SurfaceId, f64, f64)>,
+    last_bar: Option<u32>,
+    left_down: Option<(SurfaceId, f64, f64)>,
+    repeat_settings: Option<(Duration, Duration)>,
+    repeat: Option<(u32, Instant, Duration)>,
+    peek_until: Option<Instant>,
+    blank: wl_buffer::WlBuffer,
+    painter: Painter,
+    icons: Option<Icons>,
+    icons_resolve_started: bool,
+    tray: ClassicTray,
+    data: crate::classic_bar_data::ClassicBarData,
+    catalog: crate::native_catalog::Catalog,
+    settings: BarSettings,
+    menu_settings: crate::classic_endpoint::MenuSettings,
+    lab: bool,
+    changed: bool,
+    quitting: bool,
+    failure: Option<String>,
+    clock: Option<(Clock, Instant)>,
+}
+
+fn rgba_size(w: u32, h: u32) -> Result<usize> {
+    (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .filter(|&n| w != 0 && h != 0 && n <= MAX_PIXEL_BYTES)
+        .ok_or_else(|| "Classic surface exceeds its bounded SHM size".into())
+}
+
+fn buffer(
+    shm: &wl_shm::WlShm,
+    qh: &QueueHandle<Classic>,
+    w: u32,
+    h: u32,
+    contents: Option<&[u8]>,
+    tag: DrawBuffer,
+) -> Result<wl_buffer::WlBuffer> {
+    let len = rgba_size(w, h)?;
+    // SAFETY: the name is nul terminated; on success Linux returns a new owned fd.
+    let fd = unsafe { libc::memfd_create(c"rshell-classic".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: fd came directly from successful memfd_create and is not shared/closed.
+    let mut file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    file.set_len(len as u64)?;
+    if let Some(bytes) = contents {
+        if bytes.len() != len {
+            return Err("invalid length for Classic frame".into());
+        }
+        file.write_all(bytes)?;
+    }
+    let pool = shm.create_pool(file.as_fd(), len as i32, qh, ());
+    let result = pool.create_buffer(
+        0,
+        w as i32,
+        h as i32,
+        (w * 4) as i32,
+        wl_shm::Format::Argb8888,
+        qh,
+        tag,
+    );
+    pool.destroy();
+    Ok(result)
+}
+
+fn pixels(logical: u32, scale_120: u32) -> u32 {
+    ((u64::from(logical) * u64::from(scale_120)).div_ceil(120) as u32).max(1)
+}
+
+fn attach(
+    surface: &wl_surface::WlSurface,
+    viewport: Option<&wp_viewport::WpViewport>,
+    buf: &wl_buffer::WlBuffer,
+    logical: (u32, u32),
+    physical: (u32, u32),
+    scale: u32,
+) {
+    attach_damage(surface, viewport, buf, logical, physical, scale, None);
+}
+
+fn attach_damage(
+    surface: &wl_surface::WlSurface,
+    viewport: Option<&wp_viewport::WpViewport>,
+    buf: &wl_buffer::WlBuffer,
+    logical: (u32, u32),
+    physical: (u32, u32),
+    scale: u32,
+    damage: Option<Pixels>,
+) {
+    if let Some(viewport) = viewport {
+        surface.set_buffer_scale(1);
+        viewport.set_destination(logical.0 as i32, logical.1 as i32);
+    } else {
+        surface.set_buffer_scale(scale as i32);
+    }
+    surface.attach(Some(buf), 0, 0);
+    if let Some(p) = damage {
+        if p.w != 0 && p.h != 0 {
+            surface.damage_buffer(p.x as i32, p.y as i32, p.w as i32, p.h as i32);
+        }
+    } else {
+        surface.damage_buffer(0, 0, physical.0 as i32, physical.1 as i32);
+    }
+    surface.commit();
+}
+
+fn serial(value: &mut u64) -> u64 {
+    *value = value.wrapping_add(1).max(1);
+    *value
+}
+
+fn trace_frame(
+    surface: &str,
+    output: &str,
+    sequence: u64,
+    phase: &str,
+    reason: &str,
+    size: (u32, u32),
+    damage: Option<Pixels>,
+) {
+    let total = u64::from(size.0) * u64::from(size.1);
+    let area = damage.map_or(total, |p| (p.w as u64) * (p.h as u64));
+    println!(
+        "classic-motion-frame t_ns={} surface={surface} output={output} seq={sequence} phase={phase} reason={reason} damage_px={area} total_px={total}",
+        monotonic_ns()
+    );
+}
+
+fn scale_120(layer: &Layer, integer: u32) -> u32 {
+    if layer.viewport.is_some() {
+        layer.preferred.unwrap_or(120 * integer)
+    } else {
+        120 * integer
+    }
+}
+
+impl Classic {
+    fn layer(
+        &self,
+        id: SurfaceId,
+        output: Option<&wl_output::WlOutput>,
+        top: bool,
+        ns: &str,
+        qh: &QueueHandle<Self>,
+    ) -> Layer {
+        let surface = self.compositor.create_surface(qh, ());
+        let viewport = self
+            .viewporter
+            .as_ref()
+            .map(|m| m.get_viewport(&surface, qh, ()));
+        let fraction = self
+            .fractions
+            .as_ref()
+            .map(|m| m.get_fractional_scale(&surface, qh, id));
+        let role = self.shell.get_layer_surface(
+            &surface,
+            output,
+            if top {
+                shell::Layer::Top
+            } else {
+                shell::Layer::Overlay
+            },
+            ns.into(),
+            qh,
+            id,
+        );
+        let sides = layer::Anchor::Left | layer::Anchor::Right | layer::Anchor::Bottom;
+        role.set_anchor(if top {
+            sides
+        } else {
+            sides | layer::Anchor::Top
+        });
+        role.set_size(0, if top { BAR_HEIGHT } else { 0 });
+        role.set_exclusive_zone(if top && !self.settings.autohide {
+            BAR_HEIGHT as i32
+        } else {
+            0
+        });
+        role.set_keyboard_interactivity(if top {
+            layer::KeyboardInteractivity::None
+        } else {
+            layer::KeyboardInteractivity::Exclusive
+        });
+        Layer {
+            surface,
+            role,
+            viewport,
+            fraction,
+            preferred: None,
+            width: 0,
+            height: 0,
+        }
+    }
+
+    fn add_output(
+        &mut self,
+        registry: &wl_registry::WlRegistry,
+        name: u32,
+        version: u32,
+        qh: &QueueHandle<Self>,
+    ) {
+        if self.outputs.len() >= MAX_OUTPUTS || version < 2 {
+            return;
+        }
+        let proxy = registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, name);
+        let layer = self.layer(SurfaceId::Bar(name), Some(&proxy), true, "rshell-bar", qh);
+        layer.surface.commit();
+        self.outputs.insert(
+            name,
+            Output {
+                proxy,
+                name: String::new(),
+                integer_scale: 1,
+                layer,
+                visibility: Visibility::default(),
+                dirty: true,
+                pending: 0,
+                hits: Vec::new(),
+                tray_targets: Vec::new(),
+                lab_edge_ns: None,
+                animation: Animation::default(),
+                raster: Raster::default(),
+            },
+        );
+    }
+
+    fn close_menu(&mut self) {
+        if let Some(m) = self.menu.take() {
+            if self
+                .pointer_at
+                .is_some_and(|x| x.0 == SurfaceId::Menu(m.generation))
+            {
+                self.pointer_at = None;
+            }
+            m.destroy();
+            self.repeat = None;
+            self.changed = true;
+        }
+    }
+
+    fn open_menu(&mut self, output: Option<u32>, qh: &QueueHandle<Self>) {
+        if self.menu.is_some() {
+            return;
+        }
+        self.close_popup();
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        // A START click already identifies the output. For hotkeys match the
+        // authenticated Hyprland focus snapshot rather than painting at 1×.
+        let output = output.or_else(|| {
+            let snapshot = self.data.snapshot();
+            let focused = snapshot
+                .hypr
+                .monitors
+                .iter()
+                .find(|monitor| monitor.focused)?;
+            self.outputs
+                .iter()
+                .find_map(|(&id, out)| (out.name == focused.name).then_some(id))
+        });
+        let output_proxy = output
+            .and_then(|id| self.outputs.get(&id))
+            .map(|o| &o.proxy);
+        let layer = self.layer(
+            SurfaceId::Menu(generation),
+            output_proxy,
+            false,
+            "rshell-start-menu",
+            qh,
+        );
+        let panel = self.compositor.create_surface(qh, ());
+        let panel_viewport = self
+            .viewporter
+            .as_ref()
+            .map(|v| v.get_viewport(&panel, qh, ()));
+        let panel_link = self
+            .subcompositor
+            .get_subsurface(&panel, &layer.surface, qh, ());
+        // All menu input, including outside clicks, arrives on the same parent.
+        let empty = self.compositor.create_region(qh, ());
+        panel.set_input_region(Some(&empty));
+        empty.destroy();
+        layer.surface.commit();
+        self.menu = Some(Menu {
+            generation,
+            layer,
+            output,
+            panel,
+            panel_link,
+            panel_viewport,
+            state: ClassicMenu::new(&self.catalog),
+            scroll: ScrollState::default(),
+            placement: None,
+            pending: 0,
+            focused: false,
+            focus_loss: None,
+            caret: true,
+            caret_due: None,
+            dirty: true,
+            power: None,
+            animation: Animation::default(),
+            raster: Raster::default(),
+            overlay: None,
+            hits: Vec::new(),
+        });
+        self.changed = true;
+    }
+
+    fn pointer_id(&self, surface: &wl_surface::WlSurface) -> Option<SurfaceId> {
+        if let Some(p) = self
+            .popup
+            .as_ref()
+            .filter(|p| &p.transport.surface == surface)
+        {
+            Some(SurfaceId::Popup(p.id))
+        } else if let Some((&id, _)) = self
+            .outputs
+            .iter()
+            .find(|(_, o)| &o.layer.surface == surface)
+        {
+            Some(SurfaceId::Bar(id))
+        } else {
+            self.menu
+                .as_ref()
+                .filter(|m| &m.layer.surface == surface)
+                .map(|m| SurfaceId::Menu(m.generation))
+        }
+    }
+
+    fn pointer_target(&self, id: SurfaceId, x: f64, y: f64) -> Option<Rect> {
+        match id {
+            SurfaceId::Bar(i) => self
+                .outputs
+                .get(&i)
+                .filter(|o| o.visibility.shown)?
+                .hits
+                .iter()
+                .rev()
+                .find(|(r, _)| r.contains(x, y))
+                .map(|(r, _)| *r),
+            SurfaceId::Menu(g) => {
+                let m = self
+                    .menu
+                    .as_ref()
+                    .filter(|m| m.generation == g && m.power.is_none())?;
+                let (x, y) = m.placement?.local(x, y);
+                m.hits
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| r.contains(x, y))
+                    .map(|(r, _)| *r)
+            }
+            SurfaceId::Popup(_) => None,
+        }
+    }
+
+    fn animation(&mut self, id: SurfaceId) -> Option<&mut Animation> {
+        match id {
+            SurfaceId::Bar(i) => self
+                .outputs
+                .get_mut(&i)
+                .filter(|o| o.visibility.shown)
+                .map(|o| &mut o.animation),
+            SurfaceId::Menu(g) => self
+                .menu
+                .as_mut()
+                .filter(|m| m.generation == g)
+                .map(|m| &mut m.animation),
+            SurfaceId::Popup(_) => None,
+        }
+    }
+
+    fn update_hover(&mut self, id: SurfaceId, now: Instant) {
+        let r = self
+            .pointer_at
+            .filter(|(target, _, _)| *target == id)
+            .and_then(|(_, x, y)| self.pointer_target(id, x, y));
+        if self.motion_enabled {
+            if let Some(animation) = self.animation(id) {
+                animation.target(r, now);
+            }
+        } else {
+            match id {
+                SurfaceId::Bar(i) => {
+                    if let Some(o) = self.outputs.get_mut(&i).filter(|o| o.visibility.shown) {
+                        o.dirty = true;
+                    }
+                }
+                SurfaceId::Menu(g) => {
+                    if let Some(m) = self.menu.as_mut().filter(|m| m.generation == g) {
+                        m.dirty = true;
+                    }
+                }
+                SurfaceId::Popup(_) => (),
+            }
+        }
+    }
+
+    fn pointer_departed(&mut self, id: SurfaceId, now: Instant) {
+        if let SurfaceId::Bar(i) = id
+            && let Some(o) = self.outputs.get_mut(&i)
+        {
+            if let Some(enter_ns) = o.lab_edge_ns.take() {
+                println!(
+                    "classic-dwell-abort enter_ns={enter_ns} leave_ns={}",
+                    monotonic_ns()
+                );
+            }
+            o.visibility.leave(now);
+        }
+        let cancel_unmapped = self
+            .popup
+            .as_mut()
+            .filter(|p| id == SurfaceId::Popup(p.id) || id == SurfaceId::Bar(p.output))
+            .is_some_and(|p| p.timing.leave(now, POPUP_LEAVE));
+        if cancel_unmapped
+            || self
+                .pending_popup
+                .as_ref()
+                .is_some_and(|p| id == SurfaceId::Bar(p.output))
+        {
+            self.close_popup();
+        }
+        if self.pointer_at.is_some_and(|(target, _, _)| target == id) {
+            self.pointer_at = None;
+        }
+        if self.left_down.is_some_and(|(target, _, _)| target == id) {
+            self.left_down = None;
+        }
+        if let Some(a) = self.animation(id)
+            && a.model.set_pressed(None, now)
+        {
+            a.changed("active");
+        }
+        self.update_hover(id, now);
+    }
+
+    fn keyboard_departed(&mut self) {
+        if let Some(m) = self.menu.as_mut().filter(|m| m.focused) {
+            m.focused = false;
+            m.focus_loss = Some(Instant::now() + FOCUS_GRACE);
+            m.caret_due = None;
+        }
+        self.repeat = None;
+    }
+
+    fn mark_changed(&mut self) {
+        for o in self.outputs.values_mut() {
+            if o.visibility.shown {
+                o.dirty = true;
+            }
+        }
+        if let Some(m) = &mut self.menu {
+            m.dirty = true;
+        }
+        if let Some(p) = &mut self.popup {
+            p.dirty = true;
+        }
+    }
+
+    fn action(&mut self, action: Action) {
+        match action {
+            Action::None => {}
+            Action::Close => self.close_menu(),
+            Action::Launch(i) => match self.catalog.launch_index(i) {
+                Ok(true) => {
+                    if self.lab
+                        && let Some(entry) = self.catalog.entries().get(i)
+                    {
+                        println!("classic-launch app={} t_ns={}", entry.id, monotonic_ns());
+                    }
+                    self.close_menu();
+                }
+                Ok(false) => {}
+                Err(err) => eprintln!("Classic launcher did not run the selected app: {err}"),
+            },
+        }
+    }
+
+    fn input_key(&mut self, key: Key) {
+        let Some(m) = &mut self.menu else {
+            return;
+        };
+        if !m.focused {
+            return;
+        }
+        if let Some(view) = m.power {
+            if matches!(key, Key::Escape) {
+                m.power = if matches!(view, PowerView::Confirm(_)) {
+                    Some(PowerView::Actions)
+                } else {
+                    None
+                };
+                m.dirty = true;
+            }
+            return;
+        }
+        m.caret = true;
+        m.caret_due = Some(Instant::now() + CARET_BLINK);
+        let action = m.state.key(&self.catalog, key);
+        if let Some(target) = m.state.take_scroll_target() {
+            m.scroll.apply(&m.state, target);
+        }
+        m.dirty = true;
+        self.action(action);
+    }
+
+    fn click(&mut self, id: SurfaceId, x: f64, y: f64, qh: &QueueHandle<Self>) {
+        match id {
+            SurfaceId::Bar(i) => {
+                let hit = self.bar_hit(i, x, y);
+                self.close_popup();
+                let anchor = hit.as_ref().map(|(r, _)| *r);
+                match hit.map(|(_, hit)| hit) {
+                    Some(BarHit::Start) => {
+                        if self.lab {
+                            println!("pointer-start t_ns={}", monotonic_ns());
+                        }
+                        if self.menu.is_some() {
+                            self.close_menu();
+                        } else {
+                            self.open_menu(Some(i), qh);
+                        }
+                    }
+                    Some(BarHit::Workspace(w)) => {
+                        let _ = self.data.action(BarAction::Workspace(w));
+                    }
+                    Some(BarHit::Task(addr)) => {
+                        let _ = self.data.action(BarAction::Focus(addr));
+                    }
+                    Some(BarHit::Layouts) => {
+                        let _ = self.data.action(BarAction::NextLayout);
+                    }
+                    Some(BarHit::Tray(index)) => {
+                        if let (Some(anchor), Some(target)) = (
+                            anchor,
+                            self.outputs
+                                .get(&i)
+                                .and_then(|o| o.tray_targets.get(index))
+                                .and_then(Clone::clone),
+                        ) {
+                            self.tray_trigger(i, anchor, &target, false, (x, y));
+                        }
+                    }
+                    Some(BarHit::TrayDrawer(indices)) => {
+                        if let Some(anchor) = anchor
+                            && let Some(o) = self.outputs.get(&i)
+                        {
+                            let targets = indices
+                                .into_iter()
+                                .filter_map(|index| {
+                                    o.tray_targets.get(index).and_then(Clone::clone)
+                                })
+                                .collect::<Vec<_>>();
+                            if let Some(view) = classic_popup_model::drawer(&self.tray, &targets) {
+                                self.show_popup(i, anchor, PopupView::Tray(view), qh);
+                            }
+                        }
+                    }
+                    Some(BarHit::TasksDrawer(addresses)) => {
+                        if let Some(anchor) = anchor
+                            && let Some(view) = TaskPopup::drawer(
+                                &self.catalog,
+                                &self.data.snapshot().hypr,
+                                &addresses,
+                            )
+                        {
+                            self.show_popup(i, anchor, PopupView::Tasks(view), qh);
+                        }
+                    }
+                    Some(BarHit::Notifications) if !self.lab => external_panel("notifications"),
+                    Some(BarHit::Clock) if !self.lab => external_panel("calendar"),
+                    Some(BarHit::Panel) if !self.lab => external_panel("home"),
+                    _ => {}
+                }
+            }
+            SurfaceId::Popup(id) => self.popup_click(id, x, y, false),
+            SurfaceId::Menu(g) => {
+                let Some(m) = self.menu.as_mut().filter(|m| m.generation == g) else {
+                    return;
+                };
+                let Some(place) = m.placement else {
+                    return;
+                };
+                let (lx, ly) = place.local(x, y);
+                if !Rect::new(0., 0., 640., 720.).contains(lx, ly) {
+                    self.close_menu();
+                    return;
+                }
+                if let Some(view) = m.power {
+                    let choice = view.click(lx, ly);
+                    match choice {
+                        PowerChoice::Back => m.power = Some(PowerView::Actions),
+                        PowerChoice::Dismiss => m.power = None,
+                        PowerChoice::Confirm(action) => m.power = Some(PowerView::Confirm(action)),
+                        PowerChoice::Run(action) => {
+                            if !self.lab {
+                                action.run();
+                            }
+                            self.close_menu();
+                            return;
+                        }
+                    }
+                    m.dirty = true;
+                    return;
+                }
+                let hit = m
+                    .hits
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| r.contains(lx, ly))
+                    .map(|(_, h)| *h);
+                let mut action = Action::None;
+                match hit {
+                    Some(MenuHit::Item(item)) => action = m.state.activate(&self.catalog, item),
+                    Some(MenuHit::DismissFolder) => {
+                        action = m.state.key(&self.catalog, Key::Escape)
+                    }
+                    Some(MenuHit::Pin(i)) => {
+                        if self.catalog.toggle_classic_pin(i) {
+                            m.state.refresh_pins(&self.catalog);
+                        }
+                    }
+                    Some(MenuHit::Expand) => {
+                        m.state.toggle_pins_expanded(&self.catalog);
+                    }
+                    Some(MenuHit::Power) => m.power = Some(PowerView::Actions),
+                    _ => {}
+                }
+                if let Some(target) = m.state.take_scroll_target() {
+                    m.scroll.apply(&m.state, target);
+                }
+                m.dirty = true;
+                self.action(action);
+            }
+        }
+    }
+
+    fn close_popup(&mut self) {
+        self.pending_popup = None;
+        self.tray.cancel_pending();
+        if let Some(p) = self.popup.take() {
+            if p.opened
+                && let Some(request) = p.view.request()
+            {
+                self.tray.menu_closed(request);
+            }
+            if self
+                .pointer_at
+                .is_some_and(|s| s.0 == SurfaceId::Popup(p.id))
+            {
+                self.pointer_at = None;
+                self.left_down = None;
+            }
+        }
+    }
+
+    fn show_popup(&mut self, output: u32, anchor: Rect, view: PopupView, qh: &QueueHandle<Self>) {
+        let Some(wm) = &self.wm else { return };
+        let Some(owner) = self.outputs.get(&output).filter(|o| o.visibility.shown) else {
+            return;
+        };
+        let (width, height) = view.size();
+        if self.popup.is_some() || self.menu.is_some() {
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let id = PopupId(self.generation);
+        // SNI preparation is asynchronous. Deliberately never reuse a stale
+        // pointer serial for a grab. This first native popup path is pointer-only.
+        let popup = Popup::create(
+            &self.compositor,
+            wm,
+            &owner.layer.role,
+            self.viewporter.as_ref(),
+            qh,
+            id,
+            AnchorRect {
+                x: anchor.x.floor() as i32,
+                y: anchor.y.floor() as i32,
+                width: anchor.w.ceil() as i32,
+                height: anchor.h.ceil() as i32,
+            },
+            LogicalSize {
+                width: width as i32,
+                height: height as i32,
+            },
+            None,
+        );
+        if let Ok(transport) = popup {
+            self.popup = Some(BarPopup {
+                id,
+                output,
+                anchor,
+                transport,
+                view,
+                size: None,
+                opened: false,
+                dirty: true,
+                pending_buffers: 0,
+                timing: PopupTiming::new(Instant::now(), POPUP_PREPARE),
+                scroll: 0.,
+                hover: None,
+                hits: Vec::new(),
+            });
+        }
+    }
+
+    fn tray_trigger(
+        &mut self,
+        output: u32,
+        anchor: Rect,
+        target: &TrayTarget,
+        context: bool,
+        at: (f64, f64),
+    ) {
+        self.close_popup();
+        let result = if context {
+            self.tray.request_menu(target)
+        } else {
+            self.tray
+                .activate(target, self.output_point(output, at.0, at.1))
+        };
+        if let Some(request) = result {
+            self.pending_popup = Some(PendingPopup {
+                output,
+                anchor,
+                request,
+                expire: Instant::now() + POPUP_PREPARE,
+            });
+        }
+    }
+
+    fn popup_reply(&mut self, reply: TrayMenuReply, qh: &QueueHandle<Self>) {
+        if self
+            .pending_popup
+            .as_ref()
+            .is_none_or(|p| p.request != reply.request)
+        {
+            return;
+        }
+        let Some(waiting) = self.pending_popup.take() else {
+            return;
+        };
+        if Instant::now() >= waiting.expire {
+            self.close_popup();
+            return;
+        }
+        let Some(root) = reply.root else { return };
+        let hidden = self
+            .tray
+            .entries()
+            .iter()
+            .find(|item| item.key == waiting.request.target.key())
+            .map(classic_popup_model::persisted_id)
+            .is_some_and(|id| self.settings.tray_hidden.iter().any(|entry| entry == id));
+        if let Some(model) =
+            classic_popup_model::context(&self.tray, &waiting.request, &root, &[], hidden)
+        {
+            self.show_popup(
+                waiting.output,
+                waiting.anchor,
+                PopupView::Context {
+                    model,
+                    request: waiting.request,
+                    root: Box::new(root),
+                    path: Vec::new(),
+                    hidden,
+                },
+                qh,
+            );
+        }
+        if self.popup.is_none() {
+            self.tray.cancel_pending();
+        }
+    }
+
+    fn popup_level(&mut self, path: Vec<usize>) {
+        let Some(p) = self.popup.as_mut() else { return };
+        let PopupView::Context {
+            model,
+            request,
+            root,
+            path: current,
+            hidden,
+        } = &mut p.view
+        else {
+            return;
+        };
+        if let Some(next) = classic_popup_model::context(&self.tray, request, root, &path, *hidden)
+        {
+            *model = next;
+            *current = path;
+            p.scroll = 0.;
+            p.hover = None;
+            p.hits.clear();
+            p.dirty = true;
+        }
+    }
+
+    fn popup_click(&mut self, id: PopupId, x: f64, y: f64, secondary: bool) {
+        let Some(p) = self.popup.as_ref().filter(|p| p.id == id) else {
+            return;
+        };
+        if y < 24.
+            && let Some(path) = p.view.path().filter(|path| !path.is_empty())
+        {
+            let parent = path[..path.len() - 1].to_vec();
+            self.popup_level(parent);
+            return;
+        }
+        let action = p
+            .hits
+            .iter()
+            .find(|row| row.rect.contains(x, y))
+            .and_then(|r| {
+                if secondary {
+                    r.secondary.as_ref()
+                } else {
+                    r.primary.as_ref()
+                }
+            })
+            .cloned();
+        match action {
+            Some(BarPopupAction::Tray(action))
+                if action.is_current(&self.tray, p.view.request()) =>
+            {
+                match action {
+                    PopupAction::Activate(ref target) | PopupAction::RequestMenu(ref target) => {
+                        let context = matches!(action, PopupAction::RequestMenu(_));
+                        let anchor = p.anchor;
+                        self.tray_trigger(
+                            p.output,
+                            anchor,
+                            target,
+                            context,
+                            (f64::from(anchor.mid_x()), f64::from(anchor.mid_y())),
+                        );
+                    }
+                    PopupAction::OpenSubmenu { path, .. } => self.popup_level(path),
+                    PopupAction::SniClick { request, id } => {
+                        self.tray.menu_clicked(&request, id);
+                        self.close_popup();
+                    }
+                    PopupAction::SetHidden { id, hidden, .. } => {
+                        // Trial changes remain in memory. Do not rewrite the live GPUI config.
+                        self.settings.tray_hidden.retain(|entry| entry != &id);
+                        if hidden {
+                            self.settings.tray_hidden.push(id);
+                        }
+                        self.close_popup();
+                        self.changed = true;
+                    }
+                }
+            }
+            Some(BarPopupAction::Settings(action)) => {
+                self.close_popup();
+                // Trial settings are session-local, not written to the GPUI config.
+                match action {
+                    SettingsAction::Autohide => {
+                        self.settings.autohide = !self.settings.autohide;
+                        let zone = if self.settings.autohide {
+                            0
+                        } else {
+                            BAR_HEIGHT as i32
+                        };
+                        for o in self.outputs.values_mut() {
+                            o.layer.role.set_exclusive_zone(zone);
+                            o.layer.surface.commit();
+                            o.dirty = true;
+                        }
+                    }
+                    SettingsAction::Seconds => {
+                        self.settings.seconds = !self.settings.seconds;
+                        self.clock = None;
+                    }
+                    SettingsAction::Layout => {
+                        let _ = self.data.action(BarAction::NextLayout);
+                    }
+                    SettingsAction::Panel if !self.lab => external_panel("home"),
+                    SettingsAction::Notifications if !self.lab => external_panel("notifications"),
+                    _ => {}
+                }
+                self.changed = true;
+            }
+            Some(BarPopupAction::Task(action)) => {
+                self.close_popup();
+                match action {
+                    TaskAction::Focus(addr) => {
+                        let _ = self.data.action(BarAction::Focus(addr));
+                    }
+                    TaskAction::NewWindow(i) => self.action(Action::Launch(i)),
+                    TaskAction::Close(addr) => {
+                        let _ = self.data.action(BarAction::Close(addr));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn bar_hit(&self, id: u32, x: f64, y: f64) -> Option<(Rect, BarHit)> {
+        self.outputs
+            .get(&id)
+            .filter(|o| o.visibility.shown)?
+            .hits
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(x, y))
+            .cloned()
+    }
+
+    fn secondary_click(&mut self, at: SurfaceId, x: f64, y: f64, qh: &QueueHandle<Self>) {
+        if let SurfaceId::Popup(id) = at {
+            self.popup_click(id, x, y, true);
+            return;
+        }
+        let SurfaceId::Bar(id) = at else { return };
+        match self.bar_hit(id, x, y) {
+            Some((anchor, BarHit::Tray(index))) => {
+                if let Some(target) = self
+                    .outputs
+                    .get(&id)
+                    .and_then(|o| o.tray_targets.get(index))
+                    .and_then(Clone::clone)
+                {
+                    self.tray_trigger(id, anchor, &target, true, (x, y));
+                }
+            }
+            Some((anchor, BarHit::Task(address))) => {
+                self.close_popup();
+                if let Some(model) =
+                    TaskPopup::context(&self.catalog, &self.data.snapshot().hypr, &address)
+                {
+                    self.show_popup(id, anchor, PopupView::Tasks(model), qh);
+                }
+            }
+            _ => {
+                self.close_popup();
+                self.show_popup(
+                    id,
+                    Rect::new(x.max(0.) as f32, 0., 1., 1.),
+                    PopupView::Settings(SettingsPopup {
+                        autohide: self.settings.autohide,
+                        seconds: self.settings.seconds,
+                    }),
+                    qh,
+                );
+            }
+        }
+    }
+
+    fn draw_popup(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
+        let Some(p) = self
+            .popup
+            .as_mut()
+            .filter(|p| p.dirty && p.pending_buffers < 2)
+        else {
+            return Ok(());
+        };
+        let Some(size) = p.size else { return Ok(()) };
+        let out = self
+            .outputs
+            .get(&p.output)
+            .ok_or("popup parent output disappeared")?;
+        let integer = out.integer_scale;
+        let scale = scale_120(&out.layer, integer);
+        let w = size.width as u32;
+        let h = size.height as u32;
+        let bw = pixels(w, scale);
+        let bh = pixels(h, scale);
+        let mut frame = vec![0; rgba_size(bw, bh)?];
+        let mut canvas = Canvas::new(&mut frame, bw, bh, w as f32, h as f32)
+            .ok_or("invalid Classic popup canvas")?;
+        let bounds = Rect::new(0., 0., w as f32, h as f32);
+        fn paint<T: Clone>(
+            menu: &PopupMenu<'_, T>,
+            canvas: &mut Canvas<'_>,
+            painter: &mut Painter,
+            bounds: Rect,
+            scroll: &mut f32,
+            hover: Option<usize>,
+            wrap: impl Fn(T) -> BarPopupAction,
+        ) -> Vec<PopupRow> {
+            *scroll = classic_bar_popup_scene::clamp_scroll(menu, bounds, *scroll);
+            classic_bar_popup_scene::paint_popup(canvas, painter, bounds, menu, *scroll, hover)
+                .into_iter()
+                .map(|h| PopupRow {
+                    index: h.index,
+                    rect: h.rect,
+                    primary: h.primary.cloned().map(&wrap),
+                    secondary: h.secondary.cloned().map(&wrap),
+                })
+                .collect()
+        }
+        p.hits = match &p.view {
+            PopupView::Tasks(model) => model.with_menu(|menu| {
+                paint(
+                    menu,
+                    &mut canvas,
+                    &mut self.painter,
+                    bounds,
+                    &mut p.scroll,
+                    p.hover,
+                    BarPopupAction::Task,
+                )
+            }),
+            PopupView::Settings(model) => model.with_menu(|menu| {
+                paint(
+                    menu,
+                    &mut canvas,
+                    &mut self.painter,
+                    bounds,
+                    &mut p.scroll,
+                    p.hover,
+                    BarPopupAction::Settings,
+                )
+            }),
+            PopupView::Tray(model) | PopupView::Context { model, .. } => model.with_menu(|menu| {
+                paint(
+                    menu,
+                    &mut canvas,
+                    &mut self.painter,
+                    bounds,
+                    &mut p.scroll,
+                    p.hover,
+                    BarPopupAction::Tray,
+                )
+            }),
+        };
+        let buf = buffer(&self.shm, qh, bw, bh, Some(&frame), DrawBuffer::Popup(p.id))?;
+        if !p.opened
+            && let Some(request) = p.view.request()
+            && !self.tray.menu_opened(request)
+        {
+            buf.destroy();
+            self.close_popup();
+            return Ok(());
+        }
+        let seq = serial(&mut self.frame_sequence);
+        if let Some(presentation) = &self.presentation {
+            presentation.feedback(
+                &p.transport.surface,
+                qh,
+                PresentationMark {
+                    surface: SurfaceId::Popup(p.id),
+                    edge_ns: None,
+                    sequence: seq,
+                },
+            );
+        }
+        attach(
+            &p.transport.surface,
+            p.transport.viewport.as_ref(),
+            &buf,
+            (w, h),
+            (bw, bh),
+            integer,
+        );
+        if !p.opened {
+            p.opened = true;
+            p.timing.attached();
+        }
+        p.pending_buffers += 1;
+        p.dirty = false;
+        if self.lab {
+            trace_frame("popup", &out.name, seq, "settled", "state", (bw, bh), None);
+        }
+        Ok(())
+    }
+
+    fn bar_axis(&mut self, id: u32, x: f64, y: f64, value: f64, horizontal: bool) {
+        if !value.is_finite() || value.abs() < 0.5 {
+            return;
+        }
+        let Some(out) = self.outputs.get(&id).filter(|o| o.visibility.shown) else {
+            return;
+        };
+        let hit = out
+            .hits
+            .iter()
+            .rev()
+            .find(|(rect, _)| rect.contains(x, y))
+            .map(|(_, hit)| hit);
+        if let Some(BarHit::Tray(index)) = hit {
+            if let Some(target) = out.tray_targets.get(*index).and_then(Option::as_ref) {
+                let _ = self.tray.scroll(
+                    target,
+                    value.round().clamp(-1000., 1000.) as i32,
+                    horizontal,
+                );
+            }
+            return;
+        }
+        if horizontal {
+            return;
+        }
+        let snapshot = self.data.snapshot();
+        let Some(output) = snapshot.output_info(&out.name) else {
+            return;
+        };
+        let direction = if value > 0. { 1 } else { -1 };
+        if matches!(hit, Some(BarHit::Workspace(_))) {
+            let ids = output.workspaces(&snapshot);
+            if let Some(i) = rotate(
+                ids.len(),
+                ids.iter()
+                    .position(|id| *id == output.monitor.active_workspace.id),
+                direction,
+            ) {
+                let _ = self.data.action(BarAction::Workspace(ids[i]));
+            }
+        } else {
+            let tasks = output.tasks(&snapshot).collect::<Vec<_>>();
+            if tasks.len() > 1
+                && let Some(i) = rotate(
+                    tasks.len(),
+                    tasks
+                        .iter()
+                        .position(|c| c.address == snapshot.hypr.active_window),
+                    direction,
+                )
+            {
+                let _ = self.data.action(BarAction::Focus(tasks[i].address.clone()));
+            }
+        }
+    }
+
+    fn output_point(&self, id: u32, x: f64, y: f64) -> (i32, i32) {
+        let state = self.data.snapshot();
+        if let Some(output) = self
+            .outputs
+            .get(&id)
+            .and_then(|o| state.output_info(&o.name))
+        {
+            let [left, top, _, height] = output.logical_bounds;
+            (
+                (f64::from(left) + x).round() as i32,
+                (f64::from(top + height - BAR_HEIGHT as f32) + y).round() as i32,
+            )
+        } else {
+            (x.round() as i32, y.round() as i32)
+        }
+    }
+
+    fn update(&mut self, now: Instant) {
+        if self
+            .popup
+            .as_ref()
+            .and_then(|p| p.timing.deadline())
+            .is_some_and(|at| at <= now)
+            || self.pending_popup.as_ref().is_some_and(|p| p.expire <= now)
+        {
+            self.close_popup();
+        }
+        if self
+            .menu
+            .as_ref()
+            .and_then(|m| m.focus_loss)
+            .is_some_and(|at| at <= now)
+        {
+            self.close_menu();
+        }
+        if let Some((key, at, rate)) = self.repeat
+            && at <= now
+        {
+            self.repeat = Some((key, now + rate, rate));
+            if let Some(key) = self.xkb.as_ref().and_then(|map| classic_key(map, key)) {
+                self.input_key(key);
+            }
+        }
+        if let Some(m) = &mut self.menu
+            && m.caret_due.is_some_and(|at| at <= now)
+        {
+            m.caret = !m.caret;
+            m.caret_due = m.focused.then_some(now + CARET_BLINK);
+            m.dirty = true;
+        }
+        let source = self.data.snapshot();
+        if self.peek_until.is_some_and(|end| end <= now) {
+            self.peek_until = None;
+        }
+        let held = self.menu.is_some() || self.peek_until.is_some();
+        let popup_held = self
+            .popup
+            .as_ref()
+            .map(|p| p.output)
+            .or_else(|| self.pending_popup.as_ref().map(|p| p.output));
+        let wanted = self.outputs.values().any(|o| o.visibility.shown);
+        for (&id, o) in &mut self.outputs {
+            let full = source
+                .output_info(&o.name)
+                .is_some_and(|out| source.hypr.active_fullscreen_on(out.monitor));
+            if o.visibility.settle(
+                now,
+                self.settings.autohide,
+                full,
+                held || popup_held == Some(id),
+            ) {
+                o.dirty = true;
+                if o.visibility.shown {
+                    if self.motion_enabled {
+                        o.animation.begin_pulse("reveal");
+                    }
+                } else {
+                    o.animation.cancel();
+                    o.raster = Raster::default();
+                }
+            }
+        }
+        let shown = self.outputs.values().any(|o| o.visibility.shown);
+        if shown {
+            if !wanted || self.clock.as_ref().is_none_or(|(_, d)| *d <= now) {
+                self.clock = Some((
+                    Clock::now(self.settings.seconds),
+                    now + Clock::until_next(self.settings.seconds),
+                ));
+                for o in self.outputs.values_mut() {
+                    o.dirty |= o.visibility.shown;
+                }
+            }
+        } else {
+            // Output removal can make `wanted` false before this iteration.
+            // Never leave an expired visible clock deadline in a hidden wait loop.
+            self.clock = None;
+        }
+        if self.changed {
+            self.changed = false;
+            self.mark_changed();
+        }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.outputs
+            .values()
+            .filter_map(|o| o.visibility.deadline)
+            .chain(self.peek_until)
+            .chain(self.clock.as_ref().map(|(_, d)| *d))
+            .chain(self.menu.as_ref().and_then(|m| m.focus_loss))
+            .chain(self.menu.as_ref().and_then(|m| m.caret_due))
+            .chain(self.repeat.map(|(_, at, _)| at))
+            .chain(self.popup.as_ref().and_then(|p| p.timing.deadline()))
+            .chain(self.pending_popup.as_ref().map(|p| p.expire))
+            .min()
+    }
+
+    fn draw(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
+        let bar_ready = |o: &Output| (o.dirty || o.animation.due) && o.layer.configured();
+        let menu_ready =
+            |m: &Menu| (m.dirty || m.animation.due) && m.layer.configured() && m.pending < 2;
+        if !self.outputs.values().any(bar_ready) && !self.menu.as_ref().is_some_and(menu_ready) {
+            return self.draw_popup(qh);
+        }
+        let now = Instant::now();
+        let source = self.data.snapshot();
+        let pointer = self.pointer_at;
+        let needs_tray = self
+            .outputs
+            .values()
+            .any(|o| bar_ready(o) && o.visibility.shown);
+        let targets = needs_tray
+            .then(|| self.tray.entries())
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let (pixels, path) = match &item.icon {
+                    TrayIcon::Pixmap(pix) => (Some(pix), None),
+                    TrayIcon::Path(path) => (None, Some(path.as_path())),
+                    _ => (None, None),
+                };
+                TrayCell {
+                    index: i,
+                    id: if item.id.is_empty() {
+                        &item.title
+                    } else {
+                        &item.id
+                    },
+                    label: &item.title,
+                    pixels,
+                    path,
+                    passive: item.status == Status::Passive,
+                    attention: item.status == Status::NeedsAttention,
+                }
+            })
+            .collect::<Vec<_>>();
+        let has_menu = self.menu.is_some();
+        for (&id, o) in &mut self.outputs {
+            if !bar_ready(o) {
+                continue;
+            }
+            let surface_id = SurfaceId::Bar(id);
+            let w = o.layer.width;
+            let h = BAR_HEIGHT;
+            let scale = scale_120(&o.layer, o.integer_scale);
+            let bw = pixels(w, scale);
+            let bh = pixels(h, scale);
+            let mut size = (bw, bh);
+            let (buf, input_top, damage);
+            let mut sample = None;
+            let phase;
+            let reason = if o.dirty {
+                "state"
+            } else if o.animation.by_callback {
+                "animation"
+            } else {
+                "input"
+            };
+            if o.visibility.shown {
+                if o.pending >= 2 {
+                    continue;
+                }
+                let first = o.raster.size == (0, 0);
+                phase = if first {
+                    "reveal"
+                } else {
+                    o.animation.phase.unwrap_or("settled")
+                };
+                sample = o.animation.sample(now, self.motion_enabled);
+                let footprint = (!o.dirty)
+                    .then(|| {
+                        o.animation
+                            .damage(sample, classic_bar_scene::reveal_rule(w as f32))
+                    })
+                    .flatten();
+                let (mut canvas, region) = o.raster.begin(size, (w as f32, h as f32), footprint)?;
+                damage = region;
+                let clock = self
+                    .clock
+                    .as_ref()
+                    .map(|(clock, _)| clock)
+                    .ok_or("visible Classic bar without a clock")?;
+                let pointer = pointer
+                    .filter(|(target, _, _)| *target == surface_id)
+                    .map(|(_, x, y)| (x, y));
+                o.hits = classic_bar_scene::paint_bar(
+                    &mut canvas,
+                    &mut self.painter,
+                    BarFrame {
+                        snapshot: &source,
+                        output: &o.name,
+                        clock,
+                        settings: &self.settings,
+                        apps: self.catalog.entries(),
+                        tray: &targets,
+                        menu_open: has_menu,
+                        visual: Visual { sample, pointer },
+                        notifications: self.lab.then_some(classic_bar_scene::NotificationState {
+                            dnd: false,
+                            unread: false,
+                        }),
+                        external_actions: true,
+                    },
+                );
+                if o.dirty
+                    && self.motion_enabled
+                    && let Some((x, y)) = pointer
+                {
+                    // Reconcile after layout changes, without repainting or
+                    // delaying the first hit-map. The callback paints next.
+                    let r = o
+                        .hits
+                        .iter()
+                        .rev()
+                        .find(|(r, _)| r.contains(x, y))
+                        .map(|(r, _)| *r);
+                    if o.animation.model.set_hover(r, now) && !first {
+                        o.animation.phase = Some("hover");
+                    }
+                }
+                o.tray_targets = (0..targets.len()).map(|i| self.tray.target(i)).collect();
+                buf = buffer(
+                    &self.shm,
+                    qh,
+                    bw,
+                    bh,
+                    Some(o.raster.bytes()),
+                    DrawBuffer::Bar(id),
+                )?;
+                o.pending += 1;
+                input_top = 0;
+            } else {
+                phase = "hidden";
+                damage = None;
+                o.hits.clear();
+                o.tray_targets.clear();
+                input_top = h - HOT_EDGE;
+                if o.layer.viewport.is_some() {
+                    buf = self.blank.clone();
+                    size = (1, 1);
+                } else {
+                    if o.pending >= 2 {
+                        continue;
+                    }
+                    buf = buffer(&self.shm, qh, bw, bh, None, DrawBuffer::Bar(id))?;
+                    o.pending += 1;
+                }
+            }
+            if o.dirty {
+                let region = self.compositor.create_region(qh, ());
+                region.add(0, input_top as i32, w as i32, (h - input_top) as i32);
+                o.layer.surface.set_input_region(Some(&region));
+                region.destroy();
+            }
+            let seq = serial(&mut self.frame_sequence);
+            if let Some(presentation) = &self.presentation {
+                let edge_ns = if o.visibility.shown {
+                    o.lab_edge_ns.take()
+                } else {
+                    None
+                };
+                presentation.feedback(
+                    &o.layer.surface,
+                    qh,
+                    PresentationMark {
+                        surface: surface_id,
+                        edge_ns,
+                        sequence: seq,
+                    },
+                );
+            }
+            o.animation.complete(
+                sample,
+                &o.layer.surface,
+                FrameTicket {
+                    surface: surface_id,
+                    sequence: seq,
+                },
+                qh,
+            );
+            attach_damage(
+                &o.layer.surface,
+                o.layer.viewport.as_ref(),
+                &buf,
+                (w, h),
+                size,
+                o.integer_scale,
+                damage,
+            );
+            if self.lab {
+                trace_frame("bar", &o.name, seq, phase, reason, size, damage);
+                let stamp = monotonic_ns();
+                let (workspace, tasks) = source.output_info(&o.name).map_or((-1, 0), |out| {
+                    (out.monitor.active_workspace.id, out.tasks(&source).count())
+                });
+                println!(
+                    "classic-bar output={} visible={} t_ns={stamp} workspace={workspace} tasks={tasks}",
+                    o.name, o.visibility.shown
+                );
+            }
+            o.dirty = false;
+        }
+        if let Some(m) = self.menu.as_mut().filter(|m| menu_ready(m)) {
+            let (w, h) = (m.layer.width, m.layer.height);
+            let Some(place) =
+                MenuPlacement::fit(w, h, self.menu_settings.scale, self.settings.autohide)
+            else {
+                return Err("Classic menu cannot fit the configured output".into());
+            };
+            let surface_id = SurfaceId::Menu(m.generation);
+            let (x, y, pw, ph) = place.surface_box();
+            let output = m.output.and_then(|id| self.outputs.get(&id));
+            let integer = output.map_or(1, |o| o.integer_scale);
+            let output_name = output.map_or("-", |o| o.name.as_str());
+            let scale = scale_120(&m.layer, integer);
+            let size = (pixels(pw, scale), pixels(ph, scale));
+            let geometry_changed = m.placement.is_none_or(|old| old.rect != place.rect);
+            let phase = m.animation.phase.unwrap_or(if m.placement.is_none() {
+                "reveal"
+            } else {
+                "settled"
+            });
+            let reason = if m.dirty {
+                "state"
+            } else if m.animation.by_callback {
+                "animation"
+            } else {
+                "input"
+            };
+            let sample = m.animation.sample(now, self.motion_enabled);
+            let footprint = (!m.dirty && !geometry_changed)
+                .then(|| m.animation.damage(sample, classic_menu_scene::FOCUS_RULE))
+                .flatten();
+            let (mut canvas, damage) = m.raster.begin(size, (640., 720.), footprint)?;
+            let pointer = pointer
+                .filter(|(target, _, _)| *target == surface_id)
+                .map(|(_, x, y)| place.local(x, y));
+            m.hits = classic_menu_scene::paint(
+                &mut self.painter,
+                &mut canvas,
+                &m.state,
+                &self.catalog,
+                &m.scroll,
+                MenuStyle {
+                    user: &self.menu_settings.user,
+                    opacity: self.menu_settings.opacity,
+                    caret: m.caret,
+                    visual: Visual { sample, pointer },
+                },
+            );
+            if let Some(view) = m.power {
+                view.paint(&mut self.painter, &mut canvas);
+            } else if m.dirty
+                && self.motion_enabled
+                && let Some((x, y)) = pointer
+            {
+                let r = m
+                    .hits
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| r.contains(x, y))
+                    .map(|(r, _)| *r);
+                if m.animation.model.set_hover(r, now) && m.placement.is_some() {
+                    m.animation.phase = Some("hover");
+                }
+            }
+            if geometry_changed {
+                m.panel_link.set_position(x, y);
+            }
+            let panel_buf = buffer(
+                &self.shm,
+                qh,
+                size.0,
+                size.1,
+                Some(m.raster.bytes()),
+                DrawBuffer::Panel(m.generation),
+            )?;
+            let seq = serial(&mut self.frame_sequence);
+            if let Some(presentation) = &self.presentation {
+                presentation.feedback(
+                    &m.panel,
+                    qh,
+                    PresentationMark {
+                        surface: surface_id,
+                        edge_ns: None,
+                        sequence: seq,
+                    },
+                );
+            }
+            m.animation.complete(
+                sample,
+                &m.panel,
+                FrameTicket {
+                    surface: surface_id,
+                    sequence: seq,
+                },
+                qh,
+            );
+            attach_damage(
+                &m.panel,
+                m.panel_viewport.as_ref(),
+                &panel_buf,
+                (pw, ph),
+                size,
+                integer,
+                damage,
+            );
+            if m.overlay != Some((w, h, integer)) {
+                let viewport = m.layer.viewport.as_ref().ok_or("Classic launcher requires the compositor viewporter for its sparse transparent overlay")?;
+                attach(
+                    &m.layer.surface,
+                    Some(viewport),
+                    &self.blank,
+                    (w, h),
+                    (1, 1),
+                    integer,
+                );
+                m.overlay = Some((w, h, integer));
+            } else {
+                // The synchronized child commit is latched by this commit.
+                // Its transparent parent buffer and focus are unchanged.
+                m.layer.surface.commit();
+            }
+            m.pending += 1;
+            m.placement = Some(place);
+            m.dirty = false;
+            if self.lab {
+                trace_frame("menu", output_name, seq, phase, reason, size, damage);
+                println!(
+                    "classic-menu generation={} frame-submitted t_ns={}",
+                    m.generation,
+                    monotonic_ns()
+                );
+            }
+        }
+        self.draw_popup(qh)
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, FrameTicket> for Classic {
+    fn event(
+        st: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        tag: &FrameTicket,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if !matches!(event, wl_callback::Event::Done { .. }) {
+            return;
+        }
+        // Hidden bars must retire the matching ticket without drawing.
+        if let SurfaceId::Bar(id) = tag.surface {
+            if let Some(o) = st.outputs.get_mut(&id) {
+                o.animation.frame_done(tag.sequence, Instant::now());
+            }
+        } else if let Some(a) = st.animation(tag.surface) {
+            a.frame_done(tag.sequence, Instant::now());
+        }
+    }
+}
+
+delegate_noop!(Classic: ignore wl_compositor::WlCompositor);
+delegate_noop!(Classic: ignore wl_subcompositor::WlSubcompositor);
+delegate_noop!(Classic: ignore wl_subsurface::WlSubsurface);
+delegate_noop!(Classic: ignore wl_shm::WlShm);
+delegate_noop!(Classic: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(Classic: ignore wl_region::WlRegion);
+impl Dispatch<wl_surface::WlSurface, ()> for Classic {
+    fn event(
+        st: &mut Self,
+        surface: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_surface::Event::Enter { output } = event
+            && let Some(m) = st.menu.as_mut().filter(|m| &m.layer.surface == surface)
+            && let Some((&id, _)) = st.outputs.iter().find(|(_, o)| o.proxy == output)
+            && m.output != Some(id)
+        {
+            // The compositor is authoritative after mapping, including output changes.
+            m.output = Some(id);
+            m.dirty = true;
+        }
+    }
+}
+delegate_noop!(Classic: ignore shell::ZwlrLayerShellV1);
+delegate_noop!(Classic: ignore wp_viewport::WpViewport);
+delegate_noop!(Classic: ignore wp_viewporter::WpViewporter);
+delegate_noop!(Classic: ignore xdg_positioner::XdgPositioner);
+
+impl Dispatch<wl_surface::WlSurface, PopupId> for Classic {
+    fn event(
+        _: &mut Self,
+        _: &wl_surface::WlSurface,
+        _: wl_surface::Event,
+        _: &PopupId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+impl Dispatch<wp_viewport::WpViewport, PopupId> for Classic {
+    fn event(
+        _: &mut Self,
+        _: &wp_viewport::WpViewport,
+        _: wp_viewport::Event,
+        _: &PopupId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Classic {
+    fn event(
+        _: &mut Self,
+        wm: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm.pong(serial);
+        }
+    }
+}
+impl Dispatch<xdg_popup::XdgPopup, PopupId> for Classic {
+    fn event(
+        st: &mut Self,
+        _: &xdg_popup::XdgPopup,
+        event: xdg_popup::Event,
+        id: &PopupId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(p) = st.popup.as_mut().filter(|p| p.id == *id) else {
+            return;
+        };
+        match event {
+            xdg_popup::Event::Configure {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if p.transport.on_popup_configure(x, y, width, height).is_err() {
+                    st.close_popup();
+                }
+            }
+            xdg_popup::Event::PopupDone => {
+                p.transport.on_done();
+                st.close_popup();
+            }
+            _ => {}
+        }
+    }
+}
+impl Dispatch<xdg_surface::XdgSurface, PopupId> for Classic {
+    fn event(
+        st: &mut Self,
+        _: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        id: &PopupId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(p) = st.popup.as_mut().filter(|p| p.id == *id) else {
+            return;
+        };
+        if let xdg_surface::Event::Configure { serial } = event {
+            match p.transport.on_surface_configure(serial) {
+                Ok(Some(_)) => {
+                    p.size = p
+                        .transport
+                        .prepare_viewport()
+                        .filter(|s| s.width <= 460 && s.height <= 720);
+                    if p.size.is_none() {
+                        st.close_popup();
+                    } else {
+                        p.dirty = true;
+                    }
+                }
+                Err(_) => st.close_popup(),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn presentation_ns(hi: u32, lo: u32, nanos: u32) -> Option<u128> {
+    (nanos < 1_000_000_000).then(|| {
+        let seconds = (u64::from(hi) << 32) | u64::from(lo);
+        u128::from(seconds) * 1_000_000_000 + u128::from(nanos)
+    })
+}
+impl Dispatch<wp_presentation::WpPresentation, ()> for Classic {
+    fn event(
+        st: &mut Self,
+        _: &wp_presentation::WpPresentation,
+        event: wp_presentation::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_presentation::Event::ClockId { clk_id } = event {
+            st.presentation_clock = Some(clk_id);
+        }
+    }
+}
+impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, PresentationMark> for Classic {
+    fn event(
+        st: &mut Self,
+        _: &wp_presentation_feedback::WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        marker: &PresentationMark,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // This is additional compositor evidence, not a replacement for the
+        // paired screenshot/input gate or a physical display measurement.
+        if st.presentation_clock != Some(libc::CLOCK_MONOTONIC as u32) {
+            return;
+        }
+        if matches!(event, wp_presentation_feedback::Event::Discarded) {
+            println!("classic-motion-discard seq={}", marker.sequence);
+            return;
+        }
+        if let wp_presentation_feedback::Event::Presented {
+            tv_sec_hi,
+            tv_sec_lo,
+            tv_nsec,
+            flags,
+            ..
+        } = event
+            && let Some(ns) = presentation_ns(tv_sec_hi, tv_sec_lo, tv_nsec)
+        {
+            println!("classic-motion-present seq={} t_ns={ns}", marker.sequence);
+            if let Some(edge_ns) = marker.edge_ns {
+                println!(
+                    "classic-edge-presentation clock=monotonic enter_ns={edge_ns} present_ns={ns} flags={flags:?}"
+                );
+            } else {
+                println!(
+                    "classic-presentation surface={:?} clock=monotonic ns={ns} flags={flags:?}",
+                    marker.surface
+                );
+            }
+        }
+    }
+}
+delegate_noop!(Classic: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Classic {
+    fn event(
+        st: &mut Self,
+        reg: &wl_registry::WlRegistry,
+        ev: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match ev {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } if interface == "wl_output" => {
+                if !st.outputs.contains_key(&name) {
+                    st.add_output(reg, name, version, qh);
+                }
+            }
+            wl_registry::Event::GlobalRemove { name } if st.outputs.contains_key(&name) => {
+                if st.popup.as_ref().is_some_and(|p| p.output == name)
+                    || st.pending_popup.as_ref().is_some_and(|p| p.output == name)
+                {
+                    st.close_popup();
+                }
+                if st.menu.as_ref().is_some_and(|m| m.output == Some(name)) {
+                    st.close_menu();
+                }
+                if let Some(out) = st.outputs.remove(&name) {
+                    out.layer.destroy();
+                    if out.proxy.version() >= 3 {
+                        out.proxy.release();
+                    }
+                }
+                if st.last_bar == Some(name) {
+                    st.last_bar = None;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, u32> for Classic {
+    fn event(
+        st: &mut Self,
+        _: &wl_output::WlOutput,
+        ev: wl_output::Event,
+        id: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(o) = st.outputs.get_mut(id) else {
+            return;
+        };
+        match ev {
+            wl_output::Event::Scale { factor } if (1..=4).contains(&factor) => {
+                o.integer_scale = factor as u32;
+                o.dirty = true;
+            }
+            wl_output::Event::Name { name } => {
+                o.name = name;
+                o.dirty = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, SurfaceId> for Classic {
+    fn event(
+        st: &mut Self,
+        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        ev: wp_fractional_scale_v1::Event,
+        id: &SurfaceId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = ev {
+            if !(60..=480).contains(&scale) {
+                return;
+            }
+            match *id {
+                SurfaceId::Bar(id) => {
+                    if let Some(o) = st.outputs.get_mut(&id) {
+                        o.layer.preferred = Some(scale);
+                        o.dirty = true;
+                        if let Some(p) = st.popup.as_mut().filter(|p| p.output == id) {
+                            p.dirty = true;
+                        }
+                    }
+                }
+                SurfaceId::Menu(g) => {
+                    if let Some(m) = st.menu.as_mut().filter(|m| m.generation == g) {
+                        m.layer.preferred = Some(scale);
+                        m.dirty = true;
+                    }
+                }
+                SurfaceId::Popup(_) => {}
+            }
+        }
+    }
+}
+impl Dispatch<layer::ZwlrLayerSurfaceV1, SurfaceId> for Classic {
+    fn event(
+        st: &mut Self,
+        role: &layer::ZwlrLayerSurfaceV1,
+        ev: layer::Event,
+        id: &SurfaceId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match ev {
+            layer::Event::Configure {
+                serial,
+                width,
+                height,
+            } => {
+                role.ack_configure(serial);
+                match *id {
+                    SurfaceId::Bar(i) => {
+                        if let Some(o) = st.outputs.get_mut(&i) {
+                            if (160..=8192).contains(&width) && height == BAR_HEIGHT {
+                                o.layer.width = width;
+                                o.layer.height = height;
+                                o.dirty = true;
+                            } else {
+                                st.failure = Some("unexpected Classic bar configuration".into());
+                            }
+                        }
+                    }
+                    SurfaceId::Menu(g) => {
+                        if let Some(m) = st.menu.as_mut().filter(|m| m.generation == g) {
+                            if (160..=8192).contains(&width) && (120..=8192).contains(&height) {
+                                m.layer.width = width;
+                                m.layer.height = height;
+                                m.dirty = true;
+                            } else {
+                                st.failure = Some("unexpected Classic menu configuration".into());
+                            }
+                        }
+                    }
+                    SurfaceId::Popup(_) => {}
+                }
+            }
+            layer::Event::Closed => match *id {
+                SurfaceId::Bar(i) => {
+                    if st.popup.as_ref().is_some_and(|p| p.output == i)
+                        || st.pending_popup.as_ref().is_some_and(|p| p.output == i)
+                    {
+                        st.close_popup();
+                    }
+                    if let Some(o) = st.outputs.remove(&i) {
+                        o.layer.destroy();
+                        if o.proxy.version() >= 3 {
+                            o.proxy.release();
+                        }
+                    }
+                }
+                SurfaceId::Menu(g) if st.menu.as_ref().is_some_and(|m| m.generation == g) => {
+                    st.close_menu()
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+impl Dispatch<wl_buffer::WlBuffer, DrawBuffer> for Classic {
+    fn event(
+        st: &mut Self,
+        b: &wl_buffer::WlBuffer,
+        ev: wl_buffer::Event,
+        tag: &DrawBuffer,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if !matches!(ev, wl_buffer::Event::Release) {
+            return;
+        }
+        match *tag {
+            DrawBuffer::Blank => return,
+            DrawBuffer::Bar(i) => {
+                if let Some(o) = st.outputs.get_mut(&i) {
+                    o.pending = o.pending.saturating_sub(1);
+                }
+            }
+            DrawBuffer::Popup(id) => {
+                if let Some(p) = st.popup.as_mut().filter(|p| p.id == id) {
+                    p.pending_buffers = p.pending_buffers.saturating_sub(1);
+                }
+            }
+            DrawBuffer::Panel(g) => {
+                if let Some(m) = st.menu.as_mut().filter(|m| m.generation == g) {
+                    m.pending = m.pending.saturating_sub(1);
+                }
+            }
+        }
+        b.destroy();
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for Classic {
+    fn event(
+        st: &mut Self,
+        seat: &wl_seat::WlSeat,
+        ev: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(cap),
+        } = ev
+        {
+            if cap.contains(wl_seat::Capability::Pointer) {
+                st.pointer.get_or_insert_with(|| seat.get_pointer(qh, ()));
+            } else if let Some(p) = st.pointer.take() {
+                if let Some((id, _, _)) = st.pointer_at {
+                    st.pointer_departed(id, Instant::now());
+                }
+                st.left_down = None;
+                if p.version() >= 3 {
+                    p.release();
+                }
+            }
+            if cap.contains(wl_seat::Capability::Keyboard) {
+                st.keyboard.get_or_insert_with(|| seat.get_keyboard(qh, ()));
+            } else if let Some(k) = st.keyboard.take() {
+                if k.version() >= 3 {
+                    k.release();
+                }
+                st.xkb = None;
+                st.repeat_settings = None;
+                st.keyboard_departed();
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
+    fn event(
+        st: &mut Self,
+        _: &wl_pointer::WlPointer,
+        ev: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let now = Instant::now();
+        match ev {
+            wl_pointer::Event::Enter {
+                surface,
+                surface_x: x,
+                surface_y: y,
+                ..
+            } => {
+                if let Some(id) = st.pointer_id(&surface) {
+                    st.pointer_at = Some((id, x, y));
+                    if let SurfaceId::Bar(i) = id {
+                        st.last_bar = Some(i);
+                        if let Some(o) = st.outputs.get_mut(&i) {
+                            if st.lab && !o.visibility.shown && !o.visibility.armed {
+                                o.lab_edge_ns = Some(monotonic_ns());
+                            }
+                            o.visibility.enter(now, st.edge_dwell);
+                        }
+                    }
+                    if let Some(p) = &mut st.popup {
+                        if id == SurfaceId::Popup(p.id) || id == SurfaceId::Bar(p.output) {
+                            p.timing.enter();
+                        }
+                    }
+                    st.update_hover(id, now);
+                }
+            }
+            wl_pointer::Event::Leave { surface, .. } => {
+                if let Some(id) = st.pointer_id(&surface) {
+                    st.pointer_departed(id, now);
+                }
+            }
+            wl_pointer::Event::Motion {
+                surface_x: x,
+                surface_y: y,
+                ..
+            } => {
+                if let Some((id, old_x, old_y)) = st.pointer_at {
+                    st.pointer_at = Some((id, x, y));
+                    match id {
+                        SurfaceId::Bar(i) => {
+                            if st
+                                .pending_popup
+                                .as_ref()
+                                .is_some_and(|p| p.output == i && !p.anchor.contains(x, y))
+                            {
+                                st.close_popup();
+                            }
+                            if st.pointer_target(id, old_x, old_y) != st.pointer_target(id, x, y) {
+                                st.update_hover(id, now);
+                            }
+                        }
+                        SurfaceId::Popup(id) => {
+                            if let Some(p) = st.popup.as_mut().filter(|p| p.id == id) {
+                                let index = p
+                                    .hits
+                                    .iter()
+                                    .find(|r| r.rect.contains(x, y))
+                                    .map(|r| r.index);
+                                if p.hover != index {
+                                    p.hover = index;
+                                    p.dirty = true;
+                                }
+                            }
+                        }
+                        SurfaceId::Menu(_) => {
+                            if st.pointer_target(id, old_x, old_y) != st.pointer_target(id, x, y) {
+                                st.update_hover(id, now);
+                            }
+                        }
+                    }
+                }
+            }
+            wl_pointer::Event::Button {
+                button: 0x110,
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } => {
+                st.left_down = st.pointer_at;
+                if st.motion_enabled
+                    && let Some((id, x, y)) = st.left_down
+                {
+                    let target = st.pointer_target(id, x, y);
+                    if let Some(a) = st.animation(id)
+                        && a.model.set_pressed(target, now)
+                    {
+                        a.changed("active");
+                    }
+                }
+            }
+            wl_pointer::Event::Button {
+                button: 0x110,
+                state: WEnum::Value(wl_pointer::ButtonState::Released),
+                ..
+            } => {
+                let down = st.left_down.take();
+                let valid = match (st.pointer_at, down) {
+                    (Some((id, x, y)), Some((a, px, py)))
+                        if id == a && (x - px).hypot(y - py) < 6. =>
+                    {
+                        Some((id, x, y))
+                    }
+                    _ => None,
+                };
+                if st.motion_enabled
+                    && let Some((id, _, _)) = down
+                {
+                    let target = valid.and_then(|(id, x, y)| st.pointer_target(id, x, y));
+                    if let Some(a) = st.animation(id) {
+                        if let Some(r) = target {
+                            a.model.confirm_press(r, now);
+                            a.changed("active");
+                        } else if a.model.set_pressed(None, now) {
+                            a.changed("active");
+                        }
+                    }
+                }
+                if let Some((id, x, y)) = valid {
+                    st.click(id, x, y, qh);
+                }
+            }
+            wl_pointer::Event::Button {
+                button: 0x111,
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } => {
+                if let Some((id, x, y)) = st.pointer_at {
+                    st.secondary_click(id, x, y, qh);
+                }
+            }
+            wl_pointer::Event::Button {
+                button: 0x112,
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } => {
+                if let Some((SurfaceId::Bar(i), x, y)) = st.pointer_at {
+                    if let Some((_, BarHit::Task(address))) = st.bar_hit(i, x, y) {
+                        let source = st.data.snapshot();
+                        if let Some(entry) =
+                            launcher_for_window(&st.catalog, &source.hypr, &address)
+                        {
+                            st.action(Action::Launch(entry));
+                        }
+                        return;
+                    }
+                    let coords = st.output_point(i, x, y);
+                    let target = st
+                        .outputs
+                        .get(&i)
+                        .filter(|o| o.visibility.shown)
+                        .and_then(|o| {
+                            o.hits.iter().find_map(|(r, h)| match h {
+                                BarHit::Tray(j) if r.contains(x, y) => {
+                                    o.tray_targets.get(*j).and_then(Option::as_ref)
+                                }
+                                _ => None,
+                            })
+                        });
+                    if let Some(target) = target {
+                        let _ = st.tray.secondary(target, coords);
+                    }
+                }
+            }
+            wl_pointer::Event::Axis {
+                axis: WEnum::Value(axis),
+                value,
+                ..
+            } => match st.pointer_at {
+                Some((SurfaceId::Bar(id), x, y)) => {
+                    st.bar_axis(id, x, y, value, axis == wl_pointer::Axis::HorizontalScroll)
+                }
+                Some((SurfaceId::Popup(id), _, _)) if axis == wl_pointer::Axis::VerticalScroll => {
+                    if let Some(p) = st.popup.as_mut().filter(|p| p.id == id) {
+                        p.scroll = (p.scroll + value as f32).max(0.);
+                        p.dirty = true;
+                    }
+                }
+                Some((SurfaceId::Menu(g), _, _)) if axis == wl_pointer::Axis::VerticalScroll => {
+                    if let Some(m) = st
+                        .menu
+                        .as_mut()
+                        .filter(|m| m.generation == g && m.power.is_none())
+                    {
+                        m.scroll.wheel(&m.state, value as f32);
+                        m.dirty = true;
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+fn rotate(len: usize, current: Option<usize>, direction: i32) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(current.map_or_else(
+        || if direction < 0 { len - 1 } else { 0 },
+        |i| (i as i64 + i64::from(direction)).rem_euclid(len as i64) as usize,
+    ))
+}
+
+fn classic_key(map: &xkb::State, key: u32) -> Option<Key> {
+    let code = xkb::Keycode::new(key.checked_add(8)?);
+    let mods = |name| map.mod_name_is_active(name, xkb::STATE_MODS_EFFECTIVE);
+    Some(match map.key_get_one_sym(code).raw() {
+        xkb::keysyms::KEY_Escape => Key::Escape,
+        xkb::keysyms::KEY_BackSpace if mods(xkb::MOD_NAME_CTRL) => Key::Clear,
+        xkb::keysyms::KEY_BackSpace => Key::Backspace,
+        xkb::keysyms::KEY_Return | xkb::keysyms::KEY_KP_Enter => Key::Enter,
+        xkb::keysyms::KEY_Left => Key::Left,
+        xkb::keysyms::KEY_Right => Key::Right,
+        xkb::keysyms::KEY_Up => Key::Up,
+        xkb::keysyms::KEY_Down => Key::Down,
+        xkb::keysyms::KEY_Page_Up => Key::PageUp,
+        xkb::keysyms::KEY_Page_Down => Key::PageDown,
+        xkb::keysyms::KEY_Home => Key::Home,
+        xkb::keysyms::KEY_End => Key::End,
+        xkb::keysyms::KEY_Tab => Key::Tab,
+        _ => {
+            if mods(xkb::MOD_NAME_CTRL) || mods(xkb::MOD_NAME_ALT) || mods(xkb::MOD_NAME_LOGO) {
+                return None;
+            }
+            let text = map.key_get_utf8(code);
+            if text.is_empty() || text.chars().any(char::is_control) {
+                return None;
+            }
+            Key::Text(text)
+        }
+    })
+}
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for Classic {
+    fn event(
+        st: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        ev: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match ev {
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                fd,
+                size,
+            } => {
+                st.xkb = read_keymap(fd, size);
+            }
+            wl_keyboard::Event::Keymap { .. } => st.xkb = None,
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => {
+                if let Some(map) = &mut st.xkb {
+                    map.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
+                }
+            }
+            wl_keyboard::Event::Enter { surface, .. } => {
+                if let Some(m) = st.menu.as_mut().filter(|m| m.layer.surface == surface) {
+                    if !m.focused && st.motion_enabled {
+                        m.animation.begin_pulse("focus");
+                    }
+                    m.focused = true;
+                    m.focus_loss = None;
+                    m.caret = true;
+                    m.caret_due = Some(Instant::now() + CARET_BLINK);
+                    m.dirty = true;
+                    if st.lab {
+                        println!(
+                            "classic-keyboard-focus generation={} t_ns={}",
+                            m.generation,
+                            monotonic_ns()
+                        );
+                    }
+                }
+            }
+            wl_keyboard::Event::Leave { surface, .. } => {
+                if st.menu.as_ref().is_some_and(|m| m.layer.surface == surface) {
+                    st.keyboard_departed();
+                }
+            }
+            wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                st.repeat_settings = (rate > 0).then(|| {
+                    (
+                        Duration::from_millis(delay.clamp(125, 2000) as u64),
+                        Duration::from_millis(1000 / rate.clamp(2, 50) as u64),
+                    )
+                });
+            }
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                ..
+            } => {
+                let repeatable = st.xkb.as_ref().is_some_and(|map| {
+                    key.checked_add(8)
+                        .is_some_and(|code| map.get_keymap().key_repeats(xkb::Keycode::new(code)))
+                });
+                if let Some(decoded) = st.xkb.as_ref().and_then(|map| classic_key(map, key)) {
+                    if repeatable
+                        && !matches!(decoded, Key::Enter | Key::Escape | Key::Tab)
+                        && st.menu.as_ref().is_some_and(|m| m.focused)
+                        && let Some((delay, rate)) = st.repeat_settings
+                    {
+                        st.repeat = Some((key, Instant::now() + delay, rate));
+                    }
+                    st.input_key(decoded);
+                }
+            }
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(wl_keyboard::KeyState::Released),
+                ..
+            } => {
+                if st.repeat.is_some_and(|(active, _, _)| active == key) {
+                    st.repeat = None;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Preserve the nonblocking read semantics from the fixed prototype. Notifications
+/// share the blocking poll; no interval timer runs while every bar is hidden.
+fn poll(conn: &Connection, deadline: Option<Instant>, notifications: [RawFd; 4]) -> Result<()> {
+    let Some(read) = conn.prepare_read() else {
+        return Ok(());
+    };
+    let t = deadline.map_or(-1, |now| {
+        now.saturating_duration_since(Instant::now())
+            .as_millis()
+            .saturating_add(1)
+            .min(i32::MAX as u128) as i32
+    });
+    let writable = match conn.flush() {
+        Ok(()) => false,
+        Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => true,
+        Err(e) => return Err(e.into()),
+    };
+    let mut fds = [libc::pollfd {
+        fd: -1,
+        events: libc::POLLIN,
+        revents: 0,
+    }; 5];
+    fds[0].fd = read.connection_fd().as_raw_fd();
+    if writable {
+        fds[0].events |= libc::POLLOUT;
+    }
+    for (entry, fd) in fds[1..].iter_mut().zip(notifications) {
+        entry.fd = fd;
+    }
+    // SAFETY: array storage remains live through poll and its length matches nfds.
+    let count = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, t) };
+    if count < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            return Ok(());
+        }
+        return Err(err.into());
+    }
+    if fds[0].revents & libc::POLLIN != 0 {
+        match read.read() {
+            Ok(_) => {}
+            Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        return Err("Classic compositor disconnected".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn run(endpoint: Endpoint) -> Result<()> {
+    let Endpoint {
+        wayland,
+        bus,
+        ipc,
+        bar,
+        catalog,
+        settings,
+        menu,
+        lab,
+    } = endpoint;
+    let conn = Connection::from_socket(wayland)?;
+    let (registry, mut queue) = registry_queue_init::<Classic>(&conn)?;
+    let qh = queue.handle();
+    let compositor = registry.bind(&qh, 4..=5, ())?;
+    let subcompositor = registry.bind(&qh, 1..=1, ())?;
+    let shm = registry.bind(&qh, 1..=1, ())?;
+    let shell = registry.bind(&qh, 4..=4, ())?;
+    let viewporter = registry.bind(&qh, 1..=1, ()).map(Some)?;
+    let fractions = registry.bind(&qh, 1..=1, ()).ok();
+    let presentation = if lab {
+        registry.bind(&qh, 1..=1, ()).ok()
+    } else {
+        None
+    };
+    let globals = registry.contents().clone_list();
+    if globals.iter().filter(|g| g.interface == "wl_seat").count() != 1 {
+        return Err("Classic requires one active Wayland seat".into());
+    }
+    let _seat: wl_seat::WlSeat = registry.bind(&qh, 1..=7, ())?;
+    let blank = buffer(&shm, &qh, 1, 1, None, DrawBuffer::Blank)?;
+    let mut st = Classic {
+        compositor,
+        subcompositor,
+        shm,
+        shell,
+        viewporter,
+        fractions,
+        presentation,
+        presentation_clock: None,
+        wm: registry.bind(&qh, 1..=1, ()).ok(),
+        popup: None,
+        pending_popup: None,
+        outputs: BTreeMap::new(),
+        menu: None,
+        generation: 0,
+        frame_sequence: 0,
+        motion_enabled: std::env::var_os("RSHELL_CLASSIC_REDUCE_MOTION").is_none_or(|v| v != "1"),
+        edge_dwell: edge_dwell(
+            std::env::var("RSHELL_CLASSIC_EDGE_DWELL_MS")
+                .ok()
+                .as_deref(),
+        ),
+        pointer: None,
+        keyboard: None,
+        xkb: None,
+        pointer_at: None,
+        last_bar: None,
+        left_down: None,
+        repeat_settings: None,
+        repeat: None,
+        peek_until: None,
+        blank,
+        painter: Painter::new(),
+        icons: None,
+        icons_resolve_started: lab,
+        tray: ClassicTray::new(bus)?,
+        data: bar,
+        catalog,
+        settings,
+        menu_settings: menu,
+        lab,
+        changed: false,
+        quitting: false,
+        failure: None,
+        clock: None,
+    };
+    if st.lab {
+        println!("classic-edge-policy dwell_ms={}", st.edge_dwell.as_millis());
+    }
+    for g in globals.iter().filter(|g| g.interface == "wl_output") {
+        st.add_output(registry.registry(), g.name, g.version, &qh);
+    }
+    if st.outputs.is_empty() {
+        return Err("Classic has no Wayland outputs".into());
+    }
+    loop {
+        queue.dispatch_pending(&mut st)?;
+        if let Some(reason) = st.failure.take() {
+            return Err(reason.into());
+        }
+        let mut bytes = [0; 64];
+        while let Ok(n) = ipc.wake.recv(&mut bytes) {
+            match Command::parse(&bytes[..n]) {
+                Some(Command::Show) => st.open_menu(None, &qh),
+                Some(Command::Toggle) if st.menu.is_some() => st.close_menu(),
+                Some(Command::Toggle) => st.open_menu(None, &qh),
+                Some(Command::Hide) => st.close_menu(),
+                Some(Command::Peek) => st.peek_until = Some(Instant::now() + PEEK),
+                Some(Command::Quit) => {
+                    ipc.await_quit_ack();
+                    st.quitting = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if st.quitting {
+            st.close_popup();
+            return Ok(());
+        }
+        if st.data.drain() {
+            if st
+                .popup
+                .as_ref()
+                .is_some_and(|p| matches!(p.view, PopupView::Tasks(_)))
+            {
+                st.close_popup();
+            }
+            st.changed = true;
+        }
+        let tray = st.tray.drain()?;
+        if tray.changed {
+            st.changed = true;
+        }
+        if tray
+            .invalidated_open
+            .is_some_and(|r| st.popup.as_ref().and_then(|p| p.view.request()) == Some(&r))
+        {
+            st.close_popup();
+        }
+        if let Some(reply) = tray.menu {
+            st.popup_reply(reply, &qh);
+        }
+        if let Some(worker) = &mut st.icons
+            && worker.drain(&mut st.painter, &mut st.catalog)
+        {
+            st.changed = true;
+        }
+        st.update(Instant::now());
+        st.draw(&qh)?;
+        // Do not start filesystem icon work ahead of the submitted first frame.
+        match conn.flush() {
+            Ok(()) => {
+                let needs = st.painter.take_requests();
+                let after_frame = st.outputs.values().any(|o| o.visibility.shown && !o.dirty)
+                    || st
+                        .menu
+                        .as_ref()
+                        .is_some_and(|m| m.placement.is_some() && !m.dirty);
+                let resolve = after_frame && !st.icons_resolve_started;
+                if !needs.is_empty() || resolve {
+                    if st.icons.is_none() {
+                        st.icons = Some(Icons::new()?);
+                    }
+                    if let Some(worker) = &mut st.icons {
+                        if resolve {
+                            st.icons_resolve_started = worker.resolve(&st.catalog);
+                        }
+                        worker.send(needs);
+                    }
+                }
+            }
+            Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e.into()),
+        }
+        poll(
+            &conn,
+            st.next_deadline(),
+            [
+                ipc.wake.as_raw_fd(),
+                st.tray.wake_fd(),
+                st.data.wake_fd(),
+                st.icons.as_ref().map_or(-1, |w| w.wake.as_raw_fd()),
+            ],
+        )?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn default_edge_enter_arms_same_turn_without_a_timer() {
+        let t = Instant::now();
+        let mut v = Visibility::default();
+        v.enter(t, edge_dwell(None));
+        assert!(v.deadline.is_none());
+        assert!(v.settle(t, true, false, false));
+        assert!(v.shown);
+        assert!(v.deadline.is_none());
+        v.leave(t);
+        assert!(!v.settle(t + HIDE - Duration::from_millis(1), true, false, false));
+        assert!(v.settle(t + HIDE, true, false, false));
+        assert!(!v.shown);
+        assert!(v.deadline.is_none());
+    }
+    #[test]
+    fn zero_dwell_coalesces_unpublished_enter_leave_across_outputs() {
+        let t = Instant::now();
+        let mut a = Visibility::default();
+        let mut b = Visibility::default();
+        a.enter(t, DEFAULT_EDGE_DWELL);
+        a.leave(t);
+        b.enter(t, DEFAULT_EDGE_DWELL);
+        assert!(!a.settle(t, true, false, false));
+        assert!(b.settle(t, true, false, false));
+        assert!(!a.shown && b.shown);
+        assert!(a.deadline.is_none() && b.deadline.is_none());
+    }
+    #[test]
+    fn zero_reentry_cancels_hide_and_menu_holds_still_work() {
+        let t = Instant::now();
+        let mut v = Visibility::default();
+        v.enter(t, DEFAULT_EDGE_DWELL);
+        assert!(v.settle(t, true, false, false));
+        v.leave(t);
+        v.enter(t + HIDE / 2, DEFAULT_EDGE_DWELL);
+        assert!(v.deadline.is_none());
+        assert!(!v.settle(t + HIDE, true, false, false));
+        v.leave(t + HIDE);
+        assert!(!v.settle(t + HIDE * 2, true, false, true));
+        assert!(v.shown && v.deadline.is_none());
+        assert!(v.settle(t + HIDE * 2, true, false, false));
+        assert!(!v.shown);
+    }
+    #[test]
+    fn explicit_nonzero_dwell_still_cancels_a_short_graze() {
+        let t = Instant::now();
+        let dwell = edge_dwell(Some("80"));
+        let mut v = Visibility::default();
+        v.enter(t, dwell);
+        assert_eq!(v.deadline, Some(t + dwell));
+        assert!(!v.settle(t + Duration::from_millis(75), true, false, false));
+        v.leave(t + Duration::from_millis(75));
+        assert!(!v.settle(t + dwell, true, false, false));
+        assert!(!v.shown && v.deadline.is_none());
+        v.enter(t + dwell, dwell);
+        assert!(v.settle(t + dwell * 2, true, false, false));
+        assert!(v.shown);
+    }
+    #[test]
+    fn invalid_or_out_of_range_edge_dwell_falls_back_to_zero() {
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("slow"),
+            Some("-1"),
+            Some("2001"),
+        ] {
+            assert!(edge_dwell(value).is_zero());
+        }
+        assert_eq!(edge_dwell(Some("2000")), Duration::from_secs(2));
+    }
+    #[test]
+    fn fullscreen_and_fixed_modes_preserve_stock_visibility() {
+        let t = Instant::now();
+        for (auto, fullscreen, expected) in [
+            (true, false, false),
+            (false, false, true),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            let mut view = Visibility::default();
+            view.settle(t, auto, fullscreen, false);
+            assert_eq!(view.shown, expected);
+        }
+    }
+    #[test]
+    fn wheel_wraps_without_selecting_missing_items() {
+        assert_eq!(rotate(0, None, 1), None);
+        assert_eq!(rotate(3, Some(0), -1), Some(2));
+        assert_eq!(rotate(3, Some(2), 1), Some(0));
+        assert_eq!(rotate(3, None, 1), Some(0));
+    }
+    #[test]
+    fn presentation_feedback_keeps_the_high_seconds_and_rejects_bad_nanos() {
+        assert_eq!(
+            presentation_ns(1, 2, 3),
+            Some(((1u128 << 32) + 2) * 1_000_000_000 + 3)
+        );
+        assert_eq!(presentation_ns(0, 0, 1_000_000_000), None);
+    }
+    #[test]
+    fn real_fractional_buffers_do_not_round_output_scale_up() {
+        assert_eq!(pixels(1152, 150), 1440);
+        assert_eq!(pixels(40, 150), 50);
+        assert_eq!(pixels(640, 150), 800);
+    }
+}
