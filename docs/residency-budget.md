@@ -27,6 +27,24 @@ VMs, with alternating order.
 | [Backend initialization](https://github.com/krimax409/RSHELL/actions/runs/50417452836/artifacts/17280639244), visible, menu warmed and closed | PSS/RSS 160.64/166.70 MiB in ordinary mixed, 138.53/144.16 Vulkan-only, 160.88/166.56 GLES-only. Paired Vulkan PSS delta −22.24 MiB. Software LLVM stayed at ~57.67 MiB. Warm p95 97.3/96.7/90.4 ms respectively. | Both failure fallbacks rendered. Vulkan matched stable pixels; GLES differs by up to 1/255 at a small part of the menu. Keep the ordinary fallback/default. Pure backend figures are software only. |
 | [Delayed secondary menu-cache expiry](https://github.com/krimax409/RSHELL/actions/runs/50417920166/artifacts/17279938730), retained readiness after grouped searches | Paired median −0.70 MiB PSS. First home reopen p95 94.4 → 89.7 ms, but the first search icon p95 48.9 → 97.8 ms (n=4; observed tail). | Reject this expiry policy, even though it doesn't evict bar, tray, home page, fonts or the renderer. Kept in a research-only branch. |
 
+A [two-pair quick aggregate](https://github.com/krimax409/RSHELL/actions/runs/50419689584/artifacts/17280424585)
+with the candidate ordinary profile moved sampled idle PSS 159.93 → 157.53 MiB,
+whole-run peak PSS 177.92 → 170.95 MiB, and median warm toggle-observed frame
+71.75 → 63.29 ms. It is not the final release outcome: no input-tail or stable
+pixel gate, no cold executable condition. The separate first debug smoke
+attempt timed out before the first visible bar frame.
+
+The [eager hidden worker prototype](https://github.com/krimax409/RSHELL/actions/runs/50419524656/artifacts/17281406090)
+recorded three complete single-output pairs before an early-click miss: median
+whole-tree hidden PSS 166.53 → 0.95 MiB, RSS 172.68 → 2.84 MiB. In the successful
+pairs edge-to-first-bar was 98.88 → 231.17 ms; edge-to-click-and-menu
+200.79 → 347.98 ms. The candidate had one missed first click in four attempts:
+the empty-model first bar frame placed START at x≈578, then loaded task
+positions moved it to x≈490, and the click focused a task. This is not a
+production-ready mode or a visible-bar target result. The guarded variant
+holds the transparent edge until the real task and tray model is ready; the
+plain variant's early failures remain counted separately.
+
 The earlier isolated physical RTX/Vulkan experiment (headless Sway; not a
 running Hyprland session) showed a fresh visible tree around 106 MiB PSS, with
 ~37.4 MiB in NVIDIA file mappings, ~23.6 in executable mappings, ~18.0 unnamed,

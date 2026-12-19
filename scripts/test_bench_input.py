@@ -16,6 +16,16 @@ class InputGateTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             paper_plate([[(12, 12, 12)] * 400 for _ in range(46)])
 
+    def test_first_menu_does_not_contaminate_the_reopen_distribution(self):
+        def event(ms, state):
+            return {"path": "key", "menu_state": state, "first_visible": {"latency_ms": ms},
+                    "first_actionable_upper_bound": {"latency_ms": ms + 9}}
+        report = summarize([{"role": "base", "events": [
+            event(900, "first-with-visible-bar"), event(45, "reopen"), event(55, "reopen"),
+        ]}])
+        self.assertEqual(report["base:key:first_visible"]["p50"], 50)
+        self.assertEqual(report["first-with-visible-bar:base:key:first_visible"]["p95"], 900)
+
     def test_does_not_claim_supported_p99_from_two_samples(self):
         trial = {"role": "base", "events": [
             {"path": "click", "first_visible": {"latency_ms": i},
