@@ -98,6 +98,7 @@ impl Session {
             matches!(&*key, "WAYLAND_SOCKET" | "CI" | "GITHUB_ACTIONS")
                 || key.starts_with("RSHELL_SHM_SPIKE_")
                 || key.starts_with("RSHELL_LAB_")
+                || key.starts_with("RSHELL_CLASSIC_LAB_")
                 || key.starts_with("RSHELL_LIVE_SLEEP_")
         }) {
             return Err("native live mode rejects inherited descriptors and lab/CI overrides".into());
@@ -205,8 +206,17 @@ impl Ipc {
     }
 
     pub(crate) fn bind(session: &Session) -> Result<Self> {
+        Self::bind_verified_runtime(&session.runtime, &session.display)
+    }
+
+    /// The caller must first authenticate the compositor for its specific live/lab mode.
+    pub(crate) fn bind_verified_runtime(runtime: &Path, display: &str) -> Result<Self> {
         let uid = regular_session_uid()?;
-        let path = session.runtime.join(format!("rshell-start-menu-{}.sock", session.display));
+        validate_dir(runtime, uid, true)?;
+        if !display_name(display) {
+            return Err("invalid display name for native IPC".into());
+        }
+        let path = runtime.join(format!("rshell-start-menu-{display}.sock"));
         let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
             .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path.with_extension("lock"))?;
         let meta = lock.metadata()?;

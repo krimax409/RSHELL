@@ -237,7 +237,7 @@ fn left(width: u32) -> Option<u32> {
     (width >= 640).then(|| width - 24)
 }
 
-fn session_bus(runtime: &Path) -> Result<UnixStream> {
+pub(crate) fn session_bus(runtime: &Path) -> Result<UnixStream> {
     if env::var_os("XDG_RUNTIME_DIR").as_deref() != Some(runtime.as_os_str()) {
         return Err("live SNI must use the exact XDG_RUNTIME_DIR".into());
     }

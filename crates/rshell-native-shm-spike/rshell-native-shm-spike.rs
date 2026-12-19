@@ -12,6 +12,26 @@ mod native_catalog;
 mod live_native;
 mod native_tray;
 
+#[path = "../start-menu/src/asset_glyphs.rs"]
+mod asset_glyphs;
+#[path = "../start-menu/src/hypr.rs"]
+mod hypr;
+#[allow(dead_code)]
+#[path = "../start-menu/src/ipc.rs"]
+mod ipc;
+mod classic_bar_data;
+mod classic_bar_scene;
+mod classic_endpoint;
+mod classic_geometry;
+mod classic_icons;
+mod classic_menu_model;
+mod classic_menu_scene;
+mod classic_painter;
+mod classic_power;
+mod classic_text;
+mod classic_tray;
+mod classic_wayland;
+
 use std::{
     env,
     fs::{self, File, OpenOptions},
@@ -1067,6 +1087,9 @@ fn main() -> Result<()> {
             Ok(())
         }
         [flag] if flag == "--live-native" => run(true, true, Some(live_native::Session::open()?)),
+        [flag] if flag == "--live-classic" => classic_wayland::run(classic_endpoint::Endpoint::live()?),
+        [flag] if flag == "--classic-lab" => classic_wayland::run(classic_endpoint::Endpoint::lab()?),
+
         [] => run(false, false, None),
         [flag] if flag == "--catalog" => run(true, false, None),
         [flag] if flag == "--catalog-tray" => run(true, true, None),
@@ -1082,7 +1105,7 @@ fn main() -> Result<()> {
             UnixDatagram::unbound()?.send_to(b"show\n", socket)?;
             Ok(())
         }
-        _ => Err("expected --check-live, --live-native, --catalog, --catalog-tray or --private-show RUNTIME DISPLAY COMPOSITOR_PID".into()),
+        _ => Err("expected --check-live, --live-native, --live-classic, --classic-lab, --catalog, --catalog-tray or --private-show RUNTIME DISPLAY COMPOSITOR_PID".into()),
     }
 }
 

@@ -307,7 +307,7 @@ impl Snapshot {
         Self::read_with(request)
     }
 
-    fn read_with(mut request: impl FnMut(&str) -> io::Result<String>) -> Option<Self> {
+    pub(crate) fn read_with(mut request: impl FnMut(&str) -> io::Result<String>) -> Option<Self> {
         // Retain the last good layout rather than replacing it with empty lists
         // during temporary compositor/IPC failures.
         let mut clients: Vec<Client> = json("j/clients", &mut request)?;
