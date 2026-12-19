@@ -19,8 +19,11 @@ fn private_dir(path: &Path) -> bool {
 
 fn private_file(path: &Path, max: u64) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| {
-        m.is_file() && m.uid() == euid() && m.nlink() == 1
-            && m.mode() & 0o022 == 0 && m.len() <= max
+        m.is_file()
+            && m.uid() == euid()
+            && m.nlink() == 1
+            && m.mode() & 0o022 == 0
+            && m.len() <= max
     })
 }
 
@@ -30,12 +33,20 @@ pub(crate) struct Catalog {
     selected: Option<usize>,
     state: state::State,
     launch_mode: LaunchMode,
+    recent_path: Option<PathBuf>,
+    recent_first_run: bool,
 }
 
 enum LaunchMode {
-    Lab { bin: PathBuf, runtime: PathBuf, display: String },
+    Lab {
+        bin: PathBuf,
+        runtime: PathBuf,
+        display: String,
+    },
     #[allow(dead_code)]
-    ClassicLab { root: PathBuf },
+    ClassicLab {
+        root: PathBuf,
+    },
     Session,
 }
 
@@ -48,30 +59,39 @@ impl Catalog {
         let state_root = runtime.join("state");
         let applications = data.join("applications");
         for (key, expected) in [
-            ("XDG_DATA_HOME", &data), ("XDG_DATA_DIRS", &empty), ("HOME", &home),
-            ("XDG_CONFIG_HOME", &empty), ("XDG_STATE_HOME", &state_root), ("PATH", &bin),
+            ("XDG_DATA_HOME", &data),
+            ("XDG_DATA_DIRS", &empty),
+            ("HOME", &home),
+            ("XDG_CONFIG_HOME", &empty),
+            ("XDG_STATE_HOME", &state_root),
+            ("PATH", &bin),
         ] {
-            if std::env::var_os(key).as_deref() != Some(expected.as_os_str()) || !private_dir(expected) {
-                return Err(format!("{key} must name the exact private lab fixture directory").into());
+            if std::env::var_os(key).as_deref() != Some(expected.as_os_str())
+                || !private_dir(expected)
+            {
+                return Err(
+                    format!("{key} must name the exact private lab fixture directory").into(),
+                );
             }
         }
-        if !private_dir(&applications)
-            || fs::read_dir(&empty)?.next().is_some()
-        {
+        if !private_dir(&applications) || fs::read_dir(&empty)?.next().is_some() {
             return Err("isolated catalog requires a flat private applications folder and empty data fallback".into());
         }
         let mut count = 0;
         for entry in fs::read_dir(&applications)? {
             let path = entry?.path();
             count += 1;
-            if count > 4096 || path.extension().is_none_or(|ext| ext != "desktop")
+            if count > 4096
+                || path.extension().is_none_or(|ext| ext != "desktop")
                 || !private_file(&path, 1024 * 1024)
             {
                 return Err("unexpected file in the isolated desktop catalogue".into());
             }
             // Do not allow metadata to probe TryExec on the host or claim D-Bus activation.
             let contents = fs::read_to_string(path)?;
-            if contents.lines().filter_map(|line| line.split_once('='))
+            if contents
+                .lines()
+                .filter_map(|line| line.split_once('='))
                 .any(|(key, _)| matches!(key.trim(), "TryExec" | "DBusActivatable"))
             {
                 return Err("lab catalogue does not allow TryExec or D-Bus activation".into());
@@ -92,8 +112,17 @@ impl Catalog {
         }
         let index = catalog.iter().map(search::SearchRow::new).collect();
         let mut result = Self {
-            apps: catalog, index, state, selected: None,
-            launch_mode: LaunchMode::Lab { bin, runtime: runtime.to_owned(), display: display.to_owned() },
+            apps: catalog,
+            index,
+            state,
+            selected: None,
+            recent_path: None,
+            recent_first_run: false,
+            launch_mode: LaunchMode::Lab {
+                bin,
+                runtime: runtime.to_owned(),
+                display: display.to_owned(),
+            },
         };
         result.update("");
         Ok(result)
@@ -110,15 +139,24 @@ impl Catalog {
     #[allow(dead_code)]
     pub fn from_classic_lab(root: &Path, display: &str) -> Result<Self> {
         if root.parent() != Some(Path::new("/tmp"))
-            || !root.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("rs-ui-"))
-            || !private_dir(root) || !private_dir(&root.join("r"))
+            || !root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("rs-ui-"))
+            || !private_dir(root)
+            || !private_dir(&root.join("r"))
             || std::env::var("WAYLAND_DISPLAY").as_deref() != Ok(display)
             || std::env::var_os("WAYLAND_SOCKET").is_some()
-        { return Err("invalid guarded Classic UI fixture root or display".into()); }
+        {
+            return Err("invalid guarded Classic UI fixture root or display".into());
+        }
         for (key, path) in [
-            ("HOME", root.to_owned()), ("XDG_RUNTIME_DIR", root.join("r")),
-            ("XDG_DATA_HOME", root.join("data")), ("XDG_DATA_DIRS", root.join("data")),
-            ("XDG_CONFIG_HOME", root.join("config")), ("XDG_CONFIG_DIRS", root.join("config")),
+            ("HOME", root.to_owned()),
+            ("XDG_RUNTIME_DIR", root.join("r")),
+            ("XDG_DATA_HOME", root.join("data")),
+            ("XDG_DATA_DIRS", root.join("data")),
+            ("XDG_CONFIG_HOME", root.join("config")),
+            ("XDG_CONFIG_DIRS", root.join("config")),
             ("XDG_STATE_HOME", root.join("state")),
         ] {
             if std::env::var_os(key).as_deref() != Some(path.as_os_str()) || !owned_dir(&path) {
@@ -133,28 +171,42 @@ impl Catalog {
         }
         for (i, entry) in fs::read_dir(applications)?.enumerate() {
             let path = entry?.path();
-            if i >= 4096 || path.extension().is_none_or(|x| x != "desktop") || !private_file(&path, 1024*1024) {
+            if i >= 4096
+                || path.extension().is_none_or(|x| x != "desktop")
+                || !private_file(&path, 1024 * 1024)
+            {
                 return Err("unexpected Classic fixture entry".into());
             }
-            if fs::read_to_string(path)?.lines().filter_map(|line| line.split_once('='))
-                .any(|(key,_)| matches!(key.trim(),"TryExec" | "DBusActivatable"))
-            { return Err("Classic fixture cannot probe TryExec or activate D-Bus".into()); }
+            if fs::read_to_string(path)?
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .any(|(key, _)| matches!(key.trim(), "TryExec" | "DBusActivatable"))
+            {
+                return Err("Classic fixture cannot probe TryExec or activate D-Bus".into());
+            }
         }
         let mut apps = apps::load_apps();
         apps.retain(classic_fixture_exec);
         for app in &mut apps {
             app.icon_path = app.icon.as_ref().map(PathBuf::from).filter(|path| {
-                path.parent() == Some(root) && path.extension().is_some_and(|ext| ext == "svg")
-                    && private_file(path, 1024*1024)
+                path.parent() == Some(root)
+                    && path.extension().is_some_and(|ext| ext == "svg")
+                    && private_file(path, 1024 * 1024)
             });
             // Do not expose a rejected raw icon path to a renderer fallback.
-            if app.icon_path.is_none() { app.icon = None; }
+            if app.icon_path.is_none() {
+                app.icon = None;
+            }
         }
         let mut catalog = Self::session_catalog(apps)?;
         let state_path = state_dir.join("start-menu.json");
-        if !private_file(&state_path, 1024*1024) { return Err("invalid Classic fixture state".into()); }
-        catalog.state = classic_state(&state_path)?;
-        catalog.launch_mode = LaunchMode::ClassicLab { root: root.to_owned() };
+        if !private_file(&state_path, 1024 * 1024) {
+            return Err("invalid Classic fixture state".into());
+        }
+        catalog.state = read_classic_state(&state_path)?.0;
+        catalog.launch_mode = LaunchMode::ClassicLab {
+            root: root.to_owned(),
+        };
         catalog.update("");
         Ok(catalog)
     }
@@ -162,19 +214,45 @@ impl Catalog {
     #[allow(dead_code)] // Called by the separately built Classic surface.
     pub fn from_classic_session() -> Result<Self> {
         let path = apps::xdg_home("XDG_STATE_HOME", ".local/state")
-            .ok_or("Classic requires XDG_STATE_HOME or HOME")?.join("rshell/start-menu.json");
+            .ok_or("Classic requires XDG_STATE_HOME or HOME")?
+            .join("rshell/start-menu.json");
         // The text catalogue is needed for search. Theme traversal and decode
         // are separate and only start once the first interactive frame is sent.
         let mut catalog = Self::session_catalog(apps::load_apps())?;
-        catalog.state = classic_state(&path)?;
+        let legacy = path
+            .parent()
+            .and_then(Path::parent)
+            .map(|home| home.join("win11-start-menu/state.json"));
+        catalog.state = match read_classic_state(&path) {
+            Ok((value, _)) => {
+                if value.version == 3 {
+                    catalog.recent_path = Some(path.clone());
+                }
+                value
+            }
+            Err(_) => legacy
+                .and_then(|path| read_classic_state(&path).ok().map(|(value, _)| value))
+                .unwrap_or_else(|| {
+                    if virgin_state(&path).is_ok() {
+                        catalog.recent_path = Some(path.clone());
+                        catalog.recent_first_run = true;
+                    }
+                    classic_defaults()
+                }),
+        };
         catalog.update("");
         Ok(catalog)
     }
 
     #[allow(dead_code)]
-    pub fn entries(&self) -> &[apps::AppEntry] { &self.apps }
+    pub fn entries(&self) -> &[apps::AppEntry] {
+        &self.apps
+    }
     pub fn icon_seeds(&self) -> Vec<(String, Option<String>)> {
-        self.apps.iter().map(|app| (app.id.clone(), app.icon.clone())).collect()
+        self.apps
+            .iter()
+            .map(|app| (app.id.clone(), app.icon.clone()))
+            .collect()
     }
 
     pub fn receive_icon_paths(&mut self, paths: Vec<(String, Option<PathBuf>)>) -> bool {
@@ -190,15 +268,21 @@ impl Catalog {
 
     /// In this opt-in experiment the input state stays read-only on disk.
     pub fn toggle_classic_pin(&mut self, index: usize) -> bool {
-        let Some(app) = self.apps.get(index) else { return false; };
+        let Some(app) = self.apps.get(index) else {
+            return false;
+        };
         self.state.toggle_pin(&app.id);
         true
     }
 
     #[allow(dead_code)]
-    pub fn pins(&self) -> &[state::Pin] { &self.state.pinned }
+    pub fn pins(&self) -> &[state::Pin] {
+        &self.state.pinned
+    }
     #[allow(dead_code)]
-    pub fn recent(&self) -> &[String] { &self.state.recent }
+    pub fn recent(&self) -> &[String] {
+        &self.state.recent
+    }
     #[allow(dead_code)]
     pub fn ranked(&self, query: &str, limit: usize) -> Vec<usize> {
         let mut matches = search::search(&self.index, query);
@@ -219,10 +303,18 @@ impl Catalog {
         }
         let index = apps.iter().map(search::SearchRow::new).collect();
         let mut catalog = Self {
-            apps, index, selected: None,
+            apps,
+            index,
+            selected: None,
             // The trial neither loads recovery/migration paths nor writes the ordinary
             // RSHELL state. Its launch history exists only for this process.
-            state: state::State { version: 3, pinned: Vec::new(), recent: Vec::new() },
+            state: state::State {
+                version: 3,
+                pinned: Vec::new(),
+                recent: Vec::new(),
+            },
+            recent_path: None,
+            recent_first_run: false,
             launch_mode: LaunchMode::Session,
         };
         catalog.update("");
@@ -231,7 +323,10 @@ impl Catalog {
 
     pub fn update(&mut self, query: &str) {
         if query.is_empty() {
-            self.selected = self.state.recent.iter()
+            self.selected = self
+                .state
+                .recent
+                .iter()
                 .chain(self.state.pinned.iter().filter_map(|p| match p {
                     state::Pin::App(id) => Some(id),
                     state::Pin::Folder { .. } => None,
@@ -248,27 +343,58 @@ impl Catalog {
     }
 
     pub fn launch(&mut self) -> io::Result<bool> {
-        let Some(i) = self.selected else { return Ok(false) };
+        let Some(i) = self.selected else {
+            return Ok(false);
+        };
         self.launch_index(i)
     }
 
     pub fn launch_index(&mut self, i: usize) -> io::Result<bool> {
-        let Some(app) = self.apps.get(i) else { return Ok(false) };
+        let Some(app) = self.apps.get(i) else {
+            return Ok(false);
+        };
         if let LaunchMode::ClassicLab { root } = &self.launch_mode {
             if !classic_fixture_exec(app) {
-                return Err(io::Error::other("Classic fixture must use harmless /bin/true"));
+                return Err(io::Error::other(
+                    "Classic fixture must use harmless /bin/true",
+                ));
             }
-            let mut child = Command::new("/bin/true").env_clear().current_dir(root)
-                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
-            std::thread::spawn(move || { let _ = child.wait(); });
+            let mut child = Command::new("/bin/true")
+                .env_clear()
+                .current_dir(root)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
             self.state.record_launch(&app.id);
             return Ok(true);
         }
-        let LaunchMode::Lab { bin, runtime, display } = &self.launch_mode else {
+        let LaunchMode::Lab {
+            bin,
+            runtime,
+            display,
+        } = &self.launch_mode
+        else {
             // Dispatch only from the user's existing click/Enter callback, using the
             // same terminal, scoped spawn/direct fallback, environment and cwd as RSHELL.
             apps::launch(app);
             self.state.record_launch(&app.id);
+            if let Some(path) = self.recent_path.as_deref() {
+                let result = if self.recent_first_run {
+                    create_recent(path, &app.id)
+                } else {
+                    persist_recent(path, &app.id)
+                };
+                if result.is_ok() {
+                    self.recent_first_run = false;
+                }
+                if let Err(err) = result {
+                    eprintln!("start-menu: recent history kept in memory: {err}");
+                }
+            }
             return Ok(true);
         };
         if !authorized(app, bin) {
@@ -277,63 +403,238 @@ impl Catalog {
         // The ordinary launcher may use systemd-run and host activation sockets. This
         // lab-only runner starts the checked fixture command directly with an allowlist.
         let mut child = Command::new(&app.exec[0])
-            .args(&app.exec[1..]).current_dir(runtime.join("home")).env_clear()
-            .env("XDG_RUNTIME_DIR", runtime).env("WAYLAND_DISPLAY", display)
-            .env("HOME", runtime.join("home")).env("PATH", bin)
+            .args(&app.exec[1..])
+            .current_dir(runtime.join("home"))
+            .env_clear()
+            .env("XDG_RUNTIME_DIR", runtime)
+            .env("WAYLAND_DISPLAY", display)
+            .env("HOME", runtime.join("home"))
+            .env("PATH", bin)
             .env("XDG_DATA_HOME", runtime.join("catalog"))
             .env("XDG_DATA_DIRS", runtime.join("empty"))
             .env("XDG_CONFIG_HOME", runtime.join("empty"))
             .env("XDG_STATE_HOME", runtime.join("state"))
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
         // Never block the Wayland dispatch loop waiting for the launched app.
-        std::thread::spawn(move || { let _ = child.wait(); });
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
         self.state.record_launch(&app.id);
         Ok(true)
     }
 }
 
 fn owned_dir(path: &Path) -> bool {
-    path.canonicalize().is_ok_and(|p| p == path) && fs::symlink_metadata(path)
-        .is_ok_and(|m| m.is_dir() && m.uid() == euid() && m.mode() & 0o022 == 0)
+    path.canonicalize().is_ok_and(|p| p == path)
+        && fs::symlink_metadata(path)
+            .is_ok_and(|m| m.is_dir() && m.uid() == euid() && m.mode() & 0o022 == 0)
 }
 fn classic_fixture_exec(app: &apps::AppEntry) -> bool {
-    !app.terminal && app.working_dir.is_none() && matches!(app.exec.as_slice(), [exe] if exe == "/bin/true")
+    !app.terminal
+        && app.working_dir.is_none()
+        && matches!(app.exec.as_slice(), [exe] if exe == "/bin/true")
 }
 
-fn classic_state(path: &Path) -> Result<state::State> {
+const MAX_STATE: u64 = 1024 * 1024;
+
+fn classic_defaults() -> state::State {
+    let pinned = [
+        "firefox",
+        "google-chrome",
+        "kitty",
+        "code",
+        "dev.zed.Zed",
+        "nemo",
+        "org.telegram.desktop",
+        "spotify",
+        "steam",
+    ]
+    .into_iter()
+    .map(|id| state::Pin::App(id.to_owned()))
+    .collect();
+    state::State {
+        version: 3,
+        pinned,
+        recent: Vec::new(),
+    }
+}
+
+fn read_classic_document(path: &Path) -> Result<(serde_json::Value, fs::Metadata)> {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt as _;
-    const MAX_STATE: u64 = 1024 * 1024;
-    let file = match fs::OpenOptions::new().read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
-    {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let pinned = ["firefox", "google-chrome", "kitty", "code", "dev.zed.Zed",
-                "nemo", "org.telegram.desktop", "spotify", "steam"]
-                .into_iter().map(|id| state::Pin::App(id.to_owned())).collect();
-            return Ok(state::State { version: 3, pinned, recent: Vec::new() });
-        }
-        Err(err) => return Err(err.into()),
-    };
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() || meta.uid() != euid() || meta.len() > MAX_STATE {
         return Err("invalid or oversized Classic state file".into());
     }
     let mut bytes = Vec::new();
     file.take(MAX_STATE + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_STATE { return Err("Classic state grew past bound".into()); }
-    let mut value: state::State = serde_json::from_slice(&bytes)?;
-    if !matches!(value.version, 2 | 3) { return Err("unsupported Classic state version".into()); }
+    if bytes.len() as u64 > MAX_STATE {
+        return Err("Classic state grew past bound".into());
+    }
+    Ok((serde_json::from_slice(&bytes)?, meta))
+}
+
+fn read_classic_state(path: &Path) -> Result<(state::State, fs::Metadata)> {
+    let (document, meta) = read_classic_document(path)?;
+    let mut value: state::State = serde_json::from_value(document)?;
+    if !matches!(value.version, 2 | 3) {
+        return Err("unsupported Classic state version".into());
+    }
     value.recent.truncate(8);
-    Ok(value)
+    Ok((value, meta))
+}
+
+fn absent(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+fn virgin_state(path: &Path) -> Result<()> {
+    let dir = path.parent().ok_or("state has no parent")?;
+    let home = dir.parent().ok_or("state has no home")?;
+    if dir.file_name().and_then(|n| n.to_str()) != Some("rshell")
+        || !home.is_absolute()
+        || !owned_dir(home)
+        || !absent(path)
+        || !absent(&home.join("win11-start-menu"))
+    {
+        return Err("not an unoccupied owned state home".into());
+    }
+    if !absent(dir) && !private_dir(dir) {
+        return Err("primary state directory is not private".into());
+    }
+    Ok(())
+}
+
+fn create_recent(path: &Path, id: &str) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::{
+        io::Write,
+        os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    };
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    virgin_state(path)?;
+    let dir = path.parent().ok_or("state has no parent")?;
+    if absent(dir) {
+        fs::DirBuilder::new().mode(0o700).create(dir)?;
+    }
+    if !private_dir(dir) {
+        return Err("primary state directory is not private".into());
+    }
+    let before = fs::symlink_metadata(dir)?;
+    let temp = dir.join(format!(
+        ".classic-first-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
+    let result = (|| -> Result<()> {
+        let mut state = classic_defaults();
+        state.record_launch(id);
+        serde_json::to_writer_pretty(&mut file, &state)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        virgin_state(path)?;
+        let after = fs::symlink_metadata(dir)?;
+        if before.dev() != after.dev() || before.ino() != after.ino() {
+            return Err("state directory changed before publication".into());
+        }
+        // A hard link publishes a fully written same-directory inode and
+        // fails atomically if another writer created the state meanwhile.
+        fs::hard_link(&temp, path)?;
+        Ok(())
+    })();
+    let cleanup = fs::remove_file(&temp);
+    result?;
+    cleanup?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+// The launcher IPC lock excludes simultaneous stock/native daemons. Re-read the
+// current file for each launch and fail closed on replacements during the write.
+fn persist_recent(path: &Path, id: &str) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path.parent().ok_or("state has no parent")?;
+    if !owned_dir(parent) {
+        return Err("state parent is not an owned canonical directory".into());
+    }
+    let dir = fs::symlink_metadata(parent)?;
+    let (mut value, meta) = read_classic_document(path)?;
+    if meta.nlink() != 1 || meta.mode() & 0o222 == 0 || meta.mode() & 0o022 != 0 {
+        return Err("managed state cannot be updated".into());
+    }
+    let mut validated: state::State = serde_json::from_value(value.clone())?;
+    if validated.version != 3 {
+        return Err("older or unknown state cannot be updated".into());
+    }
+    validated.record_launch(id);
+    value["recent"] = serde_json::to_value(validated.recent)?;
+    let mut bytes = serde_json::to_vec_pretty(&value)?;
+    bytes.push(b'\n');
+    if bytes.len() as u64 > MAX_STATE {
+        return Err("updated state exceeds the size limit".into());
+    }
+    let temp = parent.join(format!(
+        ".classic-recent-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(meta.mode() & 0o700)
+        .open(&temp)?;
+    let result = (|| -> Result<()> {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        let same_identity =
+            |a: &fs::Metadata, b: &fs::Metadata| a.dev() == b.dev() && a.ino() == b.ino();
+        let latest = fs::symlink_metadata(path)?;
+        if !owned_dir(parent)
+            || !same_identity(&dir, &fs::symlink_metadata(parent)?)
+            || !same_identity(&meta, &latest)
+            || meta.ctime() != latest.ctime()
+            || meta.ctime_nsec() != latest.ctime_nsec()
+            || latest.nlink() != 1
+        {
+            return Err("state changed while updating launch history".into());
+        }
+        fs::rename(&temp, path)?;
+        fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 fn authorized(app: &apps::AppEntry, bin: &Path) -> bool {
-    let Some(program) = app.exec.first().map(Path::new) else { return false };
-    !app.terminal && app.working_dir.is_none() && program.parent() == Some(bin)
+    let Some(program) = app.exec.first().map(Path::new) else {
+        return false;
+    };
+    !app.terminal
+        && app.working_dir.is_none()
+        && program.parent() == Some(bin)
         && private_file(program, 1024 * 1024)
-        && fs::symlink_metadata(program).is_ok_and(|m| m.mode() & 0o7000 == 0 && m.mode() & 0o100 != 0)
+        && fs::symlink_metadata(program)
+            .is_ok_and(|m| m.mode() & 0o7000 == 0 && m.mode() & 0o100 != 0)
 }
 
 #[cfg(test)]
@@ -344,10 +645,13 @@ mod tests {
     #[test]
     fn session_catalog_uses_shared_search_and_volatile_history() -> Result<()> {
         let entry = |id: &str, name: &str| apps::AppEntry {
-            id: id.into(), name: name.into(), exec: vec!["/not-executed-by-construction".into()],
+            id: id.into(),
+            name: name.into(),
+            exec: vec!["/not-executed-by-construction".into()],
             ..Default::default()
         };
-        let mut catalog = Catalog::session_catalog(vec![entry("writer", "Writer"), entry("report", "Report")])?;
+        let mut catalog =
+            Catalog::session_catalog(vec![entry("writer", "Writer"), entry("report", "Report")])?;
         assert!(matches!(catalog.launch_mode, LaunchMode::Session));
         assert_eq!(catalog.label(), Some("Writer"));
         catalog.update("rep");
@@ -366,7 +670,9 @@ mod tests {
             ..Default::default()
         };
         let mut cat = Catalog::fixture(vec![app], Vec::new());
-        cat.launch_mode = LaunchMode::ClassicLab { root: PathBuf::from("/tmp") };
+        cat.launch_mode = LaunchMode::ClassicLab {
+            root: PathBuf::from("/tmp"),
+        };
         assert!(!cat.launch_index(1).unwrap());
         assert!(cat.launch_index(0).is_err());
         cat.apps[0].exec = vec!["/bin/false".into()];
@@ -376,14 +682,114 @@ mod tests {
 
     #[test]
     fn classic_corrupt_state_is_not_recovered_or_written() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("rshell-classic-read-state-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("rshell-classic-read-state-{}", std::process::id()));
         fs::create_dir(&dir)?;
         let result = (|| {
             let path = dir.join("start-menu.json");
             fs::write(&path, "broken")?;
-            assert!(classic_state(&path).is_err());
+            assert!(read_classic_state(&path).is_err());
             assert_eq!(fs::read(&path)?, b"broken");
             assert_eq!(fs::read_dir(&dir)?.count(), 1);
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        result
+    }
+
+    #[test]
+    fn compatible_recent_preserves_pins_and_unknown_fields() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("rshell-recent-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let result = (|| {
+            let path = dir.join("start-menu.json");
+            let input = serde_json::json!({"version":3,"pinned":["a",{"name":"g","apps":["b","c"],"extra":1}],
+                "recent":["x","a"],"unknown":{"preserve":true}});
+            fs::write(&path, serde_json::to_vec(&input)?)?;
+            persist_recent(&path, "a")?;
+            let (mut output, _) = read_classic_document(&path)?;
+            let (stock_type, _) = read_classic_state(&path)?;
+            assert_eq!(stock_type.recent, ["a", "x"]);
+            output["recent"] = input["recent"].clone();
+            assert_eq!(input, output);
+            assert_eq!(fs::read_dir(&dir)?.count(), 1);
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        result
+    }
+
+    #[test]
+    fn recent_refuses_incompatible_hardlinked_readonly_and_symlink_state() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("rshell-refuse-recent-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let result = (|| {
+            let file = dir.join("state");
+            for raw in [
+                r#"{"version":4,"pinned":[],"recent":[]}"#,
+                "{",
+                r#"{"version":2,"pinned":[],"recent":[]}"#,
+            ] {
+                fs::write(&file, raw)?;
+                assert!(persist_recent(&file, "a").is_err());
+                assert_eq!(fs::read_to_string(&file)?, raw);
+            }
+            let valid = r#"{"version":3,"pinned":[],"recent":[]}"#;
+            fs::write(&file, valid)?;
+            let link = dir.join("link");
+            symlink(&file, &link)?;
+            assert!(persist_recent(&link, "a").is_err());
+            fs::remove_file(&link)?;
+            fs::hard_link(&file, &link)?;
+            assert!(persist_recent(&file, "a").is_err());
+            fs::remove_file(&link)?;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o400))?;
+            assert!(persist_recent(&file, "a").is_err());
+            assert_eq!(fs::read_to_string(&file)?, valid);
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        result
+    }
+
+    #[test]
+    fn first_launch_creates_stock_state_and_later_launch_merges_recent() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("rshell-first-state-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let result = (|| {
+            let path = dir.join("rshell/start-menu.json");
+            create_recent(&path, "a")?;
+            assert!(create_recent(&path, "raced").is_err());
+            assert_eq!(read_classic_state(&path)?.0.recent, ["a"]);
+            persist_recent(&path, "b")?;
+            let (reopened, _) = read_classic_state(&path)?;
+            assert_eq!(reopened.recent, ["b", "a"]);
+            assert_eq!(reopened.pinned, classic_defaults().pinned);
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        result
+    }
+
+    #[test]
+    fn first_launch_refuses_legacy_and_dangling_primary_links() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("rshell-first-refuse-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let result = (|| {
+            let path = dir.join("rshell/start-menu.json");
+            let legacy = dir.join("win11-start-menu");
+            fs::create_dir(&legacy)?;
+            fs::write(legacy.join("state.json"), "old")?;
+            assert!(create_recent(&path, "a").is_err());
+            assert_eq!(fs::read(legacy.join("state.json"))?, b"old");
+            fs::remove_dir_all(legacy)?;
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(path.parent().unwrap())?;
+            symlink(dir.join("missing"), &path)?;
+            assert!(create_recent(&path, "a").is_err());
+            assert!(fs::symlink_metadata(&path)?.file_type().is_symlink());
             Ok(())
         })();
         let _ = fs::remove_dir_all(&dir);
@@ -398,7 +804,10 @@ mod tests {
             let path = dir.join("fixture");
             fs::write(&path, "fixture")?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
-            let mut app = apps::AppEntry { exec: vec![path.display().to_string()], ..Default::default() };
+            let mut app = apps::AppEntry {
+                exec: vec![path.display().to_string()],
+                ..Default::default()
+            };
             assert!(authorized(&app, &dir));
             app.terminal = true;
             assert!(!authorized(&app, &dir));

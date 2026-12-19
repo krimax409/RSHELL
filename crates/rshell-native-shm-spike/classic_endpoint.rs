@@ -22,6 +22,7 @@ pub(crate) struct Endpoint {
     pub catalog: Catalog,
     pub settings: BarSettings,
     pub menu: MenuSettings,
+    pub config_home: Option<PathBuf>,
     pub lab: bool,
 }
 
@@ -32,14 +33,36 @@ pub(crate) struct MenuSettings {
     pub user: String,
 }
 impl MenuSettings {
-    fn load(config: Option<&Path>) -> Self {
+    pub fn load(config: Option<&Path>) -> Self {
         let json = config.and_then(|home| {
             let path = home.join("rshell/start-menu.json");
-            let info = fs::symlink_metadata(&path).ok()?;
-            if !info.is_file() || info.len() > 256 * 1024 {
+            use std::{io::Read, os::unix::fs::OpenOptionsExt};
+            let resolved = path.canonicalize().ok()?;
+            let managed_store = resolved.starts_with("/nix/store");
+            // SAFETY: geteuid has no inputs or side effects.
+            let user = unsafe { libc::geteuid() };
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+                .open(resolved)
+                .ok()?;
+            let info = file.metadata().ok()?;
+            // Follow intentionally managed config links, but read only a bounded
+            // regular file from this user or a system owner, never a FIFO/device.
+            if !info.is_file()
+                || (![0, user].contains(&info.uid())
+                    && !(managed_store && info.mode() & 0o222 == 0))
+                || info.mode() & 0o022 != 0
+                || info.len() > 256 * 1024
+            {
                 return None;
             }
-            serde_json::from_slice::<serde_json::Value>(&fs::read(path).ok()?).ok()
+            let mut bytes = Vec::new();
+            file.take(256 * 1024 + 1).read_to_end(&mut bytes).ok()?;
+            if bytes.len() > 256 * 1024 {
+                return None;
+            }
+            serde_json::from_slice::<serde_json::Value>(&bytes).ok()
         });
         let value = |key| {
             json.as_ref()
@@ -112,7 +135,7 @@ impl Endpoint {
         let session = Session::open()?;
         let bar = ClassicBarData::live(&session)?;
         let bus = session_bus(&session.runtime)?;
-        let ipc = Ipc::bind(&session)?;
+        let ipc = Ipc::bind_verified_runtime(&session.runtime, &session.display, true)?;
         let config = env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
@@ -127,11 +150,12 @@ impl Endpoint {
             catalog,
             settings,
             menu,
+            config_home: config,
             lab: false,
         })
     }
 
-    pub fn lab() -> Result<Self> {
+    pub(crate) fn lab_connection() -> Result<(PathBuf, PathBuf, String, UnixStream, UnixStream)> {
         // This entry uses only the existing hosted fixture and never accepts a real
         // login runtime or unverified external peers, even if run with user env.
         if env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
@@ -170,13 +194,18 @@ impl Endpoint {
             uid,
         )?;
         let bus = lab_peer(&runtime.join("bus"), "RSHELL_CLASSIC_LAB_DBUS_PID", uid)?;
+        Ok((root, runtime, display, wayland, bus))
+    }
+
+    pub fn lab() -> Result<Self> {
+        let (root, runtime, display, wayland, bus) = Self::lab_connection()?;
         let pid = env::var("RSHELL_CLASSIC_LAB_HYPR_PID")?.parse()?;
         let bar = ClassicBarData::lab(&runtime, pid)?;
         let catalog = Catalog::from_classic_lab(&root, &display)?;
         let config = root.join("config");
         let settings = BarSettings::from_config_home(&config);
         let menu = MenuSettings::load(Some(&config));
-        let ipc = Ipc::bind_verified_runtime(&runtime, &display)?;
+        let ipc = Ipc::bind_verified_runtime(&runtime, &display, true)?;
         Ok(Self {
             wayland,
             bus,
@@ -185,6 +214,7 @@ impl Endpoint {
             catalog,
             settings,
             menu,
+            config_home: Some(config),
             lab: true,
         })
     }

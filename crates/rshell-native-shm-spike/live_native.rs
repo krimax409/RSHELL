@@ -134,21 +134,22 @@ impl Session {
 /// Compatible with start-menu/src/ipc.rs: line command, 64-byte envelope,
 /// identical socket/flock names, and an ACK only after enqueue.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Command { Show, Toggle, Hide, Peek, Quit }
+pub(crate) enum Command { Show, Toggle, Hide, Peek, Quit, Reload }
 
 impl Command {
     pub(crate) fn parse(line: &[u8]) -> Option<Self> {
         match std::str::from_utf8(line).ok()?.trim() {
             "show" => Some(Self::Show), "toggle" => Some(Self::Toggle),
             "hide" => Some(Self::Hide), "peek" => Some(Self::Peek), "quit" => Some(Self::Quit),
+            "reload" => Some(Self::Reload),
             _ => None,
         }
     }
 
-    fn as_bytes(self) -> &'static [u8] {
+    pub(crate) fn as_bytes(self) -> &'static [u8] {
         match self {
             Self::Show => b"show", Self::Toggle => b"toggle", Self::Hide => b"hide",
-            Self::Peek => b"peek", Self::Quit => b"quit",
+            Self::Peek => b"peek", Self::Quit => b"quit", Self::Reload => b"reload",
         }
     }
 }
@@ -171,7 +172,7 @@ impl Drop for Ipc {
     }
 }
 
-fn handle_ipc(mut stream: UnixStream, sender: &UnixDatagram, quit_ack: &Mutex<()>, uid: u32) -> io::Result<()> {
+fn handle_ipc(mut stream: UnixStream, sender: &UnixDatagram, quit_ack: &Mutex<()>, uid: u32, classic: bool) -> io::Result<()> {
     if peer_credentials(&stream)?.uid != uid {
         return Ok(());
     }
@@ -186,7 +187,7 @@ fn handle_ipc(mut stream: UnixStream, sender: &UnixDatagram, quit_ack: &Mutex<()
         if amount == 0 { return Ok(()); }
         let end = used + amount;
         if let Some(newline) = line[used..end].iter().position(|byte| *byte == b'\n') {
-            if let Some(cmd) = Command::parse(&line[..used + newline]) {
+            if let Some(cmd) = Command::parse(&line[..used + newline]).filter(|cmd| classic || *cmd != Command::Reload) {
                 // Do not let Quit tear down this ACK before the thread writes it.
                 let _ack = (cmd == Command::Quit).then(|| quit_ack.lock().unwrap_or_else(|e| e.into_inner()));
                 sender.send(cmd.as_bytes())?;
@@ -206,11 +207,11 @@ impl Ipc {
     }
 
     pub(crate) fn bind(session: &Session) -> Result<Self> {
-        Self::bind_verified_runtime(&session.runtime, &session.display)
+        Self::bind_verified_runtime(&session.runtime, &session.display, false)
     }
 
     /// The caller must first authenticate the compositor for its specific live/lab mode.
-    pub(crate) fn bind_verified_runtime(runtime: &Path, display: &str) -> Result<Self> {
+    pub(crate) fn bind_verified_runtime(runtime: &Path, display: &str, classic: bool) -> Result<Self> {
         let uid = regular_session_uid()?;
         validate_dir(runtime, uid, true)?;
         if !display_name(display) {
@@ -245,7 +246,7 @@ impl Ipc {
         std::thread::Builder::new().name("native-live-ipc".into()).spawn(move || {
             loop {
                 match listener.accept() {
-                    Ok((client, _)) => { let _ = handle_ipc(client, &sender, &quit_ack, uid); }
+                    Ok((client, _)) => { let _ = handle_ipc(client, &sender, &quit_ack, uid, classic); }
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                     Err(err) => { eprintln!("native live IPC listener: {err}"); break; }
                 }
@@ -275,7 +276,31 @@ mod tests {
         assert_eq!(Command::parse(b"peek"), Some(Command::Peek));
         assert_eq!(Command::parse(b"hide"), Some(Command::Hide));
         assert_eq!(Command::parse(b"show"), Some(Command::Show));
-        assert_eq!(Command::parse(b"reload"), None);
+        assert_eq!(Command::parse(b"reload"), Some(Command::Reload));
+        assert_eq!(Command::Reload.as_bytes(), b"reload");
         assert_eq!(Command::parse(b"show extra"), None);
     }
+}
+
+/// Check a preexisting lock without creating a socket, truncating a file or
+/// stealing ownership. The caller has already authenticated its runtime.
+pub(crate) fn startup_in_progress(path: &Path) -> io::Result<bool> {
+    let lock = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path.with_extension("lock")) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let meta = lock.metadata()?;
+    // SAFETY: Linux uid getters take no pointers.
+    let uid = unsafe { libc::geteuid() };
+    if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o077 != 0 || meta.nlink() != 1 {
+        return Err(io::Error::other("not an owned private RSHELL IPC lock"));
+    }
+    // SAFETY: lock remains alive for this nonblocking call and is dropped immediately.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(false);
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::WouldBlock { Ok(true) } else { Err(error) }
 }

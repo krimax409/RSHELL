@@ -1,5 +1,5 @@
 {
-  description = "RSHELL: lightweight Rust desktop shell pieces (GPUI Fast) for Hyprland";
+  description = "RSHELL: lightweight Rust desktop shell pieces for Hyprland";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -46,7 +46,7 @@
         ];
       };
 
-      start-menu = rustPlatform.buildRustPackage {
+      gpui = rustPlatform.buildRustPackage {
         pname = "start-menu";
         version = "0.1.0";
         inherit src;
@@ -65,7 +65,7 @@
         '';
         meta.mainProgram = "start-menu";
       };
-      # Explicit test package, never selected by a default profile or service.
+      # Separate Cargo lock: the native build never vendors GPUI.
       native-test = rustPlatform.buildRustPackage {
         pname = "rshell-native-test";
         version = "0.1.0";
@@ -82,8 +82,14 @@
     in
     {
       packages.${system} = {
-        default = start-menu;
-        inherit native-test;
+        default = native-test.overrideAttrs (old: {
+          pname = "start-menu";
+          postInstall = (old.postInstall or "") + ''
+            ln -s rshell-native-shm-spike "$out/bin/start-menu"
+          '';
+          meta = old.meta // { mainProgram = "start-menu"; };
+        });
+        inherit native-test gpui;
       };
 
       devShells.${system} =

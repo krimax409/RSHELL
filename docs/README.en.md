@@ -18,6 +18,11 @@
 
 ## Quick start
 
+Native Classic is the default Nix package. It draws on the CPU and uses
+Wayland `wl_shm` without GPUI/WGPU in its default runtime closure. Explicitly
+select `#gpui` for the previous renderer after quitting the current daemon.
+See [what differs](native-classic.md) and the [paired lab](https://github.com/krimax409/RSHELL/actions/workflows/classic-parity.yml).
+
 You'll need **Hyprland on x86_64 Linux**, Git, and Nix with `nix-command` and `flakes` enabled.
 Run these commands from a terminal in your Hyprland session:
 
@@ -91,7 +96,8 @@ controls use Hyprland 0.57's Lua API.
 
 ## Development
 
-Built with Rust, [GPUI Fast](https://github.com/longbridge/gpui-fast) and
+Built with Rust and native Wayland by default. [GPUI Fast](https://github.com/longbridge/gpui-fast)
+remains an explicit opt-in. Both use
 `wlr-layer-shell`. The [RhinE](https://github.com/ericzhang12111-cell/RhinE)
 influence shows in the Geist Mono typography, fine rules and single orange selection marker.
 

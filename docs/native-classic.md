@@ -1,18 +1,20 @@
-# Opt-in native Classic checkpoint
+# Native Classic and the default package
 
-The default Nix package, `start-menu daemon`, and the old native measurement
-prototype are unchanged as entry points. This branch carries the Wayland
-WouldBlock fix from #9. Do not equate the old one-row START/SEARCH prototype,
-its numbers, or the user's desktop screenshot with Classic.
+The default Nix package's `start-menu daemon` entry point is Native Classic.
+The original GPUI package stays available as `#gpui`, without an implicit
+runtime fallback, and `#native-test` still provides the direct test binary.
+Use `start-menu quit` before changing renderer. Do not equate the old
+one-row START/SEARCH prototype or its numbers with Classic.
 
 `rshell-native-shm-spike --classic-lab` uses only the existing hosted CI
 fixture. The private Sway compositor, mock Hyprland query socket, and real
 private D-Bus connections must have the expected kernel peers. The catalog
 accepts only the known harmless private fixture's literal `/bin/true` entries.
-The ordinary RSHELL CLI controls both IPC sockets in the comparison. The
-private fixture is not accepted by `--live-classic`, which uses the existing
-authenticated live Hyprland path and never replaces an existing owner.
-This draft is not an installation recommendation.
+The comparison exercises each package's ordinary CLI routing. Native uses
+its explicit hosted fixture option in CI, not a bypass of the live guard.
+The live path authenticates Hyprland and never evicts an existing owner.
+The installed lab option is for the hosted CI fixture only, not for launching
+on a desktop.
 
 The bar is a per-output top layer with an invisible 2-logical-pixel edge.
 With auto-hide enabled, entering that edge reveals the bar without an
@@ -42,8 +44,10 @@ Wayland grab serial from a different surface or an old input event, so the
 first context path is pointer-only. Open/action confirmations are local to
 the authenticated session; the CI lane cannot invoke desktop power/control
 commands.
-An opt-in Classic launch reads existing state without recovery or mutation;
-pin changes and launch history are session-local at this checkpoint.
+Classic reads existing state conservatively. It preserves compatible
+pinned data and updates compatible writable recent history without rewriting
+unrecognised, corrupted, or managed state. Pin edits are still session-local
+or available in GPUI, not claimed as native persistent drag/reorder.
 Do not claim complete Classic parity: context/overflow keyboard grabbing and
 submenu parity, tray-name fallback edge cases, writable
 drag/reorder/rename, IME/compose, live preview and hotplug/lifecycle edges

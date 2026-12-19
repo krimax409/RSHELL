@@ -17,6 +17,7 @@ use std::borrow::Cow;
 const PANEL: Rect = Rect::new(0., 0., 640., 720.);
 const HOME: Rect = Rect::new(1., 99., 638., 564.);
 const SEARCH_LIST: Rect = Rect::new(33., 113., 272., 534.);
+const SEARCH_FIELD: Rect = Rect::new(33., 53., 574., 46.);
 const CARD: Rect = Rect::new(319., 113., 288., 534.);
 const FOLDER_TOP: f32 = 100.;
 const FOLDER_TILE_TOP: f32 = FOLDER_TOP + 81.;
@@ -29,6 +30,7 @@ pub(crate) enum MenuHit {
     Power,
     Expand,
     DismissFolder,
+    SearchField,
 }
 #[derive(Clone, Copy)]
 pub(crate) struct MenuStyle<'a> {
@@ -360,7 +362,7 @@ fn band(
         1.2,
     );
 
-    let search = Rect::new(33., 53., 574., 46.);
+    let search = SEARCH_FIELD;
     c.fill(search, [0, 0, 0, 58]);
     c.frame(search, 1., ACCENT);
     glow(c, FOCUS_RULE, style.visual.pulse());
@@ -368,7 +370,11 @@ fn band(
         c,
         Rect::new(45., 66.5, 19., 19.),
         "icons/search.svg",
-        ACCENT,
+        if menu.query().is_empty() {
+            INK2
+        } else {
+            ACCENT
+        },
     );
     let count = if menu.query().is_empty() {
         catalog.entries().len()
@@ -378,11 +384,6 @@ fn band(
     let count = format!("{count:02}");
     let cw = p.measure(c, &count, 9., Weight::Regular, 1.1);
     let count_rect = Rect::new(595. - cw, 53., cw, 46.);
-    let text = if menu.query().is_empty() {
-        "Поиск приложений"
-    } else {
-        bounded(menu.query())
-    };
     let field = Rect::new(75., 53., count_rect.x - 91., 46.);
     let clip = c.clip;
     c.clip = clip.intersection(field);
@@ -390,10 +391,10 @@ fn band(
         c,
         field,
         Align::Left,
-        text,
+        bounded(menu.query()),
         15.,
         Weight::Regular,
-        if menu.query().is_empty() { INK2 } else { INK },
+        INK,
         0.,
     );
     c.clip = clip;
@@ -401,17 +402,19 @@ fn band(
         let x = (field.x + advance).min(field.right() - 1.);
         c.fill(Rect::new(x, 67., 1., 18.), INK);
     }
-    label(
-        p,
-        c,
-        count_rect,
-        Align::Right,
-        &count,
-        9.,
-        Weight::Regular,
-        INK2,
-        1.1,
-    );
+    if !menu.query().is_empty() {
+        label(
+            p,
+            c,
+            count_rect,
+            Align::Right,
+            &count,
+            9.,
+            Weight::Regular,
+            INK2,
+            1.1,
+        );
+    }
 }
 
 fn footer(p: &mut Painter, c: &mut Canvas, style: &MenuStyle<'_>, hits: &mut Vec<(Rect, MenuHit)>) {
@@ -1094,6 +1097,9 @@ pub(crate) fn paint(
     c.fill(PANEL, ground(style.opacity));
     c.frame(PANEL, 1., STRONG);
     band(p, c, menu, catalog, &style);
+    if !matches!(menu.view(), View::Folder(_)) {
+        hit(&mut hits, c, SEARCH_FIELD, MenuHit::SearchField);
+    }
     match menu.view() {
         View::Search => search(p, c, menu, catalog, scroll, &style, &mut hits),
         View::Home => home(p, c, menu, catalog, scroll, &style, &mut hits),
@@ -1144,6 +1150,37 @@ mod tests {
             opacity: 0.78,
             caret: false,
             visual: Visual::default(),
+        }
+    }
+
+    #[test]
+    fn empty_search_is_blank_except_for_a_solid_opt_in_caret() {
+        let catalog = fixture();
+        let menu = ClassicMenu::new(&catalog);
+        let render = |caret| {
+            let mut data = vec![0; 640 * 720 * 4];
+            let mut canvas = Canvas::new(&mut data, 640, 720, 640., 720.).unwrap();
+            let hits = paint(
+                &mut Painter::new(),
+                &mut canvas,
+                &menu,
+                &catalog,
+                &ScrollState::default(),
+                MenuStyle { caret, ..style() },
+            );
+            assert!(hits.contains(&(SEARCH_FIELD, MenuHit::SearchField)));
+            data
+        };
+        let empty = render(false);
+        let clicked = render(true);
+        assert_eq!(clicked, render(true));
+        let pixel = |x: usize, y: usize| (y * 640 + x) * 4;
+        for y in 67..85 {
+            for x in 75..595 {
+                let i = pixel(x, y);
+                assert_eq!(&empty[i..i + 4], &empty[pixel(76, y)..pixel(76, y) + 4]);
+                assert_eq!(empty[i..i + 4] != clicked[i..i + 4], x == 75);
+            }
         }
     }
 

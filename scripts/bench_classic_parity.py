@@ -441,6 +441,56 @@ def is_native(arm):
     return arm == "native" or arm in NATIVE_AB_ROLES
 
 
+SEARCH_FRAME = re.compile(r"^classic-search-frame query_empty=(true|false) caret=(true|false)$", re.M)
+MENU_COMMITS = re.compile(r"^classic-motion-frame t_ns=(\d+) surface=menu ", re.M)
+NATIVE_COMMITS = re.compile(r"^classic-motion-frame t_ns=(\d+) surface=\S+ ", re.M)
+
+
+def check_quiet_search(lab, pointer, move, region, field_click, timeout=1.35):
+    """Test actual empty autofocus and click; preserve crops and commit receipts."""
+    trace = lab.directory / "daemon.log"
+
+    def read_trace():
+        return trace.read_text(errors="replace")
+
+    def snapshot(name):
+        encoded = lab.run("grim", "-g", region["field"], "-", capture_output=True).stdout
+        (lab.directory / ("quiet-search-" + name + ".png")).write_bytes(encoded)
+        return decode_png(encoded)
+
+    lab.wait("native empty autofocus lacks a caret",
+             lambda: SEARCH_FRAME.findall(read_trace())[-1:] == [("true", "false")])
+    time.sleep(.30)  # let the genuine opening motion settle first
+    empty = snapshot("empty")
+    before = bench.monotonic()
+    time.sleep(timeout)  # more than twice the former 530 ms blink interval
+    quiet = snapshot("settled")
+    after = bench.monotonic()
+    commits = sum(before <= int(t) <= after for t in MENU_COMMITS.findall(read_trace()))
+    if empty != quiet or commits:
+        raise RuntimeError("empty Classic search changed pixels or committed frames after settling")
+    move(*field_click)
+    pointer_command(pointer, ("click", "left"))
+    lab.wait("native displays a caret on explicit empty-field click",
+             lambda: SEARCH_FRAME.findall(read_trace())[-1:] == [("true", "true")])
+    observed(lab, region["field"], lambda rows: rows != quiet)
+    time.sleep(.20)  # pointer hover motion is intentional, caret animation is not
+    clicked = snapshot("clicked")
+    if clicked == quiet:
+        raise RuntimeError("explicit search click did not change the actual field pixels")
+    before_solid = bench.monotonic()
+    time.sleep(timeout)
+    solid = snapshot("solid")
+    after_solid = bench.monotonic()
+    solid_commits = sum(before_solid <= int(t) <= after_solid
+                        for t in MENU_COMMITS.findall(read_trace()))
+    if clicked != solid or solid_commits:
+        raise RuntimeError("explicit search caret did not remain still")
+    return {"quiet_window_ms": (after-before)/1e6,
+            "quiet_commits": commits, "solid_window_ms": (after_solid-before_solid)/1e6,
+            "solid_commits": solid_commits, "explicit_click_changed_pixels": True}
+
+
 def trial(args, arm, n, cfg):
     destination = args.out / f"block-{n:03}" / arm
     destination.mkdir(parents=True)
@@ -567,10 +617,26 @@ def trial(args, arm, n, cfg):
             if actual is None or any(actual[key] != value for key, value in expected_view.items()):
                 raise RuntimeError("actual native edge uses the wrong output's workspace or task list")
         result["visible_sample"] = bench_proc.sample(group, exe.pid)
+        if args.default_gate:
+            a = bench_proc.sample(group, exe.pid)
+            t0 = bench.monotonic()
+            time.sleep(args.idle_s)
+            t1 = bench.monotonic()
+            b = bench_proc.sample(group, exe.pid)
+            result["visible_idle"] = bench.phase_metrics(a, b, [a, b])
+            result["visible_idle"]["observed_seconds"] = (t1 - t0) / 1e9
         move(*click_at)
         pointer_command(pointer, ("click", "left"))
         observed(lab, region["menu-badge"], paper)
         state_artifacts(lab, "home", whole)
+        if args.default_gate and is_native(arm):
+            fx, fy, fw, fh = BASE_REGIONS["field"]
+            result["quiet_search"] = check_quiet_search(
+                lab, pointer, move, region, (x + fx + fw // 2, y + fy + fh // 2))
+            bench_input.key(lab, keys=["Escape", "Escape"])
+            hidden()
+            lab.run(*expand(cfg["toggle"], lab))
+            observed(lab, region["menu-badge"], paper)
         first_glyph, full_query = calibration(lab, region["field"])
         bench_input.key(lab, text="telegram")
         observed(lab, region["field"], full_query)
@@ -597,7 +663,7 @@ def trial(args, arm, n, cfg):
                     ev["action_ns"] = bench.monotonic()
                     if lane == "START":
                         pointer_command(pointer, ("click", "left"))
-                        if args.native_ab and args.key_at_ms is not None:
+                        if is_native(arm) and (args.native_ab or args.default_gate) and args.key_at_ms is not None:
                             ev["click_delivery_ns"] = wait_actual_start(lab.directory / "daemon.log", ev["action_ns"])
                     elif lane == "F10":
                         bench_input.key(lab, keys=["F10"])
@@ -657,7 +723,15 @@ def trial(args, arm, n, cfg):
             bench.write_json(destination / "partial.json", result)
         # Do not let a cold hidden sample stand in for residency after fonts,
         # launcher, application icons and real SNI state were touched.
+        warm_before = bench.monotonic()
         result["warm_hidden"] = settled_hidden()
+        if args.default_gate and is_native(arm):
+            t1 = bench.monotonic()
+            # settled_hidden waits for the hidden screenshot before taking
+            # its PSS/CPU sample; only count the interior of the idle window.
+            t0 = max(warm_before, t1 - int(args.idle_s * 1e9)) + 100_000_000
+            trace = (lab.directory / "daemon.log").read_text(errors="replace")
+            result["hidden_commits"] = sum(t0 <= int(t) <= t1 for t in NATIVE_COMMITS.findall(trace))
         if is_native(arm):
             correlate_presentation(result, (lab.directory / "daemon.log").read_text(errors="replace"))
         bench.write_json(destination / "partial.json", result)
@@ -705,7 +779,7 @@ def summary(rows):
         summary["first_edge_submit_to_content_ms"] = bench.numeric_summary(
             (r["first_edge"]["capture_end_ns"] - r["first_edge"]["request_ns"]) / 1e6
             for r in rr if "first_edge" in r)
-        for phase in ("hidden", "warm_hidden"):
+        for phase in ("hidden", "warm_hidden", "visible_idle"):
             for k in ("pss_kib_median_sampled", "rss_kib_median_sampled", "cpu_tree_cores"):
                 summary[f"{phase}.{k}"] = bench.numeric_summary(r.get(phase, {}).get(k) for r in rr)
         for k in ("pss_kib", "rss_kib"):
@@ -840,6 +914,76 @@ def native_ab_metrics(rows, blocks, repeats, *, key_at_ms=None):
             "pass": all(v["pass"] for v in arms.values()), "arms": arms}
 
 
+
+def packaged_entry_smoke(args, cfg):
+    """Cold show, launcher-only daemon and reload on the guarded private bus."""
+    cli = cfg["launch"][0]
+    for mode in ("cold-show", "no-bar", "reload"):
+        destination = args.out / mode
+        destination.mkdir()
+        with open_lab(cli, size=(W, H), fixture="bar-worst", pointer=args.pointer,
+                      keyboard=args.keyboard, tray=args.tray, artifacts=destination,
+                      defer_daemon=True, output_scale=args.scale,
+                      bar={"autohide": True, "seconds": False}) as lab:
+            lab.env.update(native_lab_env(lab))
+            lab.env["RSHELL_CLASSIC_LAB_TRACE"] = "1"
+            # Inspect only this isolated Wayland client's actual layer requests.
+            if mode != "reload":
+                lab.env["WAYLAND_DEBUG"] = "client"
+            terminator = (cli, "quit", "--classic-lab")
+            lab.shutdown_argv = terminator
+            action = ("show",) if mode == "cold-show" else ("daemon",)
+            if mode == "no-bar":
+                action += ("--no-bar",)
+            lab.spawn("daemon", cli, *action, "--classic-lab")
+            lab.wait("native packaged IPC socket", lambda: is_socket(lab.ipc))
+            bar = rectangle(BASE_REGIONS["bar"])
+            field = rectangle(BASE_REGIONS["field"])
+            badge = rectangle(BASE_REGIONS["menu-badge"])
+            result = rectangle(BASE_REGIONS["result"])
+            trace = lab.directory / "daemon.log"
+
+            def start_visible(rows):
+                try:
+                    bench_input.paper_plate(rows, scale=args.scale)
+                    return True
+                except RuntimeError:
+                    return False
+
+            if mode == "reload":
+                observed(lab, bar, lambda rows: not start_visible(rows))
+                config = Path(lab.env["XDG_CONFIG_HOME"]) / "rshell/bar.json"
+                state = json.loads(config.read_text())
+                for autohide, seconds in ((False, True), (True, False)):
+                    state.update(autohide=autohide, seconds=seconds)
+                    config.write_text(json.dumps(state))
+                    lab.run(cli, "reload", "--classic-lab")
+                    expected = f"classic-settings-reload autohide={str(autohide).lower()} seconds={str(seconds).lower()}"
+                    lab.wait("native applied live bar settings", lambda: expected in trace.read_text())
+                    image = observed(lab, bar, lambda rows: start_visible(rows) != autohide)
+                    commit_png(lab, f"reload-autohide-{str(autohide).lower()}", image)
+            else:
+                if mode == "no-bar":
+                    pointer_command(lab.directory / "pointer.pipe", ("abs", str(W//2), str(H-1)))
+                    time.sleep(.20)
+                    observed(lab, bar, lambda rows: not start_visible(rows))
+                    lab.run(cli, "toggle", "--classic-lab")
+                observed(lab, badge, paper)
+                # Prove the first character worked, not just a later full query.
+                bench_input.key(lab, text="t")
+                lab.wait("native rendered first character",
+                         lambda: SEARCH_FRAME.findall(trace.read_text(errors="replace"))[-1:] ==
+                         [("false", "true")])
+                bench_input.key(lab, text="elegram")
+                commit_png(lab, "launcher-first-input", observed(lab, result, green))
+                if mode == "no-bar":
+                    log = trace.read_text(errors="replace")
+                    if '"rshell-bar"' in log or re.search(r"^classic-bar ", log, re.M):
+                        raise RuntimeError("launcher-only daemon created a bar layer")
+                    lab.capture(lab.directory / "launcher-only-field.png", field)
+        bench.write_json(destination/"result.json", {"mode": mode, "pass": True})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("config", "pointer", "keyboard", "tray", "out"):
@@ -857,6 +1001,9 @@ def main():
     mode.add_argument("--native-ab", action="store_true",
                       help="native control/candidate on one runner, strict present and candidate quiescence")
     parser.add_argument("--enforce-visual", action="store_true")
+    parser.add_argument("--default-entry-smoke", action="store_true")
+    parser.add_argument("--default-gate", action="store_true",
+                        help="require packaged CLI, actual presentation and quiet search")
     parser.add_argument("--sni-menu", action="store_true", help="actual private SNI right-click and first DBusMenu leaf")
     parser.add_argument("--sni-action", action="store_true", help="untimed actual private SNI NewIcon/Activate/restore")
     parser.add_argument("--min-stable-coverage", type=float, default=.98)
@@ -883,14 +1030,28 @@ def main():
         socket_name = profile.get("ready_socket", "")
         if socket_name and (socket_name in {".", ".."} or Path(socket_name).name != socket_name):
             parser.error("readiness socket must be a basename in the private runtime")
-    if any(is_native(role) and profile["launch"][1:] != ["--classic-lab"]
-           for role, profile in spec.items()):
-        parser.error("native arms must use exactly --classic-lab")
+    if args.default_gate:
+        if args.native_ab or args.reference_only or args.idle_s < 10:
+            parser.error("default gate requires GPUI/native crossover with at least 10 s idle")
+        n = spec["native"]
+        binary = n["launch"][0]
+        if (Path(binary).name != "start-menu"
+                or any(n[k] != [binary, verb, "--classic-lab"]
+                       for k, verb in (("launch", "daemon"), ("toggle", "toggle"), ("quit", "quit")))):
+            parser.error("test the same packaged start-menu binary on all candidate routes")
+    elif any(is_native(role) and profile["launch"][1:] != ["--classic-lab"]
+             for role, profile in spec.items()):
+        parser.error("native arms require --classic-lab")
     bench.hosted_only()
     icd = Path(os.environ.get("VK_DRIVER_FILES", ""))
     if not icd.is_absolute() or not icd.is_file() or not icd.match("lvp_icd*.json"):
         parser.error("set VK_DRIVER_FILES to the exact Lavapipe ICD")
     args.out.mkdir(parents=True, exist_ok=False)
+    if args.default_entry_smoke:
+        if not args.default_gate:
+            parser.error("entry smoke requires the packaged default gate")
+        packaged_entry_smoke(args, spec["native"])
+        return 0
     hashes = {k: bench.file_digest(p) for k, p in vars(args).items() if isinstance(p, Path) and p.is_file()}
     for role, profile in spec.items():
         for k in ("launch", "toggle", "quit"):
@@ -951,6 +1112,28 @@ def main():
         budget = native_budget(rows, args.blocks, args.repeats)
         bench.write_json(args.out/"budget.json", budget)
         budget_failure = not all(budget[key]["pass"] for key in ("hidden_pss_kib", "edge_p95_ms"))
+        if args.default_gate:
+            nrows = [r for r in rows if r["role"] == "native"]
+            starts = [e for r in nrows for e in r.get("events", []) if e["lane"] == "START"]
+            genuine = [(e["bar"]["present_ns"] - e["bar"]["wayland_enter_ns"])/1e6
+                       for e in starts if "present_ns" in e.get("bar", {})
+                       and "wayland_enter_ns" in e["bar"]]
+            edge = bench.numeric_summary(genuine)
+            gates = dict(default_dwell=all(r.get("edge_policy_ms") == 0 for r in nrows),
+                         edge=len(genuine) == args.blocks * args.repeats and edge["p95"] < 50,
+                         quiet_search=all("quiet_search" in r and r.get("hidden_commits") == 0 for r in nrows),
+                         visible_idle=all(r.get("visible_idle", {}).get("observed_seconds", 0) >= 10 for r in rows),
+                         input=all(sum(e["lane"] == lane and not e.get("miss")
+                                       for e in r.get("events", [])) == args.repeats
+                                   for r in rows for lane in ("START", "F10", "toggle")))
+            bench.write_json(args.out/"native-default.json", {
+                "pass": all(gates.values()), "gates": gates, "edge_ms": edge,
+                "idle_seconds_per_window": args.idle_s,
+                "quiet_search": [r.get("quiet_search") for r in nrows],
+                "native_hidden_commits": [r.get("hidden_commits") for r in nrows],
+                "exact_rgb_gate": all(r.get("passes_budget") is True for r in verdict),
+                "summary": summary(rows)})
+            budget_failure |= not all(gates.values())
         if budget_failure:
             print("Native hidden PSS or edge p95 budget not proved; see budget.json", flush=True)
     return int(any("error" in r or any("miss" in e for e in r.get("events", [])) for r in rows)

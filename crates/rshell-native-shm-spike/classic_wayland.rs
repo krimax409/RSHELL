@@ -60,7 +60,6 @@ const MAX_EDGE_DWELL_MS: u64 = 2_000;
 const HIDE: Duration = Duration::from_millis(450);
 const PEEK: Duration = Duration::from_millis(1600);
 const FOCUS_GRACE: Duration = Duration::from_millis(18);
-const CARET_BLINK: Duration = Duration::from_millis(530);
 const POPUP_PREPARE: Duration = Duration::from_millis(1400);
 const POPUP_LEAVE: Duration = Duration::from_millis(290);
 const MAX_OUTPUTS: usize = 8;
@@ -321,6 +320,27 @@ struct Output {
     animation: Animation,
     raster: Raster,
 }
+/// Output metadata without a layer surface for the explicitly barless daemon.
+struct BareOutput {
+    proxy: wl_output::WlOutput,
+    name: String,
+    integer_scale: u32,
+}
+
+fn menu_output<'a>(
+    bars: &'a BTreeMap<u32, Output>,
+    bare: Option<&'a BTreeMap<u32, BareOutput>>,
+    id: u32,
+) -> Option<(&'a wl_output::WlOutput, &'a str, u32)> {
+    if let Some(bare) = bare {
+        bare.get(&id)
+            .map(|o| (&o.proxy, o.name.as_str(), o.integer_scale))
+    } else {
+        bars.get(&id)
+            .map(|o| (&o.proxy, o.name.as_str(), o.integer_scale))
+    }
+}
+
 struct Menu {
     generation: u64,
     layer: Layer,
@@ -334,8 +354,7 @@ struct Menu {
     pending: u8,
     focused: bool,
     focus_loss: Option<Instant>,
-    caret: bool,
-    caret_due: Option<Instant>,
+    search_engaged: bool,
     dirty: bool,
     power: Option<PowerView>,
     animation: Animation,
@@ -613,6 +632,7 @@ struct Classic {
     popup: Option<BarPopup>,
     pending_popup: Option<PendingPopup>,
     outputs: BTreeMap<u32, Output>,
+    bare_outputs: Option<BTreeMap<u32, BareOutput>>,
     menu: Option<Menu>,
     generation: u64,
     frame_sequence: u64,
@@ -636,6 +656,7 @@ struct Classic {
     catalog: crate::native_catalog::Catalog,
     settings: BarSettings,
     menu_settings: crate::classic_endpoint::MenuSettings,
+    config_home: Option<std::path::PathBuf>,
     lab: bool,
     changed: bool,
     quitting: bool,
@@ -824,10 +845,26 @@ impl Classic {
         version: u32,
         qh: &QueueHandle<Self>,
     ) {
-        if self.outputs.len() >= MAX_OUTPUTS || version < 2 {
+        let (seen, count) = if let Some(bare) = &self.bare_outputs {
+            (bare.contains_key(&name), bare.len())
+        } else {
+            (self.outputs.contains_key(&name), self.outputs.len())
+        };
+        if seen || count >= MAX_OUTPUTS || version < 2 {
             return;
         }
         let proxy = registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, name);
+        if let Some(bare) = self.bare_outputs.as_mut() {
+            bare.insert(
+                name,
+                BareOutput {
+                    proxy,
+                    name: String::new(),
+                    integer_scale: 1,
+                },
+            );
+            return;
+        }
         let layer = self.layer(SurfaceId::Bar(name), Some(&proxy), true, "rshell-bar", qh);
         layer.surface.commit();
         self.outputs.insert(
@@ -847,6 +884,93 @@ impl Classic {
                 raster: Raster::default(),
             },
         );
+    }
+
+    fn remove_output(&mut self, id: u32) {
+        let known = self.bare_outputs.as_ref().map_or_else(
+            || self.outputs.contains_key(&id),
+            |bare| bare.contains_key(&id),
+        );
+        if !known {
+            return;
+        }
+        // Dismiss anchored children before destroying their layer surface.
+        if self.popup.as_ref().is_some_and(|p| p.output == id)
+            || self.pending_popup.as_ref().is_some_and(|p| p.output == id)
+        {
+            self.close_popup();
+        }
+        if self.menu.as_ref().is_some_and(|m| m.output == Some(id)) {
+            self.close_menu();
+        }
+        if self.last_bar == Some(id) {
+            self.last_bar = None;
+        }
+        let proxy = if let Some(bare) = &mut self.bare_outputs {
+            bare.remove(&id).map(|o| o.proxy)
+        } else {
+            self.outputs.remove(&id).map(|o| {
+                o.layer.destroy();
+                o.proxy
+            })
+        };
+        if let Some(proxy) = proxy.filter(|proxy| proxy.version() >= 3) {
+            proxy.release();
+        }
+    }
+
+    fn output_name_match(&self, name: &str) -> Option<u32> {
+        if let Some(bare) = &self.bare_outputs {
+            bare.iter()
+                .find_map(|(&id, o)| (o.name == name).then_some(id))
+        } else {
+            self.outputs
+                .iter()
+                .find_map(|(&id, o)| (o.name == name).then_some(id))
+        }
+    }
+
+    fn output_proxy_match(&self, proxy: &wl_output::WlOutput) -> Option<u32> {
+        if let Some(bare) = &self.bare_outputs {
+            bare.iter()
+                .find_map(|(&id, o)| (&o.proxy == proxy).then_some(id))
+        } else {
+            self.outputs
+                .iter()
+                .find_map(|(&id, o)| (&o.proxy == proxy).then_some(id))
+        }
+    }
+
+    fn apply_bar_zone(&mut self) {
+        let zone = if self.settings.autohide {
+            0
+        } else {
+            BAR_HEIGHT as i32
+        };
+        for o in self.outputs.values_mut() {
+            o.layer.role.set_exclusive_zone(zone);
+            o.layer.surface.commit();
+            o.dirty = true;
+        }
+    }
+
+    fn reload_settings(&mut self) {
+        let config = self.config_home.as_deref();
+        let settings = config.map_or_else(BarSettings::default, BarSettings::from_config_home);
+        let zone_changed = self.settings.autohide != settings.autohide;
+        self.settings = settings;
+        self.menu_settings = crate::classic_endpoint::MenuSettings::load(config);
+        if zone_changed {
+            self.apply_bar_zone();
+        }
+        self.clock = None;
+        self.changed = true;
+        if self.lab {
+            println!(
+                "classic-settings-reload autohide={} seconds={}",
+                self.settings.autohide, self.settings.seconds,
+            );
+        }
     }
 
     fn close_menu(&mut self) {
@@ -879,13 +1003,11 @@ impl Classic {
                 .monitors
                 .iter()
                 .find(|monitor| monitor.focused)?;
-            self.outputs
-                .iter()
-                .find_map(|(&id, out)| (out.name == focused.name).then_some(id))
+            self.output_name_match(&focused.name)
         });
         let output_proxy = output
-            .and_then(|id| self.outputs.get(&id))
-            .map(|o| &o.proxy);
+            .and_then(|id| menu_output(&self.outputs, self.bare_outputs.as_ref(), id))
+            .map(|(proxy, _, _)| proxy);
         let layer = self.layer(
             SurfaceId::Menu(generation),
             output_proxy,
@@ -919,8 +1041,7 @@ impl Classic {
             pending: 0,
             focused: false,
             focus_loss: None,
-            caret: true,
-            caret_due: None,
+            search_engaged: false,
             dirty: true,
             power: None,
             animation: Animation::default(),
@@ -1063,8 +1184,8 @@ impl Classic {
     fn keyboard_departed(&mut self) {
         if let Some(m) = self.menu.as_mut().filter(|m| m.focused) {
             m.focused = false;
+            m.dirty |= m.search_engaged;
             m.focus_loss = Some(Instant::now() + FOCUS_GRACE);
-            m.caret_due = None;
         }
         self.repeat = None;
     }
@@ -1120,9 +1241,8 @@ impl Classic {
             }
             return;
         }
-        m.caret = true;
-        m.caret_due = Some(Instant::now() + CARET_BLINK);
         let action = m.state.key(&self.catalog, key);
+        m.search_engaged |= !m.state.query().is_empty();
         if let Some(target) = m.state.take_scroll_target() {
             m.scroll.apply(&m.state, target);
         }
@@ -1249,6 +1369,7 @@ impl Classic {
                     Some(MenuHit::Expand) => {
                         m.state.toggle_pins_expanded(&self.catalog);
                     }
+                    Some(MenuHit::SearchField) => m.search_engaged = true,
                     Some(MenuHit::Power) => m.power = Some(PowerView::Actions),
                     _ => {}
                 }
@@ -1484,16 +1605,7 @@ impl Classic {
                 match action {
                     SettingsAction::Autohide => {
                         self.settings.autohide = !self.settings.autohide;
-                        let zone = if self.settings.autohide {
-                            0
-                        } else {
-                            BAR_HEIGHT as i32
-                        };
-                        for o in self.outputs.values_mut() {
-                            o.layer.role.set_exclusive_zone(zone);
-                            o.layer.surface.commit();
-                            o.dirty = true;
-                        }
+                        self.apply_bar_zone();
                     }
                     SettingsAction::Seconds => {
                         self.settings.seconds = !self.settings.seconds;
@@ -1794,13 +1906,6 @@ impl Classic {
                 self.input_key(key);
             }
         }
-        if let Some(m) = &mut self.menu
-            && m.caret_due.is_some_and(|at| at <= now)
-        {
-            m.caret = !m.caret;
-            m.caret_due = m.focused.then_some(now + CARET_BLINK);
-            m.dirty = true;
-        }
         let source = self.data.snapshot();
         if self.peek_until.is_some_and(|end| end <= now) {
             self.peek_until = None;
@@ -1862,7 +1967,6 @@ impl Classic {
             .chain(self.peek_until)
             .chain(self.clock.as_ref().map(|(_, d)| *d))
             .chain(self.menu.as_ref().and_then(|m| m.focus_loss))
-            .chain(self.menu.as_ref().and_then(|m| m.caret_due))
             .chain(self.repeat.map(|(_, at, _)| at))
             .chain(self.popup.as_ref().and_then(|p| p.timing.deadline()))
             .chain(self.pending_popup.as_ref().map(|p| p.expire))
@@ -2077,16 +2181,17 @@ impl Classic {
         }
         if let Some(m) = self.menu.as_mut().filter(|m| menu_ready(m)) {
             let (w, h) = (m.layer.width, m.layer.height);
-            let Some(place) =
-                MenuPlacement::fit(w, h, self.menu_settings.scale, self.settings.autohide)
+            let obstructing_bar = self.bare_outputs.is_none() && self.settings.autohide;
+            let Some(place) = MenuPlacement::fit(w, h, self.menu_settings.scale, obstructing_bar)
             else {
                 return Err("Classic menu cannot fit the configured output".into());
             };
             let surface_id = SurfaceId::Menu(m.generation);
             let (x, y, pw, ph) = place.surface_box();
-            let output = m.output.and_then(|id| self.outputs.get(&id));
-            let integer = output.map_or(1, |o| o.integer_scale);
-            let output_name = output.map_or("-", |o| o.name.as_str());
+            let (output_name, integer) = m
+                .output
+                .and_then(|id| menu_output(&self.outputs, self.bare_outputs.as_ref(), id))
+                .map_or(("-", 1), |(_, name, scale)| (name, scale));
             let scale = scale_120(&m.layer, integer);
             let size = (pixels(pw, scale), pixels(ph, scale));
             let geometry_changed = m.placement.is_none_or(|old| old.rect != place.rect);
@@ -2119,7 +2224,7 @@ impl Classic {
                 MenuStyle {
                     user: &self.menu_settings.user,
                     opacity: self.menu_settings.opacity,
-                    caret: m.caret,
+                    caret: m.focused && m.search_engaged,
                     visual: Visual { sample, pointer },
                 },
             );
@@ -2202,6 +2307,11 @@ impl Classic {
             if self.lab {
                 trace_frame("menu", output_name, seq, phase, reason, size, damage);
                 println!(
+                    "classic-search-frame query_empty={} caret={}",
+                    m.state.query().is_empty(),
+                    m.focused && m.search_engaged && m.power.is_none()
+                );
+                println!(
                     "classic-menu generation={} frame-submitted t_ns={}",
                     m.generation,
                     monotonic_ns()
@@ -2251,8 +2361,12 @@ impl Dispatch<wl_surface::WlSurface, ()> for Classic {
         _: &QueueHandle<Self>,
     ) {
         if let wl_surface::Event::Enter { output } = event
+            && st
+                .menu
+                .as_ref()
+                .is_some_and(|m| &m.layer.surface == surface)
+            && let Some(id) = st.output_proxy_match(&output)
             && let Some(m) = st.menu.as_mut().filter(|m| &m.layer.surface == surface)
-            && let Some((&id, _)) = st.outputs.iter().find(|(_, o)| o.proxy == output)
             && m.output != Some(id)
         {
             // The compositor is authoritative after mapping, including output changes.
@@ -2442,30 +2556,8 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Classic {
                 name,
                 interface,
                 version,
-            } if interface == "wl_output" => {
-                if !st.outputs.contains_key(&name) {
-                    st.add_output(reg, name, version, qh);
-                }
-            }
-            wl_registry::Event::GlobalRemove { name } if st.outputs.contains_key(&name) => {
-                if st.popup.as_ref().is_some_and(|p| p.output == name)
-                    || st.pending_popup.as_ref().is_some_and(|p| p.output == name)
-                {
-                    st.close_popup();
-                }
-                if st.menu.as_ref().is_some_and(|m| m.output == Some(name)) {
-                    st.close_menu();
-                }
-                if let Some(out) = st.outputs.remove(&name) {
-                    out.layer.destroy();
-                    if out.proxy.version() >= 3 {
-                        out.proxy.release();
-                    }
-                }
-                if st.last_bar == Some(name) {
-                    st.last_bar = None;
-                }
-            }
+            } if interface == "wl_output" => st.add_output(reg, name, version, qh),
+            wl_registry::Event::GlobalRemove { name } => st.remove_output(name),
             _ => {}
         }
     }
@@ -2480,6 +2572,20 @@ impl Dispatch<wl_output::WlOutput, u32> for Classic {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let Some(bare) = &mut st.bare_outputs {
+            let Some(o) = bare.get_mut(id) else { return };
+            match ev {
+                wl_output::Event::Scale { factor } if (1..=4).contains(&factor) => {
+                    o.integer_scale = factor as u32;
+                    if let Some(m) = st.menu.as_mut().filter(|m| m.output == Some(*id)) {
+                        m.dirty = true;
+                    }
+                }
+                wl_output::Event::Name { name } => o.name = name,
+                _ => {}
+            }
+            return;
+        }
         let Some(o) = st.outputs.get_mut(id) else {
             return;
         };
@@ -2574,19 +2680,7 @@ impl Dispatch<layer::ZwlrLayerSurfaceV1, SurfaceId> for Classic {
                 }
             }
             layer::Event::Closed => match *id {
-                SurfaceId::Bar(i) => {
-                    if st.popup.as_ref().is_some_and(|p| p.output == i)
-                        || st.pending_popup.as_ref().is_some_and(|p| p.output == i)
-                    {
-                        st.close_popup();
-                    }
-                    if let Some(o) = st.outputs.remove(&i) {
-                        o.layer.destroy();
-                        if o.proxy.version() >= 3 {
-                            o.proxy.release();
-                        }
-                    }
-                }
+                SurfaceId::Bar(i) => st.remove_output(i),
                 SurfaceId::Menu(g) if st.menu.as_ref().is_some_and(|m| m.generation == g) => {
                     st.close_menu()
                 }
@@ -2946,8 +3040,6 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Classic {
                     }
                     m.focused = true;
                     m.focus_loss = None;
-                    m.caret = true;
-                    m.caret_due = Some(Instant::now() + CARET_BLINK);
                     m.dirty = true;
                     if st.lab {
                         println!(
@@ -3057,6 +3149,10 @@ fn poll(conn: &Connection, deadline: Option<Instant>, notifications: [RawFd; 4])
 }
 
 pub(crate) fn run(endpoint: Endpoint) -> Result<()> {
+    run_with_options(endpoint, false, false)
+}
+
+pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: bool) -> Result<()> {
     let Endpoint {
         wayland,
         bus,
@@ -3065,6 +3161,7 @@ pub(crate) fn run(endpoint: Endpoint) -> Result<()> {
         catalog,
         settings,
         menu,
+        config_home,
         lab,
     } = endpoint;
     let conn = Connection::from_socket(wayland)?;
@@ -3100,6 +3197,7 @@ pub(crate) fn run(endpoint: Endpoint) -> Result<()> {
         popup: None,
         pending_popup: None,
         outputs: BTreeMap::new(),
+        bare_outputs: no_bar.then(BTreeMap::new),
         menu: None,
         generation: 0,
         frame_sequence: 0,
@@ -3127,6 +3225,7 @@ pub(crate) fn run(endpoint: Endpoint) -> Result<()> {
         catalog,
         settings,
         menu_settings: menu,
+        config_home,
         lab,
         changed: false,
         quitting: false,
@@ -3139,13 +3238,16 @@ pub(crate) fn run(endpoint: Endpoint) -> Result<()> {
     for g in globals.iter().filter(|g| g.interface == "wl_output") {
         st.add_output(registry.registry(), g.name, g.version, &qh);
     }
-    if st.outputs.is_empty() {
+    if st.outputs.is_empty() && st.bare_outputs.as_ref().is_none_or(BTreeMap::is_empty) {
         return Err("Classic has no Wayland outputs".into());
     }
     loop {
         queue.dispatch_pending(&mut st)?;
         if let Some(reason) = st.failure.take() {
             return Err(reason.into());
+        }
+        if std::mem::take(&mut show_now) {
+            st.open_menu(None, &qh);
         }
         let mut bytes = [0; 64];
         while let Ok(n) = ipc.wake.recv(&mut bytes) {
@@ -3154,7 +3256,8 @@ pub(crate) fn run(endpoint: Endpoint) -> Result<()> {
                 Some(Command::Toggle) if st.menu.is_some() => st.close_menu(),
                 Some(Command::Toggle) => st.open_menu(None, &qh),
                 Some(Command::Hide) => st.close_menu(),
-                Some(Command::Peek) => st.peek_until = Some(Instant::now() + PEEK),
+                Some(Command::Peek) if !no_bar => st.peek_until = Some(Instant::now() + PEEK),
+                Some(Command::Reload) => st.reload_settings(),
                 Some(Command::Quit) => {
                     ipc.await_quit_ack();
                     st.quitting = true;

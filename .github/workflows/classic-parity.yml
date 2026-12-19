@@ -14,6 +14,8 @@ on:
       - "crates/rshell-native-shm-spike/**"
       - "crates/rshell-tray-core/**"
       - "Cargo.lock"
+      - "flake.nix"
+      - "flake.lock"
       - "rust-toolchain.toml"
   workflow_dispatch:
     inputs:
@@ -48,7 +50,8 @@ jobs:
       NATIVE_SHA: ${{ inputs.native_sha }}
       FULL: ${{ inputs.full }}
       STRICT_VISUAL: "false"
-      NATIVE_MOTION_AB: ${{ inputs.native_motion_ab || github.event.pull_request.number == 10 }}
+      NATIVE_MOTION_AB: ${{ inputs.native_motion_ab }}
+      DEFAULT_GATE: ${{ github.event_name == 'pull_request' }}
       OLD_NATIVE_SHA: b7258cf7801e08d85dedb569ba2c779aae41f401
       CARGO_INCREMENTAL: "0"
     steps:
@@ -64,7 +67,7 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             [[ "$GPUI_SHA" =~ ^[0-9a-f]{40}$ ]]
             if git cat-file -e "HEAD:crates/rshell-native-shm-spike/classic_wayland.rs"; then
-              printf 'NATIVE_SHA=%s\nFULL=true\nSTRICT_VISUAL=true\n' "$REQUESTED_HEAD" >> "$GITHUB_ENV"
+              printf 'NATIVE_SHA=%s\nFULL=true\n' "$REQUESTED_HEAD" >> "$GITHUB_ENV"
             else
               printf 'NATIVE_SHA=\nFULL=false\nSTRICT_VISUAL=false\n' >> "$GITHUB_ENV"
             fi
@@ -216,9 +219,36 @@ jobs:
           sha256sum "$target/release/start-menu" "$target/release/examples/"{vpointer,vkeyboard,gridlines_tray} \
             > .classic-parity/gpui-executables.sha256
           python3 -B scripts/test_classic_parity.py
-      - name: Build exact native app without cached app products
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+        if: ${{ env.DEFAULT_GATE == 'true' && env.NATIVE_SHA != '' }}
+      - name: Verify the exact default Nix package and its launch guard
+        if: ${{ env.DEFAULT_GATE == 'true' && env.NATIVE_SHA != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/classic-native-src"
+          test "$(git -C "$src" rev-parse HEAD)" = "$NATIVE_SHA"
+          out="$(nix build --no-write-lock-file --out-link "$RUNNER_TEMP/classic-default" --print-out-paths "path:$src#default")"
+          cli="$out/bin/start-menu"
+          test -x "$cli"
+          "$cli" --help > .classic-parity/default-help.txt
+          nix-store -qR "$out" > .classic-parity/default-nix-closure.txt
+          readelf -d "$(readlink -f "$cli")" > .classic-parity/default-needed.txt
+          if grep -Ei '(^|[- /])(gpui|wgpu|mesa|libglvnd|vulkan-loader|llvm)([- ./]|$)' .classic-parity/default-nix-closure.txt; then
+            echo "Unexpected GPUI or GPU dependency in native default closure" >&2
+            exit 1
+          fi
+          if timeout 4 "$cli" daemon --classic-lab > .classic-parity/default-invalid-fixture.txt 2>&1; then
+            echo "Packaged Classic accepted an invalid fixture" >&2; exit 1
+          else
+            rc=$?
+            test "$rc" -ne 124
+          fi
+          printf 'out=%s\n' "$out" >> .classic-parity/sources.txt
+          sha256sum "$cli" > .classic-parity/native-executable.sha256
+      - name: Build exact native spike for historical/opt-in lane
         id: native-build
-        if: ${{ env.NATIVE_SHA != '' }}
+        if: ${{ env.NATIVE_SHA != '' && (env.DEFAULT_GATE != 'true' || env.NATIVE_MOTION_AB == 'true') }}
         shell: bash
         env:
           CACHE_HIT: ${{ steps.native-cache.outputs.cache-hit }}
@@ -267,8 +297,14 @@ jobs:
           cli = str(t / "classic-gpui/release/start-menu")
           cfg = dict(gpui=dict(launch=[cli,"daemon"],toggle=[cli,"toggle"],quit=[cli,"quit"]))
           if os.environ["NATIVE_SHA"]:
-              native = str(t / "classic-native/release/rshell-native-shm-spike")
-              cfg["native"] = dict(launch=[native,"--classic-lab"],toggle=[cli,"toggle"],quit=[cli,"quit"])
+              if os.environ["DEFAULT_GATE"] == "true":
+                  native = str(t / "classic-default/bin/start-menu")
+                  cfg["native"] = dict(launch=[native,"daemon","--classic-lab"],
+                                       toggle=[native,"toggle","--classic-lab"],
+                                       quit=[native,"quit","--classic-lab"], expected_edge_dwell_ms=0)
+              else:
+                  native = str(t / "classic-native/release/rshell-native-shm-spike")
+                  cfg["native"] = dict(launch=[native,"--classic-lab"],toggle=[cli,"toggle"],quit=[cli,"quit"])
           Path(".classic-parity/arms.json").write_text(json.dumps(cfg, indent=2))
           PY
           cat > "$RUNNER_TEMP/rshell-classic-lane" <<'LANE'
@@ -285,6 +321,9 @@ jobs:
           if [[ "$FULL" == true ]]; then blocks=4; repeats=5; fi
           if [[ -z "$NATIVE_SHA" ]]; then opts+=(--reference-only); blocks=1; fi
           if [[ "$STRICT_VISUAL" == true ]]; then opts+=(--enforce-visual); fi
+          if [[ "$DEFAULT_GATE" == true && -n "$NATIVE_SHA" ]]; then
+            opts+=(--default-gate --idle-s 10)
+          fi
           exec python3 -B scripts/bench_classic_parity.py "${opts[@]}" \
             --blocks "$blocks" --repeats "$repeats" "$@"
           LANE
@@ -401,6 +440,9 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 30
+      - name: Verify cold show, launcher-only and reload through packaged start-menu
+        if: ${{ env.DEFAULT_GATE == 'true' && env.NATIVE_SHA != '' }}
+        run: bash "$RUNNER_TEMP/rshell-classic-lane" --default-entry-smoke --scale 1.0 --out .classic-parity/default-entry-smoke
       - name: Compare 100% primary on this VM
         id: primary
         shell: bash
@@ -417,6 +459,7 @@ jobs:
             .classic-parity/scale-1.0/summary.json
             .classic-parity/scale-1.0/visual.json
             .classic-parity/scale-1.0/budget.json
+            .classic-parity/scale-1.0/native-default.json
             .classic-parity/scale-1.0/block-001/*/pair-*-0.png
           include-hidden-files: true
           retention-days: 30
@@ -431,6 +474,11 @@ jobs:
           lane="$RUNNER_TEMP/rshell-classic-lane"
           bash "$lane" --scale 1.25 --out .classic-parity/scale-1.25 || fail=1
           if [[ "$FULL" == true && -n "$NATIVE_SHA" ]]; then
+            if [[ "$DEFAULT_GATE" == true ]]; then
+              bash "$lane" --scale 1.25 --outputs 2 --target-output 1 --key-at-ms 50 --sni-menu \
+                --blocks 2 --repeats 2 --out .classic-parity/two-outputs-secondary || fail=1
+              exit "$fail"
+            fi
             bash "$lane" --scale 1.0 --key-at-ms 33 \
               --blocks 2 --repeats 4 --out .classic-parity/one-shot-input || fail=1
             bash "$lane" --scale 1.0 --sni-menu \
@@ -525,3 +573,20 @@ jobs:
         with:
           path: ${{ runner.temp }}/classic-native-old/release
           key: ${{ steps.build-key.outputs.native_old }}
+
+  gpui_opt_in:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Opt-in GPUI still builds and exposes the prior CLI
+        run: |
+          set -euo pipefail
+          out="$(nix build --no-write-lock-file --no-link --print-out-paths .#gpui)"
+          test -x "$out/bin/start-menu"
+          "$out/bin/start-menu" --help | grep -q 'start-menu'

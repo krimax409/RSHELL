@@ -1085,8 +1085,15 @@ fn run(catalog_mode: bool, tray_mode: bool, session: Option<live_native::Session
         }
     }
 }
+mod installed_cli;
+
 fn main() -> Result<()> {
-    let args: Vec<_> = env::args().skip(1).collect();
+    let mut argv = env::args_os();
+    let installed = argv.next().is_some_and(|p| Path::new(&p).file_name().is_some_and(|name| name == "start-menu"));
+    if installed {
+        return installed_cli::run(argv);
+    }
+    let args: Vec<_> = argv.map(|arg| arg.to_string_lossy().into_owned()).collect();
     match args.as_slice() {
         [flag] if flag == "--check-live" => {
             let session = live_native::Session::open()?;
