@@ -129,8 +129,7 @@ impl Asset for IconLoader {
 }
 
 thread_local! {
-    /// Keys handed to an asset loader or a synchronous source, so `forget` can find every
-    /// size of a source.
+    /// Only file keys handed to the asynchronous GPUI asset loader.
     static LOADED: RefCell<HashSet<Key>> = RefCell::new(HashSet::new());
     /// Pixmaps already rasterized. They never touch the asset loader, so without this map
     /// every paint would resample them again.
@@ -175,12 +174,6 @@ fn ready_source(origin: Origin, logical: f32) -> ImageSource {
     ImageSource::Custom(Arc::new(move |window: &mut Window, _: &mut App| {
         let size = (logical * window.scale_factor()).round().max(1.) as u32;
         let key = Key { origin: origin.clone(), size };
-        LOADED.with(|l| {
-            let mut l = l.borrow_mut();
-            if !l.contains(&key) {
-                l.insert(key.clone());
-            }
-        });
         Some(ready_image(&key))
     }))
 }
@@ -197,34 +190,43 @@ pub fn pixmap(pixels: Arc<TrayPixels>, logical: f32) -> ImageSource {
     ready_source(Origin::Pixmap(Pixels(pixels)), logical)
 }
 
-/// Drops every size cached for a file or pixmap that is no longer shown, with its texture.
+/// Drops every size cached for a file no longer shown, with its GPU image.
 pub fn forget_file(path: &Path, cx: &mut App) {
-    forget(|o| matches!(o, Origin::File(p) if p == path), cx);
-}
-
-pub fn forget_pixmap(pixels: &Arc<TrayPixels>, cx: &mut App) {
-    forget(|o| matches!(o, Origin::Pixmap(p) if Arc::ptr_eq(&p.0, pixels)), cx);
-}
-
-fn forget(matches: impl Fn(&Origin) -> bool, cx: &mut App) {
     let keys: Vec<Key> = LOADED.with(|l| {
         let mut l = l.borrow_mut();
-        let gone: Vec<Key> = l.iter().filter(|k| matches(&k.origin)).cloned().collect();
+        let gone: Vec<Key> = l.iter().filter(|k| matches!(&k.origin, Origin::File(p) if p == path))
+            .cloned().collect();
         for k in &gone {
             l.remove(k);
         }
         gone
     });
     for key in keys {
-        let ready = READY.with(|r| r.borrow_mut().remove(&key));
-        if let Some(image) = ready {
-            cx.drop_image(image, None);
-        }
         if let Some(Ok(image)) = cx.fetch_asset::<IconLoader>(&key) {
             cx.drop_image(image, None);
         }
         cx.remove_asset::<IconLoader>(&key);
     }
+}
+
+/// A synchronous tray pixmap lives only in READY. Probing GPUI's async loader for
+/// this key would start another rasterization just to remove the unused asset.
+pub fn forget_pixmap(pixels: &Arc<TrayPixels>, cx: &mut App) {
+    for image in take_ready_pixmap(pixels) {
+        cx.drop_image(image, None);
+    }
+}
+
+fn take_ready_pixmap(pixels: &Arc<TrayPixels>) -> Vec<Arc<RenderImage>> {
+    let mut images = Vec::new();
+    READY.with(|r| r.borrow_mut().retain(|key, image| {
+        let remove = matches!(&key.origin, Origin::Pixmap(p) if Arc::ptr_eq(&p.0, pixels));
+        if remove {
+            images.push(Arc::clone(image));
+        }
+        !remove
+    }));
+    images
 }
 
 fn io_error(kind: std::io::ErrorKind, message: &'static str) -> ImageCacheError {
@@ -572,6 +574,22 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(first.size(0).width.0, 16);
         assert_eq!(first.size(0).height.0, 16);
+    }
+
+    #[test]
+    fn forgetting_a_tray_pixmap_releases_every_device_size_by_identity() {
+        let pixels = Arc::new(TrayPixels::new(4, 4, vec![255; 64]));
+        let same_bytes = Arc::new(TrayPixels::new(4, 4, vec![255; 64]));
+        let key = |p: &Arc<TrayPixels>, size| Key {
+            origin: Origin::Pixmap(Pixels(Arc::clone(p))), size,
+        };
+        let _ = ready_image(&key(&pixels, 16)).unwrap();
+        let _ = ready_image(&key(&pixels, 20)).unwrap();
+        let other = ready_image(&key(&same_bytes, 16)).unwrap();
+        assert_eq!(take_ready_pixmap(&pixels).len(), 2);
+        assert!(take_ready_pixmap(&pixels).is_empty());
+        assert!(Arc::ptr_eq(&other, &ready_image(&key(&same_bytes, 16)).unwrap()));
+        let _ = take_ready_pixmap(&same_bytes);
     }
 
     #[test]
