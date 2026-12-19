@@ -95,7 +95,17 @@ def run(tools, binaries, runtime, stack, diagnostics, output_percent, repeats, e
     diagnostics["output"] = {"sway_scale": observed["scale"], "logical_rect": observed["rect"],
                              "physical_mode": observed["current_mode"],
                              "true_fractional_client_viewport": False}
-    background, background_log = launch("background", [tool("swaybg"), "-c", "#214263"])
+    if output_percent == 125:
+        # The compositor's fractional scaling of swaybg's one-pixel solid
+        # source visibly blends it with the desktop at the outer edges.
+        # Avoid that unrelated path: use an equivalently solid, mode-sized raster.
+        wallpaper = runtime / "known-background.png"
+        Image.new("RGB", (observed["current_mode"]["width"], observed["current_mode"]["height"]),
+                  BACKGROUND).save(wallpaper)
+        background_argv = [tool("swaybg"), "-i", str(wallpaper), "-m", "stretch"]
+    else:
+        background_argv = [tool("swaybg"), "-c", "#214263"]
+    background, background_log = launch("background", background_argv)
 
     def capture(geometry=None):
         args = [tool("grim")]
@@ -172,8 +182,16 @@ def run(tools, binaries, runtime, stack, diagnostics, output_percent, repeats, e
     def visible_at():
         return time.monotonic_ns() if color(BAR) else None
 
-    def observed_change(baseline, since):
-        if result_frame() != baseline and (accepted := line("key", since)):
+    def accepted_letter(letter, since, not_before=0):
+        # A keyboard device can emit 'keymap loaded' before delivery of the
+        # actual wl_keyboard.key. Record only the expected decoded key event.
+        return next((raw for raw in log()[since:].splitlines()
+                     if raw.startswith("key serial=")
+                     and f"decoded=Letter('{letter}')" in raw
+                     and timestamp(raw) >= not_before), None)
+
+    def observed_change(baseline, since, letter):
+        if result_frame() != baseline and (accepted := accepted_letter(letter, since)):
             return timestamp(accepted), time.monotonic_ns()
         return None
 
@@ -241,7 +259,7 @@ def run(tools, binaries, runtime, stack, diagnostics, output_percent, repeats, e
     tag = len(log())
     key_request = time.monotonic_ns()
     type_key("r")
-    accepted, glyph_seen = wait(lambda: observed_change(writer, tag),
+    accepted, glyph_seen = wait(lambda: observed_change(writer, tag, 'R'),
                                 "real key changes native search pixels")
     samples.append(dict(kind="F10", request_ns=f10_req, intent_ns=timestamp(f10),
                         search_focus_ns=timestamp(first), bar_seen_ns=f10_seen,
@@ -265,7 +283,7 @@ def run(tools, binaries, runtime, stack, diagnostics, output_percent, repeats, e
     tag = len(log())
     key_request = time.monotonic_ns()
     type_key("w")
-    accepted, glyph_seen = wait(lambda: observed_change(report_frame, tag), "START search renders Writer")
+    accepted, glyph_seen = wait(lambda: observed_change(report_frame, tag, 'W'), "START search renders Writer")
     assert result_frame() == writer
     samples.append(dict(kind="START", edge_enter_ns=timestamp(enter), bar_seen_ns=edge_seen,
                         click_ns=timestamp(click), search_focus_ns=timestamp(second),
@@ -305,7 +323,7 @@ def run(tools, binaries, runtime, stack, diagnostics, output_percent, repeats, e
         tag = len(log())
         key_request = time.monotonic_ns()
         type_key("r")
-        accepted, glyph_seen = wait(lambda: observed_change(writer, tag), "repeat actual result pixels")
+        accepted, glyph_seen = wait(lambda: observed_change(writer, tag, 'R'), "repeat actual result pixels")
         assert result_frame() == report_frame
         sample.update(search_focus_ns=timestamp(focused), first_key_request_ns=key_request,
                       first_key_accepted_ns=accepted,
@@ -327,8 +345,8 @@ def run(tools, binaries, runtime, stack, diagnostics, output_percent, repeats, e
         observed = None
         deadline = time.monotonic() + 0.5
         while time.monotonic() < deadline:
-            key = line("key", tag)
-            if key and "decoded=Letter('R')" in key:
+            key = accepted_letter("R", tag, not_before=timestamp(intent))
+            if key:
                 accepted = timestamp(key)
                 if result_frame() == report_frame:
                     observed = time.monotonic_ns()
