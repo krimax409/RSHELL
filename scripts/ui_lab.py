@@ -205,7 +205,7 @@ class Lab:
 def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=None,
              pointer, keyboard, tray=None, tray_count=4, artifacts=None,
              defer_daemon=False, extra_apps=None, events=None, output_scale=1,
-             second_output=False, toggle_key=None):
+             second_output=False, toggle_key=None, prepare_fixture=None):
     if os.getuid() == 0:
         raise RuntimeError("run as a regular user; sway will not run as root")
     for tool in (binary, "sway", "grim", "dbus-daemon", pointer, keyboard, tray):
@@ -269,6 +269,8 @@ def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=N
                 sway_ipc = lab.wait("private Sway IPC", lambda: next(
                     (str(path) for path in runtime.glob("sway-ipc.*.sock") if is_socket(path)), None))
                 env["SWAYSOCK"] = sway_ipc
+                if prepare_fixture is not None:
+                    prepare_fixture(lab, mock)
                 lab.spawn("hypr", "python3", "-B", ROOT / "scripts/fake-hyprland.py", mock)
                 fake = runtime / "hypr" / SIGNATURE / ".socket.sock"
                 lab.wait("mock Hyprland", lambda: is_socket(fake))
