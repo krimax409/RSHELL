@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Resolve a version only after verifying the exact checked-out Git source.
+set -euo pipefail
+
+[[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
+[[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+case "$GITHUB_EVENT_NAME" in
+    push)
+        [[ "$GITHUB_REF" =~ ^refs/heads/packaging/native-classic-ci-[^/]+$ ]]
+        [[ "$SOURCE_SHA" == "$GITHUB_SHA" && "$WORKFLOW_SHA" == "$GITHUB_SHA" ]]
+        version="$(git show HEAD:crates/rshell-native-shm-spike/Cargo.toml |
+            python3 -c 'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["package"]["version"])')"
+        ;;
+    workflow_dispatch)
+        version="$REQUESTED_RELEASE_VERSION"
+        ;;
+    *)
+        echo "Unsupported packaging event: $GITHUB_EVENT_NAME" >&2
+        exit 1
+        ;;
+esac
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+crates="$(git rev-parse --verify HEAD:crates)"
+native="$(git rev-parse --verify HEAD:crates/rshell-native-shm-spike)"
+[[ "$(git cat-file -t "$crates")" == tree && "$(git cat-file -t "$native")" == tree ]]
+printf 'RELEASE_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
+printf 'event=%s\nversion=%s\nsource=%s\nworkflow=%s\ncrates_tree=%s\nnative_crate_tree=%s\n' \
+    "$GITHUB_EVENT_NAME" "$version" "$SOURCE_SHA" "$WORKFLOW_SHA" "$crates" "$native" \
+    > "$RUNNER_TEMP/rshell-packaging-source.txt"

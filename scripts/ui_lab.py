@@ -292,9 +292,10 @@ def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=N
                     lab.spawn("pointer", pointer, fifo, str(width * (2 if second_output else 1)), str(height))
                     lab.wait("virtual pointer", lambda: "vpointer: ready" in
                              (directory / "pointer.log").read_text())
-                keyboard_socket = directory / "keyboard.sock"
-                lab.spawn("keyboard", keyboard, keyboard_socket)
-                lab.wait("persistent virtual keyboard", lambda: is_socket(keyboard_socket))
+                if keyboard is not None:
+                    keyboard_socket = directory / "keyboard.sock"
+                    lab.spawn("keyboard", keyboard, keyboard_socket)
+                    lab.wait("persistent virtual keyboard", lambda: is_socket(keyboard_socket))
                 if tray is not None:
                     # Do not wrap the daemon: it must be stopped/tested independently.
                     lab.spawn("tray", tray, str(tray_count), "--serve")

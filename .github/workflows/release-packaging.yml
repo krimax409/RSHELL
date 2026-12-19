@@ -1,0 +1,122 @@
+name: Native Classic release packaging
+
+on:
+  push:
+    branches:
+      - 'packaging/native-classic-ci-*'
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact release candidate commit (40 hex); blank uses this workflow commit
+        required: false
+        type: string
+      version:
+        description: Release version x.y.z (artifact only; does not publish)
+        required: true
+        type: string
+      arch_image_digest:
+        description: Optional pinned official Arch Docker image (sha256 digest)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_SHA: ${{ (github.event_name == 'workflow_dispatch' && inputs.source_sha) || github.sha }}
+  WORKFLOW_SHA: ${{ github.workflow_sha }}
+  REQUESTED_RELEASE_VERSION: ${{ inputs.version }}
+
+jobs:
+  nix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Require immutable source
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Record checked-out source and resolve package version
+        run: packaging/ci-source-pin
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build native default, verify its closure and smoke its installed entrypoint
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends sway grim dbus-daemon
+          mkdir -p packaging-evidence
+          cp "$RUNNER_TEMP/rshell-packaging-source.txt" packaging-evidence/SOURCE
+          sha256sum flake.lock crates/rshell-native-shm-spike/Cargo.lock > packaging-evidence/locks.sha256
+          out="$(nix build --no-write-lock-file --no-link --print-out-paths .#default)"
+          test -d "$out/share/applications"
+          grep -Fx "Exec=$out/bin/start-menu show" "$out/share/applications/rshell-start-menu.desktop"
+          nix-store -qR "$out" > packaging-evidence/nix-closure.txt
+          if grep -Ei '(^|[- /])(gpui|wgpu|mesa|libglvnd|vulkan-loader|llvm)([- ./]|$)' packaging-evidence/nix-closure.txt; then
+            echo "GPU library found in the default Nix closure" >&2
+            exit 1
+          fi
+          printf '%s\n' "$out/bin/start-menu" > packaging-evidence/native-start-menu.txt
+          packaging/check-installed "$out/bin/start-menu" packaging-evidence
+          python3 -B packaging/smoke-installed.py --cli "$out/bin/start-menu" --out packaging-evidence/wayland
+      - name: Switch to packaged GPUI and back in the same private Wayland session
+        run: |
+          set -euo pipefail
+          out="$(nix build --no-write-lock-file --no-link --print-out-paths .#gpui)"
+          test -x "$out/bin/start-menu"
+          "$out/bin/start-menu" --help > packaging-evidence/gpui-help.txt
+          grep -q 'start-menu' packaging-evidence/gpui-help.txt
+          sha256sum "$out/bin/start-menu" > packaging-evidence/gpui-executable.sha256
+          native="$(cat packaging-evidence/native-start-menu.txt)"
+          # Reuse the pinned UI shell for its private Sway/DBus tools and
+          # software Vulkan setup, not its development-only linker paths.
+          nix develop --no-write-lock-file .#ui -c env -u LD_LIBRARY_PATH \
+            python3 -B packaging/smoke-installed.py --cli "$native" \
+              --rollback-gpui "$out/bin/start-menu" --out packaging-evidence/rollback
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: native-classic-nix-evidence
+          path: packaging-evidence/
+
+  arch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      ARCH_IMAGE_DIGEST: ${{ inputs.arch_image_digest }}
+    steps:
+      - name: Require immutable source and validate optional image pin
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ -z "$ARCH_IMAGE_DIGEST" || "$ARCH_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Record checked-out source and resolve package version
+        run: packaging/ci-source-pin
+      - name: Build and verify with makepkg in official Arch userland
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          packaging/arch/make-release-source "$RELEASE_VERSION" "$SOURCE_SHA" release-evidence
+          cp "$RUNNER_TEMP/rshell-packaging-source.txt" release-evidence/CI-SOURCE
+          image=docker.io/library/archlinux:base-devel
+          if [[ -n "$ARCH_IMAGE_DIGEST" ]]; then
+            image="docker.io/library/archlinux@$ARCH_IMAGE_DIGEST"
+          fi
+          docker pull "$image"
+          docker image inspect --format '{{json .RepoDigests}}' "$image" > release-evidence/arch-image.json
+          docker run --rm --env GITHUB_ACTIONS --env RUNNER_ENVIRONMENT \
+            -v "$PWD:/candidate:ro" -v "$PWD/release-evidence:/release:rw" \
+            "$image" /candidate/packaging/arch/ci-container
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: native-classic-arch
+          path: |
+            release-evidence/
+            !release-evidence/arch/.SRCINFO
