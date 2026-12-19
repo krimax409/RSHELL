@@ -1,0 +1,155 @@
+name: Native Classic quick feedback
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/native-quick-feedback.yml"
+      - "crates/rshell-native-shm-spike/**"
+      - "crates/rshell-tray-core/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/**"
+      - "rust-toolchain*"
+  push:
+    branches:
+      - "ci-lab/native-quick-*"
+
+permissions:
+  contents: read
+
+jobs:
+  native_quick_feedback:
+    name: Native quick feedback (not the Wayland/package gate)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Ensure the native XKB linker dependency exists
+        if: ${{ hashFiles('crates/rshell-native-shm-spike/Cargo.toml') != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! pkg-config --exists xkbcommon; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libxkbcommon-dev
+          fi
+      - name: Identify exact source, toolchain and native dependency inputs
+        id: quick-key
+        if: ${{ hashFiles('crates/rshell-native-shm-spike/Cargo.toml') != '' }}
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          {
+            rustc -vV
+            cargo -vV
+            cat /etc/os-release
+            uname -sm
+            cc --version
+            ld --version
+            ldd --version
+            pkg-config --modversion xkbcommon
+            printf '%s\n' "locked; test; $CARGO_INCREMENTAL; $CARGO_PROFILE_DEV_DEBUG; $CARGO_PROFILE_TEST_DEBUG"
+            printf '%s\n' "${RUSTFLAGS:-}" "${CARGO_ENCODED_RUSTFLAGS:-}"
+            git ls-files -z -- Cargo.toml 'rust-toolchain*' .cargo .github/workflows/native-quick-feedback.yml \
+              crates/rshell-native-shm-spike/{Cargo.toml,Cargo.lock} crates/rshell-tray-core | xargs -0 sha256sum
+          } > "$RUNNER_TEMP/classic-quick-build-inputs"
+          printf 'key=classic-native-quick-v1-ubuntu-24.04-%s-%s\n' "$RUNNER_ARCH" \
+            "$(sha256sum "$RUNNER_TEMP/classic-quick-build-inputs" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Restore native test dependencies only
+        id: quick-cache
+        if: ${{ steps.quick-key.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ${{ runner.temp }}/classic-native-quick
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/registry/src
+          key: ${{ steps.quick-key.outputs.key }}
+      - name: Fresh locked native build and unit tests
+        id: quick-test
+        if: ${{ steps.quick-key.outcome == 'success' }}
+        env:
+          CACHE_HIT: ${{ steps.quick-cache.outputs.cache-hit }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          m=crates/rshell-native-shm-spike/Cargo.toml
+          dir="$RUNNER_TEMP/classic-native-quick"
+          shopt -s nullglob
+          stale=("$dir/debug/.fingerprint/"rshell-native-shm-spike-*
+                 "$dir/debug/deps/"rshell_native_shm_spike-*
+                 "$dir/debug/"rshell-native-shm-spike*)
+          if (( ${#stale[@]} )); then
+            [[ -d "$dir" && ! -L "$dir" ]]
+            q="$(mktemp -d "$RUNNER_TEMP/classic-quick-rejected.XXXXXX")"
+            mv -- "$dir" "$q/target"
+            CACHE_HIT=false
+          fi
+          evidence="$RUNNER_TEMP/classic-quick-evidence"
+          mkdir -p "$evidence"
+          printf 'tested_sha=%s\ndependency_cache_hit=%s\n' \
+            "$(git rev-parse HEAD)" "${CACHE_HIT:-false}" > "$evidence/build.txt"
+          # Preserve Cargo's exit code and write its wall-clock time on failure too.
+          python3 - "$evidence/build.txt" cargo test --locked --manifest-path "$m" --target-dir "$dir" <<'PYTHON'
+          import subprocess
+          import sys
+          import time
+
+          start = time.monotonic()
+          try:
+              raw_status = subprocess.call(sys.argv[2:])
+          except OSError as exc:
+              print(exc, file=sys.stderr)
+              raw_status = 127
+          status = raw_status if raw_status >= 0 else 128 - raw_status
+          with open(sys.argv[1], "a", encoding="utf-8") as evidence:
+              print(f"elapsed_seconds={time.monotonic() - start:.3f}", file=evidence)
+              print(f"test_exit_status={status}", file=evidence)
+          sys.exit(status)
+          PYTHON
+      - name: Publish unit build/run timing, including Cargo failures
+        if: ${{ always() && (steps.quick-test.outcome == 'success' || steps.quick-test.outcome == 'failure') }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-classic-quick-timing
+          path: ${{ runner.temp }}/classic-quick-evidence/build.txt
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Remove freshly built native binaries before saving dependencies
+        id: quick-prune
+        if: ${{ !cancelled() && steps.quick-test.outcome == 'success' && steps.quick-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/classic-native-quick"
+          cargo clean --locked --manifest-path crates/rshell-native-shm-spike/Cargo.toml \
+            --target-dir "$dir" -p rshell-native-shm-spike
+          shopt -s nullglob
+          stale=("$dir/debug/.fingerprint/"rshell-native-shm-spike-*
+                 "$dir/debug/deps/"rshell_native_shm_spike-*
+                 "$dir/debug/"rshell-native-shm-spike*)
+          (( ${#stale[@]} == 0 ))
+      - name: Save native test dependencies
+        if: ${{ !cancelled() && steps.quick-prune.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ${{ runner.temp }}/classic-native-quick
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/registry/src
+          key: ${{ steps.quick-key.outputs.key }}
