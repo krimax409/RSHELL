@@ -574,14 +574,6 @@ fn all_row_visible(row: Bounds<Pixels>, clip: Bounds<Pixels>) -> bool {
         && row.origin.x < clip.right() && row.right() > clip.origin.x
 }
 
-impl gpui::IntoElement for AllRow {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl gpui::Element for AllRow {
     type RequestLayoutState = ();
     type PrepaintState = Option<AnyElement>;
@@ -2927,7 +2919,7 @@ mod tests {
 
     #[test]
     fn all_rows_keep_scroll_indices_for_empty_single_and_partial_last_rows() {
-        for n in [0, 1, 6, 7, 240, 1_003] {
+        for n in [0_usize, 1, 6, 7, 240, 1_003] {
             let ids: Vec<_> = (0..n).map(|i| format!("test-{i}")).collect();
             let refs: Vec<_> = ids.iter().map(String::as_str).collect();
             let catalog = catalog(&refs);
