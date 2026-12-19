@@ -70,3 +70,11 @@ zero extra commits in settled hidden and visible idle, no focus before
 Search, same-surface activation, a one-click/one-key-sequence search and
 focus release. Even on a later failure the JSON keeps completed START
 click/hide timings separately from Search.
+
+The focus smoke also needs `foot` (and an installed monospace font). A
+floating `rshell-proof-focus` terminal at the top of the private Sway
+output is a real xdg-toplevel outside the bar/probe. Its raw PTY must
+receive exactly `a` before Search, `b` after selecting RELOAD, and `c`
+after cancelling a separate Search with Escape. Tests require the same
+Sway tree container to regain focus and actual compositor keyboard
+delivery: there is no scripted focus restoration or click on the terminal.

@@ -1,5 +1,5 @@
 """Private one-output Wayland smoke, never connects to an inherited session."""
-import argparse, errno, io, json, os, pathlib, re, select, socket, statistics, subprocess, tempfile, time
+import argparse, errno, io, json, os, pathlib, re, select, socket, statistics, subprocess, sys, tempfile, time
 from contextlib import ExitStack
 from PIL import Image
 
@@ -7,6 +7,17 @@ BACKGROUND = (0x21, 0x42, 0x63)
 START = (0x38, 0x66, 0xA8)
 # Includes a control pixel above the layer and a START pixel inside it.
 PROBE = "8,438 1x10"
+FOOT_APP_ID = "rshell-proof-focus"
+# A real PTY reader, not IPC injection. Raw input preserves leaks such as
+# Enter, Escape, or terminal cursor sequences instead of swallowing them.
+TERM_READER = """import os, pathlib, sys, tty
+tty.setraw(0)
+with pathlib.Path(sys.argv[1]).open('wb', buffering=0) as capture:
+    pathlib.Path(sys.argv[2]).touch()
+    while data := os.read(0, 256):
+        capture.write(data)
+"""
+
 
 def wait(fn, timeout=4, label=None):
     until = time.monotonic() + timeout
@@ -32,7 +43,12 @@ def probe(bin_dir, binaries, runtime, stack, count, dwell, diagnostics):
         stack.callback(reap)
         return proc, log
     config = runtime / "sway.conf"
-    config.write_text("xwayland disable\noutput HEADLESS-1 mode 640x480\ninput type:keyboard xkb_layout us\n")
+    config.write_text(
+        "xwayland disable\noutput HEADLESS-1 mode 640x480\ninput type:keyboard xkb_layout us\n"
+        "focus_follows_mouse no\n"
+        f'for_window [app_id="{FOOT_APP_ID}"] floating enable, border none, '
+        "resize set width 300 px height 120 px, move position 25 px 24 px\n"
+    )
     sway, sway_log = spawn("sway", [tool("sway"), "--config", str(config)])
     def display():
         if sway.poll() is not None:
@@ -86,6 +102,65 @@ def probe(bin_dir, binaries, runtime, stack, count, dwell, diagnostics):
         os.write(fifo, (command+"\n").encode())
     input_("abs 30 380")
     keyboard, _ = spawn("keyboard", [tool("wtype"), "-s", "60000"])
+    # One real xdg_toplevel receives focus by normal compositor policy on
+    # mapping. Never use swaymsg focus, synthetic restore, or click the target.
+    env["SWAYSOCK"] = str(wait(lambda: next(
+        (p for p in runtime.glob("sway-ipc.*.sock") if p.is_socket()), None),
+        label="private Sway IPC socket"))
+    term_bytes = runtime / "foot-pty.log"
+    term_ready = runtime / "foot-pty.ready"
+    foot, _ = spawn("foot", [tool("foot"), f"--app-id={FOOT_APP_ID}",
+                            "--title=RSHELL Wayland focus witness", "--",
+                            sys.executable, "-u", "-c", TERM_READER, str(term_bytes), str(term_ready)])
+    wayland_focus = diagnostics.setdefault("wayland_focus", {})
+    def tree_target():
+        if foot.poll() is not None:
+            raise RuntimeError(f"foot focus witness exited with status {foot.returncode}")
+        root = json.loads(subprocess.check_output([tool("swaymsg"), "-r", "-t", "get_tree"],
+                                                  env=env, stderr=subprocess.PIPE, timeout=2))
+        def walk(node):
+            if node.get("app_id") == FOOT_APP_ID:
+                return node
+            return next((found for child in node.get("nodes", []) + node.get("floating_nodes", [])
+                         if (found := walk(child)) is not None), None)
+        target = walk(root)
+        if target is None:
+            return None
+        rect = target["rect"]
+        if rect["y"] < 0 or rect["y"] + rect["height"] >= 400:
+            raise RuntimeError(f"focus witness overlaps the bar/probe: {rect}")
+        return target
+    def read_terminal():
+        return term_bytes.read_bytes() if term_bytes.exists() else b""
+    def focus_diagnostics():
+        return {"foot_tree":tree_target(), "foot_received_hex":read_terminal().hex()}
+    diagnostics["focus_observer"] = focus_diagnostics
+    def require_foot_focus(label, expected_id=None):
+        def focused_target():
+            target = tree_target()
+            if target and target.get("focused"):
+                return target
+            return None
+        target = wait(focused_target, label=label)
+        if expected_id is not None:
+            assert target["id"] == expected_id, f"keyboard returned to different xdg target: {target}"
+        return target
+    def terminal_sequence(expected, label):
+        def exact():
+            received = read_terminal()
+            if not expected.startswith(received):
+                raise RuntimeError(f"{label}: expected bytes {expected!r}, received {received!r}")
+            return received == expected
+        wait(exact, label=label)
+    def type_terminal(symbol, expected, label):
+        subprocess.run([tool("wtype"), symbol], env=env, check=True, timeout=2)
+        terminal_sequence(expected, label)
+    wait(term_ready.is_file, label="focus witness PTY raw reader ready")
+    initial_target = require_foot_focus("foot holds initial normal Sway focus")
+    focus_id = initial_target["id"]
+    wayland_focus.update(target_id=focus_id, app_id=FOOT_APP_ID, rect=initial_target["rect"])
+    type_terminal("a", b"a", "real initial symbol reaches foot")
+    wayland_focus["before_search_bytes"] = "a"
     action = stack.enter_context(socket.socket(socket.AF_UNIX))
     action.bind(str(runtime / "action.sock"))
     action.listen()
@@ -246,7 +321,11 @@ def probe(bin_dir, binaries, runtime, stack, count, dwell, diagnostics):
     _, key = wait(lambda: next_line("key serial=", since), label="real first search key")
     assert "decoded=Letter('R')" in key and timestamp(key) >= timestamp(focus), key
     assert not select.select([action], [], [], 0.05)[0], "search delivered an extra IPC action"
+    stage = "search-after-selection-focus-return"
     wait(lambda: next_line("keyboard-leave", since), label="release exclusive focus after selection")
+    require_foot_focus("same foot regained normal focus after selection", focus_id)
+    type_terminal("b", b"ab", "real post-selection symbol reaches same foot")
+    wayland_focus["after_selection_bytes"] = "ab"
     stage = "search-after-selection-hide"
     input_("abs 130 380")
     wait(lambda: seen(BACKGROUND), label=stage)
@@ -277,7 +356,11 @@ def probe(bin_dir, binaries, runtime, stack, count, dwell, diagnostics):
     _, escape = wait(lambda: next_line("key serial=", escape_since), label="Escape check: actual key")
     assert "decoded=Escape " in escape, escape
     wait(lambda: next_line("keyboard-leave", escape_since), label="Escape check: focus released")
+    require_foot_focus("same foot regained normal focus after Escape", focus_id)
+    type_terminal("c", b"abc", "real post-Escape symbol reaches same foot")
     assert not select.select([action], [], [], 0.05)[0], "Escape dispatched an IPC action"
+    assert read_terminal() == b"abc", "Search keys leaked to the previous client"
+    wayland_focus["after_escape_bytes"] = "abc"
     input_("abs 130 380")
     wait(lambda: seen(BACKGROUND), label="Escape check: layer hides")
     def stats(values):
@@ -293,6 +376,7 @@ def probe(bin_dir, binaries, runtime, stack, count, dwell, diagnostics):
             "search_pointer_keyboard_focus_single_shot": "reload",
             "search_first_key_decoded":"R", "search_escape_releases_focus":True,
             "warmed_hidden_idle_after_search":diagnostics["warmed_hidden_idle_after_search"],
+            "wayland_focus":wayland_focus,
             "search_click_to_focus_ms":(timestamp(focus)-search_click_ns)/1e6,
             "first_search_key_to_fixture_receipt_upper_bound_ms":(search_action_ns-timestamp(key))/1e6,
             "hidden_idle_extra_commits":hidden_idle_extra_commits,
@@ -318,12 +402,18 @@ def main():
         except Exception as error:
             drain = diagnostics.pop("drain", None)
             capture = diagnostics.pop("full_frame", None)
+            focus_observer = diagnostics.pop("focus_observer", None)
             last_png = diagnostics.pop("last_png", None)
             try:
                 if drain:
                     drain()
             except Exception as exc:
                 diagnostics["trace_drain_error"] = str(exc)
+            if focus_observer:
+                try:
+                    diagnostics["focus_failure_observation"] = focus_observer()
+                except Exception as exc:
+                    diagnostics["focus_observer_error"] = str(exc)
             if last_png:
                 args.report.with_suffix(".probe.png").write_bytes(last_png)
             try:
