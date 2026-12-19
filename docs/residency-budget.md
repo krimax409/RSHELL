@@ -24,6 +24,7 @@ VMs, with alternating order.
 | --- | --- | --- |
 | [All row virtualization](https://github.com/krimax409/RSHELL/actions/runs/50418066005/artifacts/17281152120), visible bar + open Home | PSS 174.41 → 168.72 MiB at 240 apps, 196.12 → 170.73 at 1,003. RSS 187.18 → 181.54 and 208.97 → 183.49. All 54 RGB crop comparisons and the drag-to-Pinned outcome agree. | Keep after regression gates. These are open-menu figures, not idle and not key-to-first-frame latency. |
 | [Large SNI source storage](https://github.com/krimax409/RSHELL/actions/runs/50417798573/artifacts/17281170879), eight 512px icons | Paired PSS −8.89/−8.49 MiB after settling (solid/patterned alpha), −14.99/−14.63 after NewIcon. All measured crops agree. | This first experiment used a coarse D-Bus + capture delay; it did not establish equivalent update latency. A separate narrow gate monitors first changed pixels, including 32px sources. |
+| [Focused SNI first-paint gate](https://github.com/krimax409/RSHELL/actions/runs/50419834448/artifacts/17281644914), final exact pixels across first and repeated changes | 32px p50/p95 55.67/56.28 → 55.56/56.63 ms, −0.46 MiB PSS. 512px PSS −8.51/−8.16 MiB solid/alpha, −15.85/−15.42 after update. But oversized solid p95 +31.5 ms; the alpha tail improved. | The ordinary gate passes. The large solid tail is open; profile owner-wide D-Bus refresh before calling it a no-regression win. |
 | [Backend initialization](https://github.com/krimax409/RSHELL/actions/runs/50417452836/artifacts/17280639244), visible, menu warmed and closed | PSS/RSS 160.64/166.70 MiB in ordinary mixed, 138.53/144.16 Vulkan-only, 160.88/166.56 GLES-only. Paired Vulkan PSS delta −22.24 MiB. Software LLVM stayed at ~57.67 MiB. Warm p95 97.3/96.7/90.4 ms respectively. | Both failure fallbacks rendered. Vulkan matched stable pixels; GLES differs by up to 1/255 at a small part of the menu. Keep the ordinary fallback/default. Pure backend figures are software only. |
 | [Size-oriented dependency build](https://github.com/krimax409/RSHELL/actions/runs/50419584133/artifacts/17281853885), same code and ordinary policy | Paired idle PSS −2.02/−2.71 MiB for warm/evicted executable conditioning. Retained executable maps 23.99 → 20.89 MiB and 21.37 → 19.12. Stable RGB crops agree. | Keep as a research build. Warm-executable paired toggle tail worsened up to 22.88 ms (n=4); sustained typing p50 42.32 → 54.12 ms (n=2). Not worth enabling by default. |
 | [Delayed secondary menu-cache expiry](https://github.com/krimax409/RSHELL/actions/runs/50417920166/artifacts/17279938730), retained readiness after grouped searches | Paired median −0.70 MiB PSS. First home reopen p95 94.4 → 89.7 ms, but the first search icon p95 48.9 → 97.8 ms (n=4; observed tail). | Reject this expiry policy, even though it doesn't evict bar, tray, home page, fonts or the renderer. Kept in a research-only branch. |
@@ -47,6 +48,16 @@ positions moved it to x≈490, and the click focused a task. This is not a
 production-ready mode or a visible-bar target result. The guarded variant
 holds the transparent edge until the real task and tray model is ready; the
 plain variant's early failures remain counted separately.
+
+In the [same-VM guarded follow-up](https://github.com/krimax409/RSHELL/actions/runs/50421036924/artifacts/17281353353),
+the eager prototype missed 2/3 first clicks on two outputs. The guarded version
+missed 0/9 across one and two outputs; that is an observed small sample. Settled
+PSS/RSS after four seconds was 160.28/166.32 → 0.96/2.84 MiB (one output) and
+163.28/169.65 → 0.98/2.87 (two). Median edge-to-first-bar was 98.64 → 298.95 ms
+and 98.74 → 328.97 ms respectively; edge-to-click-and-menu was 221.28 → 421.21
+and 203.63 → 451.49. Quiet CPU for the listener was below the cgroup sample's
+resolution. No cross-client serial replay, no full SNI service persistence or
+hotplug coverage; don't promote it to a default, even with no observed miss.
 
 The earlier isolated physical RTX/Vulkan experiment (headless Sway; not a
 running Hyprland session) showed a fresh visible tree around 106 MiB PSS, with
