@@ -575,7 +575,7 @@ def main():
     parser.add_argument("--frame-probe", type=lambda value: Path(value).resolve(),
                         help="optional persistent screencopy helper (only 1×); no timed fallback")
     parser.add_argument("--first-key-delay-ms", type=float, choices=(0., 8., 16., 33., 50., 67.),
-                        help="opt-in 1× Classic no-retry timing lane: click→one key without a menu screenshot gate")
+                        help="opt-in Classic no-retry timing lane: click→one key without a menu screenshot gate")
     parser.add_argument("--improved-env", action="append", default=[], metavar="KEY=VALUE")
     parser.add_argument("--improved-control", action="store_true", help="use explicit edge-control sleep on candidate")
     parser.add_argument("--pairs", type=int, default=6, choices=range(1, 25))
@@ -602,8 +602,6 @@ def main():
         parser.error("pass --improved-app OR (--improved-edge AND --improved-worker)")
     if args.frame_probe and args.scale != 1:
         parser.error("persistent screencopy parity is not established at fractional scale; use grim")
-    if args.first_key_delay_ms is not None and args.scale != 1:
-        parser.error("search-field glyph calibration is restricted to 1× Classic")
     settings = [item.split("=", 1) for item in args.improved_env]
     if any(len(pair) != 2 or not pair[0].startswith(("RSHELL_", "START_MENU_")) for pair in settings):
         parser.error("use only RSHELL_ or START_MENU_ candidate options")
