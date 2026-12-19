@@ -12,7 +12,7 @@ import threading
 import time
 
 import bench_github as bench
-from bench_classic_parity import (BASE_REGIONS, H, W, native_lab_env, observed,
+from bench_classic_parity import (BASE_REGIONS, H, W, anchored, native_lab_env, observed,
                                   rectangle, rgb_count, visual_score)
 from gridlines import decode_png
 from ui_lab import is_socket, open_lab, pointer_command
@@ -104,12 +104,23 @@ def run(args, scale, destination):
             verify_visible(lab)
         ready = {}
         for role, lab in labs.items():
-            stamp, image = observed(lab, rectangle(URGENT_OVERFLOW),
-                                    lambda rows: rgb_count(rows, ACCENT) >= 8)
-            path = lab.directory / "fixture-urgent-overflow-ready.png"
-            path.write_bytes(image)
-            ready[role] = {**stamp, "png_sha256": hashlib.sha256(image).hexdigest(),
-                           "region": URGENT_OVERFLOW}
+            def painted_urgent_fixture():
+                # At 125%, grim -g samples a raster for its geometry (which
+                # can change an exact RGB witness). Use the same physical
+                # full-output capture as the real comparison, and map only
+                # the logical witness coordinates without resampling any pixel.
+                first = time.time_ns()
+                png = lab.run("grim", "-o", "HEADLESS-1", "-", capture_output=True).stdout
+                last = time.time_ns()
+                pixels = rgb_count(anchored(decode_png(png), URGENT_OVERFLOW), ACCENT)
+                if pixels >= 8:
+                    path = lab.directory / "fixture-urgent-overflow-ready.png"
+                    path.write_bytes(png)
+                    return {"start_epoch_ns": first, "end_epoch_ns": last,
+                            "accent_pixels": pixels, "region": URGENT_OVERFLOW,
+                            "png_sha256": hashlib.sha256(png).hexdigest()}
+                return None
+            ready[role] = lab.wait("presented orange urgent overflow glyph", painted_urgent_fixture)
         # Let any reveal animation finish; this is a settled visual test.
         time.sleep(.2)
         for attempt in range(2):
