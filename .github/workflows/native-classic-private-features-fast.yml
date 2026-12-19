@@ -1,0 +1,115 @@
+name: Native Classic feature-only clients without GPUI
+on:
+  push:
+    branches:
+      - 'ci-lab/native-fixtures-fast-*'
+permissions:
+  contents: read
+jobs:
+  native_private_features:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Pin sources and install only test link dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p .classic-standalone-proof
+          printf 'head=%s\napp_tree=%s\n' "$GITHUB_SHA" "$(git rev-parse HEAD:crates)" > .classic-standalone-proof/pins.txt
+          rustc -vV > .classic-standalone-proof/toolchain.txt
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libwayland-bin pkg-config dbus-daemon fonts-dejavu-core
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build current verified Nix package and exact input clients in parallel
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=.classic-standalone-proof
+          target="$RUNNER_TEMP/classic-standalone"
+          manifest=scripts/fixtures/classic-rust/Cargo.toml
+          (
+            /usr/bin/time -ao "$out/fixtures-wall-seconds.txt" -f '%e' \
+              cargo build --jobs 2 --locked --release --examples --manifest-path "$manifest" --target-dir "$target"
+            cargo tree --locked --manifest-path "$manifest" > "$out/fixtures-deps.txt"
+            if grep -Ei '([[:space:]]|^)(gpui|wgpu|vulkan)' "$out/fixtures-deps.txt"; then exit 1; fi
+            sha256sum "$manifest" scripts/fixtures/classic-rust/Cargo.lock \
+              crates/start-menu/examples/{vpointer,vkeyboard,gridlines_tray,live-preview-target}.rs \
+              crates/rshell-tray-core/examples/gridlines_tray.rs \
+              "$target/release/examples/"{vpointer,vkeyboard,gridlines_tray,live-preview-target} > "$out/fixtures.sha256"
+          ) > "$out/fixtures-build.log" 2>&1 &
+          fixtures=$!
+          (
+            /usr/bin/time -ao "$out/native-wall-seconds.txt" -f '%e' \
+              nix build --max-jobs 2 --cores 2 --no-write-lock-file --out-link "$RUNNER_TEMP/fixture-fast-native" .#default
+          ) > "$out/native-build.log" 2>&1 &
+          native=$!
+          ok=0
+          wait "$fixtures" || ok=1
+          wait "$native" || ok=1
+          if [[ "$ok" != 0 ]]; then
+            tail -80 "$out/fixtures-build.log" "$out/native-build.log"
+            exit 1
+          fi
+          pkg="$(readlink -f "$RUNNER_TEMP/fixture-fast-native")"
+          cli="$pkg/bin/start-menu"
+          test -x "$cli"
+          "$cli" --help > "$out/default-help.txt"
+          nix-store -qR "$pkg" > "$out/native-closure.txt"
+          if grep -Ei '(^|[- /])(gpui|wgpu|mesa|libglvnd|vulkan-loader|llvm)([- ./]|$)' "$out/native-closure.txt"; then
+            exit 1
+          fi
+          if timeout 4 "$cli" daemon --classic-lab > "$out/native-invalid-fixture.txt" 2>&1; then
+            echo "Native package accepted a nonfixture launch" >&2
+            exit 1
+          else
+            test "$?" -ne 124
+          fi
+          sha256sum "$(readlink -f "$cli")" > "$out/native-executable.sha256"
+      - name: Verify the same ten real private input and feature cases
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=.classic-standalone-proof
+          target="$RUNNER_TEMP/classic-standalone/release/examples"
+          cli="$RUNNER_TEMP/fixture-fast-native/bin/start-menu"
+          python3 -B - "$cli" > "$out/arms.json" <<'PY'
+          import json, sys
+          alias = sys.argv[1]
+          print(json.dumps({"native": {
+              "launch":[alias,"daemon","--classic-lab"],
+              "toggle":[alias,"toggle","--classic-lab"],
+              "quit":[alias,"quit","--classic-lab"],
+              "expected_edge_dwell_ms":0,
+          }}))
+          PY
+          xml=scripts/fixtures/input-method-unstable-v2.xml
+          wayland-scanner client-header "$xml" "$out/input-method-v2.h"
+          wayland-scanner private-code "$xml" "$out/input-method-v2.c"
+          cc -Wall -Wextra -Werror -I"$out" scripts/fixtures/classic-ime-peer.c \
+            "$out/input-method-v2.c" $(pkg-config --cflags --libs wayland-client) -o "$out/ime-peer"
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          pkgs="github:NixOS/nixpkgs/$rev"
+          /usr/bin/time -ao "$out/scenarios-wall-seconds.txt" -f '%e' \
+            nix shell --max-jobs 0 "$pkgs#sway" "$pkgs#grim" "$pkgs#wayland-utils" --command \
+              python3 -B scripts/ui_classic_feature_parity.py --config "$out/arms.json" \
+                --pointer "$target/vpointer" --keyboard "$target/vkeyboard" --tray "$target/gridlines_tray" \
+                --ime-peer "$out/ime-peer" --preview-target "$target/live-preview-target" --out "$out/proof" \
+                --cases ime notifications tray preview preview-static
+      - name: Publish inputs, real scenarios, and measured build phases
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-classic-standalone-feature-proof
+          path: |
+            .classic-standalone-proof/
+            !.classic-standalone-proof/ime-peer
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30
