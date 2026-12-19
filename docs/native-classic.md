@@ -35,24 +35,28 @@ decorative labels. File art is decoded outside the event/first-frame path
 and retained in a bounded cache; visible rows and actual hit rectangles
 share a pass.
 
-Current scope: visible Classic-style controls and launcher, workspace/task
-focus, layout cycling, the normal catalog and configured pins, Unicode
-search/navigation, folder selection, launcher actions, SNI left/middle
-activation, and pointer-operated context and overflow menus. Tray Hide/Show
-and taskbar option changes are trial-local. A D-Bus reply cannot borrow a
-Wayland grab serial from a different surface or an old input event, so the
-first context path is pointer-only. Open/action confirmations are local to
-the authenticated session; the CI lane cannot invoke desktop power/control
-commands.
+The packaged native entry points cover the bar and launcher, workspace/task focus,
+layout cycling, the normal catalog and configured pins, Unicode search and real
+Wayland text-input-v3 IME (with XKB Compose fallback), SNI left/middle activation,
+and nested DBusMenu through keyboard or pointer. The context menu scopes keyboard
+focus to its own bar and never reuses a stale Wayland grab serial. Native previews
+wait for a 400 ms task hover, track a real compositor window, and stop on departure
+or source loss. Unread and DND are tied to the Noctalia notification provider;
+they are not system-wide history.
+
 Classic reads existing state conservatively. It preserves compatible
 pinned data and updates compatible writable recent history without rewriting
 unrecognised, corrupted, or managed state. Pin edits are still session-local
-or available in GPUI, not claimed as native persistent drag/reorder.
-Do not claim complete Classic parity: context/overflow keyboard grabbing and
-submenu parity, tray-name fallback edge cases, writable
-drag/reorder/rename, IME/compose, live preview and hotplug/lifecycle edges
-still need separate evidence or implementation. No physical GPU
-performance or live Hyprland presentation test is inferred from Sway.
+or available in GPUI, not claimed as native persistent drag/reorder. Tray
+Hide/Show and taskbar option changes are session-local. The private UI lab
+cannot invoke desktop power/control commands.
+
+The tested scope is not complete GPUI parity. Persistent pin drag/reorder/rename,
+the bar music strip, pixel-for-pixel rendering, off-screen previews, display
+hotplug/lifecycle and broader IME compatibility remain separate. No live
+Hyprland/RTX, physical GPU/VRAM or laptop battery test is inferred from Sway.
+The IME uses a real protocol peer, while the verified notification-command fixture
+does not claim compatibility with other notification daemons.
 
 The paired workflow pins both source SHAs, captures the actual stock
 GPUI Classic and candidate at 100% and 125% on one runner, uses deterministic
@@ -88,4 +92,9 @@ new Wayland buffer still contains a complete valid image. This prototype
 continues copying that image into SHM; damage is not a claim that buffer
 transfer itself is partial. See the [paired motion workflow](../benchmarks/native-classic-motion-ab.md).
 
-The default package has a separate [same-VM evidence report](../benchmarks/native-classic-default-results.json). The primary README links to its original captures and records the exact measured application/head.
+The current [same-VM evidence](../benchmarks/native-classic-feature-parity-results.json)
+records exact app and control SHAs, RSS/PSS/CPU, first input and all four restored
+feature scenarios. The [earlier default-package measurements](../benchmarks/native-classic-default-results.json)
+are retained for their older SHA. [Nix and Arch package evidence](https://github.com/krimax409/RSHELL/actions/runs/50548161648)
+covers normal, cold and launcher-only starts; the Nix artifact also tests a manual
+native → GPUI → native handoff. These artifacts are not a published release.

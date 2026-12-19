@@ -91,11 +91,11 @@ controls use Hyprland 0.57's Lua API.
 - **Launcher** · `~/.config/rshell/start-menu.json`: `{"opacity":0.86,"scale":1.05}`.
   Apply changes with `start-menu reload`.
 - **Bar** · `~/.config/rshell/bar.json`: `{"autohide":true}`.
-  Reload with `start-menu reload`. [Live previews](../LIVE_PREVIEW.md) are GPUI-only.
+  Reload with `start-menu reload`. [Live previews](../LIVE_PREVIEW.md#native-classic) capture only during active taskbar hover.
 
 ## Performance and known gaps
 
-See the Russian README's [paired measurements](../README.md#память-и-отклик) for process-tree PSS/RSS, 10-second CPU windows and actual presentation latency. The default is not pixel-identical to GPUI. Use the explicit `#gpui` package if you need live previews, native unread/DND status, IME/Compose, persistent pin editing or complete keyboard navigation in tray submenus.
+See the Russian README's [paired measurements](../README.md#память-и-отклик) for process-tree PSS/RSS, 10-second CPU windows and actual presentation latency. The tested native build supports hover previews, Wayland IME/Compose, keyboard navigation in nested SNI menus, and the unread/DND integration provided by Noctalia. It is not pixel-identical to GPUI, whose music strip and persistent pin drag editing remain separate. Off-screen capture, display hotplug and arbitrary third-party IMEs were not part of this test. The [manual GPUI rollback and return](https://github.com/krimax409/RSHELL/actions/runs/50548161648/artifacts/17334615295) passed in the same private Wayland session.
 
 ## Development
 
