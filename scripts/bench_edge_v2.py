@@ -494,31 +494,87 @@ def scenario(args, role, block):
             # 44 px first task cell. The fixture's visible tasks keep source order.
             task_at = (click_at[0] + 20 + 6 + 22, height - 23)
             popup_crop = f"{max(x0, task_at[0]-242)},520 484x229"
-            has_popup = lambda pixels: sum(p[:3] == INK for line in pixels for p in line) > 400
-            move(lab, *edge)
-            wait_frame(lab, tight, plate)
-            wait_frame(lab, popup_crop, lambda pixels: not has_popup(pixels))
-            move(lab, *task_at)
-            pointer_command(pointer, ("click", "right"))
-            opened = wait_frame(lab, popup_crop, has_popup, timeout=2)
-            capture(lab, "task-context-grabbed", popup_crop)
-            bench_input.key(lab, keys=["Escape"])
-            closed = wait_frame(lab, popup_crop, lambda pixels: not has_popup(pixels), timeout=2)
-            capture(lab, "task-context-dismissed", popup_crop)
-            # Verify safe task activation, not any popup command that can close
-            # a window. This log belongs to the lab's private fake Hyprland.
-            expected = 'dispatch hl.dsp.focus({window = "address:0xc00"})'
+            full_output = f"{x0},0 {width}x{height}"
             dispatch_log = lab.directory / "hypr.log"
-            prior = dispatch_log.read_text().splitlines().count(expected)
-            move(lab, *task_at)
-            pointer_command(pointer, ("click", "left"))
-            lab.wait("left click sent the expected task focus dispatch",
-                     lambda: dispatch_log.read_text().splitlines().count(expected) == prior + 1,
-                     timeout=2)
-            popup_probe = {"task_position": task_at, "popup": opened, "escape": closed,
-                           "focus_dispatch": expected, "kind": "task context popup, not tray"}
-            move(lab, *away)
-            wait_frame(lab, broad_bar, lambda pixels: not bench.color_plate(pixels))
+            expected = 'dispatch hl.dsp.focus({window = "address:0xc00"})'
+            popup_probe = {"task_position": task_at, "popup_crop": popup_crop,
+                           "kind": "task context popup, not tray", "escape": {"dismissed": False}}
+            stage = "opening"
+            try:
+                move(lab, *edge)
+                wait_frame(lab, tight, plate)
+                baseline = capture(lab, "task-context-before", popup_crop)
+
+                def new_paper(pixels):
+                    return [(x, y) for y, row in enumerate(pixels) for x, p in enumerate(row)
+                            if p[:3] == INK and baseline[y][x][:3] != INK]
+
+                before = dispatch_log.read_text().splitlines()
+                move(lab, *task_at)
+                pointer_command(pointer, ("click", "right"))
+                popup_probe["popup"] = wait_frame(lab, popup_crop, lambda p: len(new_paper(p)) >= 400, timeout=2)
+                opened_rows = capture(lab, "task-context-grabbed", popup_crop)
+                paper_mask = new_paper(opened_rows)
+                if len(paper_mask) < 400:
+                    raise RuntimeError("popup vanished before exact opening evidence could be captured")
+                popup_probe["new_paper_pixels"] = len(paper_mask)
+
+                def dismissed(pixels):
+                    return sum(pixels[y][x][:3] == INK for x, y in paper_mask) <= len(paper_mask) // 20
+
+                # Escape is recorded separately even if the compositor does
+                # not give keyboard focus to a child of a pointer-only layer.
+                stage = "Escape"
+                bench_input.key(lab, keys=["Escape"])
+                try:
+                    escape = wait_frame(lab, popup_crop, dismissed, timeout=2)
+                except RuntimeError as err:
+                    popup_probe["escape"]["error"] = str(err)
+                    capture(lab, "task-context-escape-still-open", full_output)
+                    stage = "outside click"
+                    move(lab, *away)
+                    pointer_command(pointer, ("click", "left"))
+                    popup_probe["outside_click"] = wait_frame(lab, popup_crop, dismissed, timeout=2)
+                    capture(lab, "task-context-outside-dismissed", full_output)
+                else:
+                    popup_probe["escape"] = {"dismissed": True, **escape}
+                    capture(lab, "task-context-escape-dismissed", full_output)
+
+                after_dismiss = dispatch_log.read_text().splitlines()
+                if any(line.startswith("dispatch ") for line in after_dismiss[len(before):]):
+                    raise RuntimeError("opening or dismissal unexpectedly dispatched a mock action")
+
+                # A pointer move away can let autohide run. Deliberately
+                # establish a fresh visible bar before verifying a single
+                # real left click (no input retry and no popup action).
+                stage = "safe left task click"
+                move(lab, *edge)
+                wait_frame(lab, tight, plate)
+                move(lab, *task_at)
+                pointer_command(pointer, ("click", "left"))
+                lab.wait("left click sent the expected task focus dispatch",
+                         lambda: dispatch_log.read_text().splitlines().count(expected)
+                         == after_dismiss.count(expected) + 1, timeout=2)
+                sent = [line for line in dispatch_log.read_text().splitlines()[len(after_dismiss):]
+                        if line.startswith("dispatch ")]
+                if sent != [expected]:
+                    raise RuntimeError(f"unexpected mock task dispatches: {sent!r}")
+                popup_probe["focus_dispatch"] = expected
+                capture(lab, "task-context-safe-task-click", full_output)
+                if args.popup_require_escape and not popup_probe["escape"]["dismissed"]:
+                    stage = "Escape requirement"
+                    raise RuntimeError("real Escape did not dismiss the task popup; outside click and task action recorded separately")
+                move(lab, *away)
+                wait_frame(lab, broad_bar, lambda pixels: not bench.color_plate(pixels))
+            except (OSError, RuntimeError, subprocess.SubprocessError) as err:
+                popup_probe["error"] = {"stage": stage, "message": str(err)}
+                try:
+                    capture(lab, "task-context-failed", full_output)
+                except (OSError, RuntimeError, subprocess.SubprocessError) as capture_err:
+                    popup_probe["capture_error"] = str(capture_err)
+                raise
+            finally:
+                bench.write_json(out / "popup-qa.json", popup_probe)
         visual_trace = None
         if args.audit_frames:
             # Separate sequence: never run broad capture/decode alongside the
@@ -544,6 +600,10 @@ def scenario(args, role, block):
                 "first_visible_observed": first < len(recorded)}
             for i, (_, _, _, raw) in enumerate(recorded):
                 (lab.directory / f"visual-audit-{i:02d}.png").write_bytes(raw)
+            bench.write_json(out / "visual-trace.json", visual_trace)
+            if role == "improved" and (not visual_trace["first_visible_observed"]
+                                       or visual_trace["sampled_blank_after_first"]):
+                raise RuntimeError("no stable bar reveal in sampled frames; see visual-trace.json")
             move(lab, *away)
             wait_frame(lab, broad_bar, lambda rows: not bench.color_plate(rows))
         return {"role": role, "block": block, "boot": boot, "outputs": active,
@@ -611,7 +671,9 @@ def main():
                         help="record prepared/fallback wake route; fail if none used the opt-in prepared path")
     parser.add_argument("--wakes", type=int, default=2, choices=range(1, 9))
     parser.add_argument("--popup-probe", action="store_true",
-                        help="outside timing: real first-task context popup, Escape, safe mock focus dispatch")
+                        help="outside timing: real first-task popup, Escape outcome, dismissal and safe mock focus")
+    parser.add_argument("--popup-require-escape", action="store_true",
+                        help="fail popup QA when Escape does not dismiss; preserve independent pointer evidence")
     parser.add_argument("--tray-probe", action="store_true", help="prove live SNI icon refresh in an untimed phase")
     parser.add_argument("--brush-probe", action="store_true", help="sample separate short dwell cancellation")
     parser.add_argument("--audit-frames", type=int, default=0, choices=range(0, 61),
@@ -622,6 +684,8 @@ def main():
     parser.add_argument("--outputs", type=int, choices=(1, 2), default=1)
     parser.add_argument("--target-output", type=int, choices=(0, 1), default=0)
     args = parser.parse_args()
+    if args.popup_require_escape and not args.popup_probe:
+        parser.error("--popup-require-escape needs --popup-probe")
     if args.target_output >= args.outputs or not 1 <= args.idle_s <= 120 or not 1 <= args.visible_idle_s <= 120:
         parser.error("require an existing output and 1–120 s idle")
     if bool(args.improved_app) == bool(args.improved_edge) or bool(args.improved_edge) != bool(args.improved_worker):
@@ -689,6 +753,15 @@ def main():
               for r in rows if "setup_error" in r]
     result = summary(rows)
     result["incomplete_trials"] = failed
+    popup_escape = []
+    if args.popup_probe:
+        for block in range(1, args.pairs + 1):
+            values = {row["role"]: row["popup_probe"]["escape"]["dismissed"]
+                      for row in rows if row["block"] == block and row.get("popup_probe")}
+            popup_escape.append({"block": block, "dismissed": values,
+                                 "regression_vs_stock": values.get("stock") is True
+                                 and values.get("improved") is False})
+        result["task_popup_escape_by_block"] = popup_escape
     bench.write_json(args.out / "summary.json", result)
     visual = []
     for block in range(1, args.pairs + 1):
@@ -706,6 +779,8 @@ def main():
     bench.write_json(args.out / "visual.json", visual)
     if failed:
         raise SystemExit(1)
+    if any(row["regression_vs_stock"] for row in popup_escape):
+        raise SystemExit(4)
     if args.require_prepared and not any(event.get("prepared_activated") and not event["miss"]
                                          for row in rows if row["role"] == "improved"
                                          for event in row["wakes"]):
