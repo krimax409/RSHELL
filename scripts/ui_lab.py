@@ -205,7 +205,7 @@ class Lab:
 def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=None,
              pointer, keyboard, tray=None, tray_count=4, artifacts=None,
              defer_daemon=False, extra_apps=None, events=None, output_scale=1,
-             second_output=False, toggle_key=None, prepare_fixture=None):
+             second_output=False, prepare_fixture=None):
     if os.getuid() == 0:
         raise RuntimeError("run as a regular user; sway will not run as root")
     for tool in (binary, "sway", "grim", "dbus-daemon", pointer, keyboard, tray):
@@ -246,16 +246,6 @@ def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=N
             if second_output:
                 env["WLR_HEADLESS_OUTPUTS"] = "2"
                 config += f"output HEADLESS-2 mode {mode} scale {output_scale} pos {width} 0\n"
-            if toggle_key:
-                # Bind to a lab executable at a known path, without interpolating
-                # a caller-provided binary pathname into Sway's config language.
-                from shlex import quote
-                target = directory / "toggle-menu"
-                target.write_text(f"#!/bin/sh\nexec {quote(str(Path(binary).resolve()))} toggle\n")
-                target.chmod(0o700)
-                if not re.fullmatch(r"F(?:[1-9]|1[0-2])", toggle_key):
-                    raise ValueError("the lab's toggle key must be F1 through F12")
-                config += f"bindsym {toggle_key} exec {target}\n"
             sway.write_text(config)
             with ExitStack() as stack:
                 lab = Lab(directory, env, stack, binary, size)

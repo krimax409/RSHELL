@@ -2,6 +2,7 @@
 """Alternating, same-VM physical-input-path regression check (virtual Wayland seat)."""
 import argparse
 import json
+from shlex import quote
 import math
 from pathlib import Path
 import statistics
@@ -50,6 +51,18 @@ def key(lab, *, keys=None, text=None):
                       json.dumps({"keys": keys} if keys is not None else {"text": text}))
 
 
+def install_shortcut(lab):
+    # Install after bar startup; the compositor bootstrap config remains
+    # identical to the already-proven ordinary benchmark at 1×.
+    target = lab.directory / "toggle-menu"
+    target.write_text(f"#!/bin/sh\nexec {quote(str(Path(lab.binary).resolve()))} toggle\n")
+    target.chmod(0o700)
+    response = lab.run("swaymsg", "-r", "bindsym", TOGGLE_KEY, "exec", str(target),
+                       capture_output=True, text=True)
+    if not all(item.get("success") for item in json.loads(response.stdout)):
+        raise RuntimeError(f"Sway did not install the private toggle key: {response.stdout}")
+
+
 def verify_input_path(lab, kind, pointer, position):
     if kind == "click":
         pointer_command(pointer, ("abs", *map(str, position)))
@@ -81,7 +94,7 @@ def trial(args, role, number):
     target = args.out / f"pair-{number:02}" / role
     with open_lab(getattr(args, role), size=size, fixture="bar-worst", extra_apps=args.apps,
                   pointer=args.pointer, keyboard=args.keyboard, tray=args.tray,
-                  tray_count=8, artifacts=target, toggle_key=TOGGLE_KEY,
+                  tray_count=8, artifacts=target,
                   output_scale=args.scale, second_output=args.second_output, defer_daemon=True,
                   bar={"autohide": False}) as lab:
         raw = lab.run("swaymsg", "-t", "get_outputs", "-r", capture_output=True, text=True)
@@ -104,6 +117,7 @@ def trial(args, role, number):
             if not args.topology_input:
                 return {"pair": number, "role": role, "outputs": active, "events": []}
         bench.first_frame(lab, "bar visible", BAR_CROP, bench.color_plate, bench.monotonic())
+        install_shortcut(lab)
         # Warm the application by its real tray/bar path. RPC is never the
         # opening stimulus and cannot make a visual/input failure pass.
         target_img = lab.directory / "bar-before.png"
