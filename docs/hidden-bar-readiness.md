@@ -1,16 +1,21 @@
 # Hidden bar: readiness versus retained memory
 
 **Experiment only.** `RSHELL_HIDDEN_BAR_MODE=hybrid` is an explicit opt-in on
-Wayland with bar autohide enabled. The ordinary configuration, GL fallback,
-and physical GPU policy are unchanged. This is separate from the visible-bar
-50 MiB target and is not a result on real Hyprland/NVIDIA hardware. This draft
-is stacked on the exact PR #5 review branch (`d60fc00`), without changing it.
+Wayland with bar autohide enabled. It now keeps the ordinary launcher and
+compacts only eligible last-seen previews. Speculative preparation has its
+own second research flag (`RSHELL_EXPERIMENT_PREPARED_LAUNCHER=1`) because
+the full A/B found an early-key regression. The ordinary configuration, GL
+fallback and physical GPU policy are unchanged. This is separate from the
+visible-bar 50 MiB target and is not a result on real Hyprland/NVIDIA
+hardware. This draft is stacked on the exact PR #5 review branch
+(`d60fc00`), without changing it.
 
-## Why keep the real bar surface
+## Geometry of the isolated prepared-launcher experiment
 
 The regular 2-logical-pixel edge, 80 ms reveal dwell, popup parent, Wayland
-connection and real input serials remain in the existing bar. After 30 ms of
-continuous hover, the opt-in begins configuring one launcher for that output.
+connection and real input serials remain in the existing bar. In the
+**double opt-in** experiment, 30 ms of continuous hover starts configuring
+one launcher for that output.
 The launcher remains **unmapped**: no transparent buffer pre-commit, keyboard
 focus, or input interception. A real START activation can take that launcher;
 the same first content presentation includes the input changes. There is no
@@ -193,3 +198,93 @@ the additional controls without rebuilding or rerunning the whole crossover.
   ELF saw the START plate at 97.17 ms stock vs 96.78 ms hybrid and the full
   search at 164.75 vs 181.61 ms. One wake per arm; do not call this p95 or
   subtract it from a grim-based observation.
+
+## Full same-VM result: prepared policy stays research-only
+
+[Raw frames, process trees and input records](https://github.com/krimax409/RSHELL/actions/runs/50458587502/artifacts/17300659690), exact implementation
+`6ff03c1`. One hosted EPYC 9V45 / Ubuntu 24.04 / Sway 1.9 runner with a
+software Vulkan ICD. Twelve blocks per profile, the six permutations each
+twice; two wakes per arm/block. The crossover, first-key replay and
+default UI smoke all succeeded. The job reports failure because the older
+combined functional assertions failed; the isolated follow-up above
+records the corrected pointer and graze checks. The first wake starts after
+4 s hidden (and forced sleep in v1), the repeat is while the v1 worker may
+remain warm. All 144 prepared-policy wakes registered a real click and a
+full search result in the paced path.
+
+Times are **p50/p95 in ms**. Cells list resident stock · old sleeper ·
+prepared hybrid in order. The nearest-rank p95 is the observed maximum
+for each 12-sample subgroup.
+
+| Profile | Edge → bar, first | Edge → bar, repeat | Edge → full search, first | Edge → full search, repeat |
+| --- | ---: | ---: | ---: | ---: |
+| 1 screen, 100% | 98.5/98.5 · 274.7/306.8 · 98.5/114.5 | 98.4/98.5 · 98.5/114.4 · 114.4/114.5 | 183.6/214.3 · 407.9/455.3 · 230.8/231.9 | 183.1/200.2 · 225.0/237.7 · 199.4/233.7 |
+| 1 screen, 125% | 99.5/99.5 · 276.0/292.0 · 99.5/99.5 | 99.5/99.5 · 99.5/99.6 · 99.5/99.6 | 266.1/283.3 · 446.9/476.4 · 268.3/283.0 | 265.5/283.4 · 268.1/283.7 · 267.5/283.5 |
+| 2 screens, primary 100% | 98.4/98.5 · 322.7/322.8 · 114.5/114.6 | 98.4/98.5 · 98.4/98.5 · 114.4/114.5 | 217.5/234.2 · 456.0/491.6 · 199.8/231.2 | 217.7/231.8 · 218.9/231.9 · 199.6/234.9 |
+| 2 screens, secondary 100% | 98.4/98.5 · 290.8/322.7 · 114.5/114.6 | 98.4/98.5 · 98.4/98.5 · 114.4/114.5 | 214.6/232.1 · 449.1/470.9 · 199.5/216.0 | 214.1/230.7 · 231.4/231.9 · 199.6/200.5 |
+| 2 screens, primary 125% | 99.5/99.6 · 316.7/340.0 · 99.5/99.6 | 99.4/99.6 · 99.5/99.5 · 99.5/99.5 | 266.0/273.9 · 493.4/523.8 · 271.5/299.7 | 265.1/281.2 · 269.8/286.2 · 267.4/283.4 |
+| 2 screens, secondary 125% | 99.5/99.6 · 308.0/340.0 · 99.5/99.6 | 99.5/99.5 · 99.5/99.6 · 99.4/99.6 | 266.1/283.4 · 481.9/513.6 · 278.9/298.1 | 265.7/304.8 · 269.0/289.0 · 267.9/285.5 |
+
+The first START, menu and search crops are exact: 432 comparisons with
+18,744,768 RGB pixels and zero differing pixels. Among 9,725,184 stable
+RGB pixels in settled bar crops, 4,456 differed, all within changing
+clock numerals. This checks sampled pixels, not physical scanout.
+At 125% prepared bar p95 was about 99.6 ms. At 100% it reached 114.6 ms
+versus about 98.5 ms stock. The 100 ms goal did not hold across profiles.
+
+### Real first character is the decision gate
+
+One actual t is sent 16 or 33 ms after the click request, without waiting
+for a menu screenshot and without retry. A later full query is checked
+only after the first glyph is observed. At 100% the bar observer is
+persistent screencopy; at 125% it is grim. Each first/repeat cell has
+six attempts. A cell with any missed first key lists its losses, not a
+p95 computed only on successes.
+
+| Profile and input offset | Stock first · repeat | Sleeper first · repeat | Prepared first · repeat |
+| --- | ---: | ---: | ---: |
+| 1 screen, 100%, 16 ms | 148.4/148.6 · 148.3/148.3 | 6/6 missed · 6/6 missed | 164.4/164.5 · 164.4/164.4 |
+| 1 screen, 100%, 33 ms | 148.4/148.5 · 148.5/148.6 | 340.8/340.9 · 164.6/164.9 | 164.4/164.4 · 164.4/164.4 |
+| 2 screens, primary 125%, 16 ms | 4/6 missed · 3/6 missed | 6/6 missed · 6/6 missed | 6/6 missed · 5/6 missed |
+| 2 screens, primary 125%, 33 ms | 166.8/166.9 · 166.7/167.1 | 359.4/407.3 · 168.3/170.5 | 5/6 missed · 166.7/168.1 |
+| 2 screens, secondary 125%, 16 ms | 4/6 missed · 1/6 missed | 6/6 missed · 6/6 missed | 5/6 missed · 6/6 missed |
+| 2 screens, secondary 125%, 33 ms | 166.8/167.0 · 166.7/183.2 | 360.3/391.3 · 1/6 missed | 4/6 missed · 168.0/183.0 |
+
+At 33 ms on the two 125% outputs, prepared lost **9/12 first-wake letters**
+versus **0/12** for stock. Both prepared repeat groups at that offset did
+accept all letters. On single-output 100% at 16 ms, stock p95 was 148.6 ms
+and prepared p95 was 164.5 ms with no misses. The 150 ms goal was missed.
+This is an input-readiness regression in the prepared policy, even though
+the paced click/search and rendered RGB were correct. The internal order
+of every lost key was not instrumented.
+
+### Whole-process-tree costs
+
+First-wake state p50 in MiB (PSS/RSS). Wake peak is the median of
+sampled per-wake maxima, not an unsampled physical maximum. CPU is
+percentage of one core, excluding the private compositor/test process.
+
+| Profile | Hidden stock | Hidden sleep | Hidden prepared | Visible prepared | Wake peak prepared | Prepared hidden/active CPU % |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 screen, 100% | 161.86/167.86 | 0.94/2.83 | 162.64/168.67 | 157.59/163.79 | 169.56/182.59 | 0.038/36.130 |
+| 1 screen, 125% | 164.42/170.75 | 0.94/2.83 | 165.55/171.84 | 158.46/164.95 | 176.14/193.45 | 0.039/46.334 |
+| 2 screens, primary 100% | 164.41/170.80 | 0.95/2.83 | 165.47/171.83 | 163.88/170.45 | 172.55/185.93 | 0.040/39.685 |
+| 2 screens, secondary 100% | 165.23/171.58 | 0.95/2.83 | 165.33/171.66 | 163.58/169.88 | 172.17/185.49 | 0.039/39.761 |
+| 2 screens, primary 125% | 168.20/175.10 | 0.95/2.83 | 168.89/175.78 | 166.93/173.95 | 184.88/202.77 | 0.036/47.397 |
+| 2 screens, secondary 125% | 168.16/175.05 | 0.95/2.84 | 168.23/175.11 | 165.43/172.34 | 183.81/201.68 | 0.037/47.346 |
+
+The sleeper wins idle memory by unloading the renderer; the resident path
+wins readiness by keeping it. Prepared memory stays near stock, not near
+1 MiB or the visible 50 MiB target. At 125% the independent preview proof
+saved 0.69 MiB paired median, more at 200% in its favorable workload.
+These measurements are not GPU/VRAM or physical RTX results.
+
+### Selected safe fallback
+
+The recommended opt-in hybrid has **ordinary menu timing** and only
+compacts background last-seen previews. The prepared surface remains
+behind the second research flag. [Held-out same-ELF fallback
+verification](https://github.com/krimax409/RSHELL/actions/runs/50467118528)
+checks actual first character at 100%, dual 125% primary and secondary,
+and rejects any trace of speculative preparation. That held-out replay
+does not rewrite the old three-arm measurements.
