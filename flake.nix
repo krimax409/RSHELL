@@ -30,10 +30,12 @@
         freetype
         libGL
       ];
-      rustPlatform = pkgs.makeRustPlatform {
-        cargo = toolchain;
-        rustc = toolchain;
-      };
+      mkPlatform = rust: pkgs.makeRustPlatform { cargo = rust; rustc = rust; };
+      rustPlatform = mkPlatform toolchain;
+      # Evidence only. Keep the same pinned compiler and standard library.
+      # rustfmt, clippy, rust-src and rust-analyzer belong to the dev shell.
+      compilerVersion = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain.channel;
+      minimalToolchain = pkgs.rust-bin.stable.${compilerVersion}.minimal;
 
       # Both packages need the workspace definitions; docs stay outside their store inputs.
       src = pkgs.lib.fileset.toSource {
@@ -66,7 +68,7 @@
         meta.mainProgram = "start-menu";
       };
       # Separate Cargo lock: the native build never vendors GPUI.
-      native-test = rustPlatform.buildRustPackage {
+      mkNative = platform: platform.buildRustPackage {
         pname = "rshell-native-test";
         version = "0.1.0";
         inherit src;
@@ -79,16 +81,21 @@
         buildInputs = [ pkgs.wayland pkgs.libxkbcommon ];
         meta.mainProgram = "rshell-native-shm-spike";
       };
+      native-test = mkNative rustPlatform;
+      asStartMenu = drv: drv.overrideAttrs (old: {
+        pname = "start-menu";
+        postInstall = (old.postInstall or "") + ''
+          ln -s rshell-native-shm-spike "$out/bin/start-menu"
+        '';
+        meta = old.meta // { mainProgram = "start-menu"; };
+      });
     in
     {
       packages.${system} = {
-        default = native-test.overrideAttrs (old: {
-          pname = "start-menu";
-          postInstall = (old.postInstall or "") + ''
-            ln -s rshell-native-shm-spike "$out/bin/start-menu"
-          '';
-          meta = old.meta // { mainProgram = "start-menu"; };
-        });
+        default = asStartMenu native-test;
+        native-minimal-build-proof = asStartMenu (mkNative (mkPlatform minimalToolchain));
+        native-full-toolchain-proof = toolchain;
+        native-minimal-toolchain-proof = minimalToolchain;
         inherit native-test gpui;
       };
 

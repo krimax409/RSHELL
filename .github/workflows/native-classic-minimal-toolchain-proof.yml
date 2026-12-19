@@ -1,0 +1,131 @@
+name: Native Classic Nix minimal build-toolchain comparison
+on:
+  push:
+    branches:
+      - 'ci-lab/native-build-minimal-toolchain-*'
+permissions:
+  contents: read
+jobs:
+  compare_both_packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 27
+    strategy:
+      fail-fast: false
+      matrix:
+        first: [full, minimal]
+    env:
+      CARGO_INCREMENTAL: "0"
+      FIRST: ${{ matrix.first }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Record both cold build plans before populating either arm
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          out=.classic-minimal-toolchain
+          mkdir -p "$out"
+          {
+            git rev-parse HEAD HEAD:crates
+            sha256sum rust-toolchain.toml flake.lock
+            nix --version
+            lscpu | grep -E '^Model name|^CPU\('
+            printf 'first=%s\n' "$FIRST"
+          } > "$out/inputs.txt"
+          for role in full minimal; do
+            if [[ "$role" == full ]]; then attr=default; else attr=native-minimal-build-proof; fi
+            nix build --no-write-lock-file --no-link --dry-run ".#$attr" \
+              > "$out/$role-cold-plan.txt" 2>&1
+          done
+      - name: Build both exact packages on this VM, then repeat when resident
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=.classic-minimal-toolchain
+          other=minimal
+          if [[ "$FIRST" == minimal ]]; then other=full; fi
+          for role in "$FIRST" "$other"; do
+            if [[ "$role" == full ]]; then attr=default; else attr=native-minimal-build-proof; fi
+            /usr/bin/time -ao "$out/$role-in-order-wall.txt" -f '%e' \
+              nix build --no-write-lock-file --out-link "$RUNNER_TEMP/rshell-$role-tool" ".#$attr" \
+                2>&1 | tee "$out/$role-build.log"
+            p="$(readlink -f "$RUNNER_TEMP/rshell-$role-tool")"
+            cli="$p/bin/start-menu"
+            test -x "$cli"
+            "$cli" --help > "$out/$role-help.txt"
+            sha256sum "$(readlink -f "$cli")" > "$out/$role-bin.sha256"
+            readelf -Wd "$(readlink -f "$cli")" > "$out/$role-dynamic.txt"
+            nix-store -qR "$p" > "$out/$role-runtime-closure.txt"
+            if grep -Ei '(^|[- /])(gpui|wgpu|mesa|libglvnd|vulkan-loader|llvm)([- ./]|$)' "$out/$role-runtime-closure.txt"; then
+              echo "GPU backend in native build" >&2
+              exit 1
+            fi
+            if timeout 4 "$cli" daemon --classic-lab > "$out/$role-invalid-fixture.txt" 2>&1; then
+              echo "invalid fixture launch accepted" >&2; exit 1
+            else
+              test "$?" -ne 124
+            fi
+          done
+          for role in "$other" "$FIRST"; do
+            if [[ "$role" == full ]]; then attr=default; else attr=native-minimal-build-proof; fi
+            /usr/bin/time -ao "$out/$role-warm-wall.txt" -f '%e' \
+              nix build --no-write-lock-file --no-link ".#$attr" > "$out/$role-warm.log" 2>&1
+            t="$(nix build --no-write-lock-file --no-link --print-out-paths ".#native-$role-toolchain-proof")"
+            "$t/bin/rustc" -vV > "$out/$role-rustc.txt"
+            "$t/bin/cargo" -V > "$out/$role-cargo.txt"
+            ls "$t/bin" | sort > "$out/$role-tool-programs.txt"
+            nix path-info -Sh "$t" > "$out/$role-buildtool-closure-size.txt"
+          done
+          cmp "$out/full-rustc.txt" "$out/minimal-rustc.txt"
+          cmp "$out/full-cargo.txt" "$out/minimal-cargo.txt"
+          if test "$(cut -d' ' -f1 "$out/full-bin.sha256")" = "$(cut -d' ' -f1 "$out/minimal-bin.sha256")"; then
+            echo identical > "$out/runtime-elf-identity.txt"
+          else
+            echo different > "$out/runtime-elf-identity.txt"
+          fi
+          cmp "$out/full-dynamic.txt" "$out/minimal-dynamic.txt" > "$out/dynamic-diff.txt" || true
+      - name: Build only the private native lab input clients
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev dbus-daemon fonts-dejavu-core
+          cargo build --locked --release --example vpointer --example vkeyboard --example gridlines_tray \
+            --manifest-path scripts/fixtures/classic-rust/Cargo.toml \
+            --target-dir "$RUNNER_TEMP/native-build-proof-helpers"
+      - name: Exercise actual packaged cold start, launcher-only and reload with both toolchains
+        shell: bash
+        run: |
+          set -euo pipefail
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          pkgs="github:NixOS/nixpkgs/$rev"
+          nix shell --max-jobs 0 "$pkgs#sway" "$pkgs#grim" "$pkgs#wayland-utils" --command python3 -B - <<'PY'
+          import os, sys
+          from argparse import Namespace
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          from bench_classic_parity import packaged_entry_smoke
+          from bench_github import hosted_only
+          hosted_only()
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          helpers = tmp / "native-build-proof-helpers/release/examples"
+          for scale in (1.0, 1.25):
+              for role in ("full","minimal"):
+                  alias = tmp/f"rshell-{role}-tool/bin/start-menu"
+                  out = Path(f".classic-minimal-toolchain/entry-{role}-{scale}")
+                  out.mkdir()
+                  packaged_entry_smoke(Namespace(pointer=helpers/"vpointer",keyboard=helpers/"vkeyboard",
+                      tray=helpers/"gridlines_tray",out=out,scale=scale),{"launch":[str(alias),"daemon","--classic-lab"]})
+          PY
+      - name: Publish Nix plan, build receipts, versions, ELF and real entry checks
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-classic-toolchain-first-${{ matrix.first }}
+          path: .classic-minimal-toolchain/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30
