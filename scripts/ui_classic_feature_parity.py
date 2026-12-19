@@ -142,13 +142,26 @@ def notifications(lab, pointer, move):
             "successful_open_clears": True, "dnd_toggle_and_suppression": True, "backend_error": True}
 
 
-def preview(lab, group, daemon, source, move, *, one_shot=False):
+def preview(lab, group, daemon, source, move, *, scale, one_shot=False):
     log = lab.directory / "daemon.log"
     pattern = re.compile(rf"classic-preview-target x={COORD} y={COORD} w={COORD} h={COORD}")
     coords = lab.wait("real preview target on visible bar", lambda: pattern.search(log.read_text()))
     x, y, w, h = map(float, coords.groups())
     pos = (int(x + w/2), H - 40 + int(y + h/2))
     region = rectangle((0, 455, W, H - 495))
+    bar_region = rectangle(BASE_REGIONS["bar"])
+    def bar_pixels(rows):
+        try:
+            bench_input.paper_plate(rows, scale=scale)
+            return True
+        except RuntimeError:
+            return False
+    def hover_after_edge():
+        # The previous action can close the preview while the pointer is over
+        # the card. Do not send input 20 px above a hidden 2 px edge.
+        move(W-4, H-1)
+        observed(lab, bar_region, bar_pixels)
+        move(*pos)
     def colors(rows, color):
         return rgb_count(rows, color) >= 80
     before = pulse_sample(group, daemon)
@@ -240,8 +253,9 @@ def preview(lab, group, daemon, source, move, *, one_shot=False):
         sampler.close()
     active = bench.phase_metrics(a, b, sampler.raw)
     bench.write_json(lab.directory / "preview-stress.log", {
-        "region": spot, "phase": active, "source_update_ns": changes,
-        "rendered_color_observations": frame_colors, "paced_proof": paced,
+        "region": spot, "phase": active, "static_live": static_live,
+        "first_color_ms": (first[0]["capture_end_ns"]-started)/1e6,
+        "source_update_ns": changes, "rendered_color_observations": frame_colors, "paced_proof": paced,
     })
     if len(changes) < 15 or len(frame_colors) < 4:
         raise RuntimeError(f"not enough observed changes during stress: source={len(changes)}, pixels={len(frame_colors)}")
@@ -257,12 +271,18 @@ def preview(lab, group, daemon, source, move, *, one_shot=False):
     # Use the actual xdg_popup placement and real pointer events, not direct
     # dispatch to either application action. Wayland draws the card while the
     # private Hypr request peer records action and target without touching host windows.
+    def observe_card(mark):
+        try:
+            return observed(lab, region, lambda rows: colors(rows, A) or colors(rows, B))
+        except TimeoutError as err:
+            lab.capture(lab.directory / f"preview-missing-{mark}.png", region)
+            raise RuntimeError(f"preview missing at {mark}: {err}") from err
     def click_card(kind):
         hypr_log = lab.directory / "hypr.log"
         command = f'dispatch hl.dsp.{kind}({{window = "address:0xcafe"}})'
         count = hypr_log.read_text().count(command)
-        move(*pos)
-        shown = observed(lab, region, lambda rows: colors(rows, A) or colors(rows, B))
+        hover_after_edge()
+        shown = observe_card(f"before-{kind}")
         commit_png(lab, f"preview-card-{kind}", shown)
         placements = re.findall(r"classic-preview-placement x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", log.read_text())
         if not placements:
@@ -271,7 +291,7 @@ def preview(lab, group, daemon, source, move, *, one_shot=False):
         pt = (px+w-15, H-40+py+12) if kind == "window.close" else (px+w//2, H-40+py+h//2)
         move(*pt)
         # The card must remain visible as the pointer crosses from its bar icon.
-        observed(lab, region, lambda rows: colors(rows, A) or colors(rows, B))
+        observe_card(f"pointer-on-{kind}")
         pointer_command(lab.directory / "pointer.pipe", ("click", "left"))
         lab.wait(f"preview native pointer {kind} delivered to the verified task",
                  lambda: hypr_log.read_text().count(command) == count + 1)
@@ -280,8 +300,8 @@ def preview(lab, group, daemon, source, move, *, one_shot=False):
     click_card("window.close")
     # Destroy the real target while still hovering, without changing its task
     # metadata or moving the pointer. The last thumbnail must disappear.
-    move(*pos)
-    observed(lab, region, lambda rows: colors(rows, A) or colors(rows, B))
+    hover_after_edge()
+    observe_card("before-source-loss")
     control.write_text("quit\n")
     target = lab.services.pop("preview-target")
     if target.wait(timeout=4) != 0:
@@ -343,7 +363,7 @@ def run(args, cfg, case, scale):
                 observed(lab, region, lambda rows: rgb_count(rows, (117, 194, 181)) >= 24)
                 result = tray_menu_action(lab, pointer, move, 0, 0, scale, region, keyboard=True)
             else:
-                result = preview(lab, group, daemon, source, move, one_shot=case == "preview-static")
+                result = preview(lab, group, daemon, source, move, scale=scale, one_shot=case == "preview-static")
     # `open_lab` creates the artifact directory and copies observations
     # at exit. Only publish success after its orderly daemon shutdown.
     bench.write_json(output / "result.json", {"case": case, "scale": scale, **result})
