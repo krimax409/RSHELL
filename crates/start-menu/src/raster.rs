@@ -15,7 +15,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{Cursor, Read};
@@ -86,10 +86,31 @@ impl Asset for IconLoader {
     }
 }
 
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Retention {
+    SecondaryMenu,
+    Ready,
+}
+
+/// A key shared with a ready surface must outlive a closed secondary page.
+fn track(key: &Key, retention: Retention) {
+    LOADED.with(|keys| {
+        let mut keys = keys.borrow_mut();
+        if let Some(previous) = keys.get_mut(key) {
+            if retention == Retention::Ready {
+                *previous = retention;
+            }
+        } else {
+            keys.insert(key.clone(), retention);
+        }
+    });
+}
+
 thread_local! {
     /// Keys handed to an asset loader or a synchronous source, so `forget` can find every
     /// size of a source.
-    static LOADED: RefCell<HashSet<Key>> = RefCell::new(HashSet::new());
+    static LOADED: RefCell<HashMap<Key, Retention>> = RefCell::new(HashMap::new());
     /// Pixmaps already rasterized. They never touch the asset loader, so without this map
     /// every paint would resample them again.
     static READY: RefCell<HashMap<Key, Arc<RenderImage>>> = RefCell::new(HashMap::new());
@@ -103,16 +124,11 @@ fn rasterize(origin: &Origin, size: u32) -> Result<Arc<RenderImage>, ImageCacheE
     Ok(Arc::new(RenderImage::new(vec![Frame::new(bgra)])))
 }
 
-fn source(origin: Origin, logical: f32) -> ImageSource {
+fn source(origin: Origin, logical: f32, retention: Retention) -> ImageSource {
     ImageSource::Custom(Arc::new(move |window: &mut Window, cx: &mut App| {
         let size = (logical * window.scale_factor()).round().max(1.) as u32;
         let key = Key { origin: origin.clone(), size };
-        LOADED.with(|l| {
-            let mut l = l.borrow_mut();
-            if !l.contains(&key) {
-                l.insert(key.clone());
-            }
-        });
+        track(&key, retention);
         window.use_asset::<IconLoader>(&key, cx)
     }))
 }
@@ -133,19 +149,23 @@ fn ready_source(origin: Origin, logical: f32) -> ImageSource {
     ImageSource::Custom(Arc::new(move |window: &mut Window, _: &mut App| {
         let size = (logical * window.scale_factor()).round().max(1.) as u32;
         let key = Key { origin: origin.clone(), size };
-        LOADED.with(|l| {
-            let mut l = l.borrow_mut();
-            if !l.contains(&key) {
-                l.insert(key.clone());
-            }
-        });
+        track(&key, Retention::Ready);
         Some(ready_image(&key))
     }))
 }
 
 /// An image file (PNG, JPEG or SVG) drawn `logical` px square.
 pub fn file(path: impl Into<PathBuf>, logical: f32) -> ImageSource {
-    source(Origin::File(path.into()), logical)
+    source(Origin::File(path.into()), logical, Retention::Ready)
+}
+
+/// Use only on pages that cannot appear on the first frame of a new menu.
+pub(crate) fn secondary_file(path: PathBuf, logical: f32) -> ImageSource {
+    source(Origin::File(path), logical, Retention::SecondaryMenu)
+}
+
+pub(crate) fn release_secondary(cx: &mut App) -> usize {
+    forget(|_, retention| retention == Retention::SecondaryMenu, cx)
 }
 
 /// Straight-alpha BGRA pixels drawn `logical` px square. The same `Arc` must come back
@@ -157,22 +177,26 @@ pub fn pixmap(width: u32, height: u32, bgra: Arc<Vec<u8>>, logical: f32) -> Imag
 
 /// Drops every size cached for a file or pixmap that is no longer shown, with its texture.
 pub fn forget_file(path: &Path, cx: &mut App) {
-    forget(|o| matches!(o, Origin::File(p) if p == path), cx);
+    forget(|o, _| matches!(o, Origin::File(p) if p == path), cx);
 }
 
 pub fn forget_pixmap(bgra: &Arc<Vec<u8>>, cx: &mut App) {
-    forget(|o| matches!(o, Origin::Pixmap(p) if Arc::ptr_eq(&p.bgra, bgra)), cx);
+    forget(|o, _| matches!(o, Origin::Pixmap(p) if Arc::ptr_eq(&p.bgra, bgra)), cx);
 }
 
-fn forget(matches: impl Fn(&Origin) -> bool, cx: &mut App) {
+fn forget(matches: impl Fn(&Origin, Retention) -> bool, cx: &mut App) -> usize {
     let keys: Vec<Key> = LOADED.with(|l| {
         let mut l = l.borrow_mut();
-        let gone: Vec<Key> = l.iter().filter(|k| matches(&k.origin)).cloned().collect();
+        let gone: Vec<Key> = l.iter()
+            .filter(|(k, keep)| matches(&k.origin, **keep))
+            .map(|(k, _)| k.clone())
+            .collect();
         for k in &gone {
             l.remove(k);
         }
         gone
     });
+    let count = keys.len();
     for key in keys {
         let ready = READY.with(|r| r.borrow_mut().remove(&key));
         if let Some(image) = ready {
@@ -183,6 +207,7 @@ fn forget(matches: impl Fn(&Origin) -> bool, cx: &mut App) {
         }
         cx.remove_asset::<IconLoader>(&key);
     }
+    count
 }
 
 fn io_error(kind: std::io::ErrorKind, message: &'static str) -> ImageCacheError {
@@ -463,6 +488,24 @@ pub fn preview_image(width: u32, height: u32, bgra: Arc<Vec<u8>>) -> Option<Arc<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_secondary_icon_cannot_demote_an_existing_ready_key() {
+        let ready_after_cold = Key { origin: Origin::File("common-a".into()), size: 32 };
+        let ready_before_cold = Key { origin: Origin::File("common-b".into()), size: 32 };
+        let cold = Key { origin: Origin::File("cold".into()), size: 32 };
+        track(&ready_after_cold, Retention::SecondaryMenu);
+        track(&ready_after_cold, Retention::Ready);
+        track(&ready_before_cold, Retention::Ready);
+        track(&ready_before_cold, Retention::SecondaryMenu);
+        track(&cold, Retention::SecondaryMenu);
+        LOADED.with(|keys| {
+            let keys = keys.borrow();
+            assert_eq!(keys.get(&ready_after_cold), Some(&Retention::Ready));
+            assert_eq!(keys.get(&ready_before_cold), Some(&Retention::Ready));
+            assert_eq!(keys.get(&cold), Some(&Retention::SecondaryMenu));
+        });
+    }
 
     #[test]
     fn lazy_premultiplication_matches_materialized_lanczos() {

@@ -205,6 +205,8 @@ pub struct Shell {
     opacity: f32,
     menu: Option<WindowHandle<Menu>>,
     visibility: VisibilityState,
+    secondary_icon_ttl: Option<Duration>,
+    secondary_icon_trim: Option<gpui::Task<()>>,
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     heap_trim: Option<gpui::Task<()>>,
 }
@@ -219,6 +221,29 @@ impl Shell {
             // compositor and GPUI have had time to release the window's allocations.
             // SAFETY: malloc_trim is thread-safe and takes no pointers.
             unsafe { libc::malloc_trim(0) };
+        }));
+    }
+
+    // Separate research policy: never evict the bar, tray, home page, fonts or
+    // renderer. Only the closed menu's search/folder icon assets are considered.
+    fn trim_secondary_after_close(&mut self, cx: &mut Context<Self>) {
+        let Some(delay) = self.secondary_icon_ttl else { return };
+        let generation = self.visibility.generation;
+        self.secondary_icon_trim = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |shell, cx| {
+                let v = shell.visibility;
+                if v.generation == generation && !v.desired && v.opening.is_none()
+                    && shell.menu.is_none()
+                {
+                    let count = crate::raster::release_secondary(cx);
+                    eprintln!("rshell-research: released secondary raster entries={count}");
+                    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                    if count != 0 {
+                        shell.reclaim_heap(Duration::from_millis(100), cx);
+                    }
+                }
+            });
         }));
     }
 
@@ -258,6 +283,10 @@ impl Shell {
             opacity: DEFAULT_OPACITY,
             menu: None,
             visibility: VisibilityState::default(),
+            secondary_icon_ttl: std::env::var("RSHELL_RESEARCH_IDLE_ICON_TTL_MS")
+                .ok().and_then(|v| v.parse::<u64>().ok())
+                .filter(|v| (1000..=300_000).contains(v)).map(Duration::from_millis),
+            secondary_icon_trim: None,
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             heap_trim: None,
         }
@@ -387,6 +416,7 @@ pub fn show(shell: &Entity<Shell>, cx: &mut App) {
         }
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         drop(s.heap_trim.take());
+        drop(s.secondary_icon_trim.take());
         s.reload_config();
         s.visibility.begin_open()
     });
@@ -929,13 +959,14 @@ impl Menu {
         window.remove_window();
         let shell = self.shell.clone();
         cx.defer(move |cx| {
-            shell.update(cx, |s, _cx| {
+            shell.update(cx, |s, cx| {
                 if s.menu == me {
                     s.menu = None;
                     s.visibility.opening = None;
                     s.visibility.set_desired(false);
                     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-                    s.reclaim_heap(Duration::from_millis(400), _cx);
+                    s.reclaim_heap(Duration::from_millis(400), cx);
+                    s.trim_secondary_after_close(cx);
                 }
             })
         });
@@ -1567,8 +1598,20 @@ impl Menu {
     // ---------- rendering ----------
 
     fn app_icon(app: &AppEntry, size: f32) -> AnyElement {
+        Self::icon_with_lifetime(app, size, false)
+    }
+
+    fn secondary_icon(app: &AppEntry, size: f32) -> AnyElement {
+        Self::icon_with_lifetime(app, size, true)
+    }
+
+    fn icon_with_lifetime(app: &AppEntry, size: f32, secondary: bool) -> AnyElement {
         match &app.icon_path {
-            Some(path) => img(crate::raster::file(path.clone(), size * ui_scale()))
+            Some(path) => img(if secondary {
+                crate::raster::secondary_file(path.clone(), size * ui_scale())
+            } else {
+                crate::raster::file(path.clone(), size * ui_scale())
+            })
                 .size(sp(size))
                 .flex_none()
                 .into_any_element(),
@@ -2082,7 +2125,7 @@ impl Menu {
                         .text_color(if selected { accent() } else { text3() })
                         .child(format!("{:02}", pos + 1)),
                 )
-                .child(Self::app_icon(app, if big { 30. } else { 22. }))
+                .child(Self::secondary_icon(app, if big { 30. } else { 22. }))
                 .child(
                     div()
                         .flex()
@@ -2169,7 +2212,7 @@ impl Menu {
                     .pt(sp(24.))
                     .pb(sp(18.))
                     .gap(sp(9.))
-                    .child(Self::app_icon(app, 56.))
+                    .child(Self::secondary_icon(app, 56.))
                     .child(
                         div()
                             .px(sp(14.))
@@ -2401,7 +2444,7 @@ impl Menu {
                 let app = &catalog.apps[i];
                 let id = app.id.clone();
                 let selected = self.folder_sel.as_deref() == Some(id.as_str());
-                Self::tile_frame(("folder-tile", k), selected, k + 1, Self::app_icon(app, 32.), app.name.clone().into())
+                Self::tile_frame(("folder-tile", k), selected, k + 1, Self::secondary_icon(app, 32.), app.name.clone().into())
                     .when(mark == Some(Mark::FolderBefore(k)), |d| d.child(Self::drop_bar(true)))
                     .when(mark == Some(Mark::FolderAfter(k)), |d| d.child(Self::drop_bar(false)))
                     .on_click(Self::launch_listener(id.clone(), cx))
