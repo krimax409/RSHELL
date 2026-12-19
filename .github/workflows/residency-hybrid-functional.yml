@@ -1,0 +1,71 @@
+name: RSHELL isolated hybrid functional replay
+on:
+  push:
+    branches: ["research/residency-budget/hybrid-ready"]
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: ${{ contains(github.event.head_commit.message, '[hybrid-qa]') }}
+    name: Identical ELF defaults vs hybrid, real Wayland controls
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install system build and private Wayland lab dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev libwayland-dev \
+            libxkbcommon-dev libxcb1-dev libegl1 libvulkan1 mesa-vulkan-drivers \
+            vulkan-tools sway grim dbus-daemon fonts-dejavu-core
+      - name: Build one exact release app and input fixtures
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          target="$RUNNER_TEMP/rshell-resident-qa"
+          cargo build --locked --release --target-dir "$target" -p start-menu --bin start-menu \
+            --example vpointer --example vkeyboard --example gridlines_tray \
+            --example residency-capture --example live-preview-target
+          mkdir -p .rshell-resident-qa
+          (cd "$target/release"; sha256sum start-menu examples/{vpointer,vkeyboard,gridlines_tray,residency-capture,live-preview-target}) \
+            | tee .rshell-resident-qa/binaries.sha256
+          python3 -B scripts/test_bench_edge_v2.py
+      - name: Isolate real focus, SNI update, task popup, and short intent checks
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          release="$RUNNER_TEMP/rshell-resident-qa/release"
+          helpers="$release/examples"
+          options=(--resident-qa-only --stock-app "$release/start-menu" --improved-app "$release/start-menu"
+                   --improved-env RSHELL_HIDDEN_BAR_MODE=hybrid --improved-env RSHELL_HIDDEN_BAR_TRACE=1
+                   --require-prepared --fail-improved-miss --pointer "$helpers/vpointer"
+                   --keyboard "$helpers/vkeyboard" --tray "$helpers/gridlines_tray")
+          failed=0
+          for test in focus tray popup frame-intent; do
+            case "$test" in
+              focus) extra=(--focus-target "$helpers/live-preview-target");;
+              tray) extra=(--tray-probe);;
+              popup) extra=(--popup-probe);;
+              frame-intent) extra=(--brush-probe --audit-frames 30
+                                   --frame-probe "$helpers/residency-capture" --tight-menu);;
+            esac
+            echo "::group::Functional probe: $test"
+            python3 -B scripts/bench_edge_v2.py "${options[@]}" "${extra[@]}" --pairs 1 --wakes 1 \
+              --out ".rshell-resident-qa/$test" || failed=1
+            echo "::endgroup::"
+          done
+          exit "$failed"
+      - name: Save separate functional evidence even if one probe fails
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: hybrid-resident-qa-${{ github.run_attempt }}
+          path: .rshell-resident-qa/
+          include-hidden-files: true
+          retention-days: 30
+          if-no-files-found: ignore

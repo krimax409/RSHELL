@@ -16,7 +16,6 @@ from gridlines import decode_png, read_png
 from ui_lab import open_lab, pointer_command
 
 ROLES = ("stock", "v1", "improved")
-ORDERS = tuple(itertools.permutations(ROLES))
 INK = (236, 235, 230)
 
 
@@ -592,7 +591,10 @@ def main():
     for name in ("stock-app", "v1-edge", "v1-worker", "improved-app", "improved-edge",
                  "improved-worker", "pointer", "keyboard", "tray", "out"):
         parser.add_argument(f"--{name}", type=lambda value: Path(value).resolve(),
-                            required=name not in {"improved-app", "improved-edge", "improved-worker"})
+                            required=name not in {"improved-app", "improved-edge", "improved-worker",
+                                                  "v1-edge", "v1-worker"})
+    parser.add_argument("--resident-qa-only", action="store_true",
+                        help="run only the two resident policies on the same exact binary; not a three-way benchmark")
     parser.add_argument("--focus-target", type=lambda value: Path(value).resolve(),
                         help="opt-in untimed real xdg keyboard test; build the patched live-preview-target fixture")
     parser.add_argument("--tight-menu", action="store_true", help="calibrated 16px probes for menu/search, separate from broad profile")
@@ -624,6 +626,17 @@ def main():
         parser.error("require an existing output and 1–120 s idle")
     if bool(args.improved_app) == bool(args.improved_edge) or bool(args.improved_edge) != bool(args.improved_worker):
         parser.error("pass --improved-app OR (--improved-edge AND --improved-worker)")
+    if args.resident_qa_only:
+        if args.improved_app != args.stock_app or args.improved_control or args.v1_edge or args.v1_worker:
+            parser.error("resident QA requires the same resident ELF and no sleeper controls")
+        if not (args.focus_target or args.tray_probe or args.popup_probe or args.brush_probe or args.audit_frames):
+            parser.error("resident QA requires at least one functional probe")
+        roles = ("stock", "improved")
+    else:
+        if not (args.v1_edge and args.v1_worker):
+            parser.error("the official three-way crossover requires --v1-edge and --v1-worker")
+        roles = ROLES
+    orders = tuple(itertools.permutations(roles))
     if args.frame_probe and args.scale != 1:
         parser.error("persistent screencopy parity is not established at fractional scale; use grim")
     settings = [item.split("=", 1) for item in args.improved_env]
@@ -641,7 +654,8 @@ def main():
     bench.write_json(args.out / "metadata.json", {
         "machine": bench.machine_info(args), "elf_sha256": digests,
         "scale": args.scale, "outputs": args.outputs, "target_output": args.target_output,
-        "blocks": args.pairs, "order": ORDERS, "wakes": args.wakes, "hidden_idle_s": args.idle_s,
+        "blocks": args.pairs, "order": orders, "wakes": args.wakes, "hidden_idle_s": args.idle_s,
+        "resident_same_elf_qa_only": args.resident_qa_only,
         "repeat_early_hidden_idle_s": .25,
         "meaning": "edge→search includes paced tester screenshots and helper IPC; capture-end is an upper bound. FIFO-return and keyboard-helper ack are not compositor delivery timestamps.",
         "visible_idle_s": args.visible_idle_s,
@@ -659,7 +673,7 @@ def main():
     })
     rows = []
     for block in range(1, args.pairs + 1):
-        for role in ORDERS[(block - 1) % len(ORDERS)]:
+        for role in orders[(block - 1) % len(orders)]:
             print(f"edge profile {args.outputs}x {args.scale}: block {block}/{args.pairs} {role}", flush=True)
             try:
                 row = scenario(args, role, block)
@@ -682,7 +696,7 @@ def main():
             def frames(role):
                 return [read_png(args.out / f"block-{block:02d}" / role /
                                  f"wake-{wake}-settled-{i}.png") for i in range(3)]
-            for role in ROLES[1:]:
+            for role in roles[1:]:
                 try:
                     visual.append({"block": block, "wake": wake, "against": role,
                                    **bench.pixel_difference(frames("stock"), frames(role))})
