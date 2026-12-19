@@ -1,0 +1,99 @@
+name: RSHELL isolated SNI activation and restore
+on:
+  push:
+    branches: ["research/edge-tray-proof"]
+permissions:
+  contents: read
+
+jobs:
+  tray:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      BASE_SHA: ab01678548e328849db9110ec582e042ff2cca4e
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: System build and headless dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev libwayland-dev \
+            libxkbcommon-dev libxcb1-dev libegl1 libvulkan1 mesa-vulkan-drivers \
+            vulkan-tools sway grim dbus-daemon fonts-dejavu-core
+      - name: Identify Cargo build inputs (same cache identity as ordinary checks)
+        id: cargo-key
+        shell: bash
+        run: |
+          {
+            rustc -vV
+            cargo -vV
+            cc --version
+            pkg-config --modversion fontconfig freetype2 wayland-client xkbcommon xcb
+          } > "$RUNNER_TEMP/rshell-cargo-toolchain"
+          printf 'identity=%s\n' "$(sha256sum "$RUNNER_TEMP/rshell-cargo-toolchain" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Restore normal debug dependencies
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+            target
+          key: rshell-cargo-ubuntu-24.04-${{ runner.arch }}-${{ steps.cargo-key.outputs.identity }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'rust-toolchain.toml', '.cargo/config*', '.github/workflows/ci.yml') }}
+          restore-keys: |
+            rshell-cargo-ubuntu-24.04-${{ runner.arch }}-${{ steps.cargo-key.outputs.identity }}-
+      - name: Build exact stock and guarded functional binaries
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          test "$(git rev-parse "$BASE_SHA")" = "$BASE_SHA"
+          git worktree add --detach "$RUNNER_TEMP/rshell-stock" "$BASE_SHA"
+          cargo build --locked -p start-menu --bin start-menu --example vpointer \
+            --example vkeyboard --example gridlines_tray
+          install -m755 "$PWD/target/debug/start-menu" "$RUNNER_TEMP/rshell-guarded"
+          cargo build --locked --target-dir "$PWD/target" --manifest-path \
+            "$RUNNER_TEMP/rshell-stock/Cargo.toml" -p start-menu --bin start-menu
+          install -m755 "$PWD/target/debug/start-menu" "$RUNNER_TEMP/rshell-unchanged"
+          cargo build --locked --manifest-path crates/rshell-live-sleeper/Cargo.toml \
+            --target-dir "$RUNNER_TEMP/listener" --bin rshell-live-sleeper
+      - name: Verify the actual tray click and return to the same hover state
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          mkdir -p .rshell-tray-proof
+          python3 -B - <<'PY'
+          import json, os
+          from pathlib import Path
+          p = Path(os.environ["RUNNER_TEMP"])
+          stock, worker = str(p/"rshell-unchanged"), str(p/"rshell-guarded")
+          listener = str(p/"listener"/"debug"/"rshell-live-sleeper")
+          def arm(policy):
+              return dict(launch=[listener,worker],hotkey=[worker,"toggle"],
+                          live_guard=True,expect_off=True,
+                          env={"RSHELL_LIVE_SLEEP_POLICY":policy,
+                               "RSHELL_LIVE_SLEEP_DWELL_MS":"80",
+                               "RSHELL_LIVE_SLEEP_TRACE":"1"})
+          Path(".rshell-tray-proof/arms.json").write_text(json.dumps({
+              "stock":dict(launch=[stock,"daemon"],hotkey=[stock,"toggle"]),
+              "control80":arm("control"),"direct80":arm("direct")}))
+          PY
+          python3 -B scripts/bench_live_edge_gate.py --config .rshell-tray-proof/arms.json \
+            --compositor-wrapper "$PWD/scripts/rshell-live-lab-compositor.py" \
+            --pointer "$PWD/target/debug/examples/vpointer" --keyboard "$PWD/target/debug/examples/vkeyboard" \
+            --tray "$PWD/target/debug/examples/gridlines_tray" \
+            --pairs 2 --repeats 1 --idle-s 1 --out .rshell-tray-proof/crossover
+      - name: Save diagnostic pixels and actual activation counts
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: isolated-tray-proof
+          path: .rshell-tray-proof/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30

@@ -350,12 +350,23 @@ def trial(args, arm, n, config):
                           y + 754 + round(local_y / args.scale))
                 pointer_command(pointer, ("click", "left"))
                 lab.wait("exactly one real SNI activation", lambda: activations() == count + 1, timeout=2)
+                result["tray"] = {"visible_update": changed,
+                                  "activate_count_delta": activations() - count}
+                bench.write_json(run_dir / "gate-partial.json", result)
             finally:
+                # The reference was captured with the pointer at the edge,
+                # not over a tray control. Reestablish the same geometry and
+                # hover state before comparing RGB after the action.
+                edge.move(lab, *edge_at)
                 change(False)
-            restored = edge.wait_frame(lab, bar, lambda rows: same_spots(rows, initial) >= 9 * len(mask) // 10)
+            try:
+                restored = edge.wait_frame(lab, bar, lambda rows: same_spots(rows, initial) >= 9 * len(mask) // 10)
+            except RuntimeError:
+                edge.capture(lab, "gate-tray-restore-miss", bar)
+                raise
             edge.capture(lab, "gate-tray-restored", bar)
-            result["tray"] = {"visible_update": changed, "restored": restored,
-                              "activate_count_delta": activations() - count}
+            result["tray"]["restored"] = restored
+            bench.write_json(run_dir / "gate-partial.json", result)
             hidden()
 
         # The public START click above is a functional action. For the primary
