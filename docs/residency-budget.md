@@ -35,9 +35,11 @@ pixel gate, no cold executable condition. The separate first debug smoke
 attempt timed out before the first visible bar frame.
 
 The [eager hidden worker prototype](https://github.com/krimax409/RSHELL/actions/runs/50419524656/artifacts/17281406090)
-recorded three complete single-output pairs before an early-click miss: median
-whole-tree hidden PSS 166.53 → 0.95 MiB, RSS 172.68 → 2.84 MiB. In the successful
-pairs edge-to-first-bar was 98.88 → 231.17 ms; edge-to-click-and-menu
+recorded three complete single-output pairs before an early-click miss. Taking
+the median of the per-trial samples exactly after four seconds hidden, PSS was
+160.78 → 0.95 MiB and RSS 166.93 → 2.84 MiB. Including the just-closed endpoint
+gives 166.53 → 0.95 MiB PSS. In the successful pairs edge-to-first-bar was
+98.88 → 231.17 ms; edge-to-click-and-menu
 200.79 → 347.98 ms. The candidate had one missed first click in four attempts:
 the empty-model first bar frame placed START at x≈578, then loaded task
 positions moved it to x≈490, and the click focused a task. This is not a
