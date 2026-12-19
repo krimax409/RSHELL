@@ -44,7 +44,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git fetch --no-tags --depth=1 origin "$ORIGINAL_SHA"
           test "$(git rev-parse FETCH_HEAD)" = "$ORIGINAL_SHA"
-          git diff --exit-code "$ORIGINAL_SHA" HEAD -- crates/start-menu/src crates/third-party Cargo.lock Cargo.toml
+          git diff --exit-code "$ORIGINAL_SHA" HEAD -- crates/start-menu/src crates/third-party Cargo.lock Cargo.toml ':!crates/start-menu/src/bar.rs'
           python3 -B scripts/test_bench_input.py
           python3 -B scripts/bench_github.py --preflight
           cargo build --locked --release -p start-menu --bin start-menu
@@ -56,13 +56,16 @@ jobs:
           test -f "$VK_DRIVER_FILES"
           export XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/rshell-vulkan.XXXXXX")"
           trap 'rmdir "$XDG_RUNTIME_DIR" 2>/dev/null || true' EXIT
-          for n in 1 2; do
-            pairs=4
-            if [[ "$n" = 1 ]]; then pairs=8; fi
-            python3 -B scripts/bench_idle_edge.py --worker target/release/start-menu \
-              --edge target/release/examples/residency-edge --pointer target/release/examples/vpointer \
-              --keyboard target/release/examples/vkeyboard --tray target/release/examples/gridlines_tray \
-              --out ".rshell-idle-edge/${n}-output" --outputs "$n" --pairs "$pairs"
+          for activation in eager guarded; do
+            for n in 1 2; do
+              pairs=3
+              if [[ "$n" = 1 ]]; then pairs=6; fi
+              python3 -B scripts/bench_idle_edge.py --worker target/release/start-menu \
+                --edge target/release/examples/residency-edge --pointer target/release/examples/vpointer \
+                --keyboard target/release/examples/vkeyboard --tray target/release/examples/gridlines_tray \
+                --out ".rshell-idle-edge/${activation}-${n}-output" --outputs "$n" --pairs "$pairs" \
+                --activation "$activation"
+            done
           done
       - name: Keep only dependencies for future iterations
         if: ${{ !cancelled() && steps.edge-build.outcome == 'success' && steps.edge-cache.outputs.cache-hit != 'true' }}

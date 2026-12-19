@@ -71,6 +71,9 @@ def trial(args, pair, role):
         lab.env.pop("START_MENU_DEBUG", None)
         bench.configure_gpu_policy(lab.env, "default")
         lab.env["RSHELL_EDGE_TEST_WORKER"] = str(args.worker)
+        lab.env.pop("RSHELL_EDGE_TEST_GUARDED", None)
+        if role == "candidate" and args.activation == "guarded":
+            lab.env["RSHELL_EDGE_TEST_GUARDED"] = "1"
         ctl = lab.directory / "r/edge-control"
         width, height = lab.size
         move(lab, 18, 18)
@@ -93,6 +96,7 @@ def trial(args, pair, role):
             return bench.color_plate(image)
 
         lab.wait("warm bar from actual Wayland edge", warm)
+        time.sleep(0.18)  # Only the untimed preparation, never the wake sample.
         first_click(lab)
         bench_input.key(lab, keys=["Escape", "Escape"])
         move(lab, 18, 18)
@@ -217,6 +221,7 @@ def main():
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--pairs", type=int, choices=range(2, 9), default=4)
     parser.add_argument("--outputs", choices=(1, 2), type=int, default=1)
+    parser.add_argument("--activation", choices=("eager", "guarded"), default="guarded")
     args = parser.parse_args()
     args.renderer = "software-lavapipe"
     bench.hosted_only()
@@ -230,7 +235,7 @@ def main():
         "run_id": os.environ.get("GITHUB_RUN_ID"), "sha": os.environ.get("GITHUB_SHA"),
         "machine": bench.machine_info(args), "elf_sha256": {name: bench.file_digest(getattr(args, name))
                                                             for name in ("edge", "worker")},
-        "warm_and_sleep_use_same_worker_elf": True, "outputs": args.outputs, "pairs": args.pairs,
+        "warm_and_sleep_use_same_worker_elf": True, "activation": args.activation, "outputs": args.outputs, "pairs": args.pairs,
         "scope": "experimental fully-hidden bar only; lab orchestrates safe worker sleep; all RSHELL PIDs counted",
         "limitations": [
             "no physical GPU or VRAM; Sway/Pixman + Lavapipe",

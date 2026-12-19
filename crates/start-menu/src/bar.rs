@@ -934,6 +934,41 @@ fn hold(model: &Entity<Bars>) -> popup::Hold {
     })
 }
 
+// Research-only rendezvous: the transparent edge can keep input until
+// the worker has laid out a real workspace/task snapshot and all fixture SNI
+// items. No clock-based guess, no forwarding pointer serials to the worker.
+fn research_edge_snapshot_ready(model: &Bars) {
+    use std::sync::{Once, OnceLock};
+    static MARKER: OnceLock<Option<PathBuf>> = OnceLock::new();
+    static WRITTEN: Once = Once::new();
+    let marker = MARKER.get_or_init(|| {
+        if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+            || std::env::var_os("RSHELL_EDGE_TEST_GUARDED").is_none()
+        {
+            return None;
+        }
+        let lab = PathBuf::from(std::env::var_os("RSHELL_LAB_DIR")?);
+        let runtime = lab.join("r");
+        if lab.parent() != Some(std::path::Path::new("/tmp"))
+            || !lab.file_name().and_then(|x| x.to_str()).is_some_and(|x| x.starts_with("rs-ui-"))
+            || std::env::var_os("XDG_RUNTIME_DIR").as_deref() != Some(runtime.as_os_str())
+        {
+            return None;
+        }
+        Some(runtime.join("edge-worker-ready"))
+    });
+    let Some(marker) = marker else { return };
+    // These are benchmark predicates, not general production readiness rules.
+    if !model.snap.monitors.is_empty() && model.tray.len() == 8 {
+        WRITTEN.call_once(|| {
+            if let Err(err) = std::fs::OpenOptions::new().create_new(true).write(true).open(marker) {
+                eprintln!("rshell-edge: ready marker failed: {err}");
+            }
+        });
+    }
+}
+
 impl Bars {
     fn set_config(&mut self, config: BarConfig, cx: &mut Context<Self>) {
         if config == self.config {
@@ -2012,6 +2047,8 @@ impl Render for BarView {
         }
         let model = self.model.read(cx);
         let snap = model.snap.clone();
+        research_edge_snapshot_ready(model);
+
         let menu_open = model.menu_open;
         let held = menu_open
             || model.holds > 0

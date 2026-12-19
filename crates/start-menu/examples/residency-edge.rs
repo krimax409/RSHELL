@@ -227,11 +227,19 @@ struct Worker {
     socket: PathBuf,
     child: Option<Child>,
     peek_pending: Option<Instant>,
+    marker: Option<PathBuf>,
 }
 
 impl Worker {
     fn start(&mut self) -> Outcome<()> {
         if self.child.is_none() {
+            if let Some(marker) = &self.marker {
+                match fs::remove_file(marker) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
             self.child = Some(Command::new(&self.binary).arg("daemon").spawn()?);
             self.peek_pending = Some(Instant::now() + Duration::from_secs(8));
             eprintln!("rshell-edge: worker started");
@@ -251,21 +259,22 @@ impl Worker {
         Ok(())
     }
 
-    fn step(&mut self) -> Outcome<()> {
+    fn step(&mut self) -> Outcome<bool> {
         if let Some(child) = &mut self.child
             && let Some(status) = child.try_wait()?
         {
             return Err(format!("render worker exited unexpectedly: {status}").into());
         }
         if let Some(deadline) = self.peek_pending {
-            if self.socket.exists() {
-                self.command("peek")?;
+            if self.socket.exists() && self.marker.as_ref().is_none_or(|marker| marker.is_file()) {
                 self.peek_pending = None;
-            } else if Instant::now() > deadline {
-                return Err("worker IPC startup deadline".into());
+                return Ok(true);
+            }
+            if Instant::now() > deadline {
+                return Err("worker IPC or model readiness startup deadline".into());
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     fn sleep(&mut self) -> Outcome<()> {
@@ -361,6 +370,7 @@ fn run() -> Outcome<()> {
         socket: dir.join(format!("r/rshell-start-menu-{display}.sock")),
         child: None,
         peek_pending: None,
+        marker: env::var_os("RSHELL_EDGE_TEST_GUARDED").map(|_| dir.join("r/edge-worker-ready")),
     };
     let conn = Connection::connect_to_env()?;
     let (globals, mut queue) = registry_queue_init::<Edges>(&conn)?;
@@ -390,7 +400,11 @@ fn run() -> Outcome<()> {
                 let role = layer_shell.get_layer_surface(
                     &surface,
                     Some(&output),
-                    shell::Layer::Top,
+                    if worker.marker.is_some() {
+                        shell::Layer::Overlay
+                    } else {
+                        shell::Layer::Top
+                    },
                     "rshell-edge-research".into(),
                     &qh,
                     name,
@@ -436,13 +450,20 @@ fn run() -> Outcome<()> {
         if let Some(err) = state.failure.take() {
             return Err(err.into());
         }
-        worker.step()?;
+        if worker.step()? {
+            state.set_enabled(false, &qh);
+            conn.flush()?;
+            worker.command("peek")?;
+        }
         if state
             .deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
         {
             // Validate that no pending leave cancelled the dwell before handing off.
-            state.set_enabled(false, &qh);
+            state.deadline = None;
+            if worker.marker.is_none() {
+                state.set_enabled(false, &qh);
+            }
             worker.start()?;
         }
         conn.flush()?;
