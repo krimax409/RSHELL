@@ -81,7 +81,66 @@ jobs:
               echo "::error::unexpected identical application ELFs"; exit 1
             fi
           done
-      - name: Observe actual pointer, menu focus and screenshot paths
+      - name: Establish an early same-runner readiness checkpoint
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          helpers="$RUNNER_TEMP/rshell-target-new/release/examples"
+          options=(--stock-app "$RUNNER_TEMP/rshell-target-stock/release/start-menu"
+                   --v1-edge "$RUNNER_TEMP/rshell-target-v1/release/examples/residency-edge"
+                   --v1-worker "$RUNNER_TEMP/rshell-target-v1/release/start-menu"
+                   --improved-app "$RUNNER_TEMP/rshell-target-new/release/start-menu"
+                   --improved-env RSHELL_HIDDEN_BAR_MODE=hybrid --improved-env RSHELL_HIDDEN_BAR_TRACE=1
+                   --require-prepared --fail-improved-miss
+                   --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --tray "$helpers/gridlines_tray")
+          failed=0
+          for cell in 1:1:0 2:1.25:0 2:1.25:1; do
+            IFS=: read -r outputs scale placement <<< "$cell"
+            python3 -B scripts/bench_edge_v2.py "${options[@]}" --pairs 1 --wakes 2 \
+              --outputs "$outputs" --scale "$scale" --target-output "$placement" \
+              --out ".rshell-edge-hybrid/early-$outputs-output-$scale-scale-$placement" || failed=1
+          done
+          exit "$failed"
+      - name: Save early observational checkpoint before the long trials
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: edge-hybrid-early-${{ github.run_attempt }}
+          path: |
+            .rshell-edge-hybrid/binaries.sha256
+            .rshell-edge-hybrid/early-*/
+          include-hidden-files: true
+          retention-days: 30
+          if-no-files-found: ignore
+      - name: Check real focus, SNI updates, taskbar popup and short intent separately
+        if: ${{ !cancelled() }}
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          helpers="$RUNNER_TEMP/rshell-target-new/release/examples"
+          test -x "$helpers/live-preview-target"
+          flags=(--stock-app "$RUNNER_TEMP/rshell-target-stock/release/start-menu"
+                 --v1-edge "$RUNNER_TEMP/rshell-target-v1/release/examples/residency-edge"
+                 --v1-worker "$RUNNER_TEMP/rshell-target-v1/release/start-menu"
+                 --improved-app "$RUNNER_TEMP/rshell-target-new/release/start-menu"
+                 --improved-env RSHELL_HIDDEN_BAR_MODE=hybrid --improved-env RSHELL_HIDDEN_BAR_TRACE=1
+                 --require-prepared --fail-improved-miss --pointer "$helpers/vpointer"
+                 --keyboard "$helpers/vkeyboard" --tray "$helpers/gridlines_tray")
+          failed=0
+          for test in focus tray popup frame-intent; do
+            case "$test" in
+              focus) extra=(--focus-target "$helpers/live-preview-target");;
+              tray) extra=(--tray-probe);;
+              popup) extra=(--popup-probe);;
+              frame-intent) extra=(--brush-probe --audit-frames 30
+                                   --frame-probe "$helpers/residency-capture" --tight-menu);;
+            esac
+            python3 -B scripts/bench_edge_v2.py "${flags[@]}" "${extra[@]}" --pairs 1 --wakes 1 \
+              --out ".rshell-edge-hybrid/functional-$test" || failed=1
+          done
+          exit "$failed"
+      - name: Observe the full, balanced pointer and search crossover
+        if: ${{ !cancelled() && env.HYBRID_FULL == 'true' }}
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -f "$VK_DRIVER_FILES"
@@ -95,13 +154,9 @@ jobs:
                    --improved-env RSHELL_HIDDEN_BAR_MODE=hybrid --improved-env RSHELL_HIDDEN_BAR_TRACE=1
                    --require-prepared --fail-improved-miss
                    --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --tray "$helpers/gridlines_tray")
-          profiles=(1:1:0 2:1.25:0 2:1.25:1)
-          pairs=1
+          profiles=(1:1:0 1:1.25:0 2:1:0 2:1:1 2:1.25:0 2:1.25:1)
+          pairs=12
           wakes=2
-          if [[ "$HYBRID_FULL" == true ]]; then
-            pairs=12
-            profiles=(1:1:0 1:1.25:0 2:1:0 2:1:1 2:1.25:0 2:1.25:1)
-          fi
           failed=0
           for cell in "${profiles[@]}"; do
             IFS=: read -r outputs scale target <<< "$cell"
@@ -110,24 +165,6 @@ jobs:
               --out ".rshell-edge-hybrid/$outputs-output-$scale-scale-$target" || failed=1
           done
           exit "$failed"
-      - name: Check real focus, SNI updates, taskbar popup and short intent separately
-        if: ${{ !cancelled() }}
-        run: |
-          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
-          test -f "$VK_DRIVER_FILES"
-          helpers="$RUNNER_TEMP/rshell-target-new/release/examples"
-          test -x "$helpers/live-preview-target"
-          python3 -B scripts/bench_edge_v2.py --pairs 1 --wakes 1 \
-            --stock-app "$RUNNER_TEMP/rshell-target-stock/release/start-menu" \
-            --v1-edge "$RUNNER_TEMP/rshell-target-v1/release/examples/residency-edge" \
-            --v1-worker "$RUNNER_TEMP/rshell-target-v1/release/start-menu" \
-            --improved-app "$RUNNER_TEMP/rshell-target-new/release/start-menu" \
-            --improved-env RSHELL_HIDDEN_BAR_MODE=hybrid --improved-env RSHELL_HIDDEN_BAR_TRACE=1 \
-            --require-prepared --fail-improved-miss --tray-probe --brush-probe --popup-probe --audit-frames 30 \
-            --frame-probe "$helpers/residency-capture" --tight-menu \
-            --focus-target "$helpers/live-preview-target" --pointer "$helpers/vpointer" \
-            --keyboard "$helpers/vkeyboard" --tray "$helpers/gridlines_tray" \
-            --out .rshell-edge-hybrid/persistent-1-output-1-scale-0
       - name: Replay genuine first input on the primary and secondary output
         if: ${{ !cancelled() && env.HYBRID_FULL == 'true' }}
         run: |
