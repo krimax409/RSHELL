@@ -1,0 +1,88 @@
+name: Native Classic active-preview SHM buffer crossover
+on:
+  push:
+    branches:
+      - 'ci-lab/native-preview-buffer-reuse-*'
+permissions:
+  contents: read
+jobs:
+  preview_ab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      BASE_SHA: a3adc77cc0cc66a6ffb15cb73ee8c6c89a0bcbfb
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Pin both app revisions on this runner, with the same toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          git worktree add --detach "$RUNNER_TEMP/preview-base-src" FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/preview-base-src" rev-parse HEAD)" = "$BASE_SHA"
+          git diff --exit-code "$BASE_SHA" HEAD -- flake.nix flake.lock rust-toolchain.toml \
+            Cargo.toml Cargo.lock crates/rshell-native-shm-spike/Cargo.toml \
+            crates/rshell-native-shm-spike/Cargo.lock
+          mkdir -p .classic-preview-buffers
+          {
+            git rev-parse "$BASE_SHA" HEAD HEAD:crates
+            sha256sum flake.lock rust-toolchain.toml
+            lscpu | grep -E '^Model name|^CPU\('
+          } > .classic-preview-buffers/inputs.txt
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev dbus-daemon fonts-dejavu-core
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build exact installed packages and standalone real Wayland clients
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=.classic-preview-buffers
+          target="$RUNNER_TEMP/preview-buffer-fixtures"
+          (
+            cargo build --jobs 2 --locked --release --example vpointer --example vkeyboard --example live-preview-target \
+              --manifest-path scripts/fixtures/classic-rust/Cargo.toml --target-dir "$target"
+          ) > "$out/fixtures-build.log" 2>&1 &
+          fixtures=$!
+          (
+            nix build --no-write-lock-file --out-link "$RUNNER_TEMP/preview-baseline" "path:$RUNNER_TEMP/preview-base-src#default"
+            nix build --no-write-lock-file --out-link "$RUNNER_TEMP/preview-candidate" .#default
+          ) > "$out/packages-build.log" 2>&1 &
+          packages=$!
+          ok=0
+          wait "$fixtures" || ok=1
+          wait "$packages" || ok=1
+          if [[ "$ok" != 0 ]]; then
+            tail -80 "$out/fixtures-build.log" "$out/packages-build.log"
+            exit 1
+          fi
+          base="$(readlink -f "$RUNNER_TEMP/preview-baseline/bin/start-menu")"
+          candidate="$(readlink -f "$RUNNER_TEMP/preview-candidate/bin/start-menu")"
+          sha256sum "$base" "$candidate" > "$out/native-executables.sha256"
+          test "$(sha256sum "$base" | cut -d' ' -f1)" = 856bf63db83bbc72edc562f8a2382c4c3076f9ec4e2c332d564807e5ab66a0e7
+          test "$(sha256sum "$base" | cut -d' ' -f1)" != "$(sha256sum "$candidate" | cut -d' ' -f1)"
+      - name: Real changing preview on one VM, alternating arms at 100 and 125 percent
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=.classic-preview-buffers
+          helpers="$RUNNER_TEMP/preview-buffer-fixtures/release/examples"
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          pkgs="github:NixOS/nixpkgs/$rev"
+          nix shell --max-jobs 0 "$pkgs#sway" "$pkgs#grim" "$pkgs#wayland-utils" --command \
+            python3 -B scripts/bench_classic_preview_ab.py --baseline "$RUNNER_TEMP/preview-baseline/bin/start-menu" \
+              --candidate "$RUNNER_TEMP/preview-candidate/bin/start-menu" \
+              --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" \
+              --preview-target "$helpers/live-preview-target" --out "$out/proof" --blocks 4
+      - name: Publish raw frames, exact entry points and PSS/RSS/CPU timing receipts
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-classic-preview-buffer-ab
+          path: .classic-preview-buffers/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30

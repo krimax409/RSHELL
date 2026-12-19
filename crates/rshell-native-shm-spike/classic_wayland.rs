@@ -32,7 +32,7 @@ use std::{
     io::{self, Write},
     os::{
         fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd},
-        unix::net::UnixDatagram,
+        unix::{fs::FileExt, net::UnixDatagram},
     },
     sync::mpsc::{self, Receiver, SyncSender},
     time::{Duration, Instant},
@@ -82,6 +82,7 @@ enum DrawBuffer {
     Bar(u32),
     Panel(u64),
     Popup(PopupId),
+    Preview(PopupId, usize, u64),
 }
 
 struct PresentationMark {
@@ -450,6 +451,7 @@ impl SettingsPopup {
 }
 
 struct PreviewCard {
+    live: bool,
     frame: crate::capture::Thumbnail,
     address: String,
     title: String,
@@ -500,6 +502,107 @@ struct PopupRow {
     primary: Option<BarPopupAction>,
     secondary: Option<BarPopupAction>,
 }
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct PreviewGeometry {
+    logical: (u32, u32),
+    pixels: (u32, u32),
+    scale: u32,
+    integer: u32,
+}
+
+struct PreviewSlot<T> {
+    geometry: PreviewGeometry,
+    epoch: u64,
+    busy: bool,
+    storage: T,
+}
+
+struct PreviewSlots<T> {
+    slots: [Option<PreviewSlot<T>>; 2],
+    epoch: u64,
+}
+
+impl<T> Default for PreviewSlots<T> {
+    fn default() -> Self {
+        Self {
+            slots: [None, None],
+            epoch: 0,
+        }
+    }
+}
+
+impl<T> PreviewSlots<T> {
+    fn available(&self, geometry: PreviewGeometry) -> Option<usize> {
+        self.slots
+            .iter()
+            .position(|slot| {
+                slot.as_ref()
+                    .is_some_and(|slot| !slot.busy && slot.geometry == geometry)
+            })
+            .or_else(|| {
+                self.slots
+                    .iter()
+                    .position(|slot| slot.as_ref().is_none_or(|slot| !slot.busy))
+            })
+    }
+
+    fn prepare<E>(
+        &mut self,
+        i: usize,
+        geometry: PreviewGeometry,
+        create: impl FnOnce(u64) -> std::result::Result<T, E>,
+    ) -> std::result::Result<Option<&mut PreviewSlot<T>>, E> {
+        let Some(slot) = self.slots.get_mut(i) else {
+            return Ok(None);
+        };
+        if slot.as_ref().is_some_and(|s| s.busy) {
+            return Ok(None);
+        }
+        if slot.as_ref().is_none_or(|s| s.geometry != geometry) {
+            self.epoch = self.epoch.wrapping_add(1);
+            // Retire old storage before allocation so even replacement
+            // never needs a third client-owned SHM buffer or fd.
+            drop(slot.take());
+            *slot = Some(PreviewSlot {
+                geometry,
+                epoch: self.epoch,
+                busy: false,
+                storage: create(self.epoch)?,
+            });
+        }
+        Ok(slot.as_mut())
+    }
+
+    fn release(&mut self, i: usize, epoch: u64, owns: impl FnOnce(&T) -> bool) {
+        if let Some(slot) = self.slots.get_mut(i).and_then(Option::as_mut)
+            && slot.epoch == epoch
+            && slot.busy
+            && owns(&slot.storage)
+        {
+            slot.busy = false;
+        }
+    }
+}
+
+struct PreviewStorage {
+    file: File,
+    buffer: wl_buffer::WlBuffer,
+}
+
+impl Drop for PreviewStorage {
+    fn drop(&mut self) {
+        // A busy buffer may be destroyed on close: its backing is never
+        // written again, and the compositor owns its own reference to it.
+        self.buffer.destroy();
+    }
+}
+
+#[derive(Default)]
+struct PreviewBuffers {
+    slots: PreviewSlots<PreviewStorage>,
+    raster: Raster,
+}
+
 struct BarPopup {
     id: PopupId,
     output: u32,
@@ -510,6 +613,7 @@ struct BarPopup {
     opened: bool,
     dirty: bool,
     pending_buffers: u8,
+    preview_buffers: Option<Box<PreviewBuffers>>,
     keyboard_focused: bool,
     keyboard_lost: bool,
     timing: PopupTiming,
@@ -692,29 +796,26 @@ fn rgba_size(w: u32, h: u32) -> Result<usize> {
         .ok_or_else(|| "Classic surface exceeds its bounded SHM size".into())
 }
 
-fn buffer(
-    shm: &wl_shm::WlShm,
-    qh: &QueueHandle<Classic>,
-    w: u32,
-    h: u32,
-    contents: Option<&[u8]>,
-    tag: DrawBuffer,
-) -> Result<wl_buffer::WlBuffer> {
-    let len = rgba_size(w, h)?;
+fn shm_file(len: usize) -> Result<File> {
     // SAFETY: the name is nul terminated; on success Linux returns a new owned fd.
     let fd = unsafe { libc::memfd_create(c"rshell-classic".as_ptr(), libc::MFD_CLOEXEC) };
     if fd < 0 {
         return Err(io::Error::last_os_error().into());
     }
     // SAFETY: fd came directly from successful memfd_create and is not shared/closed.
-    let mut file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    let file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
     file.set_len(len as u64)?;
-    if let Some(bytes) = contents {
-        if bytes.len() != len {
-            return Err("invalid length for Classic frame".into());
-        }
-        file.write_all(bytes)?;
-    }
+    Ok(file)
+}
+
+fn buffer_from_file(
+    shm: &wl_shm::WlShm,
+    qh: &QueueHandle<Classic>,
+    (w, h): (u32, u32),
+    len: usize,
+    file: &File,
+    tag: DrawBuffer,
+) -> wl_buffer::WlBuffer {
     let pool = shm.create_pool(file.as_fd(), len as i32, qh, ());
     let result = pool.create_buffer(
         0,
@@ -726,7 +827,26 @@ fn buffer(
         tag,
     );
     pool.destroy();
-    Ok(result)
+    result
+}
+
+fn buffer(
+    shm: &wl_shm::WlShm,
+    qh: &QueueHandle<Classic>,
+    w: u32,
+    h: u32,
+    contents: Option<&[u8]>,
+    tag: DrawBuffer,
+) -> Result<wl_buffer::WlBuffer> {
+    let len = rgba_size(w, h)?;
+    let mut file = shm_file(len)?;
+    if let Some(bytes) = contents {
+        if bytes.len() != len {
+            return Err("invalid length for Classic frame".into());
+        }
+        file.write_all(bytes)?;
+    }
+    Ok(buffer_from_file(shm, qh, (w, h), len, &file, tag))
 }
 
 fn pixels(logical: u32, scale_120: u32) -> u32 {
@@ -1532,6 +1652,7 @@ impl Classic {
                 opened: false,
                 dirty: true,
                 pending_buffers: 0,
+                preview_buffers: None,
                 keyboard_focused: false,
                 keyboard_lost: false,
                 timing: PopupTiming::new(Instant::now(), POPUP_PREPARE),
@@ -2060,6 +2181,7 @@ impl Classic {
                 }
             } else {
                 let view = PopupView::Preview(PreviewCard {
+                    live: self.preview.is_live(),
                     frame,
                     address: client.address.clone(),
                     title: title.into(),
@@ -2091,9 +2213,31 @@ impl Classic {
         let h = size.height as u32;
         let bw = pixels(w, scale);
         let bh = pixels(h, scale);
-        let mut frame = vec![0; rgba_size(bw, bh)?];
-        let mut canvas = Canvas::new(&mut frame, bw, bh, w as f32, h as f32)
-            .ok_or("invalid Classic popup canvas")?;
+        let geometry = PreviewGeometry {
+            logical: (w, h),
+            pixels: (bw, bh),
+            scale,
+            integer,
+        };
+        let live_preview = matches!(&p.view, PopupView::Preview(card) if card.live);
+        let mut frame = Vec::new();
+        let mut reusable = None;
+        let mut canvas = if live_preview {
+            let buffers = p.preview_buffers.get_or_insert_with(Default::default);
+            let Some(slot) = buffers.slots.available(geometry) else {
+                // Latest card pixels stay dirty; a release will wake the queue.
+                return Ok(());
+            };
+            reusable = Some(slot);
+            buffers
+                .raster
+                .begin((bw, bh), (w as f32, h as f32), None)?
+                .0
+        } else {
+            frame = vec![0; rgba_size(bw, bh)?];
+            Canvas::new(&mut frame, bw, bh, w as f32, h as f32)
+                .ok_or("invalid Classic popup canvas")?
+        };
         let bounds = Rect::new(0., 0., w as f32, h as f32);
         fn paint<T: Clone>(
             menu: &PopupMenu<'_, T>,
@@ -2220,7 +2364,35 @@ impl Classic {
                 )
             }),
         };
-        let buf = buffer(&self.shm, qh, bw, bh, Some(&frame), DrawBuffer::Popup(p.id))?;
+        let buf = if let Some(i) = reusable {
+            let buffers = p
+                .preview_buffers
+                .as_mut()
+                .expect("preview buffers were selected");
+            let bytes = buffers.raster.bytes();
+            let slot = buffers
+                .slots
+                .prepare(i, geometry, |epoch| -> Result<_> {
+                    let file = shm_file(bytes.len())?;
+                    let buffer = buffer_from_file(
+                        &self.shm,
+                        qh,
+                        (bw, bh),
+                        bytes.len(),
+                        &file,
+                        DrawBuffer::Preview(p.id, i, epoch),
+                    );
+                    Ok(PreviewStorage { file, buffer })
+                })?
+                .expect("a free slot was chosen in the same dispatch");
+            // Do not write to a compositor-owned buffer. prepare has rejected
+            // any busy slot; release is the only transition back to writable.
+            slot.storage.file.write_all_at(bytes, 0)?;
+            slot.busy = true;
+            slot.storage.buffer.clone()
+        } else {
+            buffer(&self.shm, qh, bw, bh, Some(&frame), DrawBuffer::Popup(p.id))?
+        };
         if !p.opened
             && let Some(request) = p.view.request()
             && !self.tray.menu_opened(request)
@@ -2261,7 +2433,9 @@ impl Classic {
             p.opened = true;
             p.timing.attached();
         }
-        p.pending_buffers += 1;
+        if reusable.is_none() {
+            p.pending_buffers += 1;
+        }
         p.dirty = false;
         if self.lab {
             trace_frame("popup", &out.name, seq, "settled", "state", (bw, bh), None);
@@ -3232,6 +3406,20 @@ impl Dispatch<wl_buffer::WlBuffer, DrawBuffer> for Classic {
                     p.pending_buffers = p.pending_buffers.saturating_sub(1);
                 }
             }
+            DrawBuffer::Preview(id, i, epoch) => {
+                if let Some(buffers) = st
+                    .popup
+                    .as_mut()
+                    .filter(|p| p.id == id)
+                    .and_then(|p| p.preview_buffers.as_mut())
+                {
+                    buffers
+                        .slots
+                        .release(i, epoch, |storage| &storage.buffer == b);
+                }
+                // The slot owns this proxy, even if a stale event is delivered.
+                return;
+            }
             DrawBuffer::Panel(g) => {
                 if let Some(m) = st.menu.as_mut().filter(|m| m.generation == g) {
                     m.pending = m.pending.saturating_sub(1);
@@ -4063,5 +4251,99 @@ mod tests {
         assert_eq!(pixels(1152, 150), 1440);
         assert_eq!(pixels(40, 150), 50);
         assert_eq!(pixels(640, 150), 800);
+    }
+}
+
+#[cfg(test)]
+mod preview_slot_tests {
+    use super::*;
+
+    fn geometry(scale: u32, pixels: (u32, u32)) -> PreviewGeometry {
+        PreviewGeometry {
+            logical: (360, 230),
+            pixels,
+            scale,
+            integer: 1,
+        }
+    }
+
+    #[test]
+    fn two_busy_slots_cannot_be_written_or_replaced() {
+        let mut slots = PreviewSlots::default();
+        let size = geometry(120, (360, 230));
+        for n in 0..2 {
+            assert_eq!(slots.available(size), Some(n));
+            let slot = slots.prepare(n, size, Ok::<_, ()>).unwrap().unwrap();
+            assert!(!slot.busy);
+            slot.busy = true;
+        }
+        let other_scale = geometry(150, (450, 288));
+        assert_eq!(slots.available(size), None);
+        assert_eq!(slots.available(other_scale), None);
+        assert!(
+            slots
+                .prepare(0, other_scale, |_| -> std::result::Result<u64, ()> {
+                    panic!("busy slot attempted new backing storage")
+                })
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn replacement_drops_old_storage_before_allocating() {
+        use std::{cell::Cell, rc::Rc};
+
+        struct Backing(Rc<Cell<bool>>);
+        impl Drop for Backing {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let old_dropped = Rc::new(Cell::new(false));
+        let mut slots = PreviewSlots::default();
+        slots
+            .prepare(0, geometry(120, (360, 230)), |_| {
+                Ok::<_, ()>(Backing(old_dropped.clone()))
+            })
+            .unwrap()
+            .unwrap();
+        slots
+            .prepare(0, geometry(150, (450, 288)), |_| {
+                assert!(old_dropped.get());
+                Ok::<_, ()>(Backing(Rc::new(Cell::new(false))))
+            })
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn only_own_release_allows_reuse_and_resize_retires_old_epoch() {
+        let mut slots = PreviewSlots::default();
+        let size = geometry(120, (360, 230));
+        let old = slots.prepare(0, size, Ok::<_, ()>).unwrap().unwrap();
+        old.busy = true;
+        let old_epoch = old.epoch;
+        slots.release(0, old_epoch, |_| false);
+        assert_eq!(slots.available(size), Some(1));
+        slots.release(0, old_epoch, |id| *id == old_epoch);
+        assert_eq!(slots.available(size), Some(0));
+        let same = slots
+            .prepare(0, size, |_| -> std::result::Result<u64, ()> {
+                panic!("same size replaced reusable storage")
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(same.epoch, old_epoch);
+        let shifted = geometry(150, (450, 288));
+        let resized = slots.prepare(0, shifted, Ok::<_, ()>).unwrap().unwrap();
+        assert_ne!(resized.epoch, old_epoch);
+        let resized_epoch = resized.epoch;
+        resized.busy = true;
+        slots.release(0, old_epoch, |_| true);
+        assert_eq!(slots.available(shifted), Some(1));
+        slots.release(0, resized_epoch, |id| *id == resized_epoch);
+        assert_eq!(slots.available(shifted), Some(0));
     }
 }
