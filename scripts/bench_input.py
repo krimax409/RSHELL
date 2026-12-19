@@ -10,7 +10,7 @@ import time
 import bench_github as bench
 from bench_residency import plan
 from gridlines import read_png
-from ui_lab import open_lab, pointer_command
+from ui_lab import is_socket, open_lab, pointer_command
 
 BAR_Y = 754
 BAR_CROP = f"0,{BAR_Y} 1152x46"
@@ -82,10 +82,16 @@ def trial(args, role, number):
     with open_lab(getattr(args, role), size=size, fixture="bar-worst", extra_apps=args.apps,
                   pointer=args.pointer, keyboard=args.keyboard, tray=args.tray,
                   tray_count=8, artifacts=target, toggle_key=TOGGLE_KEY,
-                  output_scale=args.scale, second_output=args.second_output) as lab:
+                  output_scale=args.scale, second_output=args.second_output, defer_daemon=True,
+                  bar={"autohide": False}) as lab:
+        raw = lab.run("swaymsg", "-t", "get_outputs", "-r", capture_output=True, text=True)
+        (lab.directory / "outputs.log").write_text(raw.stdout)
+        active = sorted((o for o in json.loads(raw.stdout) if o["active"]), key=lambda o: o["rect"]["x"])
+        bench.configure_gpu_policy(lab.env, "default")
+        lab.env.pop("START_MENU_DEBUG", None)
+        lab.spawn("daemon", lab.binary, "daemon")
+        lab.wait("RSHELL socket", lambda: is_socket(lab.ipc))
         if args.second_output or args.scale != 1:
-            raw = lab.run("swaymsg", "-t", "get_outputs", "-r", capture_output=True, text=True)
-            active = sorted((o for o in json.loads(raw.stdout) if o["active"]), key=lambda o: o["rect"]["x"])
             if len(active) != 1 + args.second_output or any(o["scale"] != args.scale for o in active):
                 raise RuntimeError(f"compositor output count/scale does not match fixture: {active}")
             for i, out in enumerate(active):
@@ -95,7 +101,7 @@ def trial(args, role, number):
                 lab.capture(lab.directory / f"output-{i + 1}.png", region)
             # Do not mix topology cold starts into the release input stats.
             return {"pair": number, "role": role, "outputs": active, "events": []}
-        bench.first_frame(lab, "bar visible", bench.BAR, bench.color_plate, bench.monotonic())
+        bench.first_frame(lab, "bar visible", BAR_CROP, bench.color_plate, bench.monotonic())
         # Warm the application by its real tray/bar path. RPC is never the
         # opening stimulus and cannot make a visual/input failure pass.
         target_img = lab.directory / "bar-before.png"

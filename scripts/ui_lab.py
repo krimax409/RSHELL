@@ -240,8 +240,9 @@ def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=N
 </busconfig>""")
             sway = directory / "sway.conf"
             mode = f"{round(width * output_scale)}x{round(height * output_scale)}"
-            config = (f"xwayland disable\noutput HEADLESS-1 mode {mode} "
-                      f"scale {output_scale} pos 0 0\n")
+            config = f"xwayland disable\noutput HEADLESS-1 mode {mode}\n"
+            if output_scale != 1 or second_output:
+                config += f"output HEADLESS-1 scale {output_scale} pos 0 0\n"
             if second_output:
                 env["WLR_HEADLESS_OUTPUTS"] = "2"
                 config += f"output HEADLESS-2 mode {mode} scale {output_scale} pos {width} 0\n"
