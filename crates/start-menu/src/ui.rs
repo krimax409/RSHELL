@@ -656,7 +656,14 @@ struct Caret {
 }
 
 impl Caret {
-    fn new(cx: &mut Context<Self>) -> Self {
+    fn new(animate: bool, cx: &mut Context<Self>) -> Self {
+        if animate {
+            Self::start_blink(cx);
+        }
+        Self { on: true }
+    }
+
+    fn start_blink(cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(530)).await;
@@ -670,7 +677,6 @@ impl Caret {
             }
         })
         .detach();
-        Self { on: true }
     }
 }
 
@@ -1086,8 +1092,10 @@ impl Menu {
         })
         .detach();
         cx.observe(&shell, |menu, _, cx| {
-            menu.refresh_results(cx);
-            cx.notify();
+            if !menu.prepared {
+                menu.refresh_results(cx);
+                cx.notify();
+            }
         })
         .detach();
         // Development aid for screenshots: START_MENU_PREVIEW=power|context|folder|search.
@@ -1132,7 +1140,7 @@ impl Menu {
             shell,
             focus,
             prepared,
-            caret: cx.new(Caret::new),
+            caret: cx.new(|cx| Caret::new(!prepared, cx)),
             query: preview_query,
             results: preview_results,
             sel: 0,
@@ -1158,6 +1166,7 @@ impl Menu {
             return false;
         }
         self.prepared = false;
+        self.caret.update(cx, |_, cx| Caret::start_blink(cx));
         window.focus(&self.focus, cx);
         window.refresh();
         // The Wayland parked layer applies input and keyboard focus only on
