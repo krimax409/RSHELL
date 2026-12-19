@@ -221,7 +221,9 @@ def scenario(args, role, block):
         bar={"autohide": True}, output_scale=args.scale, second_output=args.outputs == 2,
         prepare_fixture=prepare, artifacts=out, keyboard_preload=args.first_key_delay_ms is not None,
     ) as lab:
-        lab.env.pop("START_MENU_DEBUG", None)
+        for name in ("START_MENU_DEBUG", "RSHELL_HIDDEN_BAR_MODE", "RSHELL_HIDDEN_BAR_TRACE",
+                     "RSHELL_EXPERIMENT_PREPARED_LAUNCHER"):
+            lab.env.pop(name, None)
         bench.configure_gpu_policy(lab.env, "default")
         if worker:
             lab.env["RSHELL_EDGE_TEST_WORKER"] = str(worker)
@@ -319,7 +321,8 @@ def scenario(args, role, block):
         attempts = []
         log_path = lab.directory / "daemon.log"
         def trace_offset():
-            return log_path.stat().st_size if args.require_prepared and role == "improved" else None
+            trace_route = args.require_prepared or args.require_no_prepared
+            return log_path.stat().st_size if trace_route and role == "improved" else None
         for wake in range(args.wakes):
             if (role == "v1" or (role == "improved" and args.improved_control)) and wake == 0:
                 bench.require_ack(control, "sleep")
@@ -667,8 +670,11 @@ def main():
     parser.add_argument("--pairs", type=int, default=6, choices=range(1, 25))
     parser.add_argument("--fail-improved-miss", action="store_true",
                         help="report all data, then fail if improved missed a first click or search")
-    parser.add_argument("--require-prepared", action="store_true",
-                        help="record prepared/fallback wake route; fail if none used the opt-in prepared path")
+    preparation = parser.add_mutually_exclusive_group()
+    preparation.add_argument("--require-prepared", action="store_true",
+                             help="log the wake route; require a successful opt-in prepared activation")
+    preparation.add_argument("--require-no-prepared", action="store_true",
+                             help="log the wake route; fail if the hybrid starts any speculative preparation")
     parser.add_argument("--wakes", type=int, default=2, choices=range(1, 9))
     parser.add_argument("--popup-probe", action="store_true",
                         help="outside timing: real first-task popup, Escape outcome, dismissal and safe mock focus")
@@ -693,8 +699,9 @@ def main():
     if args.resident_qa_only:
         if args.improved_app != args.stock_app or args.improved_control or args.v1_edge or args.v1_worker:
             parser.error("resident QA requires the same resident ELF and no sleeper controls")
-        if not (args.focus_target or args.tray_probe or args.popup_probe or args.brush_probe or args.audit_frames):
-            parser.error("resident QA requires at least one functional probe")
+        if not (args.focus_target or args.tray_probe or args.popup_probe or args.brush_probe
+                or args.audit_frames or args.first_key_delay_ms is not None):
+            parser.error("resident QA requires a functional or first-key probe")
         roles = ("stock", "improved")
     else:
         if not (args.v1_edge and args.v1_worker):
@@ -707,6 +714,8 @@ def main():
     if any(len(pair) != 2 or not pair[0].startswith(("RSHELL_", "START_MENU_")) for pair in settings):
         parser.error("use only RSHELL_ or START_MENU_ candidate options")
     args.improved_env = settings
+    if (args.require_prepared or args.require_no_prepared) and dict(settings).get("RSHELL_HIDDEN_BAR_TRACE") != "1":
+        parser.error("specify RSHELL_HIDDEN_BAR_TRACE=1 when asserting a preparation route")
     args.renderer = "software-lavapipe"
     bench.hosted_only()
     icd = Path(os.environ.get("VK_DRIVER_FILES", ""))
@@ -786,6 +795,10 @@ def main():
                                          for event in row["wakes"]):
         print("No successful timed wake used an activated prepared launcher", flush=True)
         raise SystemExit(3)
+    if args.require_no_prepared and any(event.get("prepared_trace") for r in rows if r["role"] == "improved"
+                                        for event in r["wakes"]):
+        print("The resident fallback unexpectedly started a prepared launcher", flush=True)
+        raise SystemExit(5)
     if args.fail_improved_miss and any(event["miss"] for r in rows if r["role"] == "improved"
                                        for event in r["wakes"]):
         raise SystemExit(2)

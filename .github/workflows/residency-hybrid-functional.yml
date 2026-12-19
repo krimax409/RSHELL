@@ -7,13 +7,14 @@ permissions:
 
 jobs:
   verify:
-    if: ${{ contains(github.event.head_commit.message, '[hybrid-qa]') }}
+    if: ${{ contains(github.event.head_commit.message, '[hybrid-qa]') || contains(github.event.head_commit.message, '[hybrid-fallback]') }}
     name: Identical ELF defaults vs hybrid, real Wayland controls
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 44
     env:
       CARGO_INCREMENTAL: "0"
       FOLLOWUP_ONLY: ${{ contains(github.event.head_commit.message, '[popup-and-intent]') }}
+      FALLBACK_ONLY: ${{ contains(github.event.head_commit.message, '[hybrid-fallback]') }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -77,6 +78,7 @@ jobs:
           path: ${{ runner.temp }}/rshell-resident-qa-bin
           key: ${{ steps.qa-cache.outputs.cache-primary-key }}
       - name: Isolate real focus, SNI update, task popup, and short intent checks
+        if: ${{ env.FALLBACK_ONLY != 'true' }}
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -f "$VK_DRIVER_FILES"
@@ -104,6 +106,29 @@ jobs:
             python3 -B scripts/bench_edge_v2.py "${options[@]}" "${extra[@]}" --pairs 1 --wakes 1 \
               --out ".rshell-resident-qa/$test" || failed=1
             echo "::endgroup::"
+          done
+          exit "$failed"
+      - name: Verify the resident fallback with real early input on both outputs
+        if: ${{ env.FALLBACK_ONLY == 'true' }}
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          release="$RUNNER_TEMP/rshell-resident-qa-bin"
+          helpers="$release/examples"
+          options=(--resident-qa-only --stock-app "$release/start-menu" --improved-app "$release/start-menu"
+                   --improved-env RSHELL_HIDDEN_BAR_MODE=hybrid --improved-env RSHELL_HIDDEN_BAR_TRACE=1
+                   --require-no-prepared --fail-improved-miss --pointer "$helpers/vpointer"
+                   --keyboard "$helpers/vkeyboard" --tray "$helpers/gridlines_tray")
+          failed=0
+          for cell in 1:1:0:16 2:1.25:0:33 2:1.25:1:33; do
+            IFS=: read -r outputs scale placement delay <<< "$cell"
+            observer=()
+            if [[ "$scale" == 1 ]]; then
+              observer=(--frame-probe "$helpers/residency-capture")
+            fi
+            python3 -B scripts/bench_edge_v2.py "${options[@]}" "${observer[@]}" --pairs 6 --wakes 2 \
+              --outputs "$outputs" --scale "$scale" --target-output "$placement" --first-key-delay-ms "$delay" \
+              --out ".rshell-resident-qa/fallback-$outputs-output-$scale-scale-$placement-$delay-ms" || failed=1
           done
           exit "$failed"
       - name: Save separate functional evidence even if one probe fails
