@@ -1,0 +1,55 @@
+name: RSHELL SNI compact-storage A/B
+on:
+  push:
+    branches: ["research/sni-memory/compact-ab"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Paired SNI baseline and candidate on one VM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev libwayland-dev \
+            libxkbcommon-dev libxcb1-dev libegl1 libvulkan1 mesa-vulkan-drivers \
+            vulkan-tools sway grim dbus-daemon fonts-dejavu-core
+      - name: Build baseline, candidate and test-only fixtures
+        run: |
+          mkdir -p "$RUNNER_TEMP/sni-build"
+          git worktree add --detach "$RUNNER_TEMP/sni-build/base" dafbc3c27513a9fb25369c038fd1c8df444c4eb5
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          (cd "$RUNNER_TEMP/sni-build/base" && cargo build --locked --release -p start-menu --bin start-menu)
+          cp target/release/start-menu "$RUNNER_TEMP/sni-build/base-rshell"
+          cargo build --locked --release -p start-menu --bin start-menu
+          cargo build --locked --release -p start-menu --example vkeyboard --example gridlines_tray
+          cargo test --locked --release -p start-menu --bin start-menu -- tray
+          python3 -B scripts/bench_github.py --preflight
+      - name: Compare identical 512px sources at identical 16px paint
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          python3 -B scripts/bench_sni_memory.py --baseline "$RUNNER_TEMP/sni-build/base-rshell" --candidate target/release/start-menu \
+            --keyboard target/release/examples/vkeyboard --tray target/release/examples/gridlines_tray \
+            --pairs 4 --out .rshell-sni-memory
+      - name: Preserve frames, raw maps and summaries
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: rshell-sni-memory-${{ github.run_attempt }}
+          path: .rshell-sni-memory/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 30

@@ -18,7 +18,15 @@ impl Watcher {
     }
 }
 
+const RESEARCH_COLORS: [[u8; 3]; 8] = [
+    [201, 63, 142], [227, 91, 55], [72, 199, 106], [54, 153, 239],
+    [245, 200, 56], [133, 95, 222], [58, 211, 217], [220, 121, 179],
+];
+const RESEARCH_CHANGED: [u8; 3] = [238, 40, 250];
+
 struct Item {
+    research_side: Option<i32>,
+    research_alpha: bool,
     index: usize,
     changed: bool,
 }
@@ -42,6 +50,24 @@ impl Item {
 
     #[zbus(property)]
     fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
+        if let Some(side) = self.research_side {
+            let [r, g, b] = if self.changed { RESEARCH_CHANGED } else { RESEARCH_COLORS[self.index] };
+            let pixels = (0..side * side)
+                .flat_map(|i| {
+                    let (x, y) = (i % side, i / side);
+                    if self.research_alpha && (7 * side / 16..9 * side / 16).contains(&x)
+                        && (7 * side / 16..9 * side / 16).contains(&y)
+                    {
+                        let a = if ((x + y) / 8) % 2 == 0 { 96 } else { 160 };
+                        let premul = |c: u8| (u16::from(c) * u16::from(a) / 255) as u8;
+                        [a, premul(255 - r), premul(255 - g), premul(255 - b)]
+                    } else {
+                        [255, r, g, b]
+                    }
+                })
+                .collect();
+            return vec![(side, side, pixels)];
+        }
         let colors = [[117, 194, 181], [146, 171, 239], [242, 190, 109], [202, 153, 214]];
         let [r, g, b] = if self.changed { [238, 40, 250] } else { colors[self.index % colors.len()] };
         let pixels = (0_i32..256)
@@ -93,12 +119,18 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     if stand_alone && !remaining.is_empty() {
         return Err("--serve takes no additional arguments".into());
     }
+    let research_side = match std::env::var("RSHELL_RESEARCH_SNI_SIZE") {
+        Err(std::env::VarError::NotPresent) => None,
+        Ok(side) if stand_alone && matches!(side.as_str(), "32" | "512") => Some(side.parse()?),
+        _ => return Err("RSHELL_RESEARCH_SNI_SIZE accepts 32 or 512 in private --serve mode".into()),
+    };
+    let research_alpha = std::env::var("RSHELL_RESEARCH_SNI_PATTERN").as_deref() == Ok("alpha");
     let mut builder = Builder::session()?.name(BUS)?;
     let mut keys = Vec::new();
     // Keep the trailing item when going from one to eight icons: it should not move.
     for i in NAMES.len() - count..NAMES.len() {
         let path = format!("/Item{i}");
-        builder = builder.serve_at(path.clone(), Item { index: i, changed: false })?;
+        builder = builder.serve_at(path.clone(), Item { index: i, changed: false, research_side, research_alpha })?;
         keys.push(format!("{BUS}{path}"));
     }
     let _service = builder.serve_at("/StatusNotifierWatcher", Watcher(keys))?.build().await?;
