@@ -358,6 +358,7 @@ struct Menu {
     focused: bool,
     focus_loss: Option<Instant>,
     search_engaged: bool,
+    ime_cursor_rect: Option<(i32, i32, i32, i32)>,
     dirty: bool,
     power: Option<PowerView>,
     animation: Animation,
@@ -448,8 +449,14 @@ impl SettingsPopup {
     }
 }
 
+struct PreviewCard {
+    frame: crate::capture::Thumbnail,
+    address: String,
+    title: String,
+}
+
 enum PopupView {
-    Preview(crate::capture::Thumbnail),
+    Preview(PreviewCard),
     Tasks(TaskPopup),
     Tray(PopupModel),
     Settings(SettingsPopup),
@@ -464,7 +471,7 @@ enum PopupView {
 impl PopupView {
     fn size(&self) -> (u32, u32) {
         match self {
-            Self::Preview(_) => (360, 204),
+            Self::Preview(_) => (360, 230),
             Self::Tasks(m) => m.with_menu(classic_bar_popup_scene::preferred_size),
             Self::Settings(m) => m.with_menu(classic_bar_popup_scene::preferred_size),
             Self::Tray(m) | Self::Context { model: m, .. } => {
@@ -641,6 +648,7 @@ struct Classic {
     preview: crate::classic_preview::Preview,
     preview_target: Option<(u32, String)>,
     preview_started: bool,
+    preview_deadline: Option<Instant>,
     outputs: BTreeMap<u32, Output>,
     bare_outputs: Option<BTreeMap<u32, BareOutput>>,
     menu: Option<Menu>,
@@ -790,6 +798,28 @@ fn scale_120(layer: &Layer, integer: u32) -> u32 {
     } else {
         120 * integer
     }
+}
+
+/// Hyprland reports client rectangles in global logical pixels.
+fn preview_intersects_output(at: [i32; 2], size: [i32; 2], output: [f32; 4]) -> bool {
+    let [x, y] = at.map(f64::from);
+    let [w, h] = size.map(f64::from);
+    let [ox, oy, ow, oh] = output.map(f64::from);
+    w > 0. && h > 0. && ow > 0. && oh > 0. && x < ox + ow && x + w > ox && y < oy + oh && y + h > oy
+}
+
+#[cfg(test)]
+#[test]
+fn preview_requires_positive_intersection_in_logical_coordinates() {
+    let scaled_output = [-1920., 0., 1920., 1080.];
+    assert!(preview_intersects_output([-10, 0], [20, 20], scaled_output));
+    assert!(!preview_intersects_output([0, 0], [20, 20], scaled_output));
+    assert!(!preview_intersects_output(
+        [-10, 1080],
+        [20, 20],
+        scaled_output
+    ));
+    assert!(!preview_intersects_output([-10, 0], [0, 20], scaled_output));
 }
 
 impl Classic {
@@ -1056,6 +1086,7 @@ impl Classic {
             focused: false,
             focus_loss: None,
             search_engaged: false,
+            ime_cursor_rect: None,
             dirty: true,
             power: None,
             animation: Animation::default(),
@@ -1168,6 +1199,22 @@ impl Classic {
             }
             o.visibility.leave(now);
         }
+        if matches!(id, SurfaceId::Bar(output) if self.preview_target.as_ref().is_some_and(|(current, _)| *current == output))
+            && !self
+                .popup
+                .as_ref()
+                .is_some_and(|p| matches!(p.view, PopupView::Preview(_)))
+        {
+            // A leave/enter pair may arrive in the same Wayland dispatch batch.
+            // Re-entry before the loop settles must still start a fresh dwell.
+            self.preview.stop();
+            if self.lab && self.preview_started {
+                println!("classic-preview-stop");
+            }
+            self.preview_target = None;
+            self.preview_started = false;
+            self.preview_deadline = None;
+        }
         let cancel_unmapped = self
             .popup
             .as_mut()
@@ -1257,7 +1304,10 @@ impl Classic {
             }
             return;
         }
+        let old_len = m.state.query().len();
         let action = m.state.key(&self.catalog, key);
+        // Current direct/Compose routes only append, truncate, or clear.
+        self.ime.external_change |= old_len != m.state.query().len();
         m.search_engaged |= !m.state.query().is_empty();
         if let Some(target) = m.state.take_scroll_target() {
             m.scroll.apply(&m.state, target);
@@ -1858,27 +1908,47 @@ impl Classic {
     fn update_preview(&mut self, qh: &QueueHandle<Self>) {
         use crate::classic_bar_data::LivePreview;
         let candidate = (|| {
-            if self.menu.is_some()
+            if self.wm.is_none()
+                || self.menu.is_some()
                 || self.pending_popup.is_some()
                 || self
                     .popup
                     .as_ref()
                     .is_some_and(|p| !matches!(p.view, PopupView::Preview(_)))
-                || self.settings.live_preview == LivePreview::Never
             {
                 return None;
             }
-            let (SurfaceId::Bar(output), x, y) = self.pointer_at? else {
-                return None;
+            let (output, anchor, address) = match self.pointer_at {
+                Some((SurfaceId::Bar(output), x, y)) => {
+                    let (anchor, BarHit::Task(address)) = self.bar_hit(output, x, y)? else {
+                        return None;
+                    };
+                    (output, anchor, address)
+                }
+                at => {
+                    let popup = self.popup.as_ref()?;
+                    let PopupView::Preview(card) = &popup.view else {
+                        return None;
+                    };
+                    // A short compositor gap between the layer and its own popup is
+                    // covered by the existing one-shot popup departure deadline.
+                    if at.is_some_and(|(id, _, _)| id != SurfaceId::Popup(popup.id)) {
+                        return None;
+                    }
+                    (popup.output, popup.anchor, card.address.clone())
+                }
             };
-            let (anchor, BarHit::Task(address)) = self.bar_hit(output, x, y)? else {
-                return None;
-            };
+            self.outputs
+                .get(&output)?
+                .visibility
+                .shown
+                .then_some((output, anchor, address))
+        })();
+        // No snapshot acquisition and no cloning of window metadata in idle.
+        let snapshot = candidate.as_ref().map(|_| self.data.snapshot());
+        let candidate = candidate.and_then(|(output, anchor, address)| {
             let bar = self.outputs.get(&output)?;
-            if !bar.visibility.shown {
-                return None;
-            }
-            let snapshot = self.data.snapshot();
+            let snapshot = snapshot.as_ref()?;
             let info = snapshot.output_info(&bar.name)?;
             if snapshot.hypr.active_fullscreen_on(info.monitor) {
                 return None;
@@ -1886,12 +1956,21 @@ impl Classic {
             let client = snapshot.hypr.clients.iter().find(|c| {
                 c.address == address && c.mapped && !c.hidden && !c.stable_id.is_empty()
             })?;
-            Some((output, anchor, client.stable_id.clone()))
-        })();
-        let next = candidate
-            .as_ref()
-            .map(|(output, _, key)| (*output, key.clone()));
-        if next != self.preview_target {
+            if !self.settings.offscreen_preview
+                && !preview_intersects_output(client.at, client.size, info.logical_bounds)
+            {
+                return None;
+            }
+            Some((output, anchor, client))
+        });
+        let keep = match (candidate.as_ref(), self.preview_target.as_ref()) {
+            (None, None) => true,
+            (Some((output, _, client)), Some((current, id))) => {
+                output == current && client.stable_id == *id
+            }
+            _ => false,
+        };
+        if !keep {
             // Drop old pixels before starting the next source, even if a pending
             // compositor frame never arrives.
             if self
@@ -1906,13 +1985,25 @@ impl Classic {
                     println!("classic-preview-stop");
                 }
             }
-            self.preview_target = next;
+            self.preview_target = candidate
+                .as_ref()
+                .map(|(output, _, client)| (*output, client.stable_id.clone()));
             self.preview_started = false;
+            self.preview_deadline = self
+                .preview_target
+                .as_ref()
+                .map(|_| Instant::now() + Duration::from_millis(400));
         }
         let thumbnail = self.preview.next_frame();
-        let Some((output, anchor, key)) = candidate else {
+        let Some((output, anchor, client)) = candidate else {
             return;
         };
+        if let Some(deadline) = self.preview_deadline {
+            if Instant::now() < deadline {
+                return;
+            }
+            self.preview_deadline = None;
+        }
         if self.preview.live_ended() {
             if self
                 .popup
@@ -1926,23 +2017,57 @@ impl Classic {
             return;
         }
         if !self.preview_started {
-            let static_only = !self.lab
-                && self.settings.live_preview == LivePreview::Auto
-                && crate::preview_power::on_battery();
+            let static_only = self.settings.live_preview == LivePreview::Never
+                || (!self.lab
+                    && self.settings.live_preview == LivePreview::Auto
+                    && crate::preview_power::on_battery());
             self.preview_started = self
                 .preview
-                .begin(key, self.lab, if static_only { 0 } else { 30 })
+                .begin(
+                    client.stable_id.clone(),
+                    self.lab,
+                    if static_only { 0 } else { 30 },
+                )
+                .map(|started| {
+                    if self.lab && started {
+                        println!("classic-preview-start live={}", !static_only);
+                    }
+                    started
+                })
                 .unwrap_or(true);
         }
         if let Some(frame) = thumbnail {
             if self.lab {
                 println!("classic-preview-frame");
             }
-            if let Some(p) = self.popup.as_mut() {
-                p.view = PopupView::Preview(frame);
-                p.dirty = true;
+            let title = if client.title.trim().is_empty() {
+                &client.class
             } else {
-                self.show_popup(output, anchor, PopupView::Preview(frame), qh);
+                &client.title
+            };
+            let bounded = title
+                .char_indices()
+                .nth(160)
+                .map_or(title.len(), |(i, _)| i);
+            let title = &title[..bounded];
+            if let Some(p) = self.popup.as_mut() {
+                if let PopupView::Preview(card) = &mut p.view {
+                    card.frame = frame;
+                    if card.title != title {
+                        title.clone_into(&mut card.title);
+                    }
+                    p.dirty = true;
+                }
+            } else {
+                let view = PopupView::Preview(PreviewCard {
+                    frame,
+                    address: client.address.clone(),
+                    title: title.into(),
+                });
+                self.show_popup(output, anchor, view, qh);
+                if self.popup.is_none() {
+                    self.preview.stop();
+                }
             }
         }
     }
@@ -1991,18 +2116,75 @@ impl Classic {
                 .collect()
         }
         p.hits = match &p.view {
-            PopupView::Preview(thumb) => {
-                canvas.fill(bounds, [16, 16, 23, 255]);
-                let scale = (bounds.w - 8.) / thumb.width as f32;
-                let scale = scale.min((bounds.h - 8.) / thumb.height as f32);
+            PopupView::Preview(card) => {
+                use crate::{classic_painter::Align, classic_text::Weight};
+                let thumb = &card.frame;
+                let title = Rect::new(8., 0., bounds.w - 42., 26.);
+                let close = Rect::new(bounds.w - 30., 0., 30., 26.);
+                let body = Rect::new(0., 26., bounds.w, bounds.h - 26.);
+                let bg = [16, 16, 23, 255];
+                let fg = [245, 245, 245, 255];
+                canvas.fill(bounds, bg);
+                if p.hover == Some(1) {
+                    canvas.fill(close, [151, 44, 44, 255]);
+                }
+                let label =
+                    self.painter
+                        .ellipsis(&canvas, &card.title, title.w, 12., Weight::Regular, 0.);
+                self.painter.label(
+                    &mut canvas,
+                    title,
+                    Align::Left,
+                    &label,
+                    12.,
+                    Weight::Regular,
+                    fg,
+                    0.,
+                );
+                self.painter.label(
+                    &mut canvas,
+                    close,
+                    Align::Center,
+                    "×",
+                    16.,
+                    Weight::Regular,
+                    fg,
+                    0.,
+                );
+                let scale =
+                    ((body.w - 8.) / thumb.width as f32).min((body.h - 8.) / thumb.height as f32);
                 let (w, h) = (thumb.width as f32 * scale, thumb.height as f32 * scale);
                 canvas.thumbnail(
-                    Rect::new((bounds.w - w) / 2., (bounds.h - h) / 2., w, h),
+                    Rect::new((body.w - w) / 2., body.y + (body.h - h) / 2., w, h),
                     thumb.width,
                     thumb.height,
                     &thumb.bgra,
                 );
-                Vec::new()
+                let mut hits = std::mem::take(&mut p.hits);
+                if let [close_hit, focus_hit] = &mut hits[..] {
+                    close_hit.rect = close;
+                    focus_hit.rect = bounds;
+                    hits
+                } else {
+                    vec![
+                        PopupRow {
+                            index: 1,
+                            rect: close,
+                            primary: Some(BarPopupAction::Task(TaskAction::Close(
+                                card.address.clone(),
+                            ))),
+                            secondary: None,
+                        },
+                        PopupRow {
+                            index: 0,
+                            rect: bounds,
+                            primary: Some(BarPopupAction::Task(TaskAction::Focus(
+                                card.address.clone(),
+                            ))),
+                            secondary: None,
+                        },
+                    ]
+                }
             }
             PopupView::Tasks(model) => model.with_menu(|menu| {
                 paint(
@@ -2251,6 +2433,7 @@ impl Classic {
             .values()
             .filter_map(|o| o.visibility.deadline)
             .chain(self.peek_until)
+            .chain(self.preview_deadline)
             .chain(self.clock.as_ref().map(|(_, d)| *d))
             .chain(self.menu.as_ref().and_then(|m| m.focus_loss))
             .chain(self.repeat.map(|(_, at, _)| at))
@@ -2528,7 +2711,7 @@ impl Classic {
             let pointer = pointer
                 .filter(|(target, _, _)| *target == surface_id)
                 .map(|(_, x, y)| place.local(x, y));
-            m.hits = classic_menu_scene::paint(
+            let (hits, caret_x) = classic_menu_scene::paint(
                 &mut self.painter,
                 &mut canvas,
                 &m.state,
@@ -2541,6 +2724,14 @@ impl Classic {
                     visual: Visual { sample, pointer },
                 },
             );
+            m.hits = hits;
+            // Keyboard focus is on the transparent parent, not the positioned panel.
+            m.ime_cursor_rect = Some((
+                x + (caret_x * pw as f32 / 640.).round() as i32,
+                y + (67. * ph as f32 / 720.).round() as i32,
+                1,
+                (18. * ph as f32 / 720.).round().max(1.) as i32,
+            ));
             if let Some(view) = m.power {
                 view.paint(&mut self.painter, &mut canvas);
             } else if m.dirty
@@ -2557,6 +2748,7 @@ impl Classic {
                     m.animation.phase = Some("hover");
                 }
             }
+            self.ime.sync(Some(m));
             if geometry_changed {
                 m.panel_link.set_position(x, y);
             }
@@ -2778,7 +2970,7 @@ impl Dispatch<xdg_surface::XdgSurface, PopupId> for Classic {
         };
         if let xdg_surface::Event::Configure { serial } = event {
             match p.transport.on_surface_configure(serial) {
-                Ok(Some(_)) => {
+                Ok(Some(placement)) => {
                     p.size = p
                         .transport
                         .prepare_viewport()
@@ -2787,6 +2979,15 @@ impl Dispatch<xdg_surface::XdgSurface, PopupId> for Classic {
                         st.close_popup();
                     } else {
                         p.dirty = true;
+                        if st.lab && matches!(p.view, PopupView::Preview(_)) {
+                            println!(
+                                "classic-preview-placement x={} y={} w={} h={}",
+                                placement.x,
+                                placement.y,
+                                placement.size.width,
+                                placement.size.height
+                            );
+                        }
                     }
                 }
                 Err(_) => st.close_popup(),
@@ -3599,6 +3800,7 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
         preview: crate::classic_preview::Preview::new()?,
         preview_target: None,
         preview_started: false,
+        preview_deadline: None,
         outputs: BTreeMap::new(),
         bare_outputs: no_bar.then(BTreeMap::new),
         menu: None,
@@ -3708,10 +3910,10 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
         {
             st.changed = true;
         }
-        st.ime.sync(st.menu.as_mut());
         st.update(Instant::now());
         st.update_preview(&qh);
         st.draw(&qh)?;
+        st.ime.sync(st.menu.as_mut());
         // Do not start filesystem icon work ahead of the submitted first frame.
         match conn.flush() {
             Ok(()) => {

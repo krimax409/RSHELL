@@ -74,6 +74,7 @@ pub(crate) enum Key {
 pub(crate) struct ClassicMenu {
     query: String,
     preedit: String,
+    preedit_caret: Option<usize>,
     pins: Vec<Item>,
     rows: Vec<Row>,
     all_header: usize,
@@ -112,6 +113,7 @@ impl ClassicMenu {
         let mut menu = Self {
             query: String::new(),
             preedit: String::new(),
+            preedit_caret: Some(0),
             pins,
             rows: Vec::new(),
             all_header: 0,
@@ -132,15 +134,38 @@ impl ClassicMenu {
     }
 
     pub fn set_preedit(&mut self, text: String) -> bool {
+        let end = text.len() as i32;
+        self.set_positioned_preedit(text, (end, end))
+    }
+
+    pub fn preedit_caret(&self) -> Option<usize> {
+        self.preedit_caret
+    }
+
+    pub fn set_positioned_preedit(&mut self, text: String, cursor: (i32, i32)) -> bool {
         let next: String = text
             .chars()
             .filter(|ch| !ch.is_control())
             .take(512)
             .collect();
-        if self.preedit == next {
+        let caret = match cursor {
+            (-1, -1) if !next.is_empty() => None,
+            (start, end)
+                if start >= 0
+                    && end >= 0
+                    && text == next
+                    && next.is_char_boundary(start as usize)
+                    && next.is_char_boundary(end as usize) =>
+            {
+                Some(end as usize)
+            }
+            _ => Some(next.len()),
+        };
+        if self.preedit == next && self.preedit_caret == caret {
             return false;
         }
         self.preedit = next;
+        self.preedit_caret = caret;
         true
     }
 
@@ -509,6 +534,12 @@ mod tests {
     fn ime_keeps_preedit_out_of_query_and_rejects_split_character_deletion() {
         let catalog = fixture();
         let mut menu = ClassicMenu::new(&catalog);
+        assert!(menu.set_positioned_preedit("日本".into(), (-1, -1)));
+        assert_eq!(menu.preedit_caret(), None);
+        assert!(menu.set_positioned_preedit("日本".into(), (3, 3)));
+        assert_eq!(menu.preedit_caret(), Some(3));
+        assert!(menu.set_positioned_preedit("日本".into(), (1, 1)));
+        assert_eq!(menu.preedit_caret(), Some(6));
         assert!(menu.set_preedit("に".into()));
         assert!(menu.query().is_empty());
         assert!(menu.ime_edit(&catalog, 0, 0, "日本"));

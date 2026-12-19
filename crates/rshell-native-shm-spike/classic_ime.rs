@@ -12,11 +12,13 @@ pub(super) struct Ime {
     sent: String,
     cursor_rect: Option<(i32, i32, i32, i32)>,
     defer: bool,
+    pub(super) external_change: bool,
     batch: Batch,
 }
 #[derive(Default)]
 struct Batch {
     preedit: String,
+    preedit_cursor: (i32, i32),
     commit: String,
     before: u32,
     after: u32,
@@ -38,25 +40,25 @@ impl Ime {
             }
             self.batch = Batch::default();
             self.defer = false;
+            self.external_change = false;
             return;
         };
         let enabling = self.epoch.is_none();
-        let cursor_rect = menu.placement.map(|p| {
-            (
-                (p.rect.x + 75. * p.zoom).round() as i32,
-                (p.rect.y + 67. * p.zoom).round() as i32,
-                1,
-                (18. * p.zoom).round().max(1.) as i32,
-            )
-        });
+        let cursor_rect = menu.ime_cursor_rect;
         if self.defer
-            || (!enabling && self.sent == menu.state.query() && self.cursor_rect == cursor_rect)
+            || (!enabling
+                && !self.external_change
+                && self.sent == menu.state.query()
+                && self.cursor_rect == cursor_rect)
         {
             return;
         }
         if enabling {
             wire.enable();
             wire.set_content_type(input::ContentHint::None, input::ContentPurpose::Normal);
+        }
+        if std::mem::take(&mut self.external_change) && !enabling {
+            wire.set_text_change_cause(input::ChangeCause::Other);
         }
         self.sent.clear();
         // Protocol messages are capped at 4000 bytes. This field's cursor is at its end.
@@ -106,6 +108,7 @@ impl Dispatch<input::ZwpTextInputV3, ()> for Classic {
                 st.ime.epoch = None;
                 st.ime.batch = Batch::default();
                 st.ime.defer = false;
+                st.ime.external_change = false;
                 st.ime.surface = Some(surface);
             }
             input::Event::Leave { surface } if st.ime.surface.as_ref() == Some(&surface) => {
@@ -116,9 +119,15 @@ impl Dispatch<input::ZwpTextInputV3, ()> for Classic {
                 st.ime.epoch = None;
                 st.ime.batch = Batch::default();
                 st.ime.defer = false;
+                st.ime.external_change = false;
             }
-            input::Event::PreeditString { text, .. } => {
-                st.ime.batch.preedit = text.unwrap_or_default()
+            input::Event::PreeditString {
+                text,
+                cursor_begin,
+                cursor_end,
+            } => {
+                st.ime.batch.preedit = text.unwrap_or_default();
+                st.ime.batch.preedit_cursor = (cursor_begin, cursor_end);
             }
             input::Event::CommitString { text } => st.ime.batch.commit = text.unwrap_or_default(),
             input::Event::DeleteSurroundingText {
@@ -142,21 +151,16 @@ impl Dispatch<input::ZwpTextInputV3, ()> for Classic {
                     return;
                 };
                 st.ime.defer = serial != st.ime.serial;
-                // Do not apply byte offsets against changed surrounding text.
-                let before = if m.state.query() == st.ime.sent {
-                    b.before
-                } else {
-                    0
-                };
-                let deleted = before != 0
-                    && b.after == 0
-                    && m.state
-                        .query()
-                        .len()
-                        .checked_sub(before as usize)
-                        .is_some_and(|i| m.state.query().is_char_boundary(i));
-                let edited = m.state.ime_edit(&st.catalog, before, b.after, &b.commit);
-                let painted = m.state.set_preedit(b.preedit);
+                // Offsets belong to the snapshot acknowledged by this batch.
+                let before = safe_delete(
+                    serial == st.ime.serial && !st.ime.external_change,
+                    m.state.query(),
+                    &st.ime.sent,
+                    b.before,
+                    b.after,
+                );
+                let edited = m.state.ime_edit(&st.catalog, before, 0, &b.commit);
+                let painted = m.state.set_positioned_preedit(b.preedit, b.preedit_cursor);
                 m.search_engaged |= edited && !m.state.query().is_empty();
                 m.dirty |= edited || painted;
                 if let Some(target) = m.state.take_scroll_target() {
@@ -166,12 +170,27 @@ impl Dispatch<input::ZwpTextInputV3, ()> for Classic {
                     println!(
                         "classic-ime-done committed={} deleted={}",
                         edited && !b.commit.is_empty(),
-                        deleted
+                        before != 0
                     );
                 }
             }
             _ => {}
         }
+    }
+}
+
+fn safe_delete(current: bool, query: &str, sent: &str, before: u32, after: u32) -> u32 {
+    if current
+        && query == sent
+        && after == 0
+        && query
+            .len()
+            .checked_sub(before as usize)
+            .is_some_and(|i| query.is_char_boundary(i))
+    {
+        before
+    } else {
+        0
     }
 }
 
@@ -181,7 +200,16 @@ fn current_focus_serial(enabled: u32, sent: u32, received: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::current_focus_serial;
+    use super::{current_focus_serial, safe_delete};
+
+    #[test]
+    fn rejects_destructive_offsets_against_newer_or_invalid_surrounding_text() {
+        assert_eq!(safe_delete(false, "abc", "abc", 1, 0), 0);
+        assert_eq!(safe_delete(true, "abc", "ab", 1, 0), 0);
+        assert_eq!(safe_delete(true, "aт", "aт", 1, 0), 0);
+        assert_eq!(safe_delete(true, "aт", "aт", 2, 1), 0);
+        assert_eq!(safe_delete(true, "aт", "aт", 2, 0), 2);
+    }
     #[test]
     fn rejects_other_focus_or_future_serials_even_after_wrap() {
         assert!(!current_focus_serial(12, 14, 11));

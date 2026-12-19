@@ -18,7 +18,10 @@ static void deactivate(void *d, struct zwp_input_method_v2 *m) { (void)d; (void)
 static void surrounding(void *d, struct zwp_input_method_v2 *m, const char *s, uint32_t c, uint32_t a) {
     (void)d; (void)m; (void)s; (void)c; (void)a;
 }
-static void cause(void *d, struct zwp_input_method_v2 *m, uint32_t c) { (void)d; (void)m; (void)c; }
+static void cause(void *d, struct zwp_input_method_v2 *m, uint32_t c) {
+    (void)d; (void)m;
+    printf("text-change-cause=%u\n", c);
+}
 static void content(void *d, struct zwp_input_method_v2 *m, uint32_t h, uint32_t p) {
     (void)d; (void)m; (void)h; (void)p;
 }

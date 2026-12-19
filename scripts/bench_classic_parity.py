@@ -337,8 +337,9 @@ def tray_menu_action(lab, pointer, move, x, y, scale, bar, *, keyboard=False):
                          lambda: "classic-tray-keyboard focused=true" in trace.read_text())
                 proof["stage"] = "keyboard-nested-leaf"
                 # Root: 1 enabled, 2 disabled, 3 enabled, 4 submenu, 6 invisible.
-                # Down must skip disabled 2; Right must enter 4, not activate it.
-                for key in ("Home", "Down", "Down", "Right", "Home", "Return"):
+                # Down skips disabled 2. Returning from a child with Left
+                # must restore the parent selection, so Right reopens 4.
+                for key in ("Home", "Down", "Down", "Right", "Home", "Left", "Right", "Home", "Return"):
                     bench_input.key(lab, keys=[key])
                 expected_leaf = 5
             else:

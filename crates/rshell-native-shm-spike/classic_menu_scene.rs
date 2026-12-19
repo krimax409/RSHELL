@@ -323,7 +323,7 @@ fn band(
     menu: &ClassicMenu,
     catalog: &Catalog,
     style: &MenuStyle<'_>,
-) {
+) -> f32 {
     line(c, 1., 44., 638.);
     let tag = Rect::new(33., 11., 52., 22.);
     c.fill(tag, INK);
@@ -397,8 +397,8 @@ fn band(
         INK,
         0.,
     );
-    let advance = if menu.preedit().is_empty() {
-        advance
+    let (advance, cursor_hidden) = if menu.preedit().is_empty() {
+        (advance, false)
     } else {
         let x = (field.x + advance).min(field.right() - 1.);
         let composition = Rect::new(x, field.y, field.right() - x, field.h);
@@ -413,12 +413,20 @@ fn band(
             0.,
         );
         c.fill(Rect::new(x, 86., composed.min(composition.w), 1.), ACCENT);
-        advance + composed
+        let prefix = menu.preedit_caret().and_then(|i| menu.preedit().get(..i));
+        let cursor_advance = prefix.map_or(composed, |prefix| {
+            if prefix.len() == menu.preedit().len() {
+                composed
+            } else {
+                p.measure(c, prefix, 15., Weight::Regular, 0.)
+            }
+        });
+        (x - field.x + cursor_advance, prefix.is_none())
     };
     c.clip = clip;
-    if style.caret {
-        let x = (field.x + advance).min(field.right() - 1.);
-        c.fill(Rect::new(x, 67., 1., 18.), INK);
+    let caret_x = (field.x + advance).min(field.right() - 1.);
+    if style.caret && !cursor_hidden {
+        c.fill(Rect::new(caret_x, 67., 1., 18.), INK);
     }
     if !menu.query().is_empty() {
         label(
@@ -433,6 +441,7 @@ fn band(
             1.1,
         );
     }
+    caret_x
 }
 
 fn footer(p: &mut Painter, c: &mut Canvas, style: &MenuStyle<'_>, hits: &mut Vec<(Rect, MenuHit)>) {
@@ -1110,11 +1119,11 @@ pub(crate) fn paint(
     catalog: &Catalog,
     scroll: &ScrollState,
     style: MenuStyle<'_>,
-) -> Vec<(Rect, MenuHit)> {
+) -> (Vec<(Rect, MenuHit)>, f32) {
     let mut hits = Vec::new();
     c.fill(PANEL, ground(style.opacity));
     c.frame(PANEL, 1., STRONG);
-    band(p, c, menu, catalog, &style);
+    let caret_x = band(p, c, menu, catalog, &style);
     if !matches!(menu.view(), View::Folder(_)) {
         hit(&mut hits, c, SEARCH_FIELD, MenuHit::SearchField);
     }
@@ -1137,7 +1146,7 @@ pub(crate) fn paint(
     for (x, y) in [(11., 11.), (629., 11.), (11., 709.), (629., 709.)] {
         c.crosshair(x, y, STRONG);
     }
-    hits
+    (hits, caret_x)
 }
 
 #[cfg(test)]
@@ -1178,7 +1187,7 @@ mod tests {
         let render = |caret| {
             let mut data = vec![0; 640 * 720 * 4];
             let mut canvas = Canvas::new(&mut data, 640, 720, 640., 720.).unwrap();
-            let hits = paint(
+            let (hits, _) = paint(
                 &mut Painter::new(),
                 &mut canvas,
                 &menu,
@@ -1210,7 +1219,7 @@ mod tests {
         let mut painter = Painter::new();
         let mut data = vec![0; 640 * 720 * 4];
         let mut c = Canvas::new(&mut data, 640, 720, 640., 720.).unwrap();
-        let hits = paint(&mut painter, &mut c, &menu, &catalog, &scroll, style());
+        let (hits, _) = paint(&mut painter, &mut c, &menu, &catalog, &scroll, style());
         assert!(
             hits.iter()
                 .all(|(r, h)| !matches!(h, MenuHit::Item(_)) || r.intersection(HOME) == *r)
@@ -1231,7 +1240,7 @@ mod tests {
         menu.key(&catalog, Key::End);
         let target = menu.take_scroll_target().unwrap();
         scroll.apply(&menu, target);
-        let hits = paint(&mut painter, &mut c, &menu, &catalog, &scroll, style());
+        let (hits, _) = paint(&mut painter, &mut c, &menu, &catalog, &scroll, style());
         assert!(
             hits.iter()
                 .any(|(r, h)| *h == MenuHit::Item(Item::App(999)) && r.intersection(HOME) == *r)
@@ -1248,7 +1257,7 @@ mod tests {
         let mut c = Canvas::new(&mut data, 640, 720, 640., 720.).unwrap();
         menu.key(&catalog, Key::Text("application".into()));
         menu.key(&catalog, Key::Down);
-        let hits = paint(&mut painter, &mut c, &menu, &catalog, &scroll, style());
+        let (hits, _) = paint(&mut painter, &mut c, &menu, &catalog, &scroll, style());
         assert!(
             hits.iter()
                 .any(|(r, h)| *h == MenuHit::Pin(1) && CARD.intersects(*r))
@@ -1260,7 +1269,7 @@ mod tests {
         assert_eq!(opens, 1);
         menu.key(&catalog, Key::Escape);
         menu.activate(&catalog, Item::Folder(0));
-        let hits = paint(&mut painter, &mut c, &menu, &catalog, &scroll, style());
+        let (hits, _) = paint(&mut painter, &mut c, &menu, &catalog, &scroll, style());
         let items: Vec<_> = hits
             .iter()
             .filter(|(_, h)| matches!(h, MenuHit::Item(_)))

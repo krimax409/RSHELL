@@ -696,10 +696,8 @@ fn worker(
                         }
                     }
                     Ok(BarAction::ToggleDnd) => {
-                        if let Some(dnd) = noctalia.toggle() {
-                            snap.notifications.dnd = Some(dnd);
-                            publish(&out, &notify, &snap);
-                        }
+                        snap.notifications.dnd = noctalia.toggle();
+                        publish(&out, &notify, &snap);
                     }
                     Ok(action) => {
                         if let Some(cmd) = action_command(&action, &snap) {

@@ -97,7 +97,10 @@ impl Noctalia {
     }
 
     pub fn toggle(&self) -> Option<bool> {
-        self.call(&["notification-dnd-toggle"], false)?;
+        // A failed toggle may mean the provider disappeared; a successful
+        // command can still be followed by an unavailable status response.
+        // In either case do not retain a stale confirmed value.
+        let _ = self.call(&["notification-dnd-toggle"], false);
         self.query()
     }
 

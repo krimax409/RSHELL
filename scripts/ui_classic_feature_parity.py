@@ -62,6 +62,11 @@ def ime(lab, cfg, helper):
         lab.wait("accepted UTF-8 byte deletion and replacement",
                  lambda: "classic-ime-done committed=true deleted=true" in log.read_text())
         commit_png(lab, "ime-replacement-result", observed(lab, result, green))
+        # The peer never grabs the keyboard: this direct edit must arrive as Other.
+        previous = peer.read_text().count("text-change-cause=1")
+        bench_input.key(lab, text="x")
+        lab.wait("IME sees external hardware text edit",
+                 lambda: peer.read_text().count("text-change-cause=1") > previous)
         lab.run(cfg["toggle"][0], "hide", "--classic-lab")
         observed(lab, badge, lambda pixels: not paper(pixels))
         # Wake the peer and let the display round-trip deliver deactivation.
@@ -76,7 +81,7 @@ def ime(lab, cfg, helper):
         commit_png(lab, "ime-ordinary-fallback", observed(lab, result, green))
     finally:
         os.close(fd)
-    return {"preedit": True, "unicode": True, "delete_bytes": 2, "focus_loss": True, "fallback": True}
+    return {"preedit": True, "unicode": True, "delete_bytes": 2, "focus_loss": True, "fallback": True, "external_cause": True}
 
 
 def notifications(lab, pointer, move):
@@ -101,26 +106,41 @@ def notifications(lab, pointer, move):
     if output != "HEADLESS-1":
         raise RuntimeError(f"unexpected bell output: {output}")
     pos = (int(float(x) + float(w)/2), H - 40 + int(float(y) + float(h)/2))
+    bell = rectangle((int(float(x)), H-40, int(float(w)), 40))
+    provider = lab.directory / "notification-noctalia.log"
+    calls = lambda op: provider.read_text().count(op) if provider.exists() else 0
+    badge = lambda pixels: rgb_count(pixels, (255, 107, 26)) >= 40
+    observed(lab, bell, lambda pixels: not badge(pixels))
     for count in (1, 2):
         event("open")
         row("off", count)
+    commit_png(lab, "notifications-unread-two", observed(lab, bell, badge))
     move(*pos)
+    state_path.write_text(json.dumps({"dnd": False, "open_error": True}))
+    opens = calls("panel-toggle control-center notifications")
+    pointer_command(pointer, ("click", "left"))
+    lab.wait("failing notification open reached actual provider process",
+             lambda: calls("panel-toggle control-center notifications") == opens + 1)
+    row("off", 2)
+    state_path.write_text(json.dumps({"dnd": False}))
     pointer_command(pointer, ("click", "left"))
     row("off", 0)
+    commit_png(lab, "notifications-marked-read", observed(lab, bell, lambda pixels: not badge(pixels)))
     pointer_command(pointer, ("click", "right"))
     row("on", 0)
+    queries = calls("notification-dnd-status")
     event("open")
     event("close")
+    lab.wait("visible DND resynchronized from the provider", lambda: calls("notification-dnd-status") > queries)
     row("on", 0)
     state_path.write_text(json.dumps({"dnd": True, "query_error": True, "toggle_error": True}))
     pointer_command(pointer, ("click", "right"))
-    event("close")
     row("unknown", 0)
-    return {"unread_increment": True, "successful_open_clears": True, "dnd_toggle_and_suppression": True,
-            "backend_error": True}
+    return {"unread_increment": True, "failed_open_preserves_count": True,
+            "successful_open_clears": True, "dnd_toggle_and_suppression": True, "backend_error": True}
 
 
-def preview(lab, group, daemon, source, move):
+def preview(lab, group, daemon, source, move, *, one_shot=False):
     log = lab.directory / "daemon.log"
     pattern = re.compile(rf"classic-preview-target x={COORD} y={COORD} w={COORD} h={COORD}")
     coords = lab.wait("real preview target on visible bar", lambda: pattern.search(log.read_text()))
@@ -130,14 +150,36 @@ def preview(lab, group, daemon, source, move):
     def colors(rows, color):
         return rgb_count(rows, color) >= 80
     before = pulse_sample(group, daemon)
-    if "classic-preview-frame" in log.read_text():
+    if "classic-preview-start" in log.read_text():
         raise RuntimeError("preview captured before hovering the task")
+    # Genuine input over the task, then a different part of the same bar. All
+    # deadlines must expire without even starting capture on this short pass.
+    move(*pos)
+    time.sleep(.10)
+    move(W-4, H-20)
+    time.sleep(.45)
+    if "classic-preview-start" in log.read_text():
+        raise RuntimeError("short task hover started capture before the 400 ms dwell")
     started = time.monotonic_ns()
     move(*pos)
     first = observed(lab, region, lambda rows: colors(rows, A))
     commit_png(lab, "preview-color-a", first)
     ident, control = source["window"]
     control.write_text("B\n")
+    if one_shot:
+        read = log.read_text()
+        if read.count("classic-preview-frame") != 1 or "classic-preview-start live=false" not in read:
+            raise RuntimeError("never mode should capture exactly one frame")
+        for _ in range(5):
+            time.sleep(.15)
+            if not colors(bench.frame_at(lab, region)[2], A):
+                raise RuntimeError("one-shot preview updated or disappeared on source damage")
+        if log.read_text().count("classic-preview-frame") != 1:
+            raise RuntimeError("one-shot preview captured another frame after source damage")
+        move(W-4, H-20)
+        observed(lab, region, lambda rows: not colors(rows, A) and not colors(rows, B))
+        return {"snapshot": True, "short_hover_no_capture": True, "no_recapture": True,
+                "first_color_ms": (first[0]["capture_end_ns"]-started)/1e6}
     second = observed(lab, region, lambda rows: colors(rows, B))
     commit_png(lab, "preview-color-b", second)
     done = threading.Event()
@@ -172,13 +214,37 @@ def preview(lab, group, daemon, source, move):
     active = bench.phase_metrics(a, b, sampler.raw)
     if not (node := target_node(lab)) or not node.get("focused"):
         raise RuntimeError("hover preview stole Wayland keyboard focus from the source")
-    move(10, 10)
+    move(W-4, H-20)
     lab.wait("capture stopped on pointer departure", lambda: "classic-preview-stop" in log.read_text())
     observed(lab, region, lambda rows: not colors(rows, A) and not colors(rows, B))
     receipts = log.read_text().count("classic-preview-frame")
     after = pulse_sample(group, daemon)
     if log.read_text().count("classic-preview-frame") != receipts:
         raise RuntimeError("new preview frame after settled cancellation")
+    # Use the actual xdg_popup placement and real pointer events, not direct
+    # dispatch to either application action. Wayland draws the card while the
+    # private Hypr request peer records action and target without touching host windows.
+    def click_card(kind):
+        hypr_log = lab.directory / "hypr.log"
+        command = f'dispatch hl.dsp.{kind}({{window = "address:0xcafe"}})'
+        count = hypr_log.read_text().count(command)
+        move(*pos)
+        shown = observed(lab, region, lambda rows: colors(rows, A) or colors(rows, B))
+        commit_png(lab, f"preview-card-{kind}", shown)
+        placements = re.findall(r"classic-preview-placement x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", log.read_text())
+        if not placements:
+            raise RuntimeError("preview did not get xdg_popup placement")
+        px, py, w, h = map(int, placements[-1])
+        pt = (px+w-15, H-40+py+12) if kind == "window.close" else (px+w//2, H-40+py+h//2)
+        move(*pt)
+        # The card must remain visible as the pointer crosses from its bar icon.
+        observed(lab, region, lambda rows: colors(rows, A) or colors(rows, B))
+        pointer_command(lab.directory / "pointer.pipe", ("click", "left"))
+        lab.wait(f"preview native pointer {kind} delivered to the verified task",
+                 lambda: hypr_log.read_text().count(command) == count + 1)
+        observed(lab, region, lambda rows: not colors(rows, A) and not colors(rows, B))
+    click_card("focus")
+    click_card("window.close")
     # Destroy the real target while still hovering, without changing its task
     # metadata or moving the pointer. The last thumbnail must disappear.
     move(*pos)
@@ -190,16 +256,23 @@ def preview(lab, group, daemon, source, move):
     lab.wait("native notices its vanished capture target",
              lambda: "classic-preview-unavailable:" in log.read_text(), timeout=6)
     observed(lab, region, lambda rows: not colors(rows, A) and not colors(rows, B))
-    return {"identifier": ident, "source_rect": source["rect"], "target_loss": True, "first_color_ms": (first[0]["capture_end_ns"]-started)/1e6,
+    move(10, 10)
+    def hidden():
+        states = re.findall(r"^classic-bar output=HEADLESS-1 visible=(true|false) ", log.read_text(), re.M)
+        return bool(states) and states[-1] == "false"
+    lab.wait("native bar fully hidden after its preview", hidden)
+    hidden_after = pulse_sample(group, daemon)
+    return {"identifier": ident, "source_rect": source["rect"], "target_loss": True,
+            "card_focus_and_close_request": True, "short_hover_no_capture": True, "first_color_ms": (first[0]["capture_end_ns"]-started)/1e6,
             "source_update_ns": changes, "rendered_color_observations": frame_colors,
-            "before": before, "active": active, "after": after}
+            "before": before, "active": active, "after": after, "hidden_after": hidden_after}
 
 
 def run(args, cfg, case, scale):
     output = args.out / str(scale) / case
     source = {}
     def prepare(lab, mock):
-        if case == "preview":
+        if case in ("preview", "preview-static"):
             source["window"] = prepare_source(lab, mock, args.preview_target)
             source["rect"] = json.loads(mock.read_text())["clients"][0]["size"]
         if case == "tray":
@@ -226,14 +299,17 @@ def run(args, cfg, case, scale):
         if case == "ime":
             result = ime(lab, cfg, args.ime_peer)
         else:
-            move(W-4 if case == "preview" else W//2, H-1)
+            move(W-4 if case.startswith("preview") else W//2, H-1)
             if case == "notifications":
                 result = notifications(lab, pointer, move)
             elif case == "tray":
-                result = tray_menu_action(lab, pointer, move, 0, 0, scale, rectangle(BASE_REGIONS["bar"]),
-                                          keyboard=True)
+                region = rectangle(BASE_REGIONS["bar"])
+                # The pointer FIFO acknowledges its command, not the actual
+                # painted frame or the asynchronous DBus icon registration.
+                observed(lab, region, lambda rows: rgb_count(rows, (117, 194, 181)) >= 24)
+                result = tray_menu_action(lab, pointer, move, 0, 0, scale, region, keyboard=True)
             else:
-                result = preview(lab, group, daemon, source, move)
+                result = preview(lab, group, daemon, source, move, one_shot=case == "preview-static")
         bench.write_json(output / "result.json", {"case": case, "scale": scale, **result})
 
 
@@ -241,7 +317,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("config", "out", "pointer", "keyboard", "tray", "ime-peer", "preview-target"):
         p.add_argument("--"+name, type=Path, required=True)
-    p.add_argument("--cases", nargs="+", choices=("ime", "notifications", "tray", "preview"), required=True)
+    p.add_argument("--cases", nargs="+", choices=("ime", "notifications", "tray", "preview", "preview-static"), required=True)
     args = p.parse_args()
     bench.hosted_only()
     cfg = json.loads(args.config.read_text())["native"]

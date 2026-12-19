@@ -538,7 +538,7 @@ jobs:
             python3 -B scripts/ui_classic_feature_parity.py --config .classic-parity/arms.json \
               --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --tray "$helpers/gridlines_tray" \
               --ime-peer "$RUNNER_TEMP/classic-helpers/ime-peer" --preview-target "$helpers/live-preview-target" \
-              --out .classic-parity/native-feature-proof --cases ime notifications tray preview
+              --out .classic-parity/native-feature-proof --cases ime notifications tray preview preview-static
       - name: Publish real native feature logs and screenshots
         if: ${{ always() && env.DEFAULT_GATE == 'true' }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
