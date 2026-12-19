@@ -62,6 +62,10 @@ class Parity(unittest.TestCase):
                             wayland_enter_ns=20, present_ns=82_000_020, capture_end_ns=90_000_010))])
         a,b = row("native_control"), row("native_candidate")
         self.assertTrue(native_ab_metrics([a,b], 1, 1)["pass"])
+        b["warm_hidden"]["pss_kib_median_sampled"] = 20 * 1024 + 1
+        self.assertFalse(native_ab_metrics([a,b], 1, 1)["pass"])
+        b["warm_hidden"]["pss_kib_median_sampled"] = 20 * 1024
+        self.assertTrue(native_ab_metrics([a,b], 1, 1)["pass"])
         b["events"][0]["bar"].pop("present_ns")
         self.assertFalse(native_ab_metrics([a,b], 1, 1)["pass"])
 

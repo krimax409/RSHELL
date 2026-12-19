@@ -748,10 +748,16 @@ def native_ab_metrics(rows, blocks, repeats):
                     and all(warm[k]["n"] == blocks for k in warm)
                     and all("error" not in r and all(not e.get("miss") for e in r.get("events", []))
                             for r in cohort))
+        limit = 20 * 1024
+        sizes = [r.get("warm_hidden", {}).get("pss_kib_median_sampled") for r in cohort]
+        valid = [v for v in sizes if isinstance(v, (int, float)) and math.isfinite(v) and v >= 0]
+        worst = max(valid, default=None)
+        within = len(valid) == blocks and worst is not None and worst <= limit
         if role == "native_candidate":
             complete &= (latency["p95"] is not None and latency["p95"] < 100
-                         and all(v is True for v in motion))
+                         and all(v is True for v in motion) and within)
         arms[role] = {"wayland_enter_to_present_ms": latency, "warm_hidden": warm,
+                     "hidden_pss": {"worst_kib": worst, "limit_kib": limit, "pass": within},
                      "quiescence": motion, "pass": complete}
     return {"expected_edges_per_arm": blocks*repeats,
             "latency": "actual Wayland enter and same-cycle monotonic presentation; no readback substitution",

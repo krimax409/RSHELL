@@ -996,6 +996,54 @@ impl Classic {
         }
     }
 
+    fn pointer_departed(&mut self, id: SurfaceId, now: Instant) {
+        if let SurfaceId::Bar(i) = id
+            && let Some(o) = self.outputs.get_mut(&i)
+        {
+            if let Some(enter_ns) = o.lab_edge_ns.take() {
+                println!(
+                    "classic-dwell-abort enter_ns={enter_ns} leave_ns={}",
+                    monotonic_ns()
+                );
+            }
+            o.visibility.leave(now);
+        }
+        let cancel_unmapped = self
+            .popup
+            .as_mut()
+            .filter(|p| id == SurfaceId::Popup(p.id) || id == SurfaceId::Bar(p.output))
+            .is_some_and(|p| p.timing.leave(now, POPUP_LEAVE));
+        if cancel_unmapped
+            || self
+                .pending_popup
+                .as_ref()
+                .is_some_and(|p| id == SurfaceId::Bar(p.output))
+        {
+            self.close_popup();
+        }
+        if self.pointer_at.is_some_and(|(target, _, _)| target == id) {
+            self.pointer_at = None;
+        }
+        if self.left_down.is_some_and(|(target, _, _)| target == id) {
+            self.left_down = None;
+        }
+        if let Some(a) = self.animation(id)
+            && a.model.set_pressed(None, now)
+        {
+            a.changed("active");
+        }
+        self.update_hover(id, now);
+    }
+
+    fn keyboard_departed(&mut self) {
+        if let Some(m) = self.menu.as_mut().filter(|m| m.focused) {
+            m.focused = false;
+            m.focus_loss = Some(Instant::now() + FOCUS_GRACE);
+            m.caret_due = None;
+        }
+        self.repeat = None;
+    }
+
     fn mark_changed(&mut self) {
         for o in self.outputs.values_mut() {
             if o.visibility.shown {
@@ -1880,6 +1928,7 @@ impl Classic {
                 let clock = self
                     .clock
                     .as_ref()
+                    .map(|(clock, _)| clock)
                     .ok_or("visible Classic bar without a clock")?;
                 let pointer = pointer
                     .filter(|(target, _, _)| *target == surface_id)
@@ -2572,6 +2621,10 @@ impl Dispatch<wl_seat::WlSeat, ()> for Classic {
             if cap.contains(wl_seat::Capability::Pointer) {
                 st.pointer.get_or_insert_with(|| seat.get_pointer(qh, ()));
             } else if let Some(p) = st.pointer.take() {
+                if let Some((id, _, _)) = st.pointer_at {
+                    st.pointer_departed(id, Instant::now());
+                }
+                st.left_down = None;
                 if p.version() >= 3 {
                     p.release();
                 }
@@ -2583,6 +2636,8 @@ impl Dispatch<wl_seat::WlSeat, ()> for Classic {
                     k.release();
                 }
                 st.xkb = None;
+                st.repeat_settings = None;
+                st.keyboard_departed();
             }
         }
     }
@@ -2626,38 +2681,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
             }
             wl_pointer::Event::Leave { surface, .. } => {
                 if let Some(id) = st.pointer_id(&surface) {
-                    if let SurfaceId::Bar(i) = id
-                        && let Some(o) = st.outputs.get_mut(&i)
-                    {
-                        if let Some(enter_ns) = o.lab_edge_ns.take() {
-                            println!(
-                                "classic-dwell-abort enter_ns={enter_ns} leave_ns={}",
-                                monotonic_ns()
-                            );
-                        }
-                        o.visibility.leave(now);
-                    }
-                    let cancel_unmapped = st
-                        .popup
-                        .as_mut()
-                        .filter(|p| id == SurfaceId::Popup(p.id) || id == SurfaceId::Bar(p.output))
-                        .is_some_and(|p| p.timing.leave(now, POPUP_LEAVE));
-                    if cancel_unmapped
-                        || st
-                            .pending_popup
-                            .as_ref()
-                            .is_some_and(|p| id == SurfaceId::Bar(p.output))
-                    {
-                        st.close_popup();
-                    }
-                    st.pointer_at = None;
-                    st.left_down = None;
-                    if let Some(a) = st.animation(id) {
-                        if a.model.set_pressed(None, now) {
-                            a.changed("active");
-                        }
-                    }
-                    st.update_hover(id, now);
+                    st.pointer_departed(id, now);
                 }
             }
             wl_pointer::Event::Motion {
@@ -2910,11 +2934,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Classic {
                 }
             }
             wl_keyboard::Event::Leave { surface, .. } => {
-                if let Some(m) = st.menu.as_mut().filter(|m| m.layer.surface == surface) {
-                    m.focused = false;
-                    m.focus_loss = Some(Instant::now() + FOCUS_GRACE);
-                    m.caret_due = None;
-                    st.repeat = None;
+                if st.menu.as_ref().is_some_and(|m| m.layer.surface == surface) {
+                    st.keyboard_departed();
                 }
             }
             wl_keyboard::Event::RepeatInfo { rate, delay } => {

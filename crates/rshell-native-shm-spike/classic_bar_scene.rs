@@ -350,11 +350,14 @@ pub(crate) fn paint_bar(
     canvas.clip = whole;
     canvas.fill(
         p.start,
-        color_mix(
-            color_mix(g::INK, PAPER_HOVER, frame.visual.level(p.start)),
-            g::ON_PAPER.map(|v| v.saturating_add(32)),
-            frame.visual.press(p.start) / 3,
-        ),
+        color_mix(g::INK, PAPER_HOVER, frame.visual.level(p.start)),
+    );
+    // Confirm a short click without flashing/dimming the actual START plate.
+    canvas.brackets(
+        p.start,
+        4.,
+        3.,
+        faded(g::ON_PAPER, frame.visual.press(p.start) / 3),
     );
     painter.glyph(canvas, centered(p.start, 14.), START_GLYPH, g::ON_PAPER);
     if frame.menu_open {

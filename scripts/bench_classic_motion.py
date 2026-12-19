@@ -43,7 +43,8 @@ def evidence(events, intervals):
             "matched_discarded_frames": sum(e["kind"] == "classic-motion-discard" and e.get("seq") in seqs for e in events),
             "active_phase_coverage": {k: any(e.get("phase") == k for e in active[k])
                                       for k in ("hover", "focus", "active")},
-            "trace_coverage": bool(active["wake"] and active["hover"] and active["focus"] and active["active"]),
+            "trace_coverage": bool(active["wake"] and all(any(e.get("phase") == k for e in active[k])
+                                                            for k in ("hover", "focus", "active"))),
             "idle_commits": active["idle"]}
 
 
