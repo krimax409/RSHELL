@@ -737,7 +737,7 @@ impl Backend {
         match outcome.kind {
             ReadKind::Found(mut entry) => {
                 self.retry_reads.remove(&outcome.key);
-                if matches!(self.bus, Bus::Session) && self.order.iter().any(|key| key == &outcome.key) {
+                if self.order.iter().any(|key| key == &outcome.key) {
                     if let Some(old) = self.entries.get(&outcome.key)
                         && let (TrayIcon::Pixmap(old), TrayIcon::Pixmap(new)) =
                             (&old.item.icon, &mut entry.item.icon)
@@ -2419,6 +2419,36 @@ mod tests {
         backend.bus = Bus::Private(None);
         backend.disconnect();
         assert_eq!(backend.next_deadline(), None);
+    }
+
+    #[test]
+    fn private_reads_publish_known_items_without_scheduling_failed_retries() {
+        let (tx, mut rx) = unbounded();
+        let mut backend = Backend::new(tx);
+        backend.bus = Bus::Private(None);
+        backend.retry_at = None;
+        backend.order = vec!["k".into()];
+
+        backend.handle_read(ReadOutcome {
+            key: "k".into(),
+            generation: 0,
+            kind: ReadKind::Found(Box::new(test_entry("k"))),
+        });
+        let Ok(TrayEvent::Items(items)) = rx.try_recv() else {
+            panic!("successful private read must publish a snapshot");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].key, "k");
+
+        backend.handle_read(ReadOutcome {
+            key: "k".into(),
+            generation: 0,
+            kind: ReadKind::Failed,
+        });
+        assert!(backend.entries.contains_key("k"));
+        assert!(!backend.retry_reads.contains_key("k"));
+        assert_eq!(backend.next_deadline(), None);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
