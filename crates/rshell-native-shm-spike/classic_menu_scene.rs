@@ -198,7 +198,7 @@ fn short<'a>(p: &mut Painter, c: &Canvas, t: &'a str, w: f32, size: f32) -> Cow<
     Cow::Owned(format!("{}…", t[..end].trim_end()))
 }
 fn tile_text(p: &mut Painter, c: &mut Canvas, r: Rect, name: &str) {
-    if !Rect::new(r.x, r.y + 51., r.w, 28.).intersects(c.clip) {
+    if !Rect::new(r.x, r.y + 52., r.w, 28.).intersects(c.clip) {
         return;
     }
     let name = bounded(name);
@@ -221,7 +221,7 @@ fn tile_text(p: &mut Painter, c: &mut Canvas, r: Rect, name: &str) {
     label(
         p,
         c,
-        Rect::new(r.x + 4., r.y + 51., w, 14.),
+        Rect::new(r.x + 4., r.y + 52., w, 14.),
         Align::Center,
         name[..end].trim_end(),
         11.,
@@ -234,7 +234,7 @@ fn tile_text(p: &mut Painter, c: &mut Canvas, r: Rect, name: &str) {
         label(
             p,
             c,
-            Rect::new(r.x + 4., r.y + 65., w, 14.),
+            Rect::new(r.x + 4., r.y + 66., w, 14.),
             Align::Center,
             &second,
             11.,
@@ -287,7 +287,7 @@ fn tile(
     label(
         p,
         c,
-        Rect::new(r.x + 7., r.y + 5., 24., 10.),
+        Rect::new(r.x + 8., r.y + 8., 24., 10.),
         Align::Left,
         &number,
         8.,
@@ -326,7 +326,7 @@ fn band(
     style: &MenuStyle<'_>,
 ) {
     line(c, 1., 44., 638.);
-    let tag = Rect::new(33., 12., 44., 22.);
+    let tag = Rect::new(33., 11., 52., 22.);
     c.fill(tag, INK);
     label(
         p,
@@ -339,11 +339,11 @@ fn band(
         ON_PAPER,
         1.2,
     );
-    c.fill(Rect::new(tag.right() - 4., tag.y, 4., 4.), ACCENT);
+    c.fill(Rect::new(tag.right() - 2., tag.y - 2., 4., 4.), ACCENT);
     label(
         p,
         c,
-        Rect::new(91., 12., 120., 22.),
+        Rect::new(99., 11., 120., 22.),
         Align::Left,
         "ARCHIVE",
         9.,
@@ -354,7 +354,7 @@ fn band(
     label(
         p,
         c,
-        Rect::new(460., 12., 147., 22.),
+        Rect::new(460., 11., 147., 22.),
         Align::Right,
         "LOCAL INDEX",
         8.,
@@ -400,8 +400,8 @@ fn band(
     );
     c.clip = clip;
     if style.caret {
-        let x = (field.x + advance + 2.).min(field.right() - 1.);
-        c.fill(Rect::new(x, 67., 1., 18.), ACCENT);
+        let x = (field.x + advance).min(field.right() - 1.);
+        c.fill(Rect::new(x, 67., 1., 18.), INK);
     }
     label(
         p,
@@ -459,16 +459,16 @@ fn footer(p: &mut Painter, c: &mut Canvas, style: &MenuStyle<'_>, hits: &mut Vec
         INK,
         0.,
     );
-    let r = Rect::new(542., 677., 65., 28.);
+    let r = Rect::new(536., 677., 71., 28.);
     if hovered(style, r) {
         c.fill(r, HOVER);
     }
     c.frame(r, 1., if hovered(style, r) { STRONG } else { RULE });
-    p.glyph(c, Rect::new(551., 685., 12., 12.), "icons/power.svg", INK2);
+    p.glyph(c, Rect::new(545., 685., 12., 12.), "icons/power.svg", INK2);
     label(
         p,
         c,
-        Rect::new(570., 677., 31., 28.),
+        Rect::new(564., 677., 36., 28.),
         Align::Left,
         "POWER",
         9.,
@@ -766,7 +766,7 @@ fn preview_card(
     label(
         p,
         c,
-        Rect::new(CARD.x + 14., 230., CARD.w - 28., 18.),
+        Rect::new(CARD.x + 14., 233., CARD.w - 28., 18.),
         Align::Center,
         &name,
         13.,
@@ -777,7 +777,7 @@ fn preview_card(
     label(
         p,
         c,
-        Rect::new(CARD.x + 14., 257., CARD.w - 28., 12.),
+        Rect::new(CARD.x + 14., 260., CARD.w - 28., 12.),
         Align::Center,
         "APPLICATION",
         8.,
@@ -785,7 +785,7 @@ fn preview_card(
         INK3,
         1.2,
     );
-    line(c, CARD.x + 1., 286., CARD.w - 2.);
+    line(c, CARD.x + 1., 289., CARD.w - 2.);
     let pinned = cat.pins().iter().any(|pin| match pin {
         Pin::App(id) => id == &app.id,
         Pin::Folder { apps, .. } => apps.contains(&app.id),
@@ -809,7 +809,7 @@ fn preview_card(
     .into_iter()
     .enumerate()
     {
-        let r = Rect::new(CARD.x + 8., 294. + 34. * i as f32, CARD.w - 16., 34.);
+        let r = Rect::new(CARD.x + 8., 297. + 34. * i as f32, CARD.w - 16., 34.);
         if hovered(s, r) {
             c.fill(r, HOVER);
             c.frame(r, 1., ACCENT);

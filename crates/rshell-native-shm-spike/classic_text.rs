@@ -246,18 +246,17 @@ impl ClassicText {
             .family(Family::Name(FAMILY))
             .weight(style.weight.fontdb());
         let mut list = AttrsList::new(&attrs);
-        if text.len() > 1
-            && text
-                .bytes()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b' ')
+        if let Some((last, _)) = text.char_indices().last()
+            && last != 0
+            && text.chars().all(|c| {
+                c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, ' ' | '·' | '+')
+            })
             && style.tracking_px.is_finite()
             && style.tracking_px != 0.0
         {
-            // No trailing extra space, matching GPUI's tracked ASCII labels.
-            list.add_span(
-                0..text.len() - 1,
-                &attrs.letter_spacing(style.tracking_px / style.px),
-            );
+            // No trailing extra space, matching stock tracked labels. The
+            // clock's U+00B7 is a real cell, never a reason to drop all tracking.
+            list.add_span(0..last, &attrs.letter_spacing(style.tracking_px / style.px));
         }
         let shaped = ShapeLine::new(&mut self.fonts, text, &list, Shaping::Advanced, 4);
         let mut lines = Vec::with_capacity(1);

@@ -458,7 +458,47 @@ fn paint_right(
 ) {
     let h = g::BAR_HEIGHT as f32;
     let clip = canvas.clip;
+    let (inline, drawer) = tray_parts(f.tray, f.settings, p.tray_slots);
+    let cells = inline.len() + usize::from(!drawer.is_empty());
+    let tw = painter.measure(canvas, &f.clock.time, 13., Weight::Medium, 0.);
+    let date_letters = f.clock.date.chars().count();
+    let date_untracked = painter.measure(canvas, &f.clock.date, 8.5, Weight::Medium, 0.);
+    let nominal_cell = painter.measure(canvas, "0", 8.5, Weight::Medium, 0.).ceil();
+    let date_gaps = date_letters.saturating_sub(1) as f32;
+    // In the stock clock each tracked glyph is its own layout cell. Retain
+    // shaped kerning elsewhere; distribute those rounded mono cells here.
+    let dw = (nominal_cell * date_letters as f32 + 1.2 * date_gaps).max(date_untracked);
+    let date_tracking = if date_gaps > 0. {
+        (dw - date_untracked) / date_gaps
+    } else {
+        0.
+    };
+    let clock_w = tw.max(dw) + 20.;
+    let current = f.snapshot.current_layout();
+    let mut codes: Vec<_> = if p.minimal {
+        Vec::new()
+    } else {
+        f.snapshot.layout_codes().collect()
+    };
+    if p.compact && !current.is_empty() {
+        codes = vec![current.clone()];
+    } else if p.compact {
+        codes.truncate(1);
+    } else if codes.is_empty() && !current.is_empty() && !p.minimal {
+        codes.push(current.clone());
+    }
+    let widths: Vec<_> = codes
+        .iter()
+        .map(|code| 22. + painter.measure(canvas, code, 10., Weight::Semibold, 1.))
+        .collect();
+    let layout_w = 2. + widths.iter().sum::<f32>();
     let mut right = canvas.width as f32 / canvas.sx - 18.;
+    let center_end =
+        p.tasks_left + (p.direct_tasks + usize::from(p.overflow_tasks > 0)) as f32 * g::TASK_CELL;
+    let room = (right - center_end).max(0.);
+    let natural = cells as f32 * g::TRAY_CELL + layout_w + clock_w + 104.;
+    // Only the two six-pixel flank spacers shrink in the stock flex row.
+    let spacer = (6. - 0.5 * (natural - room).max(0.)).max(0.);
     let reserve = |r: &mut f32, w: f32| {
         let here = Rect::new(*r - w, 0., w, h);
         *r -= w + 4.;
@@ -474,9 +514,7 @@ fn paint_right(
             target(hits, cell, clip, BarHit::Panel);
         }
     }
-    let tw = painter.measure(canvas, &f.clock.time, 13., Weight::Medium, 0.);
-    let dw = painter.measure(canvas, &f.clock.date, 8.5, Weight::Medium, 1.2);
-    let cell = reserve(&mut right, tw.max(dw) + 20.);
+    let cell = reserve(&mut right, clock_w);
     if f.external_actions {
         if hovered(f.pointer, cell, clip) {
             canvas.fill(cell, g::HOVER);
@@ -503,11 +541,15 @@ fn paint_right(
         8.5,
         Weight::Medium,
         g::INK2,
-        1.2,
+        date_tracking,
     );
     if !p.minimal {
         let cell = reserve(&mut right, 34.);
-        if let Some(n) = f.notifications {
+        {
+            let n = f.notifications.unwrap_or(NotificationState {
+                dnd: false,
+                unread: false,
+            });
             if f.external_actions && hovered(f.pointer, cell, clip) {
                 canvas.fill(cell, g::HOVER);
             }
@@ -524,22 +566,9 @@ fn paint_right(
                 target(hits, cell, clip, BarHit::Notifications);
             }
         }
-        reserve(&mut right, 6.);
-        let current = f.snapshot.current_layout();
-        let mut codes: Vec<_> = f.snapshot.layout_codes().collect();
-        if p.compact && !current.is_empty() {
-            codes = vec![current.clone()];
-        } else if p.compact {
-            codes.truncate(1);
-        } else if codes.is_empty() && !current.is_empty() {
-            codes.push(current.clone());
-        }
+        reserve(&mut right, spacer);
         if !codes.is_empty() {
-            let widths: Vec<_> = codes
-                .iter()
-                .map(|code| 22. + painter.measure(canvas, code, 10., Weight::Semibold, 1.))
-                .collect();
-            let outer = reserve(&mut right, 2. + widths.iter().sum::<f32>());
+            let outer = reserve(&mut right, layout_w);
             let row = Rect::new(outer.x, 9., outer.w, 22.);
             canvas.frame(
                 row,
@@ -579,10 +608,8 @@ fn paint_right(
         } else {
             reserve(&mut right, 2.);
         }
-        reserve(&mut right, 6.);
+        reserve(&mut right, spacer);
     }
-    let (inline, drawer) = tray_parts(f.tray, f.settings, p.tray_slots);
-    let cells = inline.len() + usize::from(!drawer.is_empty());
     let mut x = right - cells as f32 * g::TRAY_CELL;
     for entry in inline {
         let cell = Rect::new(x, 0., g::TRAY_CELL, h);

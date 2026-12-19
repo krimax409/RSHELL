@@ -156,8 +156,10 @@ impl BarPlacement {
             196. + 38. * (if compact { 1 } else { layout_count.max(1) }) as f32
         };
         Self {
-            start: Rect::new(side, 6., 40., 28.),
-            tasks_left: side + 46.,
+            // The stock flanks have equal flex content widths but different
+            // paddings (28 on the left, 18 on the right).
+            start: Rect::new(side + 5., 6., 40., 28.),
+            tasks_left: side + 51.,
             direct_tasks: visible - usize::from(overflow),
             overflow_tasks: if overflow {
                 task_count - visible + 1
@@ -428,7 +430,7 @@ mod tests {
     #[test]
     fn workspaces_stay_complete_and_actual_start_stays_at_the_middle_group() {
         let bar = BarPlacement::fit(1152, 28, 4);
-        assert_eq!(bar.start, Rect::new(465., 6., 40., 28.));
+        assert_eq!(bar.start, Rect::new(470., 6., 40., 28.));
         assert_eq!((bar.direct_tasks, bar.overflow_tasks), (3, 25));
         let tabs = fit_tabs(&(1..=99).collect::<Vec<_>>(), 99, bar.workspace_room);
         assert_eq!(tabs.visible.end, 99);
