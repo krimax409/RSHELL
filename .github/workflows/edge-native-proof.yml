@@ -1,0 +1,67 @@
+name: RSHELL isolated native edge proof
+on:
+  push:
+    branches: ["research/edge-native-proof"]
+permissions:
+  contents: read
+
+concurrency:
+  group: rshell-edge-native-proof-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  native-proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Pinned release inputs and isolated compositor packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            sway swaybg grim wtype python3-pil libwayland-dev
+          mkdir -p .rshell-native-proof
+          {
+            git rev-parse HEAD
+            sway --version
+            lscpu | grep -E "Model name|^CPU\("
+            dpkg-query -W sway swaybg grim wtype
+            rustc -vV
+          } > .rshell-native-proof/environment.txt
+      - name: Build and verify the lab-only SHM client
+        run: |
+          m=crates/rshell-native-shm-spike/Cargo.toml
+          dir="$RUNNER_TEMP/rshell-native"
+          cargo test --locked --manifest-path "$m" --target-dir "$dir"
+          cargo build --locked --release --manifest-path "$m" \
+            --target-dir "$dir" --bin rshell-native-shm-spike --example vpointer
+          sha256sum "$dir/release/rshell-native-shm-spike" "$dir/release/examples/vpointer" \
+            > .rshell-native-proof/elf.txt
+      - name: Same VM alternating 80/60/40 ms trials
+        run: |
+          set -o pipefail
+          failed=0
+          native() {
+            local dwell="$1" round="$2"
+            /usr/bin/python3 -B crates/rshell-native-shm-spike/smoke-native.py \
+              --tools /usr/bin --binaries "$RUNNER_TEMP/rshell-native/release" \
+              --dwell "$dwell" --count 12 \
+              --report "$PWD/.rshell-native-proof/native-$dwell-$round.json" \
+              2>&1 | tee ".rshell-native-proof/native-$dwell-$round.log"
+          }
+          for dwell in 80 60 40; do native "$dwell" 1 || failed=1; done
+          for dwell in 40 60 80; do native "$dwell" 2 || failed=1; done
+          exit "$failed"
+      - name: Save real captured frames, input and process data
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: always()
+        with:
+          name: isolated-native-proof
+          path: .rshell-native-proof/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30

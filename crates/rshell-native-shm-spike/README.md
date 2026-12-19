@@ -51,3 +51,12 @@ sampled points, not globally. Keep score separate from formal single-VM A/B.
 Current cloud sandbox could build and lint the client but disallowed
 opening the private Wayland socket before any real input/frame test. Do not
 interpret unit tests as compositor measurements.
+
+For the pixel proof also install `swaybg`. The test calibrates an explicit
+solid #214263 Wayland background before starting the bar; a single grim crop
+covers a control pixel outside the layer and a target pixel inside START.
+On failure the report contains the recent RGB samples and native monotonic
+pointer/commit/buffer trace; neighboring .probe.png and .output.png files
+preserve the last comparison and a best-effort full screencopy. A restored
+background is required after every hidden commit, and every reveal still
+requires the first actual Wayland click without retry.

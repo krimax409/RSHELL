@@ -3,16 +3,21 @@ import argparse, io, json, os, pathlib, re, select, socket, statistics, subproce
 from contextlib import ExitStack
 from PIL import Image
 
-def wait(fn, timeout=4):
+BACKGROUND = (0x21, 0x42, 0x63)
+START = (0x38, 0x66, 0xA8)
+# Includes a control pixel above the layer and a START pixel inside it.
+PROBE = "8,438 1x10"
+
+def wait(fn, timeout=4, label=None):
     until = time.monotonic() + timeout
     while time.monotonic() < until:
         result = fn()
         if result is not None and result is not False:
             return result
         time.sleep(.005)
-    raise RuntimeError(f"timeout: {fn!r}")
+    raise RuntimeError(f"timeout: {label or fn!r}")
 
-def probe(bin_dir, binaries, runtime, stack, count, dwell):
+def probe(bin_dir, binaries, runtime, stack, count, dwell, diagnostics):
     env = {k:v for k,v in os.environ.items() if not k.startswith(("WAYLAND_", "WLR_", "SWAY", "XDG_", "DISPLAY", "DBUS_", "I3SOCK"))}
     env.update(XDG_RUNTIME_DIR=str(runtime), WLR_BACKENDS="headless", WLR_RENDERER="pixman", WLR_HEADLESS_OUTPUTS="1", WLR_LIBINPUT_NO_DEVICES="1")
     def tool(name):
@@ -35,6 +40,35 @@ def probe(bin_dir, binaries, runtime, stack, count, dwell):
             raise RuntimeError(sway_log.read())
         return next((p.name for p in runtime.glob("wayland-*") if re.fullmatch(r"wayland-\d+",p.name) and p.is_socket()), None)
     env.update(WAYLAND_DISPLAY=wait(display), RSHELL_SHM_SPIKE_COMPOSITOR_PID=str(sway.pid), RSHELL_SHM_SPIKE_TRACE="1", RSHELL_SHM_SPIKE_DWELL_MS=str(dwell))
+    # Pixman must composite the transparent bar over an actual stable client.
+    # An unpainted black output is not a suitable reference for damage tests.
+    background, _ = spawn("swaybg", [tool("swaybg"), "-c", "#214263"])
+    observed = diagnostics.setdefault("samples", [])
+    stage = "initial-background"
+    def capture(geometry=None):
+        args = [tool("grim")]
+        if geometry:
+            args += ["-g", geometry]
+        return subprocess.check_output(args + ["-"], env=env, stderr=subprocess.PIPE, timeout=2)
+    diagnostics["full_frame"] = capture
+    def snap():
+        if background.poll() is not None:
+            raise RuntimeError("swaybg exited before capture")
+        png = capture(PROBE)
+        diagnostics["last_png"] = png
+        with Image.open(io.BytesIO(png)) as image:
+            rgb = image.convert("RGB")
+            if rgb.size != (1, 10):
+                raise RuntimeError(f"expected 1x10 logical probe at 1x, got {rgb.size}")
+            control, bar_pixel = rgb.getpixel((0, 0)), rgb.getpixel((0, 9))
+        # Keep a rolling tail across retries (avoid bloating long successful runs).
+        observed.append({"t_ns":time.monotonic_ns(), "stage":stage, "control_rgb":control, "bar_rgb":bar_pixel})
+        if len(observed) > 512:
+            del observed[:len(observed)-512]
+        return control, bar_pixel
+    def seen(color):
+        return snap() == (BACKGROUND, color)
+    wait(lambda: seen(BACKGROUND), label="calibrated swaybg color at both sites before the bar")
     pipe = runtime / "pointer.pipe"
     os.mkfifo(pipe)
     pointer, log = spawn("pointer", [str(binaries / "examples/vpointer"), str(pipe), "640", "480"])
@@ -53,7 +87,7 @@ def probe(bin_dir, binaries, runtime, stack, count, dwell):
     assert bar.stdout is not None
     os.set_blocking(bar.stdout.fileno(), False)
     buffered = b""
-    trace = []
+    trace = diagnostics.setdefault("trace", [])
     def pump():
         nonlocal buffered
         if not select.select([bar.stdout], [], [], 0)[0]:
@@ -62,6 +96,7 @@ def probe(bin_dir, binaries, runtime, stack, count, dwell):
         while b"\n" in buffered:
             line, buffered = buffered.split(b"\n", 1)
             trace.append((time.monotonic_ns(), line.decode()))
+    diagnostics["drain"] = pump
     def next_line(prefix, since=0):
         pump()
         if bar.poll() is not None:
@@ -75,12 +110,9 @@ def probe(bin_dir, binaries, runtime, stack, count, dwell):
     def cmd_received():
         with action.accept()[0] as peer:
             return peer.makefile("r").readline().strip()
-    def snap():
-        png = subprocess.check_output([tool("grim"), "-g", "8,445 1x1", "-"], env=env, stderr=subprocess.DEVNULL, timeout=2)
-        return Image.open(io.BytesIO(png)).convert("RGB").getpixel((0,0))
-    def seen(color):
-        return snap() == color
-    hidden = wait(lambda: next_line("commit visible=false"))[1]
+    stage = "initial-hidden"
+    hidden = wait(lambda: next_line("commit visible=false"), label="first hidden commit")[1]
+    wait(lambda: seen(BACKGROUND), label="first hidden frame retains calibrated background")
     expected_surface = hidden.split("surface=")[1]
     def metrics():
         proc = pathlib.Path("/proc") / str(bar.pid)
@@ -97,33 +129,37 @@ def probe(bin_dir, binaries, runtime, stack, count, dwell):
     idle_before = metrics()
     time.sleep(1)
     idle_after = metrics()
-    bg = snap()
-    expected = (0x38,0x66,0xa8)
-    assert bg != expected, bg
+    stage = "brief-contact"
     # Short contact must never reveal or dispatch.
     input_("abs 18 479")
-    wait(lambda: next_line("pointer-enter"))
+    brush = wait(lambda: next_line("pointer-enter"), label="brief contact pointer-enter")[1]
     input_("abs 18 380")
+    leave = wait(lambda: next_line("pointer-leave"), label="brief contact pointer-leave")[1]
+    brush_ms = (timestamp(leave)-timestamp(brush))/1e6
+    if not 0 <= brush_ms < dwell:
+        raise RuntimeError(f"brush was not shorter than {dwell} ms: {brush_ms:.3f} ms")
     time.sleep(.11)
-    assert snap() == bg and next_line("commit visible=true") is None
+    assert seen(BACKGROUND) and next_line("commit visible=true") is None, "brush revealed the bar"
     commit_ms, pixel_ms, request_pixel_ms, click_ms, shown_metrics = [], [], [], [], []
-    for _ in range(count):
+    for n in range(1, count+1):
+        stage = f"cycle-{n}-reveal"
         pump()
         since = len(trace)
         edge = time.monotonic_ns()
         input_("abs 18 479")
         def frame():
             pump()
-            matches = seen(expected)
+            matches = seen(START)
             now = time.monotonic_ns()
             pump()
             return now if matches else None
-        pixel = wait(frame)
+        pixel = wait(frame, label=stage)
         _, commit = wait(lambda: next_line("commit visible=true", since))
         _, enter = wait(lambda: next_line("pointer-enter", since))
         enter_ns, commit_ns = timestamp(enter), timestamp(commit)
         assert edge <= enter_ns <= commit_ns <= pixel
         assert commit.split("surface=")[1] == expected_surface
+        stage = f"cycle-{n}-first-click"
         stamp = time.monotonic_ns()
         input_("click left")
         assert cmd_received() == "show"
@@ -134,14 +170,20 @@ def probe(bin_dir, binaries, runtime, stack, count, dwell):
         pixel_ms.append((pixel-enter_ns)/1e6)
         request_pixel_ms.append((pixel-edge)/1e6)
         shown_metrics.append(metrics())
+        stage = f"cycle-{n}-hide"
+        post_click = len(trace)
         input_("abs 18 380")
-        wait(lambda: next_line("commit visible=false", since))
-        wait(lambda: seen(bg))
+        _, leave = wait(lambda: next_line("pointer-leave", post_click), label=f"{stage} real pointer-leave")
+        _, hide = wait(lambda: next_line("commit visible=false", post_click), label=f"{stage} hidden commit")
+        assert hide.split("surface=")[1] == expected_surface
+        assert timestamp(hide) > timestamp(leave)
+        wait(lambda: seen(BACKGROUND), label=f"{stage} calibrated background (control and bar site)")
     # One real pointer click plus one R and one Enter, no retries.
+    stage = "search-reveal"
     pump()
     since = len(trace)
     input_("abs 130 479")
-    wait(lambda: seen(expected))
+    wait(lambda: seen(START), label=stage)
     input_("click left")
     wait(lambda: next_line("pointer-search serial=", since))
     wait(lambda: next_line("keyboard-enter serial=", since))
@@ -155,7 +197,8 @@ def probe(bin_dir, binaries, runtime, stack, count, dwell):
             "actual_enter_to_grim_readback_upper_bound_ms": stats(pixel_ms),
             "pointer_request_to_grim_readback_upper_bound_ms": stats(request_pixel_ms),
             "click_to_fixture_ipc_ms": stats(click_ms), "same_surface": expected_surface,
-            "first_click_verified": count, "short_contact_cancelled": True,
+            "first_click_verified": count, "short_contact_cancelled": True, "brush_ms":brush_ms,
+            "known_background_rgb": BACKGROUND, "probe_geometry":PROBE, "samples": observed,
             "search_pointer_keyboard_focus_single_shot": "reload",
             "idle_start_1s": idle_before, "idle_end_1s": idle_after,
             "proc_clk_tck": os.sysconf("SC_CLK_TCK"), "shown_process_metrics": shown_metrics,
@@ -171,13 +214,32 @@ def main():
     args = p.parse_args()
     with tempfile.TemporaryDirectory(prefix="rshell-shm-lab-") as directory, ExitStack() as stack:
         root = pathlib.Path(directory)
+        diagnostics = {}
         try:
-            result = probe(args.tools.resolve(), args.binaries.resolve(), root, stack, args.count, args.dwell)
-        except Exception:
-            for log in root.glob("*.log"):
-                print(log.name, log.read_text())
+            result = probe(args.tools.resolve(), args.binaries.resolve(), root, stack, args.count, args.dwell, diagnostics)
+        except Exception as error:
+            drain = diagnostics.pop("drain", None)
+            capture = diagnostics.pop("full_frame", None)
+            last_png = diagnostics.pop("last_png", None)
+            try:
+                if drain:
+                    drain()
+            except Exception as exc:
+                diagnostics["trace_drain_error"] = str(exc)
+            if last_png:
+                args.report.with_suffix(".probe.png").write_bytes(last_png)
+            try:
+                if capture:
+                    args.report.with_suffix(".output.png").write_bytes(capture())
+            except Exception as exc:
+                diagnostics["full_capture_error"] = str(exc)
+            diagnostics.update(error=str(error), probe_geometry=PROBE,
+                               known_background_rgb=BACKGROUND,
+                               logs={log.name:log.read_text() for log in root.glob("*.log")})
+            args.report.write_text(json.dumps(diagnostics, indent=2)+"\n")
+            print(json.dumps({**diagnostics, "samples":diagnostics.get("samples", [])[-12:]}, indent=2))
             raise
         args.report.write_text(json.dumps(result, indent=2)+"\n")
-        print(json.dumps({k:v for k,v in result.items() if k != "trace"}, indent=2))
+        print(json.dumps({k:v for k,v in result.items() if k not in ("trace", "samples")}, indent=2))
 if __name__ == "__main__":
     main()

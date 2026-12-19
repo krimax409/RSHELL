@@ -151,6 +151,14 @@ impl Dispatch<wl_buffer::WlBuffer, ()> for Bar {
     ) {
         if let wl_buffer::Event::Release = ev {
             st.pending_buffers = st.pending_buffers.saturating_sub(1);
+            if st.trace {
+                st.report(format_args!(
+                    "buffer-release id={} pending={} t_ns={}",
+                    buf.id(),
+                    st.pending_buffers,
+                    monotonic_ns()
+                ));
+            }
             buf.destroy();
         }
     }
@@ -269,10 +277,16 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Bar {
                     ));
                 }
             }
-            wl_pointer::Event::Leave { surface, .. } if st.owns(&surface) => {
+            wl_pointer::Event::Leave { surface, serial } if st.owns(&surface) => {
                 st.ui.leave(now);
                 if st.trace {
-                    st.report(format_args!("pointer-leave t_ns={}", monotonic_ns()));
+                    st.report(format_args!(
+                        "pointer-leave t_ns={} serial={serial} visible={} editing={} hide_armed={}",
+                        monotonic_ns(),
+                        st.ui.visible,
+                        st.ui.editing,
+                        st.ui.deadline.is_some()
+                    ));
                 }
             }
             wl_pointer::Event::Motion {
@@ -448,10 +462,13 @@ impl Bar {
         self.dirty = false;
         if self.trace {
             self.report(format_args!(
-                "commit visible={} scale={} t_ns={} surface={}",
+                "commit visible={} scale={} t_ns={} input_y={y} buffer={} pattern={} pending={} surface={}",
                 self.ui.visible,
                 self.scale,
                 monotonic_ns(),
+                buf.id(),
+                if self.ui.visible { "cpu-rgba" } else { "sparse-zero-argb" },
+                self.pending_buffers,
                 surf.id()
             ));
         }
