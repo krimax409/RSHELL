@@ -5,6 +5,7 @@ on:
     paths:
       - ".github/workflows/classic-parity.yml"
       - "scripts/bench_classic_parity.py"
+      - "scripts/bench_classic_motion.py"
       - "scripts/test_classic_parity.py"
       - "scripts/ui_lab.py"
       - "scripts/fake-hyprland.py"
@@ -25,6 +26,10 @@ on:
         description: Exact guarded native Classic commit (40 hex), or empty for reference-only
         required: false
         type: string
+      native_motion_ab:
+        description: Also run old-native versus candidate-native with motion receipts
+        type: boolean
+        default: false
       full:
         description: More samples, first-symbol no-wait, and a second output lane
         type: boolean
@@ -43,6 +48,8 @@ jobs:
       NATIVE_SHA: ${{ inputs.native_sha }}
       FULL: ${{ inputs.full }}
       STRICT_VISUAL: "false"
+      NATIVE_MOTION_AB: ${{ inputs.native_motion_ab || github.event.pull_request.number == 10 }}
+      OLD_NATIVE_SHA: e164dcd7bc55980bc658f93c60076da9804af95f
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -85,6 +92,12 @@ jobs:
             git worktree add --detach "$RUNNER_TEMP/classic-native-src" "$NATIVE_SHA"
             test "$(git -C "$RUNNER_TEMP/classic-native-src" rev-parse HEAD)" = "$NATIVE_SHA"
           fi
+          if [[ "$NATIVE_MOTION_AB" == true ]]; then
+            [[ -n "$NATIVE_SHA" && "$NATIVE_SHA" != "$OLD_NATIVE_SHA" ]]
+            git fetch --no-tags --depth=1 origin "$OLD_NATIVE_SHA"
+            git worktree add --detach "$RUNNER_TEMP/classic-native-old-src" "$OLD_NATIVE_SHA"
+            test "$(git -C "$RUNNER_TEMP/classic-native-old-src" rev-parse HEAD)" = "$OLD_NATIVE_SHA"
+          fi
           printf 'gpui=%s\nnative=%s\nrunner=%s\n' "$GPUI_SHA" "$NATIVE_SHA" "$REQUESTED_HEAD" \
             > .classic-parity/sources.txt
       - name: Identify independent release dependency inputs
@@ -121,6 +134,10 @@ jobs:
             key native "$RUNNER_TEMP/classic-native-src" crates/rshell-native-shm-spike/Cargo.toml \
               crates/rshell-native-shm-spike/Cargo.lock
           fi
+          if [[ "$NATIVE_MOTION_AB" == true ]]; then
+            key native_old "$RUNNER_TEMP/classic-native-old-src" crates/rshell-native-shm-spike/Cargo.toml \
+              crates/rshell-native-shm-spike/Cargo.lock
+          fi
       - name: Restore GPUI release dependencies
         id: gpui-cache
         continue-on-error: true
@@ -142,6 +159,14 @@ jobs:
         with:
           path: ${{ runner.temp }}/classic-native/release
           key: ${{ steps.build-key.outputs.native }}
+      - name: Restore old native release dependencies
+        id: native-old-cache
+        if: ${{ env.NATIVE_MOTION_AB == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/classic-native-old/release
+          key: ${{ steps.build-key.outputs.native_old }}
       - name: Build exact GPUI and the one shared set of fixture executables
         id: gpui-build
         shell: bash
@@ -229,6 +254,7 @@ jobs:
           fi
           sha256sum "$target/release/rshell-native-shm-spike" > .classic-parity/native-executable.sha256
       - name: Prepare the shared paired runner
+        id: paired-setup
         shell: bash
         run: |
           set -euo pipefail
@@ -262,6 +288,117 @@ jobs:
           exec python3 -B scripts/bench_classic_parity.py "${opts[@]}" \
             --blocks "$blocks" --repeats "$repeats" "$@"
           LANE
+      - name: Build pinned old native before the stock visual lanes
+        id: native-old-build
+        if: ${{ !cancelled() && env.NATIVE_MOTION_AB == 'true' && steps.paired-setup.outcome == 'success' }}
+        continue-on-error: true
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.native-old-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/classic-native-old-src"
+          target="$RUNNER_TEMP/classic-native-old"
+          manifest="$src/crates/rshell-native-shm-spike/Cargo.toml"
+          test "$(git -C "$src" rev-parse HEAD)" = "$OLD_NATIVE_SHA"
+          (
+            cd "$src"
+            shopt -s nullglob
+            stale=("$target/release/.fingerprint/"rshell-native-shm-spike-*
+                   "$target/release/deps/"rshell_native_shm_spike-*)
+            if [[ -e "$target/release/rshell-native-shm-spike" || -L "$target/release/rshell-native-shm-spike" ]]; then
+              stale+=("$target/release/rshell-native-shm-spike")
+            fi
+            if (( ${#stale[@]} )); then
+              [[ -d "$target" && ! -L "$target" ]]
+              quarantine="$(mktemp -d "$RUNNER_TEMP/classic-unusable-native-old.XXXXXX")"
+              mv -- "$target" "$quarantine/target"
+              echo "Restored old-native cache held app output; building with an empty target."
+              CACHE_HIT=false
+            fi
+            /usr/bin/time -ao "$GITHUB_WORKSPACE/.classic-parity/release-build.tsv" \
+              -f "native-old\t%e\t${CACHE_HIT:-false}" \
+              cargo build --locked --release --target-dir "$target" --manifest-path "$manifest" \
+                --bin rshell-native-shm-spike
+          )
+          mkdir -p .classic-parity/native-motion
+          candidate="$RUNNER_TEMP/classic-native/release/rshell-native-shm-spike"
+          old="$target/release/rshell-native-shm-spike"
+          if cmp -s "$old" "$candidate"; then
+            echo "Old and candidate native executable bytes alias" >&2
+            exit 1
+          fi
+          printf 'control=%s\ncandidate=%s\n' "$OLD_NATIVE_SHA" "$NATIVE_SHA" > .classic-parity/native-motion/sources.txt
+          sha256sum "$old" "$candidate" > .classic-parity/native-motion/elf.sha256
+      - name: Prepare the native-only paired lane
+        id: native-motion-setup
+        continue-on-error: true
+        if: ${{ !cancelled() && steps.native-old-build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          python3 -B - <<'PY'
+          import json, os
+          from pathlib import Path
+          t = Path(os.environ["RUNNER_TEMP"])
+          cli = str(t / "classic-gpui/release/start-menu")
+          def arm(build):
+              binary = str(t / build / "release/rshell-native-shm-spike")
+              return dict(launch=[binary, "--classic-lab"], toggle=[cli, "toggle"],
+                          quit=[cli, "quit"], env={"RSHELL_CLASSIC_LAB_TRACE": "1"})
+          Path(".classic-parity/native-motion/arms.json").write_text(json.dumps({
+              "native_control": arm("classic-native-old"), "native_candidate": arm("classic-native"),
+          }, indent=2))
+          PY
+          cat > "$RUNNER_TEMP/rshell-classic-motion-lane" <<'LANE'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          opts=(--native-ab --sni-action --blocks 4 --repeats 5 --key-at-ms 33
+                --config .classic-parity/native-motion/arms.json
+                --pointer "$RUNNER_TEMP/classic-gpui/release/examples/vpointer"
+                --keyboard "$RUNNER_TEMP/classic-gpui/release/examples/vkeyboard"
+                --tray "$RUNNER_TEMP/classic-gpui/release/examples/gridlines_tray")
+          scale="$1"
+          exec python3 -B scripts/bench_classic_parity.py "${opts[@]}" --scale "$scale" \
+            --out ".classic-parity/native-motion/scale-$scale"
+          LANE
+      - name: ABBA old native vs candidate at 100% on this VM
+        id: native-motion-100
+        if: ${{ !cancelled() && steps.native-motion-setup.outcome == 'success' }}
+        continue-on-error: true
+        run: bash "$RUNNER_TEMP/rshell-classic-motion-lane" 1.0
+      - name: Publish the native-only 100% preview immediately
+        if: ${{ always() && (steps.native-motion-100.outcome == 'success' || steps.native-motion-100.outcome == 'failure') }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: classic-native-motion-first-100
+          path: |
+            .classic-parity/native-motion/sources.txt
+            .classic-parity/native-motion/elf.sha256
+            .classic-parity/native-motion/scale-1.0/native-ab.json
+            .classic-parity/native-motion/scale-1.0/summary.json
+            .classic-parity/native-motion/scale-1.0/block-001/*/motion-*.png
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30
+      - name: ABBA old native vs candidate at 125% on this VM
+        id: native-motion-125
+        if: ${{ !cancelled() && steps.native-motion-setup.outcome == 'success' }}
+        continue-on-error: true
+        run: bash "$RUNNER_TEMP/rshell-classic-motion-lane" 1.25
+      - name: Publish both native-only scales including failures
+        if: ${{ always() && env.NATIVE_MOTION_AB == 'true' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: classic-native-motion-evidence
+          path: .classic-parity/native-motion/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30
       - name: Compare 100% primary on this VM
         id: primary
         shell: bash
@@ -304,12 +441,22 @@ jobs:
               --blocks 1 --repeats 2 --out .classic-parity/large-catalog-smoke || fail=1
           fi
           exit "$fail"
+      - name: Preserve the native A/B gate verdict independently of stock RGB
+        if: ${{ !cancelled() && env.NATIVE_MOTION_AB == 'true' }}
+        shell: bash
+        env:
+          PRIMARY: ${{ steps.native-motion-100.outcome }}
+          FRACTIONAL: ${{ steps.native-motion-125.outcome }}
+        run: |
+          test "$PRIMARY" = success && test "$FRACTIONAL" = success
       - name: Publish raw screenshots, timing records and visual scores
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: classic-pair-evidence
-          path: .classic-parity/
+          path: |
+            .classic-parity/
+            !.classic-parity/native-motion/
           include-hidden-files: true
           retention-days: 30
       - name: Remove GPUI and fixture products before saving dependencies
@@ -357,3 +504,22 @@ jobs:
         with:
           path: ${{ runner.temp }}/classic-native/release
           key: ${{ steps.build-key.outputs.native }}
+      - name: Prune old native app before dependency cache save
+        id: prune-native-old
+        if: ${{ !cancelled() && steps.native-old-build.outcome == 'success' && steps.native-old-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/classic-native-old-src"
+          target="$RUNNER_TEMP/classic-native-old"
+          cargo clean --locked --release --target-dir "$target" \
+            --manifest-path crates/rshell-native-shm-spike/Cargo.toml -p rshell-native-shm-spike
+          test ! -e "$target/release/rshell-native-shm-spike"
+      - name: Save old native release dependencies
+        if: ${{ !cancelled() && steps.prune-native-old.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/classic-native-old/release
+          key: ${{ steps.build-key.outputs.native_old }}

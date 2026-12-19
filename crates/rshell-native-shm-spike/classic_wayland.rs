@@ -6,10 +6,11 @@ use crate::{
     classic_bar_popup_scene::{self, PopupEntry, PopupGlyph, PopupItem, PopupMenu},
     classic_bar_scene::{self, BarFrame, BarHit, TrayCell},
     classic_endpoint::Endpoint,
-    classic_geometry::{BAR_HEIGHT, Canvas, HOT_EDGE, MenuPlacement, Rect},
+    classic_geometry::{BAR_HEIGHT, Canvas, HOT_EDGE, MenuPlacement, Pixels, Rect},
     classic_icons::{self, Icon},
     classic_menu_model::{Action, ClassicMenu, Key},
     classic_menu_scene::{self, MenuHit, MenuStyle, ScrollState},
+    classic_motion::{Motion, MotionSample, Visual},
     classic_painter::{IconRequest, Painter},
     classic_popup_model::{self, PopupAction, PopupModel},
     classic_popup_timing::PopupTiming,
@@ -38,8 +39,8 @@ use wayland_client::{
     delegate_noop,
     globals::{GlobalListContents, registry_queue_init},
     protocol::{
-        wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry,
-        wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
+        wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region,
+        wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
     },
 };
 use wayland_protocols::wp::{
@@ -83,6 +84,147 @@ struct PresentationMark {
     surface: SurfaceId,
     // Timestamp at delivery of the actual wl_pointer.enter on the hidden bar.
     edge_ns: Option<i128>,
+    sequence: u64,
+}
+
+#[derive(Clone, Copy)]
+struct FrameTicket {
+    surface: SurfaceId,
+    sequence: u64,
+}
+
+#[derive(Default)]
+struct Animation {
+    model: Motion,
+    previous: Option<MotionSample>,
+    ticket: Option<u64>,
+    due: bool,
+    by_callback: bool,
+    pulse: bool,
+    phase: Option<&'static str>,
+}
+
+impl Animation {
+    fn cancel(&mut self) {
+        // The compositor owns an outstanding callback. Keep its slot until
+        // Done so a hidden/occluded surface never accumulates requests.
+        self.model.reset();
+        self.previous = None;
+        self.due = false;
+        self.by_callback = false;
+        self.pulse = false;
+        self.phase = None;
+    }
+
+    fn target(&mut self, r: Option<Rect>, now: Instant) {
+        if self.model.set_hover(r, now) {
+            self.changed("hover");
+        }
+    }
+
+    fn changed(&mut self, phase: &'static str) {
+        self.phase = Some(phase);
+        self.due = true;
+        self.by_callback = false;
+    }
+
+    fn begin_pulse(&mut self, phase: &'static str) {
+        self.pulse = true;
+        self.changed(phase);
+    }
+
+    fn sample(&mut self, now: Instant, enabled: bool) -> Option<MotionSample> {
+        if !enabled {
+            return None;
+        }
+        if std::mem::take(&mut self.pulse) {
+            self.model.pulse(now);
+        }
+        Some(self.model.sample(now))
+    }
+
+    fn damage(&self, sample: Option<MotionSample>, pulse_rule: Rect) -> Option<Rect> {
+        let mut r = self
+            .previous
+            .iter()
+            .chain(sample.iter())
+            .flat_map(MotionSample::damage_rects)
+            .reduce(Rect::union);
+        if sample.is_some_and(|s| s.pulse != 0)
+            || self.previous.is_some_and(|s| s.pulse != 0)
+            || matches!(self.phase, Some("focus" | "reveal"))
+        {
+            r = Some(r.map_or(pulse_rule, |r| r.union(pulse_rule)));
+        }
+        r.map(|r| Rect::new(r.x - 1., r.y - 1., r.w + 2., r.h + 2.))
+    }
+
+    fn complete(
+        &mut self,
+        sample: Option<MotionSample>,
+        surface: &wl_surface::WlSurface,
+        tag: FrameTicket,
+        qh: &QueueHandle<Classic>,
+    ) {
+        let animate = sample.is_some_and(|s| s.animating)
+            || sample.is_some() && self.model.sample(Instant::now()).animating;
+        if animate && self.ticket.is_none() {
+            self.ticket = Some(tag.sequence);
+            surface.frame(qh, tag);
+        }
+        self.previous = sample;
+        self.due = false;
+        self.by_callback = false;
+        if !animate {
+            self.phase = None;
+        }
+    }
+
+    fn frame_done(&mut self, ticket: u64, now: Instant) {
+        if self.ticket != Some(ticket) {
+            return;
+        }
+        self.ticket = None;
+        // Include the last, exact endpoint when a compositor misses samples.
+        if self.model.sample(now).animating || self.previous.is_some() && self.phase.is_some() {
+            if !self.due {
+                self.by_callback = true;
+            }
+            self.due = true;
+        }
+    }
+}
+
+#[derive(Default)]
+struct Raster {
+    bytes: Vec<u8>,
+    size: (u32, u32),
+}
+
+impl Raster {
+    fn begin(
+        &mut self,
+        size: (u32, u32),
+        logical: (f32, f32),
+        damage: Option<Rect>,
+    ) -> Result<(Canvas<'_>, Option<Pixels>)> {
+        let same = self.size == size;
+        let fresh = self.bytes.is_empty();
+        let full = !same || damage.is_none();
+        if !same {
+            self.bytes.resize(rgba_size(size.0, size.1)?, 0);
+            self.size = size;
+        }
+        if full && !fresh {
+            self.bytes.fill(0);
+        }
+        let mut canvas = Canvas::new(&mut self.bytes, size.0, size.1, logical.0, logical.1)
+            .ok_or("invalid Classic canvas dimensions")?;
+        let pixels = damage
+            .filter(|_| !full)
+            .map(|rect| canvas.restrict_damage(rect));
+        Ok((canvas, pixels))
+    }
 }
 
 #[derive(Default)]
@@ -152,6 +294,8 @@ struct Output {
     hits: Vec<(Rect, BarHit)>,
     tray_targets: Vec<Option<TrayTarget>>,
     lab_edge_ns: Option<i128>,
+    animation: Animation,
+    raster: Raster,
 }
 struct Menu {
     generation: u64,
@@ -170,6 +314,9 @@ struct Menu {
     caret_due: Option<Instant>,
     dirty: bool,
     power: Option<PowerView>,
+    animation: Animation,
+    raster: Raster,
+    overlay: Option<(u32, u32, u32)>,
     hits: Vec<(Rect, MenuHit)>,
 }
 impl Menu {
@@ -444,6 +591,8 @@ struct Classic {
     outputs: BTreeMap<u32, Output>,
     menu: Option<Menu>,
     generation: u64,
+    frame_sequence: u64,
+    motion_enabled: bool,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     xkb: Option<xkb::State>,
@@ -526,6 +675,18 @@ fn attach(
     physical: (u32, u32),
     scale: u32,
 ) {
+    attach_damage(surface, viewport, buf, logical, physical, scale, None);
+}
+
+fn attach_damage(
+    surface: &wl_surface::WlSurface,
+    viewport: Option<&wp_viewport::WpViewport>,
+    buf: &wl_buffer::WlBuffer,
+    logical: (u32, u32),
+    physical: (u32, u32),
+    scale: u32,
+    damage: Option<Pixels>,
+) {
     if let Some(viewport) = viewport {
         surface.set_buffer_scale(1);
         viewport.set_destination(logical.0 as i32, logical.1 as i32);
@@ -533,8 +694,36 @@ fn attach(
         surface.set_buffer_scale(scale as i32);
     }
     surface.attach(Some(buf), 0, 0);
-    surface.damage_buffer(0, 0, physical.0 as i32, physical.1 as i32);
+    if let Some(p) = damage {
+        if p.w != 0 && p.h != 0 {
+            surface.damage_buffer(p.x as i32, p.y as i32, p.w as i32, p.h as i32);
+        }
+    } else {
+        surface.damage_buffer(0, 0, physical.0 as i32, physical.1 as i32);
+    }
     surface.commit();
+}
+
+fn serial(value: &mut u64) -> u64 {
+    *value = value.wrapping_add(1).max(1);
+    *value
+}
+
+fn trace_frame(
+    surface: &str,
+    output: &str,
+    sequence: u64,
+    phase: &str,
+    reason: &str,
+    size: (u32, u32),
+    damage: Option<Pixels>,
+) {
+    let total = u64::from(size.0) * u64::from(size.1);
+    let area = damage.map_or(total, |p| (p.w as u64) * (p.h as u64));
+    println!(
+        "classic-motion-frame t_ns={} surface={surface} output={output} seq={sequence} phase={phase} reason={reason} damage_px={area} total_px={total}",
+        monotonic_ns()
+    );
 }
 
 fn scale_120(layer: &Layer, integer: u32) -> u32 {
@@ -629,6 +818,8 @@ impl Classic {
                 hits: Vec::new(),
                 tray_targets: Vec::new(),
                 lab_edge_ns: None,
+                animation: Animation::default(),
+                raster: Raster::default(),
             },
         );
     }
@@ -707,6 +898,9 @@ impl Classic {
             caret_due: None,
             dirty: true,
             power: None,
+            animation: Animation::default(),
+            raster: Raster::default(),
+            overlay: None,
             hits: Vec::new(),
         });
         self.changed = true;
@@ -730,6 +924,75 @@ impl Classic {
                 .as_ref()
                 .filter(|m| &m.layer.surface == surface)
                 .map(|m| SurfaceId::Menu(m.generation))
+        }
+    }
+
+    fn pointer_target(&self, id: SurfaceId, x: f64, y: f64) -> Option<Rect> {
+        match id {
+            SurfaceId::Bar(i) => self
+                .outputs
+                .get(&i)
+                .filter(|o| o.visibility.shown)?
+                .hits
+                .iter()
+                .rev()
+                .find(|(r, _)| r.contains(x, y))
+                .map(|(r, _)| *r),
+            SurfaceId::Menu(g) => {
+                let m = self
+                    .menu
+                    .as_ref()
+                    .filter(|m| m.generation == g && m.power.is_none())?;
+                let (x, y) = m.placement?.local(x, y);
+                m.hits
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| r.contains(x, y))
+                    .map(|(r, _)| *r)
+            }
+            SurfaceId::Popup(_) => None,
+        }
+    }
+
+    fn animation(&mut self, id: SurfaceId) -> Option<&mut Animation> {
+        match id {
+            SurfaceId::Bar(i) => self
+                .outputs
+                .get_mut(&i)
+                .filter(|o| o.visibility.shown)
+                .map(|o| &mut o.animation),
+            SurfaceId::Menu(g) => self
+                .menu
+                .as_mut()
+                .filter(|m| m.generation == g)
+                .map(|m| &mut m.animation),
+            SurfaceId::Popup(_) => None,
+        }
+    }
+
+    fn update_hover(&mut self, id: SurfaceId, now: Instant) {
+        let r = self
+            .pointer_at
+            .filter(|(target, _, _)| *target == id)
+            .and_then(|(_, x, y)| self.pointer_target(id, x, y));
+        if self.motion_enabled {
+            if let Some(animation) = self.animation(id) {
+                animation.target(r, now);
+            }
+        } else {
+            match id {
+                SurfaceId::Bar(i) => {
+                    if let Some(o) = self.outputs.get_mut(&i).filter(|o| o.visibility.shown) {
+                        o.dirty = true;
+                    }
+                }
+                SurfaceId::Menu(g) => {
+                    if let Some(m) = self.menu.as_mut().filter(|m| m.generation == g) {
+                        m.dirty = true;
+                    }
+                }
+                SurfaceId::Popup(_) => (),
+            }
         }
     }
 
@@ -1326,6 +1589,18 @@ impl Classic {
             self.close_popup();
             return Ok(());
         }
+        let seq = serial(&mut self.frame_sequence);
+        if let Some(presentation) = &self.presentation {
+            presentation.feedback(
+                &p.transport.surface,
+                qh,
+                PresentationMark {
+                    surface: SurfaceId::Popup(p.id),
+                    edge_ns: None,
+                    sequence: seq,
+                },
+            );
+        }
         attach(
             &p.transport.surface,
             p.transport.viewport.as_ref(),
@@ -1340,6 +1615,9 @@ impl Classic {
         }
         p.pending_buffers += 1;
         p.dirty = false;
+        if self.lab {
+            trace_frame("popup", &out.name, seq, "settled", "state", (bw, bh), None);
+        }
         Ok(())
     }
 
@@ -1465,12 +1743,22 @@ impl Classic {
             let full = source
                 .output_info(&o.name)
                 .is_some_and(|out| source.hypr.active_fullscreen_on(out.monitor));
-            o.dirty |= o.visibility.settle(
+            if o.visibility.settle(
                 now,
                 self.settings.autohide,
                 full,
                 held || popup_held == Some(id),
-            );
+            ) {
+                o.dirty = true;
+                if o.visibility.shown {
+                    if self.motion_enabled {
+                        o.animation.begin_pulse("reveal");
+                    }
+                } else {
+                    o.animation.cancel();
+                    o.raster = Raster::default();
+                }
+            }
         }
         let shown = self.outputs.values().any(|o| o.visibility.shown);
         if shown {
@@ -1509,11 +1797,13 @@ impl Classic {
     }
 
     fn draw(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
-        let bar_ready = |o: &Output| o.dirty && o.layer.configured();
-        let menu_ready = |m: &Menu| m.dirty && m.layer.configured() && m.pending < 2;
+        let bar_ready = |o: &Output| (o.dirty || o.animation.due) && o.layer.configured();
+        let menu_ready =
+            |m: &Menu| (m.dirty || m.animation.due) && m.layer.configured() && m.pending < 2;
         if !self.outputs.values().any(bar_ready) && !self.menu.as_ref().is_some_and(menu_ready) {
             return self.draw_popup(qh);
         }
+        let now = Instant::now();
         let source = self.data.snapshot();
         let pointer = self.pointer_at;
         let needs_tray = self
@@ -1548,31 +1838,51 @@ impl Classic {
             .collect::<Vec<_>>();
         let has_menu = self.menu.is_some();
         for (&id, o) in &mut self.outputs {
-            if !o.dirty || !o.layer.configured() {
+            if !bar_ready(o) {
                 continue;
             }
+            let surface_id = SurfaceId::Bar(id);
             let w = o.layer.width;
             let h = BAR_HEIGHT;
             let scale = scale_120(&o.layer, o.integer_scale);
             let bw = pixels(w, scale);
             let bh = pixels(h, scale);
             let mut size = (bw, bh);
-            // The common 1x1 transparent buffer never has a full bar's physical dimensions.
-            let (buf, input_top);
+            let (buf, input_top, damage);
+            let mut sample = None;
+            let phase;
+            let reason = if o.dirty {
+                "state"
+            } else if o.animation.by_callback {
+                "animation"
+            } else {
+                "input"
+            };
             if o.visibility.shown {
                 if o.pending >= 2 {
                     continue;
                 }
-                let mut frame = vec![0; rgba_size(bw, bh)?];
-                let Some(mut canvas) = Canvas::new(&mut frame, bw, bh, w as f32, h as f32) else {
-                    return Err("invalid Classic bar canvas".into());
+                let first = o.raster.size == (0, 0);
+                phase = if first {
+                    "reveal"
+                } else {
+                    o.animation.phase.unwrap_or("settled")
                 };
-                let (clock, _) = self
+                sample = o.animation.sample(now, self.motion_enabled);
+                let footprint = (!o.dirty)
+                    .then(|| {
+                        o.animation
+                            .damage(sample, classic_bar_scene::reveal_rule(w as f32))
+                    })
+                    .flatten();
+                let (mut canvas, region) = o.raster.begin(size, (w as f32, h as f32), footprint)?;
+                damage = region;
+                let clock = self
                     .clock
                     .as_ref()
                     .ok_or("visible Classic bar without a clock")?;
                 let pointer = pointer
-                    .filter(|(target, _, _)| *target == SurfaceId::Bar(id))
+                    .filter(|(target, _, _)| *target == surface_id)
                     .map(|(_, x, y)| (x, y));
                 o.hits = classic_bar_scene::paint_bar(
                     &mut canvas,
@@ -1585,7 +1895,7 @@ impl Classic {
                         apps: self.catalog.entries(),
                         tray: &targets,
                         menu_open: has_menu,
-                        pointer,
+                        visual: Visual { sample, pointer },
                         notifications: self.lab.then_some(classic_bar_scene::NotificationState {
                             dnd: false,
                             unread: false,
@@ -1593,11 +1903,36 @@ impl Classic {
                         external_actions: true,
                     },
                 );
+                if o.dirty
+                    && self.motion_enabled
+                    && let Some((x, y)) = pointer
+                {
+                    // Reconcile after layout changes, without repainting or
+                    // delaying the first hit-map. The callback paints next.
+                    let r = o
+                        .hits
+                        .iter()
+                        .rev()
+                        .find(|(r, _)| r.contains(x, y))
+                        .map(|(r, _)| *r);
+                    if o.animation.model.set_hover(r, now) && !first {
+                        o.animation.phase = Some("hover");
+                    }
+                }
                 o.tray_targets = (0..targets.len()).map(|i| self.tray.target(i)).collect();
-                buf = buffer(&self.shm, qh, bw, bh, Some(&frame), DrawBuffer::Bar(id))?;
+                buf = buffer(
+                    &self.shm,
+                    qh,
+                    bw,
+                    bh,
+                    Some(&o.raster.bytes),
+                    DrawBuffer::Bar(id),
+                )?;
                 o.pending += 1;
                 input_top = 0;
             } else {
+                phase = "hidden";
+                damage = None;
                 o.hits.clear();
                 o.tray_targets.clear();
                 input_top = h - HOT_EDGE;
@@ -1612,67 +1947,94 @@ impl Classic {
                     o.pending += 1;
                 }
             }
-            let region = self.compositor.create_region(qh, ());
-            region.add(0, input_top as i32, w as i32, (h - input_top) as i32);
-            o.layer.surface.set_input_region(Some(&region));
-            region.destroy();
-            if o.visibility.shown
-                && let Some(edge_ns) = o.lab_edge_ns.take()
-                && let Some(presentation) = &self.presentation
-            {
+            if o.dirty {
+                let region = self.compositor.create_region(qh, ());
+                region.add(0, input_top as i32, w as i32, (h - input_top) as i32);
+                o.layer.surface.set_input_region(Some(&region));
+                region.destroy();
+            }
+            let seq = serial(&mut self.frame_sequence);
+            if let Some(presentation) = &self.presentation {
+                let edge_ns = if o.visibility.shown {
+                    o.lab_edge_ns.take()
+                } else {
+                    None
+                };
                 presentation.feedback(
                     &o.layer.surface,
                     qh,
                     PresentationMark {
-                        surface: SurfaceId::Bar(id),
-                        edge_ns: Some(edge_ns),
+                        surface: surface_id,
+                        edge_ns,
+                        sequence: seq,
                     },
                 );
             }
-            attach(
+            o.animation.complete(
+                sample,
+                &o.layer.surface,
+                FrameTicket {
+                    surface: surface_id,
+                    sequence: seq,
+                },
+                qh,
+            );
+            attach_damage(
                 &o.layer.surface,
                 o.layer.viewport.as_ref(),
                 &buf,
                 (w, h),
                 size,
                 o.integer_scale,
+                damage,
             );
             if self.lab {
+                trace_frame("bar", &o.name, seq, phase, reason, size, damage);
                 let stamp = monotonic_ns();
                 let (workspace, tasks) = source.output_info(&o.name).map_or((-1, 0), |out| {
                     (out.monitor.active_workspace.id, out.tasks(&source).count())
                 });
                 println!(
                     "classic-bar output={} visible={} t_ns={stamp} workspace={workspace} tasks={tasks}",
-                    o.name, o.visibility.shown,
+                    o.name, o.visibility.shown
                 );
             }
             o.dirty = false;
         }
-        if let Some(m) = self
-            .menu
-            .as_mut()
-            .filter(|m| m.dirty && m.layer.configured() && m.pending < 2)
-        {
+        if let Some(m) = self.menu.as_mut().filter(|m| menu_ready(m)) {
             let (w, h) = (m.layer.width, m.layer.height);
             let Some(place) =
                 MenuPlacement::fit(w, h, self.menu_settings.scale, self.settings.autohide)
             else {
                 return Err("Classic menu cannot fit the configured output".into());
             };
+            let surface_id = SurfaceId::Menu(m.generation);
             let (x, y, pw, ph) = place.surface_box();
-            let integer = m
-                .output
-                .and_then(|id| self.outputs.get(&id))
-                .map_or(1, |o| o.integer_scale);
+            let output = m.output.and_then(|id| self.outputs.get(&id));
+            let integer = output.map_or(1, |o| o.integer_scale);
+            let output_name = output.map_or("-", |o| o.name.as_str());
             let scale = scale_120(&m.layer, integer);
-            let pw_px = pixels(pw, scale);
-            let ph_px = pixels(ph, scale);
-            let mut frame = vec![0; rgba_size(pw_px, ph_px)?];
-            let mut canvas = Canvas::new(&mut frame, pw_px, ph_px, 640., 720.)
-                .ok_or("invalid Classic launcher canvas")?;
-            let hover = pointer
-                .filter(|(target, _, _)| *target == SurfaceId::Menu(m.generation))
+            let size = (pixels(pw, scale), pixels(ph, scale));
+            let geometry_changed = m.placement.is_none_or(|old| old.rect != place.rect);
+            let phase = m.animation.phase.unwrap_or(if m.placement.is_none() {
+                "reveal"
+            } else {
+                "settled"
+            });
+            let reason = if m.dirty {
+                "state"
+            } else if m.animation.by_callback {
+                "animation"
+            } else {
+                "input"
+            };
+            let sample = m.animation.sample(now, self.motion_enabled);
+            let footprint = (!m.dirty && !geometry_changed)
+                .then(|| m.animation.damage(sample, classic_menu_scene::FOCUS_RULE))
+                .flatten();
+            let (mut canvas, damage) = m.raster.begin(size, (640., 720.), footprint)?;
+            let pointer = pointer
+                .filter(|(target, _, _)| *target == surface_id)
                 .map(|(_, x, y)| place.local(x, y));
             m.hits = classic_menu_scene::paint(
                 &mut self.painter,
@@ -1684,57 +2046,87 @@ impl Classic {
                     user: &self.menu_settings.user,
                     opacity: self.menu_settings.opacity,
                     caret: m.caret,
-                    hover,
+                    visual: Visual { sample, pointer },
                 },
             );
             if let Some(view) = m.power {
                 view.paint(&mut self.painter, &mut canvas);
+            } else if m.dirty
+                && self.motion_enabled
+                && let Some((x, y)) = pointer
+            {
+                let r = m
+                    .hits
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| r.contains(x, y))
+                    .map(|(r, _)| *r);
+                if m.animation.model.set_hover(r, now) && m.placement.is_some() {
+                    m.animation.phase = Some("hover");
+                }
             }
-            m.panel_link.set_position(x, y);
+            if geometry_changed {
+                m.panel_link.set_position(x, y);
+            }
             let panel_buf = buffer(
                 &self.shm,
                 qh,
-                pw_px,
-                ph_px,
-                Some(&frame),
+                size.0,
+                size.1,
+                Some(&m.raster.bytes),
                 DrawBuffer::Panel(m.generation),
             )?;
+            let seq = serial(&mut self.frame_sequence);
             if let Some(presentation) = &self.presentation {
                 presentation.feedback(
                     &m.panel,
                     qh,
                     PresentationMark {
-                        surface: SurfaceId::Menu(m.generation),
+                        surface: surface_id,
                         edge_ns: None,
+                        sequence: seq,
                     },
                 );
             }
-            attach(
+            m.animation.complete(
+                sample,
+                &m.panel,
+                FrameTicket {
+                    surface: surface_id,
+                    sequence: seq,
+                },
+                qh,
+            );
+            attach_damage(
                 &m.panel,
                 m.panel_viewport.as_ref(),
                 &panel_buf,
                 (pw, ph),
-                (pw_px, ph_px),
+                size,
                 integer,
+                damage,
             );
-            if m.layer.viewport.is_some() {
+            if m.overlay != Some((w, h, integer)) {
+                let viewport = m.layer.viewport.as_ref().ok_or("Classic launcher requires the compositor viewporter for its sparse transparent overlay")?;
                 attach(
                     &m.layer.surface,
-                    m.layer.viewport.as_ref(),
+                    Some(viewport),
                     &self.blank,
                     (w, h),
                     (1, 1),
                     integer,
                 );
-            } else if m.placement.is_none_or(|old| old.rect != place.rect) {
-                return Err("Classic launcher requires the compositor viewporter for its sparse transparent overlay".into());
+                m.overlay = Some((w, h, integer));
             } else {
+                // The synchronized child commit is latched by this commit.
+                // Its transparent parent buffer and focus are unchanged.
                 m.layer.surface.commit();
             }
             m.pending += 1;
             m.placement = Some(place);
             m.dirty = false;
             if self.lab {
+                trace_frame("menu", output_name, seq, phase, reason, size, damage);
                 println!(
                     "classic-menu generation={} frame-submitted t_ns={}",
                     m.generation,
@@ -1743,6 +2135,29 @@ impl Classic {
             }
         }
         self.draw_popup(qh)
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, FrameTicket> for Classic {
+    fn event(
+        st: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        tag: &FrameTicket,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if !matches!(event, wl_callback::Event::Done { .. }) {
+            return;
+        }
+        // Hidden bars must retire the matching ticket without drawing.
+        if let SurfaceId::Bar(id) = tag.surface {
+            if let Some(o) = st.outputs.get_mut(&id) {
+                o.animation.frame_done(tag.sequence, Instant::now());
+            }
+        } else if let Some(a) = st.animation(tag.surface) {
+            a.frame_done(tag.sequence, Instant::now());
+        }
     }
 }
 
@@ -1910,6 +2325,10 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, PresentationMark
         if st.presentation_clock != Some(libc::CLOCK_MONOTONIC as u32) {
             return;
         }
+        if matches!(event, wp_presentation_feedback::Event::Discarded) {
+            println!("classic-motion-discard seq={}", marker.sequence);
+            return;
+        }
         if let wp_presentation_feedback::Event::Presented {
             tv_sec_hi,
             tv_sec_lo,
@@ -1919,6 +2338,7 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, PresentationMark
         } = event
             && let Some(ns) = presentation_ns(tv_sec_hi, tv_sec_lo, tv_nsec)
         {
+            println!("classic-motion-present seq={} t_ns={ns}", marker.sequence);
             if let Some(edge_ns) = marker.edge_ns {
                 println!(
                     "classic-edge-presentation clock=monotonic enter_ns={edge_ns} present_ns={ns} flags={flags:?}"
@@ -2201,7 +2621,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
                             p.timing.enter();
                         }
                     }
-                    st.mark_changed();
+                    st.update_hover(id, now);
                 }
             }
             wl_pointer::Event::Leave { surface, .. } => {
@@ -2232,7 +2652,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
                     }
                     st.pointer_at = None;
                     st.left_down = None;
-                    st.mark_changed();
+                    if let Some(a) = st.animation(id) {
+                        if a.model.set_pressed(None, now) {
+                            a.changed("active");
+                        }
+                    }
+                    st.update_hover(id, now);
                 }
             }
             wl_pointer::Event::Motion {
@@ -2251,11 +2676,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
                             {
                                 st.close_popup();
                             }
-                            if let Some(o) = st.outputs.get_mut(&i).filter(|o| o.visibility.shown) {
-                                // Redraw only on hover-cell transitions.
-                                let index =
-                                    |x, y| o.hits.iter().position(|(r, _)| r.contains(x, y));
-                                o.dirty |= index(old_x, old_y) != index(x, y);
+                            if st.pointer_target(id, old_x, old_y) != st.pointer_target(id, x, y) {
+                                st.update_hover(id, now);
                             }
                         }
                         SurfaceId::Popup(id) => {
@@ -2271,15 +2693,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
                                 }
                             }
                         }
-                        SurfaceId::Menu(g) => {
-                            if let Some(m) = st.menu.as_mut().filter(|m| m.generation == g) {
-                                if let Some(place) = m.placement {
-                                    let (old_x, old_y) = place.local(old_x, old_y);
-                                    let (x, y) = place.local(x, y);
-                                    let index =
-                                        |x, y| m.hits.iter().rposition(|(r, _)| r.contains(x, y));
-                                    m.dirty |= index(old_x, old_y) != index(x, y);
-                                }
+                        SurfaceId::Menu(_) => {
+                            if st.pointer_target(id, old_x, old_y) != st.pointer_target(id, x, y) {
+                                st.update_hover(id, now);
                             }
                         }
                     }
@@ -2291,16 +2707,45 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
                 ..
             } => {
                 st.left_down = st.pointer_at;
+                if st.motion_enabled
+                    && let Some((id, x, y)) = st.left_down
+                {
+                    let target = st.pointer_target(id, x, y);
+                    if let Some(a) = st.animation(id)
+                        && a.model.set_pressed(target, now)
+                    {
+                        a.changed("active");
+                    }
+                }
             }
             wl_pointer::Event::Button {
                 button: 0x110,
                 state: WEnum::Value(wl_pointer::ButtonState::Released),
                 ..
             } => {
-                if let (Some((id, x, y)), Some((a, px, py))) = (st.pointer_at, st.left_down.take())
-                    && id == a
-                    && (x - px).hypot(y - py) < 6.
+                let down = st.left_down.take();
+                let valid = match (st.pointer_at, down) {
+                    (Some((id, x, y)), Some((a, px, py)))
+                        if id == a && (x - px).hypot(y - py) < 6. =>
+                    {
+                        Some((id, x, y))
+                    }
+                    _ => None,
+                };
+                if st.motion_enabled
+                    && let Some((id, _, _)) = down
                 {
+                    let target = valid.and_then(|(id, x, y)| st.pointer_target(id, x, y));
+                    if let Some(a) = st.animation(id) {
+                        if let Some(r) = target {
+                            a.model.confirm_press(r, now);
+                            a.changed("active");
+                        } else if a.model.set_pressed(None, now) {
+                            a.changed("active");
+                        }
+                    }
+                }
+                if let Some((id, x, y)) = valid {
                     st.click(id, x, y, qh);
                 }
             }
@@ -2447,6 +2892,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Classic {
             }
             wl_keyboard::Event::Enter { surface, .. } => {
                 if let Some(m) = st.menu.as_mut().filter(|m| m.layer.surface == surface) {
+                    if !m.focused && st.motion_enabled {
+                        m.animation.begin_pulse("focus");
+                    }
                     m.focused = true;
                     m.focus_loss = None;
                     m.caret = true;
@@ -2608,6 +3056,8 @@ pub(crate) fn run(endpoint: Endpoint) -> Result<()> {
         outputs: BTreeMap::new(),
         menu: None,
         generation: 0,
+        frame_sequence: 0,
+        motion_enabled: std::env::var_os("RSHELL_CLASSIC_REDUCE_MOTION").is_none_or(|v| v != "1"),
         pointer: None,
         keyboard: None,
         xkb: None,

@@ -55,3 +55,22 @@ See the [final same-VM report](../benchmarks/native-classic-final.md) for
 exact source SHAs, original frames, input receipts and measured latency,
 footprint and remaining discrepancies. The earlier evidence is retained in
 [the checkpoint report](../benchmarks/native-classic-first-cross.md).
+
+## Motion on the native surfaces
+
+The first bar and launcher surfaces are complete and clickable before any
+motion. START, hit rectangles, the launcher plane and its keyboard focus do
+not move or fade. A short warm accent on the existing hairline, and bounded
+hover/press transitions, use the same Classic palette. Setting
+`RSHELL_CLASSIC_REDUCE_MOTION=1` disables these additions for the native
+entry point; it does not change the default GPUI mode.
+
+Input or visibility starts a transition, and only a pending compositor
+`wl_surface.frame` can schedule a continuation. A frame permit never
+replaces buffer-release backpressure. Once settled or hidden, motion stops;
+this does not remove the ordinary visible clock or launcher caret. Partial
+frames clear and redraw only the changed raster region, rounded outwards in
+physical pixels. The cache exists only while a surface is visible, and the
+new Wayland buffer still contains a complete valid image. This prototype
+continues copying that image into SHM; damage is not a claim that buffer
+transfer itself is partial. See the [paired motion workflow](../benchmarks/native-classic-motion-ab.md).

@@ -1,4 +1,5 @@
 //! Classic bar scene. Painting and hit-testing share the same logical rectangles.
+use crate::classic_motion::{Visual, color_mix, faded, glow};
 use crate::{
     apps::AppEntry,
     classic_bar_data::{BarSettings, BarSnapshot, Clock},
@@ -57,7 +58,7 @@ pub(crate) struct BarFrame<'a> {
     pub apps: &'a [AppEntry],
     pub tray: &'a [TrayCell<'a>],
     pub menu_open: bool,
-    pub pointer: Option<(f64, f64)>,
+    pub visual: Visual,
     pub notifications: Option<NotificationState>,
     pub external_actions: bool,
 }
@@ -71,8 +72,9 @@ fn target(hits: &mut Hits, bounds: Rect, clip: Rect, hit: BarHit) {
     }
 }
 
-fn hovered(pointer: Option<(f64, f64)>, cell: Rect, clip: Rect) -> bool {
-    pointer.is_some_and(|(x, y)| cell.intersection(clip).contains(x, y))
+pub(crate) fn reveal_rule(width: f32) -> Rect {
+    let w = width.min(216.);
+    Rect::new((width - w) * 0.5, 0., w, 1.)
 }
 
 fn centered(cell: Rect, side: f32) -> Rect {
@@ -198,6 +200,7 @@ pub(crate) fn paint_bar(
     }
     canvas.fill(whole, g::ground(frame.settings.opacity));
     canvas.fill(Rect::new(0., 0., width, 1.), g::RULE);
+    glow(canvas, reveal_rule(width), frame.visual.pulse());
     let output = frame.snapshot.output_info(frame.output);
     let tasks: Vec<_> = output
         .as_ref()
@@ -221,10 +224,9 @@ pub(crate) fn paint_bar(
             && let Some(previous) = tabs.visible.start.checked_sub(1)
         {
             let r = Rect::new(x, 9., 16., 22.);
-            let on = hovered(frame.pointer, r, left_clip);
-            if on {
-                canvas.fill(r, g::HOVER);
-            }
+            let hit = r.intersection(left_clip);
+            let on = frame.visual.level(hit);
+            canvas.fill(r, frame.visual.background(hit, false));
             painter.label(
                 canvas,
                 r,
@@ -232,7 +234,7 @@ pub(crate) fn paint_bar(
                 "…",
                 11.,
                 Weight::Regular,
-                if on { g::INK } else { g::INK2 },
+                color_mix(g::INK2, g::INK, on),
                 0.,
             );
             target(&mut hits, r, left_clip, BarHit::Workspace(ids[previous]));
@@ -242,8 +244,8 @@ pub(crate) fn paint_bar(
             let r = Rect::new(x, 9., g::workspace_width(id).min(p.workspace_room), 22.);
             if id == active {
                 canvas.fill(r, g::INK);
-            } else if hovered(frame.pointer, r, left_clip) {
-                canvas.fill(r, g::HOVER);
+            } else {
+                canvas.fill(r, frame.visual.background(r.intersection(left_clip), false));
             }
             // The stock tracked digits use individual line cells. Keep the
             // ink offset separate from the active pill and its hit target.
@@ -267,10 +269,9 @@ pub(crate) fn paint_bar(
             && let Some(&next) = ids.get(tabs.visible.end)
         {
             let r = Rect::new(x, 9., 16., 22.);
-            let on = hovered(frame.pointer, r, left_clip);
-            if on {
-                canvas.fill(r, g::HOVER);
-            }
+            let hit = r.intersection(left_clip);
+            let on = frame.visual.level(hit);
+            canvas.fill(r, frame.visual.background(hit, false));
             painter.label(
                 canvas,
                 r,
@@ -278,7 +279,7 @@ pub(crate) fn paint_bar(
                 "…",
                 11.,
                 Weight::Regular,
-                if on { g::INK } else { g::INK2 },
+                color_mix(g::INK2, g::INK, on),
                 0.,
             );
             target(&mut hits, r, left_clip, BarHit::Workspace(next));
@@ -349,11 +350,11 @@ pub(crate) fn paint_bar(
     canvas.clip = whole;
     canvas.fill(
         p.start,
-        if hovered(frame.pointer, p.start, whole) {
-            PAPER_HOVER
-        } else {
-            g::INK
-        },
+        color_mix(
+            color_mix(g::INK, PAPER_HOVER, frame.visual.level(p.start)),
+            g::ON_PAPER.map(|v| v.saturating_add(32)),
+            frame.visual.press(p.start) / 3,
+        ),
     );
     painter.glyph(canvas, centered(p.start, 14.), START_GLYPH, g::ON_PAPER);
     if frame.menu_open {
@@ -366,16 +367,15 @@ pub(crate) fn paint_bar(
         let icon = centered(cell, 22.);
         let active = frame.snapshot.hypr.active_window == client.address;
         let urgent = frame.snapshot.urgent.contains(&client.address);
-        let hover = hovered(frame.pointer, cell, whole);
-        if active || hover {
-            canvas.fill(cell, g::HOVER);
-        } else if urgent {
-            canvas.fill(cell, URGENT);
+        let hover = frame.visual.level(cell);
+        if urgent && !active {
+            canvas.fill(cell, faded(URGENT, 255 - hover));
         }
+        canvas.fill(cell, frame.visual.background(cell, active));
         if active {
             canvas.brackets(cell, 5., 4., g::INK);
-        } else if hover {
-            canvas.brackets(cell, 5., 4., g::INK3);
+        } else if hover != 0 {
+            canvas.brackets(cell, 5., 4., faded(g::INK3, hover));
         }
         let class = if client.class.is_empty() {
             &client.initial_class
@@ -416,9 +416,7 @@ pub(crate) fn paint_bar(
         let urgent = omitted
             .iter()
             .any(|c| frame.snapshot.urgent.contains(&c.address));
-        if active || hovered(frame.pointer, cell, whole) {
-            canvas.fill(cell, g::HOVER);
-        }
+        canvas.fill(cell, frame.visual.background(cell, active));
         if active {
             canvas.brackets(cell, 5., 4., g::INK);
         }
@@ -514,18 +512,14 @@ fn paint_right(
     if !p.minimal {
         let cell = reserve(&mut right, 34.);
         if f.external_actions {
-            if hovered(f.pointer, cell, clip) {
-                canvas.fill(cell, g::HOVER);
-            }
+            canvas.fill(cell, f.visual.background(cell.intersection(clip), false));
             painter.glyph(canvas, centered(cell, 16.), PANEL_GLYPH, g::INK2);
             target(hits, cell, clip, BarHit::Panel);
         }
     }
     let cell = reserve(&mut right, clock_w);
     if f.external_actions {
-        if hovered(f.pointer, cell, clip) {
-            canvas.fill(cell, g::HOVER);
-        }
+        canvas.fill(cell, f.visual.background(cell.intersection(clip), false));
         target(hits, cell, clip, BarHit::Clock);
     }
     let top = (h - 14. - 2. - 10.5) / 2.;
@@ -556,8 +550,8 @@ fn paint_right(
                 dnd: false,
                 unread: false,
             });
-            if f.external_actions && hovered(f.pointer, cell, clip) {
-                canvas.fill(cell, g::HOVER);
+            if f.external_actions {
+                canvas.fill(cell, f.visual.background(cell.intersection(clip), false));
             }
             let (icon, color) = if n.dnd {
                 (BELL_OFF_GLYPH, g::INK3)
@@ -579,11 +573,7 @@ fn paint_right(
             canvas.frame(
                 row,
                 1.,
-                if hovered(f.pointer, row, clip) {
-                    g::STRONG
-                } else {
-                    g::RULE
-                },
+                color_mix(g::RULE, g::STRONG, f.visual.level(row.intersection(clip))),
             );
             target(hits, row, clip, BarHit::Layouts);
             let mut x = row.x + 1.;
@@ -619,9 +609,7 @@ fn paint_right(
     let mut x = right - cells as f32 * g::TRAY_CELL;
     for entry in inline {
         let cell = Rect::new(x, 0., g::TRAY_CELL, h);
-        if hovered(f.pointer, cell, clip) {
-            canvas.fill(cell, g::HOVER);
-        }
+        canvas.fill(cell, f.visual.background(cell.intersection(clip), false));
         let icon = centered(cell, 16.);
         if let Some(pixels) = entry.pixels {
             painter.tray_icon(canvas, icon, pixels);
@@ -647,9 +635,7 @@ fn paint_right(
     }
     if !drawer.is_empty() {
         let cell = Rect::new(x, 0., g::TRAY_CELL, h);
-        if hovered(f.pointer, cell, clip) {
-            canvas.fill(cell, g::HOVER);
-        }
+        canvas.fill(cell, f.visual.background(cell.intersection(clip), false));
         painter.glyph(canvas, centered(cell, 12.), CHEVRON_GLYPH, g::INK2);
         if drawer.iter().any(|entry| entry.attention) {
             canvas.fill(Rect::new(cell.mid_x() - 2., h - 10., 4., 4.), g::ACCENT);

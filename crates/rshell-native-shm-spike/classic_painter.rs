@@ -87,7 +87,7 @@ impl Painter {
         let style = Self::style(c, size, weight, color, track);
         let metrics = self.text.measure_line(text, style);
         let width = metrics.advance_px / c.sx;
-        if !rect.intersects(c.clip) || metrics.glyphs == 0 {
+        if !c.painting(rect) || metrics.glyphs == 0 {
             return width;
         }
         let x = match align {
@@ -157,7 +157,7 @@ impl Painter {
     }
 
     pub fn glyph(&mut self, c: &mut Canvas<'_>, rect: Rect, path: &'static str, color: Color) {
-        if !rect.intersects(c.clip) {
+        if !c.painting(rect) {
             return;
         }
         let side = Self::side(c, rect);
@@ -167,7 +167,7 @@ impl Painter {
     }
 
     pub fn app_icon(&mut self, c: &mut Canvas<'_>, rect: Rect, path: Option<&Path>) {
-        if !rect.intersects(c.clip) {
+        if !c.painting(rect) {
             return;
         }
         let side = Self::side(c, rect);
@@ -201,7 +201,7 @@ impl Painter {
     }
 
     pub fn tray_icon(&mut self, c: &mut Canvas<'_>, rect: Rect, pixels: &Arc<TrayPixels>) {
-        if !rect.intersects(c.clip) {
+        if !c.painting(rect) {
             return;
         }
         let side = Self::side(c, rect);

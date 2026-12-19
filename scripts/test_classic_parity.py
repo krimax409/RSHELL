@@ -11,6 +11,9 @@ import ui_lab
 
 from bench_classic_parity import LAUNCH_KEY, anchored, block_order, correlate_presentation, first_menu_leaf, masks, native_budget, native_output_view, summary, visual_score
 
+from bench_classic_motion import evidence, motion_trace
+from bench_classic_parity import native_ab_metrics
+
 
 class Parity(unittest.TestCase):
     def test_checked_in_lab_and_gate_entry_contract(self):
@@ -50,6 +53,37 @@ class Parity(unittest.TestCase):
         lookup.argtypes = [ctypes.c_char_p, ctypes.c_uint]
         lookup.restype = ctypes.c_uint
         self.assertEqual(lookup(LAUNCH_KEY.encode("ascii"), 0), 0xff0d)
+
+    def test_native_ab_does_not_substitute_readback_for_real_present(self):
+        def row(role):
+            return dict(role=role, motion={"quiescence": None if role.endswith("control") else True},
+                        warm_hidden=dict(pss_kib_median_sampled=4000,rss_kib_median_sampled=5000,cpu_tree_cores=0.),
+                        events=[dict(lane="START", edge_request_ns=10, bar=dict(
+                            wayland_enter_ns=20, present_ns=82_000_020, capture_end_ns=90_000_010))])
+        a,b = row("native_control"), row("native_candidate")
+        self.assertTrue(native_ab_metrics([a,b], 1, 1)["pass"])
+        b["events"][0]["bar"].pop("present_ns")
+        self.assertFalse(native_ab_metrics([a,b], 1, 1)["pass"])
+
+    def test_motion_commit_evidence_counts_hidden_menu_and_unmatched_present_distinctly(self):
+        text = "\n".join([
+            "classic-motion-frame t_ns=100 surface=bar output=HD-1 seq=1 phase=reveal reason=input damage_px=45",
+            "classic-motion-frame t_ns=150 surface=bar output=HD-1 seq=2 phase=hover reason=animation damage_px=5",
+            "classic-motion-frame t_ns=250 surface=menu output=HD-1 seq=3 phase=focus reason=input damage_px=5",
+            "classic-motion-frame t_ns=350 surface=bar output=HD-1 seq=4 phase=active reason=state damage_px=5",
+            "classic-motion-frame t_ns=500 surface=popup output=- seq=5 phase=hidden reason=state damage_px=5",
+            "classic-motion-present seq=1 t_ns=105",
+            "classic-motion-present seq=90 t_ns=180",
+            "classic-motion-discard seq=3",
+        ])
+        events = motion_trace(text, 50, 900, "HD-1")
+        info = evidence(events, dict(wake=(90,120),hover=(130,200),focus=(200,300),
+                                     active=(300,400),idle=(450,800)))
+        self.assertTrue(info["trace_coverage"])
+        self.assertEqual(info["frame_counts"]["idle"], 1)
+        self.assertEqual(info["idle_commits"][0]["surface"], "popup")
+        self.assertEqual(info["matched_presented_frames"], 1)
+        self.assertEqual(info["matched_discarded_frames"], 1)
 
     def test_schedule(self):
         order = [a for n in (1, 2, 3, 4) for a in block_order(n)]

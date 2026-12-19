@@ -39,6 +39,16 @@ impl Rect {
     pub fn mid_y(self) -> f32 {
         self.y + self.h * 0.5
     }
+    pub fn union(self, other: Self) -> Self {
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        Self::new(
+            x,
+            y,
+            self.right().max(other.right()) - x,
+            self.bottom().max(other.bottom()) - y,
+        )
+    }
     pub fn contains(self, x: f64, y: f64) -> bool {
         (self.x as f64..self.right() as f64).contains(&x)
             && (self.y as f64..self.bottom() as f64).contains(&y)
@@ -275,6 +285,7 @@ pub struct Canvas<'a> {
     pub sx: f32,
     pub sy: f32,
     pub clip: Rect,
+    damage: Pixels,
 }
 impl<'a> Canvas<'a> {
     pub fn new(
@@ -304,7 +315,39 @@ impl<'a> Canvas<'a> {
             sx: width as f32 / logical_width,
             sy: height as f32 / logical_height,
             clip: Rect::new(0., 0., logical_width, logical_height),
+            damage: Pixels {
+                x: 0,
+                y: 0,
+                w: width,
+                h: height,
+            },
         })
+    }
+
+    /// Clear and repaint an exact buffer-local damage box. Take floor/ceil
+    /// first in physical space rather than using the layout's nearest rounding.
+    pub fn restrict_damage(&mut self, r: Rect) -> Pixels {
+        let x = (r.x * self.sx).floor().clamp(0., self.width as f32) as usize;
+        let y = (r.y * self.sy).floor().clamp(0., self.height as f32) as usize;
+        let right = (r.right() * self.sx).ceil().clamp(0., self.width as f32) as usize;
+        let bottom = (r.bottom() * self.sy).ceil().clamp(0., self.height as f32) as usize;
+        let damage = Pixels {
+            x,
+            y,
+            w: right.saturating_sub(x),
+            h: bottom.saturating_sub(y),
+        };
+        self.damage = damage;
+        for row in y..y + damage.h {
+            let start = row * self.stride + 4 * x;
+            self.bytes[start..start + 4 * damage.w].fill(0);
+        }
+        damage
+    }
+
+    pub fn painting(&self, rect: Rect) -> bool {
+        let p = self.pixels(rect);
+        p.w > 0 && p.h > 0
     }
 
     pub fn pixels(&self, rect: Rect) -> Pixels {
@@ -317,11 +360,13 @@ impl<'a> Canvas<'a> {
         let bottom = (rect.bottom() * self.sy)
             .round()
             .clamp(0., self.height as f32) as usize;
+        let d = self.damage;
+        let (x, y) = (x.max(d.x), y.max(d.y));
         Pixels {
             x,
             y,
-            w: right.saturating_sub(x),
-            h: bottom.saturating_sub(y),
+            w: right.min(d.x + d.w).saturating_sub(x),
+            h: bottom.min(d.y + d.h).saturating_sub(y),
         }
     }
 
@@ -336,6 +381,9 @@ impl<'a> Canvas<'a> {
             alpha,
         ];
         let p = self.pixels(r);
+        if p.w == 0 || p.h == 0 {
+            return;
+        }
         for y in p.y..p.y + p.h {
             let start = y * self.stride + p.x * 4;
             for pixel in self.bytes[start..start + p.w * 4].chunks_exact_mut(4) {
@@ -391,6 +439,9 @@ impl<'a> Canvas<'a> {
             return;
         }
         let p = self.pixels(rect);
+        if p.w == 0 || p.h == 0 {
+            return;
+        }
         for y in p.y..p.y + p.h {
             let sy = (((y as f32 + 0.5) / self.sy - rect.y) / rect.h * side as f32)
                 .floor()
@@ -413,6 +464,30 @@ impl<'a> Canvas<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn damaged_redraw_matches_full_frame_while_retaining_other_pixels_at_fractional_scale() {
+        fn paint(c: &mut Canvas<'_>, changed: bool) {
+            c.fill(Rect::new(0., 0., 8., 4.), ground(0.78));
+            c.fill(
+                Rect::new(1.3, 0.6, 2.3, 2.4),
+                if changed { HOVER } else { PRESS },
+            );
+            c.fill(Rect::new(5., 0., 2., 4.), ACCENT);
+        }
+        let mut partial = [0; 10 * 5 * 4];
+        let mut full = partial;
+        paint(
+            &mut Canvas::new(&mut partial, 10, 5, 8., 4.).unwrap(),
+            false,
+        );
+        let mut c = Canvas::new(&mut partial, 10, 5, 8., 4.).unwrap();
+        let p = c.restrict_damage(Rect::new(1., 0.5, 2.8, 2.6));
+        assert_eq!((p.x, p.y, p.w, p.h), (1, 0, 4, 4));
+        paint(&mut c, true);
+        paint(&mut Canvas::new(&mut full, 10, 5, 8., 4.).unwrap(), true);
+        assert_eq!(partial, full);
+    }
+
     #[test]
     fn classic_menu_uses_full_overlay_coordinates_and_a_separate_bottom_gap() {
         let menu = MenuPlacement::fit(1152, 800, 1., true).unwrap();

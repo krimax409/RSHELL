@@ -1,8 +1,9 @@
 //! Classic panel scene, entirely in panel-local logical pixels.
 #![allow(clippy::too_many_arguments)] // Drawing helpers keep painter, clip, and source explicit.
+use crate::classic_motion::{Visual, color_mix, faded, glow};
 use crate::{
     classic_geometry::{
-        ACCENT, Canvas, Color, HOVER, INK, INK2, INK3, ON_PAPER, RULE, Rect, STRONG, TILE_HEIGHT,
+        ACCENT, Canvas, Color, INK, INK2, INK3, ON_PAPER, RULE, Rect, STRONG, TILE_HEIGHT,
         TILE_WIDTH, ground,
     },
     classic_menu_model::{ClassicMenu, FOLDER_COLS, Item, Row, ScrollTarget, Section, View},
@@ -34,7 +35,7 @@ pub(crate) struct MenuStyle<'a> {
     pub user: &'a str,
     pub opacity: f32,
     pub caret: bool,
-    pub hover: Option<(f64, f64)>,
+    pub visual: Visual,
 }
 
 #[derive(Default)]
@@ -146,16 +147,14 @@ fn label(
     color: Color,
     track: f32,
 ) {
-    if r.intersects(c.clip) {
+    if c.painting(r) {
         p.label(c, r, a, t, size, w, color, track);
     }
 }
 fn line(c: &mut Canvas, x: f32, y: f32, w: f32) {
     c.fill(Rect::new(x, y, w, 1.), RULE);
 }
-fn hovered(style: &MenuStyle<'_>, r: Rect) -> bool {
-    style.hover.is_some_and(|(x, y)| r.contains(x, y))
-}
+pub(crate) const FOCUS_RULE: Rect = Rect::new(33., 53., 574., 1.);
 fn hit(hits: &mut Vec<(Rect, MenuHit)>, c: &Canvas, r: Rect, event: MenuHit) {
     let r = r.intersection(c.clip);
     if r.w > 0. && r.h > 0. {
@@ -163,7 +162,7 @@ fn hit(hits: &mut Vec<(Rect, MenuHit)>, c: &Canvas, r: Rect, event: MenuHit) {
     }
 }
 fn icon(p: &mut Painter, c: &mut Canvas, r: Rect, catalog: &Catalog, index: usize) {
-    if !r.intersects(c.clip) {
+    if !c.painting(r) {
         return;
     }
     if let Some(path) = catalog
@@ -198,7 +197,7 @@ fn short<'a>(p: &mut Painter, c: &Canvas, t: &'a str, w: f32, size: f32) -> Cow<
     Cow::Owned(format!("{}…", t[..end].trim_end()))
 }
 fn tile_text(p: &mut Painter, c: &mut Canvas, r: Rect, name: &str) {
-    if !Rect::new(r.x, r.y + 52., r.w, 28.).intersects(c.clip) {
+    if !c.painting(Rect::new(r.x, r.y + 52., r.w, 28.)) {
         return;
     }
     let name = bounded(name);
@@ -280,9 +279,7 @@ fn tile(
     selected: bool,
     style: &MenuStyle<'_>,
 ) {
-    if selected || hovered(style, r) {
-        c.fill(r, HOVER);
-    }
+    c.fill(r, style.visual.background(r, selected));
     let number = format!("{ordinal:02}");
     label(
         p,
@@ -366,6 +363,7 @@ fn band(
     let search = Rect::new(33., 53., 574., 46.);
     c.fill(search, [0, 0, 0, 58]);
     c.frame(search, 1., ACCENT);
+    glow(c, FOCUS_RULE, style.visual.pulse());
     p.glyph(
         c,
         Rect::new(45., 66.5, 19., 19.),
@@ -460,10 +458,8 @@ fn footer(p: &mut Painter, c: &mut Canvas, style: &MenuStyle<'_>, hits: &mut Vec
         0.,
     );
     let r = Rect::new(536., 677., 71., 28.);
-    if hovered(style, r) {
-        c.fill(r, HOVER);
-    }
-    c.frame(r, 1., if hovered(style, r) { STRONG } else { RULE });
+    c.fill(r, style.visual.background(r, false));
+    c.frame(r, 1., color_mix(RULE, STRONG, style.visual.level(r)));
     p.glyph(c, Rect::new(545., 685., 12., 12.), "icons/power.svg", INK2);
     label(
         p,
@@ -553,9 +549,7 @@ fn home(
                         .sum::<usize>()
                         > 12;
                     let button = Rect::new(554., r.y + 4.5, 53., 21.);
-                    if hovered(s, button) {
-                        c.fill(button, HOVER);
-                    }
+                    c.fill(button, s.visual.background(button, false));
                     c.frame(button, 1., RULE);
                     label(
                         p,
@@ -678,9 +672,7 @@ fn search_row(
         return;
     };
     let big = pos == 0;
-    if selected || hovered(s, r) {
-        c.fill(r, HOVER);
-    }
+    c.fill(r, s.visual.background(r, selected));
     label(
         p,
         c,
@@ -810,10 +802,8 @@ fn preview_card(
     .enumerate()
     {
         let r = Rect::new(CARD.x + 8., 297. + 34. * i as f32, CARD.w - 16., 34.);
-        if hovered(s, r) {
-            c.fill(r, HOVER);
-            c.frame(r, 1., ACCENT);
-        }
+        c.fill(r, s.visual.background(r, false));
+        c.frame(r, 1., faded(ACCENT, s.visual.level(r)));
         label(
             p,
             c,
@@ -1110,7 +1100,7 @@ pub(crate) fn paint(
         View::Folder(_) => {
             // Occluded underlying controls remain visible through the scrim.
             let unhovered = MenuStyle {
-                hover: None,
+                visual: Visual::default(),
                 ..style
             };
             home(p, c, menu, catalog, scroll, &unhovered, &mut hits);
@@ -1153,7 +1143,7 @@ mod tests {
             user: "Виктор",
             opacity: 0.78,
             caret: false,
-            hover: None,
+            visual: Visual::default(),
         }
     }
 

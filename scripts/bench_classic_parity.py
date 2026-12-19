@@ -400,6 +400,13 @@ def correlate_presentation(result, trace):
         attach(seen, event.get("edge_request_ns"), seen.get("capture_end_ns"))
 
 
+NATIVE_AB_ROLES = ("native_control", "native_candidate")
+
+
+def is_native(arm):
+    return arm == "native" or arm in NATIVE_AB_ROLES
+
+
 def trial(args, arm, n, cfg):
     destination = args.out / f"block-{n:03}" / arm
     destination.mkdir(parents=True)
@@ -436,7 +443,7 @@ def trial(args, arm, n, cfg):
         bench.configure_gpu_policy(lab.env, "default")
         lab.env.pop("START_MENU_DEBUG", None)
         lab.env.update(cfg.get("env", {}))
-        if arm == "native":
+        if is_native(arm):
             lab.env.update(native_lab_env(lab))
         # Explicit test adapter expands only paths inside the active lab.
         exe, _, start_marks = bench.gated_launch(lab, group, membership, command=expand(cfg["launch"], lab))
@@ -509,7 +516,7 @@ def trial(args, arm, n, cfg):
         click_at = x + sx, y + sy
         result["start_at"] = click_at
         state_artifacts(lab, "bar", whole)
-        if arm == "native" and expected_view is not None:
+        if is_native(arm) and expected_view is not None:
             trace = (lab.directory / "daemon.log").read_text(errors="replace")
             actual = native_output_view(trace, output["name"], requested, first[0]["capture_end_ns"])
             result["target_view"]["observed"] = actual
@@ -579,7 +586,7 @@ def trial(args, arm, n, cfg):
                     bench.write_json(destination / "partial.json", result)
                 bench_input.key(lab, keys=["Escape", "Escape"])
                 hidden()
-        result["short_edge"] = short_edge_check(lab, move, edge, away, region["bar"], start_in, arm == "native")
+        result["short_edge"] = short_edge_check(lab, move, edge, away, region["bar"], start_in, is_native(arm))
         bench.write_json(destination / "partial.json", result)
         if not result["short_edge"]["pass"]:
             raise RuntimeError("could not prove that a short genuine edge visit stays hidden")
@@ -598,7 +605,7 @@ def trial(args, arm, n, cfg):
         # Do not let a cold hidden sample stand in for residency after fonts,
         # launcher, application icons and real SNI state were touched.
         result["warm_hidden"] = settled_hidden()
-        if arm == "native":
+        if is_native(arm):
             correlate_presentation(result, (lab.directory / "daemon.log").read_text(errors="replace"))
         bench.write_json(destination / "partial.json", result)
         # One untimed real launcher action after timing and initial screenshots.
@@ -610,13 +617,19 @@ def trial(args, arm, n, cfg):
         observed(lab, region["result"], green)
         bench_input.key(lab, keys=[LAUNCH_KEY])
         observed(lab, region["menu-badge"], lambda px: not paper(px))
-        if arm == "native":
+        if is_native(arm):
             proof = lambda: "classic-launch app=sample-telegram " in (lab.directory / "daemon.log").read_text(errors="replace")
         else:
             record = lab.directory / "state/rshell/start-menu.json"
             proof = lambda: "sample-telegram" in json.loads(record.read_text()).get("recent", [])
         lab.wait("selected harmless launcher action", proof, timeout=2)
         result["launcher_action"] = {"app": "sample-telegram", "menu_closed": True}
+        if getattr(args, "native_ab", False):
+            from bench_classic_motion import exercise
+            result["motion"] = exercise(lab, out_name=output["name"], arm=arm, move=move,
+                                        edge=edge, away=away, click_at=click_at, pointer=pointer,
+                                        region=region, hidden=hidden, observed=observed, start_in=start_in,
+                                        paper=paper, first_glyph=first_glyph, scale=args.scale)
         bench.write_json(destination / "partial.json", result)
     return result
 
@@ -695,7 +708,7 @@ def native_budget(rows, blocks, repeats):
     }
 
 
-def visual_report(out, blocks, min_match, min_coverage):
+def visual_report(out, blocks, min_match, min_coverage, roles=("gpui", "native")):
     ret = []
     for n in range(1, blocks + 1):
         for state, crops in (("hidden", ["bar-all"]), ("bar", ["bar-all"]),
@@ -703,7 +716,7 @@ def visual_report(out, blocks, min_match, min_coverage):
                              ("search", ["launcher-all", "search-field", "search-results"])):
             try:
                 pair = [[read_png(out/f"block-{n:03}"/a/f"pair-{state}-{i}.png") for i in range(3)]
-                        for a in ("gpui", "native")]
+                        for a in roles]
             except (OSError, ValueError) as err:
                 ret.extend(dict(block=n, state=state, crop=crop, error=str(err)) for crop in crops)
                 continue
@@ -719,6 +732,32 @@ def visual_report(out, blocks, min_match, min_coverage):
     return ret
 
 
+def native_ab_metrics(rows, blocks, repeats):
+    arms = {}
+    for role in NATIVE_AB_ROLES:
+        cohort = [r for r in rows if r["role"] == role]
+        edges = [e for r in cohort for e in r.get("events", []) if e["lane"] == "START"]
+        values = [(e["bar"]["present_ns"]-e["bar"]["wayland_enter_ns"])/1e6
+                  for e in edges if not e.get("miss") and "present_ns" in e.get("bar", {})
+                  and "wayland_enter_ns" in e["bar"]]
+        latency = bench.numeric_summary(values)
+        warm = {k: bench.numeric_summary(r.get("warm_hidden", {}).get(k) for r in cohort)
+                for k in ("pss_kib_median_sampled","rss_kib_median_sampled","cpu_tree_cores")}
+        motion = [r.get("motion", {}).get("quiescence") for r in cohort]
+        complete = (len(values) == blocks*repeats and len(cohort) == blocks
+                    and all(warm[k]["n"] == blocks for k in warm)
+                    and all("error" not in r and all(not e.get("miss") for e in r.get("events", []))
+                            for r in cohort))
+        if role == "native_candidate":
+            complete &= (latency["p95"] is not None and latency["p95"] < 100
+                         and all(v is True for v in motion))
+        arms[role] = {"wayland_enter_to_present_ms": latency, "warm_hidden": warm,
+                     "quiescence": motion, "pass": complete}
+    return {"expected_edges_per_arm": blocks*repeats,
+            "latency": "actual Wayland enter and same-cycle monotonic presentation; no readback substitution",
+            "pass": all(v["pass"] for v in arms.values()), "arms": arms}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("config", "pointer", "keyboard", "tray", "out"):
@@ -731,7 +770,10 @@ def main():
     parser.add_argument("--target-output", type=int, choices=(0, 1), default=0)
     parser.add_argument("--idle-s", type=float, default=4.)
     parser.add_argument("--key-at-ms", type=int, choices=(0, 8, 16, 33, 50, 67, 83))
-    parser.add_argument("--reference-only", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--reference-only", action="store_true")
+    mode.add_argument("--native-ab", action="store_true",
+                      help="native control/candidate on one runner, strict present and candidate quiescence")
     parser.add_argument("--enforce-visual", action="store_true")
     parser.add_argument("--sni-menu", action="store_true", help="actual private SNI right-click and first DBusMenu leaf")
     parser.add_argument("--sni-action", action="store_true", help="untimed actual private SNI NewIcon/Activate/restore")
@@ -740,7 +782,8 @@ def main():
     args = parser.parse_args()
     args.renderer = "software-lavapipe"
     spec = json.loads(args.config.read_text())
-    required = {"gpui"} if args.reference_only else {"gpui", "native"}
+    required = (set(NATIVE_AB_ROLES) if args.native_ab else
+                {"gpui"} if args.reference_only else {"gpui", "native"})
     if set(spec) != required:
         parser.error(f"exact config arms required: {sorted(required)}")
     if args.target_output >= args.outputs or not 1 <= args.idle_s <= 120:
@@ -758,8 +801,9 @@ def main():
         socket_name = profile.get("ready_socket", "")
         if socket_name and (socket_name in {".", ".."} or Path(socket_name).name != socket_name):
             parser.error("readiness socket must be a basename in the private runtime")
-    if "native" in spec and spec["native"]["launch"][1:] != ["--classic-lab"]:
-        parser.error("native arm must use exactly --classic-lab")
+    if any(is_native(role) and profile["launch"][1:] != ["--classic-lab"]
+           for role, profile in spec.items()):
+        parser.error("native arms must use exactly --classic-lab")
     bench.hosted_only()
     icd = Path(os.environ.get("VK_DRIVER_FILES", ""))
     if not icd.is_absolute() or not icd.is_file() or not icd.match("lvp_icd*.json"):
@@ -778,7 +822,11 @@ def main():
         stable_coverage=args.min_stable_coverage, stable_match=args.min_stable_match))
     rows = []
     for n in range(1, args.blocks+1):
-        for role in block_order(n) if not args.reference_only else ("gpui",):
+        if args.native_ab:
+            order = NATIVE_AB_ROLES if n % 2 else tuple(reversed(NATIVE_AB_ROLES))
+        else:
+            order = block_order(n) if not args.reference_only else ("gpui",)
+        for role in order:
             print(f"Classic block {n}/{args.blocks}: {role}", flush=True)
             try:
                 row = trial(args, role, n, spec[role])
@@ -793,7 +841,14 @@ def main():
     bench.write_json(args.out/"summary.json", summary(rows))
     verdict = []
     budget_failure = False
-    if not args.reference_only:
+    if args.native_ab:
+        verdict = visual_report(args.out, args.blocks, args.min_stable_match, args.min_stable_coverage,
+                                roles=NATIVE_AB_ROLES)
+        bench.write_json(args.out/"visual.json", verdict)
+        metrics = native_ab_metrics(rows, args.blocks, args.repeats)
+        bench.write_json(args.out/"native-ab.json", metrics)
+        budget_failure = not metrics["pass"]
+    elif not args.reference_only:
         verdict = visual_report(args.out, args.blocks, args.min_stable_match, args.min_stable_coverage)
         bench.write_json(args.out/"visual.json", verdict)
         budget = native_budget(rows, args.blocks, args.repeats)

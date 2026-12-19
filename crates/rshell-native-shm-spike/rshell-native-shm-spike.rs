@@ -28,6 +28,7 @@ mod classic_geometry;
 mod classic_icons;
 mod classic_menu_model;
 mod classic_menu_scene;
+mod classic_motion;
 mod classic_painter;
 mod classic_popup_model;
 mod classic_popup_timing;
