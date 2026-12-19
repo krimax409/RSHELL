@@ -1,0 +1,59 @@
+name: RSHELL All launcher probe
+on:
+  push:
+    branches: ["bench/residency/all-virtualization"]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_INCREMENTAL: "0"
+      BASE_SHA: dafbc3c27513a9fb25369c038fd1c8df444c4eb5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install build and headless deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev libwayland-dev \
+            libxkbcommon-dev libxcb1-dev libegl1 libvulkan1 mesa-vulkan-drivers \
+            vulkan-tools sway grim dbus-daemon fonts-dejavu-core
+      - name: Build exact base and candidate
+        run: |
+          set -eux
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          git worktree add --detach "$RUNNER_TEMP/rshell-all-base" "$BASE_SHA"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/rshell-all-target"
+          cargo build --locked --release --manifest-path "$RUNNER_TEMP/rshell-all-base/Cargo.toml" \
+            -p start-menu --bin start-menu
+          cp "$CARGO_TARGET_DIR/release/start-menu" "$RUNNER_TEMP/start-menu-base"
+          cargo build --locked --release -p start-menu --bin start-menu \
+            --example vpointer --example vkeyboard --example gridlines_tray
+          cargo test --locked --release -p start-menu --bin start-menu all_rows_
+      - name: Paired 240 and 1003 app launcher runs
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          mkdir -p .rshell-launcher
+          lscpu > .rshell-launcher/cpu.txt
+          export XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/rshell-vulkan.XXXXXX")"
+          vulkaninfo --summary > .rshell-launcher/vulkan.txt
+          printf 'base=%s\ncandidate=%s\n' "$BASE_SHA" "$GITHUB_SHA" > .rshell-launcher/shas.txt
+          target="$RUNNER_TEMP/rshell-all-target/release"
+          python3 -B scripts/bench_launcher_all.py --pairs 3 --out .rshell-launcher \
+            --base "$RUNNER_TEMP/start-menu-base" --candidate "$target/start-menu" \
+            --pointer "$target/examples/vpointer" --keyboard "$target/examples/vkeyboard" \
+            --tray "$target/examples/gridlines_tray"
+      - name: Save captures and sample data
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: launcher-all-paired
+          path: .rshell-launcher/
+          include-hidden-files: true
+          if-no-files-found: warn
