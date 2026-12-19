@@ -31,6 +31,7 @@ const HEIGHT: u32 = 40;
 const EDGE: u32 = 2;
 const DWELL: Duration = Duration::from_millis(80);
 const HIDE: Duration = Duration::from_millis(450);
+const FOCUS_LOSS_GRACE: Duration = Duration::from_millis(18);
 const START_END: f64 = 108.0;
 const SEARCH_END: f64 = 320.0;
 const ITEMS: [(&str, &str); 3] = [("SHOW", "show"), ("HIDE", "hide"), ("RELOAD", "reload")];
@@ -64,6 +65,7 @@ struct Ui {
     focused: bool,
     inside: bool,
     deadline: Option<Instant>,
+    focus_loss_deadline: Option<Instant>,
     x: f64,
     y: f64,
     query: String,
@@ -86,6 +88,46 @@ impl Ui {
     }
     fn schedule_hide(&mut self, now: Instant) {
         self.deadline = (self.visible && !self.editing && !self.inside).then_some(now + HIDE);
+    }
+    fn next_deadline(&self) -> Option<Instant> {
+        [self.deadline, self.focus_loss_deadline]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+    fn keyboard_enter(&mut self, now: Instant) -> bool {
+        if self.expire_focus_loss(now) {
+            return true;
+        }
+        let was_pending = self.focus_loss_deadline.take().is_some();
+        let gained = self.editing && update_if_changed(&mut self.focused, true);
+        // Keep the focused styling through a transient leave; no focus-only
+        // redraw is necessary when its matching enter comes in time.
+        gained && !was_pending
+    }
+    fn keyboard_leave(&mut self, now: Instant) {
+        self.focused = false;
+        if self.editing {
+            self.focus_loss_deadline
+                .get_or_insert(now + FOCUS_LOSS_GRACE);
+        }
+    }
+    fn expire_focus_loss(&mut self, now: Instant) -> bool {
+        if self
+            .focus_loss_deadline
+            .is_some_and(|deadline| deadline <= now)
+        {
+            self.end_edit(now);
+            true
+        } else {
+            false
+        }
+    }
+    fn end_edit(&mut self, now: Instant) {
+        self.editing = false;
+        self.focus_loss_deadline = None;
+        self.query.clear();
+        self.schedule_hide(now);
     }
     fn tick(&mut self, now: Instant) -> bool {
         if self.deadline.is_some_and(|deadline| deadline <= now) {
@@ -436,19 +478,16 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Bar {
                     monotonic_ns(),
                     st.ui.editing
                 ));
-                if st.ui.editing && update_if_changed(&mut st.ui.focused, true) {
-                    st.dirty = true;
-                }
+                st.dirty |= st.ui.keyboard_enter(Instant::now());
             }
             wl_keyboard::Event::Leave { surface, serial } if st.owns(&surface) => {
+                st.ui.keyboard_leave(Instant::now());
                 st.report(format_args!(
-                    "keyboard-leave serial={serial} t_ns={}",
-                    monotonic_ns()
+                    "keyboard-leave serial={serial} t_ns={} editing={} grace={}",
+                    monotonic_ns(),
+                    st.ui.editing,
+                    st.ui.focus_loss_deadline.is_some()
                 ));
-                st.ui.focused = false;
-                if st.ui.editing {
-                    st.end_edit();
-                }
             }
             wl_keyboard::Event::Key {
                 key,
@@ -518,9 +557,7 @@ impl Bar {
         }
     }
     fn end_edit(&mut self) {
-        self.ui.editing = false;
-        self.ui.query.clear();
-        self.ui.schedule_hide(Instant::now());
+        self.ui.end_edit(Instant::now());
         self.dirty = true;
     }
     fn draw(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
@@ -610,7 +647,7 @@ fn pixels(ui: &Ui, logical_width: u32, scale: u32) -> Vec<u8> {
         5,
         201,
         30,
-        if ui.editing && ui.focused {
+        if ui.editing && (ui.focused || ui.focus_loss_deadline.is_some()) {
             0x575174
         } else {
             0x343b47
@@ -829,11 +866,14 @@ fn run() -> Result<()> {
         if let Some(reason) = bar.failure.take() {
             return Err(reason.into());
         }
-        if bar.ui.tick(Instant::now()) {
+        let now = Instant::now();
+        if bar.ui.expire_focus_loss(now) {
+            bar.report(format_args!("search-focus-expired t_ns={}", monotonic_ns()));
             bar.dirty = true;
         }
+        bar.dirty |= bar.ui.tick(now);
         bar.draw(&qh)?;
-        poll_wayland(&conn, bar.ui.deadline)?;
+        poll_wayland(&conn, bar.ui.next_deadline())?;
     }
 }
 fn main() -> Result<()> {
@@ -859,6 +899,55 @@ mod tests {
         ui.leave(now + DWELL);
         assert_eq!(ui.click(), Hit::None);
         assert!(ui.tick(now + DWELL + HIDE));
+    }
+    #[test]
+    fn keyboard_leave_and_reenter_preserve_the_search_and_cancel_the_timer() {
+        let start = Instant::now();
+        let mut ui = Ui {
+            visible: true,
+            editing: true,
+            focused: true,
+            query: "R".into(),
+            ..Ui::default()
+        };
+        ui.keyboard_leave(start);
+        assert!(ui.editing);
+        assert!(!ui.focused);
+        assert_eq!(ui.next_deadline(), Some(start + FOCUS_LOSS_GRACE));
+        assert_eq!(ui.keyboard_mode(), layer::KeyboardInteractivity::Exclusive);
+        assert!(!ui.keyboard_enter(start + Duration::from_millis(1)));
+        assert!(ui.focused && ui.editing);
+        assert_eq!(ui.query, "R");
+        assert_eq!(ui.next_deadline(), None);
+        assert!(!ui.expire_focus_loss(start + FOCUS_LOSS_GRACE));
+    }
+
+    #[test]
+    fn sustained_keyboard_loss_exits_and_timer_never_extends_on_repeated_leave() {
+        let start = Instant::now();
+        let mut ui = Ui {
+            visible: true,
+            editing: true,
+            focused: true,
+            query: "R".into(),
+            ..Ui::default()
+        };
+        ui.keyboard_leave(start);
+        ui.keyboard_leave(start + Duration::from_millis(2));
+        let expires = start + FOCUS_LOSS_GRACE;
+        assert_eq!(ui.next_deadline(), Some(expires));
+        assert!(!ui.expire_focus_loss(expires - Duration::from_millis(1)));
+        // A late Enter, even before the poll callback runs, cannot resurrect.
+        assert!(ui.keyboard_enter(expires));
+        assert!(!ui.focused && !ui.editing);
+        assert!(ui.query.is_empty());
+        assert_eq!(ui.keyboard_mode(), layer::KeyboardInteractivity::None);
+        assert_eq!(ui.next_deadline(), Some(expires + HIDE));
+        assert!(ui.tick(expires + HIDE));
+        assert_eq!(ui.next_deadline(), None);
+        // Ordinary hidden keyboard loss never wakes an idle process.
+        ui.keyboard_leave(expires + HIDE);
+        assert_eq!(ui.next_deadline(), None);
     }
     #[test]
     fn selectable_dwell_preserves_strict_gate() {

@@ -78,3 +78,11 @@ receive exactly `a` before Search, `b` after selecting RELOAD, and `c`
 after cancelling a separate Search with Escape. Tests require the same
 Sway tree container to regain focus and actual compositor keyboard
 delivery: there is no scripted focus restoration or click on the terminal.
+
+While Search is active, a compositor keyboard leave may be immediately
+followed by enter on the same surface when a keyboard/keymap changes. A
+single 18 ms event-loop deadline permits the matching enter without
+discarding the query; actual sustained focus loss cancels Search. It is
+not a periodic timer, accepts no keys while unfocused, and does not
+delay explicit Enter/Escape teardown. The smoke distinguishes a transient
+leave from the actual leave after the keyboard mode is released.

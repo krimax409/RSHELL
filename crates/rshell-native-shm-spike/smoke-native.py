@@ -194,6 +194,17 @@ def probe(bin_dir, binaries, runtime, stack, count, dwell, diagnostics):
         commits = [line for _, line in trace[since:] if line.startswith("commit")]
         assert not commits, f"{label} had {len(commits)} extra commits: {commits[:4]}"
         return 0
+    def require_focus_release(since, after_ns, label):
+        def release():
+            pump()
+            commits = [line for _, line in trace[since:] if line.startswith("commit visible=true")
+                       and "keyboard=None" in line and timestamp(line) >= after_ns]
+            if not commits:
+                return None
+            disabled_ns = timestamp(commits[0])
+            return next((line for _,line in trace[since:] if line.startswith("keyboard-leave")
+                         and "editing=false grace=false" in line and timestamp(line) >= disabled_ns), None)
+        return wait(release, label=label)
     def timestamp(line):
         match = re.search(r" t_ns=(\d+)(?: |$)", line)
         if not match:
@@ -322,7 +333,12 @@ def probe(bin_dir, binaries, runtime, stack, count, dwell, diagnostics):
     assert "decoded=Letter('R')" in key and timestamp(key) >= timestamp(focus), key
     assert not select.select([action], [], [], 0.05)[0], "search delivered an extra IPC action"
     stage = "search-after-selection-focus-return"
-    wait(lambda: next_line("keyboard-leave", since), label="release exclusive focus after selection")
+    def submit_key():
+        pump()
+        return next((line for _, line in trace[since:] if line.startswith("key serial=")
+                     and "decoded=Submit " in line), None)
+    submit = wait(submit_key, label="real Return selects Search result")
+    require_focus_release(since, timestamp(submit), "release exclusive focus after selection, not the earlier keymap churn")
     require_foot_focus("same foot regained normal focus after selection", focus_id)
     type_terminal("b", b"ab", "real post-selection symbol reaches same foot")
     wayland_focus["after_selection_bytes"] = "ab"
@@ -355,7 +371,7 @@ def probe(bin_dir, binaries, runtime, stack, count, dwell, diagnostics):
     subprocess.run([tool("wtype"), "-k", "Escape"], env=env, check=True, timeout=2)
     _, escape = wait(lambda: next_line("key serial=", escape_since), label="Escape check: actual key")
     assert "decoded=Escape " in escape, escape
-    wait(lambda: next_line("keyboard-leave", escape_since), label="Escape check: focus released")
+    require_focus_release(escape_since, timestamp(escape), "Escape check: focus released after actual Escape")
     require_foot_focus("same foot regained normal focus after Escape", focus_id)
     type_terminal("c", b"abc", "real post-Escape symbol reaches same foot")
     assert not select.select([action], [], [], 0.05)[0], "Escape dispatched an IPC action"
