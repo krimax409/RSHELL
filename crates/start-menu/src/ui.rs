@@ -574,14 +574,6 @@ fn all_row_visible(row: Bounds<Pixels>, clip: Bounds<Pixels>) -> bool {
         && row.origin.x < clip.right() && row.right() > clip.origin.x
 }
 
-impl gpui::IntoElement for AllRow {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl gpui::Element for AllRow {
     type RequestLayoutState = ();
     type PrepaintState = Option<AnyElement>;
