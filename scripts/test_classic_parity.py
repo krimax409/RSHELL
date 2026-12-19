@@ -8,7 +8,7 @@ import unittest
 import bench_github
 import ui_lab
 
-from bench_classic_parity import anchored, block_order, correlate_presentation, first_menu_leaf, masks, native_budget, summary, visual_score
+from bench_classic_parity import anchored, block_order, correlate_presentation, first_menu_leaf, masks, native_budget, native_output_view, summary, visual_score
 
 
 class Parity(unittest.TestCase):
@@ -107,6 +107,16 @@ class Parity(unittest.TestCase):
             "classic-edge-presentation clock=monotonic enter_ns=208 present_ns=264 flags=Vsync"]))
         self.assertEqual(row["events"][0]["bar"]["present_ns"], 95)
         self.assertNotIn("present_ns", row["events"][1]["bar"])
+
+    def test_secondary_scene_proof_ignores_first_output_and_stale_frames(self):
+        trace = "\n".join([
+            "classic-bar output=HEADLESS-1 visible=true t_ns=72 workspace=100 tasks=0",
+            "classic-bar output=HEADLESS-2 visible=false t_ns=74 workspace=99 tasks=28",
+            "classic-bar output=HEADLESS-2 visible=true t_ns=70 workspace=100 tasks=0",
+            "classic-bar output=HEADLESS-2 visible=true t_ns=82 workspace=99 tasks=28"])
+        self.assertIsNone(native_output_view(trace, "HEADLESS-2", 71, 81))
+        self.assertEqual(native_output_view(trace, "HEADLESS-2", 71, 84),
+                         {"workspace": 99, "tasks": 28, "submitted_ns": 82})
 
     def test_summary_distinguishes_miss_and_upper_bound(self):
         res = summary([{"role": "gpui", "events": [

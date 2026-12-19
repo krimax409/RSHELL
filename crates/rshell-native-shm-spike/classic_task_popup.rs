@@ -56,6 +56,31 @@ fn launcher(catalog: &Catalog, class: &str) -> Option<usize> {
                 id.ends_with(&format!(".{lower}")) || lower.ends_with(&format!(".{id}"))
             })
         })
+        .or_else(|| {
+            catalog.entries().iter().position(|a| {
+                a.exec
+                    .first()
+                    .and_then(|e| std::path::Path::new(e).file_name())
+                    .is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(class))
+            })
+        })
+        .or_else(|| {
+            catalog
+                .entries()
+                .iter()
+                .position(|a| a.name.eq_ignore_ascii_case(class))
+        })
+}
+
+pub(crate) fn launcher_for_window(
+    catalog: &Catalog,
+    snap: &hypr::Snapshot,
+    address: &str,
+) -> Option<usize> {
+    launcher(
+        catalog,
+        class(snap.clients.iter().find(|c| c.address == address)?),
+    )
 }
 impl TaskPopup {
     pub fn drawer(catalog: &Catalog, snap: &hypr::Snapshot, addresses: &[String]) -> Option<Self> {

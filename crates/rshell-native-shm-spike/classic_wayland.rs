@@ -3,7 +3,7 @@
 use crate::{
     Result,
     classic_bar_data::{BarAction, BarSettings, Clock},
-    classic_bar_popup_scene::{self, PopupMenu},
+    classic_bar_popup_scene::{self, PopupEntry, PopupGlyph, PopupItem, PopupMenu},
     classic_bar_scene::{self, BarFrame, BarHit, TrayCell},
     classic_endpoint::Endpoint,
     classic_geometry::{BAR_HEIGHT, Canvas, HOT_EDGE, MenuPlacement, Rect},
@@ -14,7 +14,7 @@ use crate::{
     classic_popup_model::{self, PopupAction, PopupModel},
     classic_popup_transport::{AnchorRect, LogicalSize, Popup, PopupId},
     classic_power::{PowerChoice, PowerView, external_panel},
-    classic_task_popup::{TaskAction, TaskPopup},
+    classic_task_popup::{TaskAction, TaskPopup, launcher_for_window},
     classic_tray::{ClassicTray, TrayMenuReply, TrayRequest, TrayTarget},
     live_native::Command,
     monotonic_ns, read_keymap,
@@ -186,11 +186,78 @@ impl Menu {
 enum BarPopupAction {
     Task(TaskAction),
     Tray(PopupAction),
+    Settings(SettingsAction),
+}
+
+#[derive(Clone, Copy)]
+enum SettingsAction {
+    Autohide,
+    Seconds,
+    Layout,
+    Panel,
+    Notifications,
+}
+struct SettingsPopup {
+    autohide: bool,
+    seconds: bool,
+}
+impl SettingsPopup {
+    fn with_menu<R>(&self, render: impl FnOnce(&PopupMenu<'_, SettingsAction>) -> R) -> R {
+        let entry = |label, glyph, check, primary| {
+            PopupEntry::Item(PopupItem {
+                label,
+                glyph,
+                check,
+                enabled: true,
+                submenu: false,
+                primary: Some(primary),
+                secondary: None,
+            })
+        };
+        render(&PopupMenu {
+            title: "Taskbar",
+            tag: "RSHELL",
+            entries: &[
+                entry(
+                    "Auto-hide the taskbar",
+                    PopupGlyph::None,
+                    Some(self.autohide),
+                    &SettingsAction::Autohide,
+                ),
+                entry(
+                    "Seconds on the clock",
+                    PopupGlyph::None,
+                    Some(self.seconds),
+                    &SettingsAction::Seconds,
+                ),
+                PopupEntry::Separator,
+                entry(
+                    "Next keyboard layout",
+                    PopupGlyph::None,
+                    None,
+                    &SettingsAction::Layout,
+                ),
+                entry(
+                    "Control center",
+                    PopupGlyph::Svg(crate::asset_glyphs::BAR_PANEL),
+                    None,
+                    &SettingsAction::Panel,
+                ),
+                entry(
+                    "Notifications",
+                    PopupGlyph::Svg(crate::asset_glyphs::BAR_BELL),
+                    None,
+                    &SettingsAction::Notifications,
+                ),
+            ],
+        })
+    }
 }
 
 enum PopupView {
     Tasks(TaskPopup),
     Tray(PopupModel),
+    Settings(SettingsPopup),
     Context {
         model: PopupModel,
         request: TrayRequest,
@@ -203,6 +270,7 @@ impl PopupView {
     fn size(&self) -> (u32, u32) {
         match self {
             Self::Tasks(m) => m.with_menu(classic_bar_popup_scene::preferred_size),
+            Self::Settings(m) => m.with_menu(classic_bar_popup_scene::preferred_size),
             Self::Tray(m) | Self::Context { model: m, .. } => {
                 m.with_menu(classic_bar_popup_scene::preferred_size)
             }
@@ -683,7 +751,14 @@ impl Classic {
             Action::None => {}
             Action::Close => self.close_menu(),
             Action::Launch(i) => match self.catalog.launch_index(i) {
-                Ok(true) => self.close_menu(),
+                Ok(true) => {
+                    if self.lab
+                        && let Some(entry) = self.catalog.entries().get(i)
+                    {
+                        println!("classic-launch app={} t_ns={}", entry.id, monotonic_ns());
+                    }
+                    self.close_menu();
+                }
                 Ok(false) => {}
                 Err(err) => eprintln!("Classic launcher did not run the selected app: {err}"),
             },
@@ -1066,6 +1141,36 @@ impl Classic {
                     }
                 }
             }
+            Some(BarPopupAction::Settings(action)) => {
+                self.close_popup();
+                // Trial settings are session-local, not written to the GPUI config.
+                match action {
+                    SettingsAction::Autohide => {
+                        self.settings.autohide = !self.settings.autohide;
+                        let zone = if self.settings.autohide {
+                            0
+                        } else {
+                            BAR_HEIGHT as i32
+                        };
+                        for o in self.outputs.values_mut() {
+                            o.layer.role.set_exclusive_zone(zone);
+                            o.layer.surface.commit();
+                            o.dirty = true;
+                        }
+                    }
+                    SettingsAction::Seconds => {
+                        self.settings.seconds = !self.settings.seconds;
+                        self.clock = None;
+                    }
+                    SettingsAction::Layout => {
+                        let _ = self.data.action(BarAction::NextLayout);
+                    }
+                    SettingsAction::Panel if !self.lab => external_panel("home"),
+                    SettingsAction::Notifications if !self.lab => external_panel("notifications"),
+                    _ => {}
+                }
+                self.changed = true;
+            }
             Some(BarPopupAction::Task(action)) => {
                 self.close_popup();
                 match action {
@@ -1118,7 +1223,18 @@ impl Classic {
                     self.show_popup(id, anchor, PopupView::Tasks(model), qh);
                 }
             }
-            _ => self.close_popup(),
+            _ => {
+                self.close_popup();
+                self.show_popup(
+                    id,
+                    Rect::new(x.max(0.) as f32, 0., 1., 1.),
+                    PopupView::Settings(SettingsPopup {
+                        autohide: self.settings.autohide,
+                        seconds: self.settings.seconds,
+                    }),
+                    qh,
+                );
+            }
         }
     }
 
@@ -1175,6 +1291,17 @@ impl Classic {
                     &mut p.scroll,
                     p.hover,
                     BarPopupAction::Task,
+                )
+            }),
+            PopupView::Settings(model) => model.with_menu(|menu| {
+                paint(
+                    menu,
+                    &mut canvas,
+                    &mut self.painter,
+                    bounds,
+                    &mut p.scroll,
+                    p.hover,
+                    BarPopupAction::Settings,
                 )
             }),
             PopupView::Tray(model) | PopupView::Context { model, .. } => model.with_menu(|menu| {
@@ -1510,11 +1637,13 @@ impl Classic {
                 o.integer_scale,
             );
             if self.lab {
+                let stamp = monotonic_ns();
+                let (workspace, tasks) = source.output_info(&o.name).map_or((-1, 0), |out| {
+                    (out.monitor.active_workspace.id, out.tasks(&source).count())
+                });
                 println!(
-                    "classic-bar output={} visible={} t_ns={}",
-                    o.name,
-                    o.visibility.shown,
-                    monotonic_ns()
+                    "classic-bar output={} visible={} t_ns={stamp} workspace={workspace} tasks={tasks}",
+                    o.name, o.visibility.shown,
                 );
             }
             o.dirty = false;
@@ -2187,6 +2316,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
                 ..
             } => {
                 if let Some((SurfaceId::Bar(i), x, y)) = st.pointer_at {
+                    if let Some((_, BarHit::Task(address))) = st.bar_hit(i, x, y) {
+                        let source = st.data.snapshot();
+                        if let Some(entry) =
+                            launcher_for_window(&st.catalog, &source.hypr, &address)
+                        {
+                            st.action(Action::Launch(entry));
+                        }
+                        return;
+                    }
                     let coords = st.output_point(i, x, y);
                     let target = st
                         .outputs

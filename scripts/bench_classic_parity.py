@@ -337,6 +337,18 @@ def tray_menu_action(lab, pointer, move, x, y, scale, bar):
 ABORTED_EDGE = re.compile(r"^classic-dwell-abort enter_ns=(\d+) leave_ns=(\d+)$", re.M)
 
 
+CLASSIC_VIEW = re.compile(r"^classic-bar output=(\S+) visible=true t_ns=(\d+) workspace=(-?\d+) tasks=(\d+)$", re.M)
+
+
+def native_output_view(trace, name, request, seen):
+    matches = [(int(t), int(w), int(n)) for output, t, w, n in CLASSIC_VIEW.findall(trace)
+               if output == name and request <= int(t) <= seen]
+    if matches:
+        stamp, workspace, tasks = min(matches)
+        return {"submitted_ns": stamp, "workspace": workspace, "tasks": tasks}
+    return None
+
+
 def short_edge_check(lab, move, edge, away, bar, start_in, native):
     """Real pointer visits below dwell, followed by observation inside the hide deadline."""
     attempts = []
@@ -415,7 +427,7 @@ def trial(args, arm, n, cfg):
 
     with bench.daemon_group() as (group, membership), open_lab(
         cfg["launch"][0], size=(W, H), fixture="bar-worst", pointer=args.pointer,
-        keyboard=args.keyboard, tray=args.tray, tray_count=8, extra_apps=24,
+        keyboard=args.keyboard, tray=args.tray, tray_count=8, extra_apps=args.extra_apps,
         defer_daemon=True, artifacts=destination, prepare_fixture=outputs_fixture,
         output_scale=args.scale, second_output=args.outputs == 2,
         bar={"autohide": True, "seconds": False}, menu={"scale": 1.0},
@@ -449,6 +461,20 @@ def trial(args, arm, n, cfg):
         away, edge = (x + 25, y + 20), (x + W//2, y + H-1)
         hotkey(lab, expand(cfg["toggle"], lab))
         result.update(outputs=active, boot=start_marks)
+        expected_view = None
+        if args.outputs > 1:
+            # Independently record what the real Wayland globals advertise. A
+            # fixed GPUI source may resolve wl_output geometry differently from
+            # the compositor's logical topology; do not normalize it to pass.
+            wayland = lab.run("wayland-info", capture_output=True, text=True).stdout
+            (lab.directory / "wayland-outputs.log").write_text(wayland)
+            mock = json.loads((lab.directory / "hypr.json").read_text())
+            mon = next(m for m in mock["monitors"] if m["name"] == output["name"])
+            expected = mon["activeWorkspace"]["id"]
+            expected_view = {"workspace": expected, "tasks": sum(
+                c.get("monitor") == mon["id"] and c.get("workspace", {}).get("id") == expected
+                for c in mock["clients"])}
+            result["target_view"] = {"output": output["name"], "expected": expected_view}
 
         def start_in(rows):
             try:
@@ -482,6 +508,13 @@ def trial(args, arm, n, cfg):
         click_at = x + sx, y + sy
         result["start_at"] = click_at
         state_artifacts(lab, "bar", whole)
+        if arm == "native" and expected_view is not None:
+            trace = (lab.directory / "daemon.log").read_text(errors="replace")
+            actual = native_output_view(trace, output["name"], requested, first[0]["capture_end_ns"])
+            result["target_view"]["observed"] = actual
+            bench.write_json(destination / "partial.json", result)
+            if actual is None or any(actual[key] != value for key, value in expected_view.items()):
+                raise RuntimeError("actual native edge uses the wrong output's workspace or task list")
         result["visible_sample"] = bench_proc.sample(group, exe.pid)
         move(*click_at)
         pointer_command(pointer, ("click", "left"))
@@ -561,6 +594,22 @@ def trial(args, arm, n, cfg):
             result["sni_menu"] = tray_menu_action(lab, pointer, move, x, y, args.scale, region["bar"])
             hidden()
             bench.write_json(destination / "partial.json", result)
+        # One untimed real launcher action after timing and initial screenshots.
+        # The approved fixture's only command is the literal harmless /bin/true.
+        lab.run(*expand(cfg["toggle"], lab))
+        observed(lab, region["menu-badge"], paper)
+        bench_input.key(lab, text="telegram")
+        observed(lab, region["field"], full_query)
+        observed(lab, region["result"], green)
+        bench_input.key(lab, keys=["Enter"])
+        observed(lab, region["menu-badge"], lambda px: not paper(px))
+        if arm == "native":
+            proof = lambda: "classic-launch app=sample-telegram " in (lab.directory / "daemon.log").read_text(errors="replace")
+        else:
+            record = lab.directory / "state/rshell/start-menu.json"
+            proof = lambda: "sample-telegram" in json.loads(record.read_text()).get("recent", [])
+        lab.wait("selected harmless launcher action", proof, timeout=2)
+        result["launcher_action"] = {"app": "sample-telegram", "menu_closed": True}
         # Do not let a cold hidden sample stand in for residency after fonts,
         # launcher, application icons and real SNI state were touched.
         result["warm_hidden"] = settled_hidden()
@@ -672,6 +721,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("config", "pointer", "keyboard", "tray", "out"):
         parser.add_argument("--"+key, type=lambda s: Path(s).resolve(), required=True)
+    parser.add_argument("--extra-apps", type=int, choices=(24, 240), default=24)
     parser.add_argument("--blocks", type=int, default=2, choices=range(1, 21))
     parser.add_argument("--repeats", type=int, default=3, choices=range(1, 17))
     parser.add_argument("--scale", type=float, choices=(1., 1.25), default=1.)
@@ -720,6 +770,7 @@ def main():
     bench.write_json(args.out / "metadata.json", dict(
         machine=bench.machine_info(args), hashes=hashes, config=spec, anchors=BASE_REGIONS,
         topology=[args.outputs, args.target_output, args.scale], key_at_ms=args.key_at_ms,
+        fixture_catalog_entries=3 + args.extra_apps,
         meaning="real seat, edge FIFO submission includes all dwell, readback upper bound; not actual listener timestamp or scanout",
         memory="dedicated app cgroup sampled PSS/RSS; excludes compositor, observer, input and fixture services",
         stable_coverage=args.min_stable_coverage, stable_match=args.min_stable_match))

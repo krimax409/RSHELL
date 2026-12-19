@@ -28,11 +28,13 @@ share a pass.
 
 Current scope: visible Classic-style controls and launcher, workspace/task
 focus, layout cycling, the normal catalog and configured pins, Unicode
-search/navigation, folder selection, launcher actions, SNI left/middle activation, and pointer-operated context
-and overflow menus. Tray Hide/Show is trial-local; the live config is not
-rewritten. A D-Bus reply cannot borrow a Wayland grab serial from a different
-surface or an old input event, so the first context path is pointer-only. Open/action confirmations are local to the authenticated
-session; the CI lane cannot invoke desktop power/control commands.
+search/navigation, folder selection, launcher actions, SNI left/middle
+activation, and pointer-operated context and overflow menus. Tray Hide/Show
+and taskbar option changes are trial-local. A D-Bus reply cannot borrow a
+Wayland grab serial from a different surface or an old input event, so the
+first context path is pointer-only. Open/action confirmations are local to
+the authenticated session; the CI lane cannot invoke desktop power/control
+commands.
 An opt-in Classic launch reads existing state without recovery or mutation;
 pin changes and launch history are session-local at this checkpoint.
 Do not claim complete Classic parity: context/overflow keyboard grabbing and
@@ -48,3 +50,6 @@ PSS/RSS. An archived reference is not same-run comparison evidence. The
 target remains 20 MiB settled hidden tree PSS and p95 below 100 ms including
 the genuine 80 ms dwell; a missing or red visual/input/latency check is not
 a passing result.
+
+See the [same-VM checkpoints](../benchmarks/native-classic-first-cross.md)
+for original frames, input receipts and measured timing/footprint.

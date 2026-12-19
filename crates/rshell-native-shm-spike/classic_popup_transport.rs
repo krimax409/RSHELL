@@ -135,8 +135,10 @@ impl Popup {
         positioner.set_anchor_rect(anchor.x, anchor.y, anchor.width, anchor.height);
         positioner.set_anchor(xdg_positioner::Anchor::Top);
         positioner.set_gravity(xdg_positioner::Gravity::Top);
+        positioner.set_offset(0, -6); // Stock Classic root menu gap.
         positioner.set_constraint_adjustment(
             xdg_positioner::ConstraintAdjustment::SlideX
+                | xdg_positioner::ConstraintAdjustment::FlipX
                 | xdg_positioner::ConstraintAdjustment::FlipY
                 | xdg_positioner::ConstraintAdjustment::SlideY
                 | xdg_positioner::ConstraintAdjustment::ResizeY,

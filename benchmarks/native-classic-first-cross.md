@@ -2,6 +2,7 @@
 
 [Actions 50499788038](https://github.com/krimax409/RSHELL/actions/runs/50499788038) · [original PNGs, trial JSON and traces](https://github.com/krimax409/RSHELL/actions/runs/50499788038/artifacts/17315355823). ZIP SHA-256 `0e196c30adbb19217b916e0a012233f8337a47866008f77a89cc289b6460c8a0`.
 
+Compact machine-readable summaries (without logs or local paths): [native-classic-first-cross.json](native-classic-first-cross.json).
 - GPUI control: `feeafd019bc9b507330a2e090539d1963498ab3d`.
 - Native Classic: `b994b2fd29d27a2df5d36f12a77ed0441e946d07`; this predates the new pointer context menus and the visual corrections based on these pictures.
 - One hosted Ubuntu 24.04.5 VM, four Intel Xeon 6975P-C virtual CPUs, Sway/Pixman, GPUI Mesa/Lavapipe, native wl_shm. No physical GPU, VRAM or hardware scanout measurement. Both arms have the same guarded lab records, icons, UI dimensions, autohide and Wayland input. Four pairs, alternating within the job, with five repetitions per lane per arm and scale; smaller secondary/early-key lanes are called out below.
@@ -56,3 +57,68 @@ RGB gate red instead of calling recognisable styling complete parity. The
 artifact contains raw `block-001/{gpui,native}/pair-{bar,home,search}-0.png`
 for each scale. These are private fixture inputs and actual compositor
 captures, not images of a user's desktop or reconstructed pixels.
+
+## Follow-up: confirmed compositor frames and an actual tray action
+
+`3edcef2b884adb17e20cc92259fe8ebd2d5e16bf` on the same VM as its own
+`feeafd0` control, [Actions 50500609878](https://github.com/krimax409/RSHELL/actions/runs/50500609878)
+and [raw artifact 17314924801](https://github.com/krimax409/RSHELL/actions/runs/50500609878/artifacts/17314924801):
+
+| Native edge lane | Actual Wayland enter → matching presentation p50 / p95 | Observer motion request → matching presentation p50 / p95 |
+| --- | ---: | ---: |
+| 100%, 20 | 94.90 / **96.41 ms** | 95.11 / **96.83 ms** |
+| 125%, 20 | 81.63 / **82.07 ms** | 81.95 / **82.48 ms** |
+| 125% second output, 2 | 81.96 / **82.28 ms** | 82.22 / **82.52 ms** |
+
+Every row above had the real compositor frame timestamp, cross-checked
+against a screenshot and the same interaction; no fallback samples are
+hidden in the percentiles. All native first-input attempts passed in the
+paired run, including the 100% forced 33 ms lane. For actual private SNI
+right-clicks, the candidate and the control each passed 3/3 tests: create
+one DBusMenu, paint it, select valid leaf id 1 and close, with one each of
+GetLayout, opened, clicked and closed. Disabled and submenu items appear
+in the original popup PNG; interacting with a disabled item or opening
+its submenu was not measured by this first-leaf test.
+
+The secondary-picture bar percentages are not pure style comparisons:
+the fixture assigns workspace 99 and its windows to HEADLESS-2. The
+native layer bound to HEADLESS-2 renders that workspace, but the stock
+bar captured on the same output shows workspace 100 and no windows.
+Keep both raw pictures and the red strict result. The subsequent workflow
+records the raw `wl_output` geometry and verifies the native bar's
+rendered scene against the output-specific fixture ownership.
+
+`6e70a823a76fcb10f8bba3aa79dfaf9e7eddff85` introduced post-interaction
+hidden sampling. The [verified early 100% artifact](https://github.com/krimax409/RSHELL/actions/runs/50501455582/artifacts/17315880312)
+confirms after opening, entering queries, using the tray and hiding again:
+warmed whole-tree PSS **159.40 → 8.86 MiB** and RSS **165.51 → 11.29 MiB**
+(4 alternating pairs; worst native warmed PSS 8.87 MiB). Edge-enter to
+verified compositor presentation p95 was **96.97 ms**; observer request to
+presentation was **97.19 ms** in 20/20 native cases. All ordinary input
+attempts passed on both arms here. These are software-CI results, not
+physical RTX timings, and the published early job artifact still has a
+red visual parity result. The next visual alignment candidate changes
+the painted geometry and must earn its own equivalent evidence.
+
+## Warm and aligned checkpoint update
+
+The [complete 6e70a82 artifact](https://github.com/krimax409/RSHELL/actions/runs/50501455582/artifacts/17316180454)
+adds 125% single-output warmed PSS **161.91 → 9.77 MiB** and p95 real
+enter-to-verified-frame **82.89 ms** (n=20), and the secondary 125% output
+warmed PSS **164.70 → 9.86 MiB** and **84.65 ms** (n=2). All 39 measured
+short native edge visits (~20–35 ms) remained hidden. Context leaf and
+ordinary first input also passed. All timings here are from the same
+EPYC 9V45 / Sway job as the corresponding control and are not monitor
+scanout measurements.
+
+The [first paired image artifact for aligned 63b7e9e](https://github.com/krimax409/RSHELL/actions/runs/50502276950/artifacts/17315612086)
+shows 93.65% stable RGB agreement on the first 100% bar pair, 96.26% on
+home and 98.92% on search (same fixed crops); the older first pair was
+88.69%, 95.44%, and 98.60%. This checkpoint fixed the center's unequal
+stock padding, header and footer positions, and date tracking. It is not
+a pixel-perfect match: rounding, text rasterization and smaller elements
+still differ. With those visual corrections, the same-run 100% warmed
+native PSS p50 is **8.84 MiB** and the p95 actual enter-to-presentation is
+**82.02 ms** (n=20). This is a different EPYC 9V74 runner from the previous
+checkpoint; only the GPUI/native pairs within each run are official
+performance comparisons.
