@@ -1,0 +1,124 @@
+name: RSHELL residency diagnostics
+on:
+  push:
+    # The full release experiment needs deliberate opt-in; ordinary review
+    # updates keep their regular Rust/Wayland checks without restarting it.
+    branches: ["bench/residency/official/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rshell-residency-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  full:
+    uses: ./.github/workflows/benchmark.yml
+    with:
+      baseline_sha: f81c93082b6b4a707af7c4dfcac6ca838013cccb
+
+  preview-resize:
+    name: 4K preview resize, CPU and peak memory
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: System build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev libwayland-dev \
+            libxkbcommon-dev libxcb1-dev libegl1 libvulkan1
+      - name: Build the release probe and verify reference pixels
+        run: |
+          cargo build --locked --release -p start-menu --example preview_resize_probe
+          python3 -B scripts/bench_preview_resize.py --bin target/release/examples/preview_resize_probe \
+            --out .rshell-resize --pairs 12
+      - name: Save synthetic preview resize measurements
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: preview-resize-${{ github.run_attempt }}
+          path: .rshell-resize/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 30
+
+  residency:
+    name: "${{ matrix.scenario }} / ${{ matrix.bucket }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [visible-bar, hidden-autohide, fresh-no-bar, closed-no-bar]
+        bucket: [short, long]
+    env:
+      CARGO_INCREMENTAL: "0"
+      BASE_SHA: f81c93082b6b4a707af7c4dfcac6ca838013cccb
+      SCENARIO: ${{ matrix.scenario }}
+      PAUSE_BUCKET: ${{ matrix.bucket }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: System build and headless dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev libwayland-dev \
+            libxkbcommon-dev libxcb1-dev libegl1 libvulkan1 mesa-vulkan-drivers \
+            vulkan-tools sway grim dbus-daemon fonts-dejavu-core
+      - name: Verify the accounting harness and prepare the pinned base
+        run: |
+          python3 -B scripts/test_bench_residency.py
+          python3 -B scripts/bench_github.py --preflight
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$BASE_SHA" != "$GITHUB_SHA"
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$BASE_SHA"
+          git worktree add --detach "$RUNNER_TEMP/rshell-residency-base" "$BASE_SHA"
+      - name: Build both release binaries before timing
+        run: |
+          cargo build --locked --release --manifest-path "$RUNNER_TEMP/rshell-residency-base/Cargo.toml" \
+            --target-dir "$RUNNER_TEMP/rshell-base-target" -p start-menu --bin start-menu
+          cargo build --locked --release --target-dir "$RUNNER_TEMP/rshell-candidate-target" \
+            -p start-menu --bin start-menu
+          cargo build --locked --release --target-dir "$RUNNER_TEMP/rshell-candidate-target" \
+            -p start-menu --example vpointer --example vkeyboard --example gridlines_tray
+      - name: Measure alternating residency pairs on this VM
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          export XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/rshell-vulkan.XXXXXX")"
+          trap 'rmdir "$XDG_RUNTIME_DIR" 2>/dev/null || true' EXIT
+          helpers="$RUNNER_TEMP/rshell-candidate-target/release/examples"
+          if [[ "$PAUSE_BUCKET" == short ]]; then
+            schedule=(1:8 10:8)
+          else
+            schedule=(60:4 300:2)
+          fi
+          mkdir -p .rshell-residency
+          for cell in "${schedule[@]}"; do
+            python3 -B scripts/bench_residency.py --scenario "$SCENARIO" \
+              --pause "${cell%:*}" --pairs "${cell##*:}" \
+              --base "$RUNNER_TEMP/rshell-base-target/release/start-menu" --base-sha "$BASE_SHA" \
+              --candidate "$RUNNER_TEMP/rshell-candidate-target/release/start-menu" --candidate-sha "$GITHUB_SHA" \
+              --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --tray "$helpers/gridlines_tray" \
+              --out ".rshell-residency/${cell%:*}s"
+          done
+      - name: Save per-cell measurements and frames
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: residency-${{ matrix.scenario }}-${{ matrix.bucket }}-${{ github.run_attempt }}
+          path: .rshell-residency/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 30

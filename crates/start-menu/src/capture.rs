@@ -23,8 +23,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::channel::{mpsc, oneshot};
-use image::imageops::FilterType;
-use image::{ImageBuffer, Rgba};
+mod resample;
+
+use resample::Filter;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_buffer, wl_registry, wl_shm, wl_shm_pool};
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop, event_created_child};
@@ -644,7 +645,7 @@ impl Ctx {
         }
         let result = thumbnail_with_filter(
             session.width, session.height, buffer.bytes(), buffer.format, request.max,
-            FilterType::Lanczos3,
+            Filter::Lanczos3,
         )
         .ok_or_else(|| "cannot scale captured frame".into());
         drop(buffer);
@@ -813,7 +814,7 @@ fn thumbnail_from_bgra(
     format: u32,
     max: (u32, u32),
 ) -> Option<Thumbnail> {
-    thumbnail_with_filter(width, height, bytes, format, max, FilterType::Triangle)
+    thumbnail_with_filter(width, height, bytes, format, max, Filter::Triangle)
 }
 
 fn thumbnail_with_filter(
@@ -822,7 +823,7 @@ fn thumbnail_with_filter(
     bytes: &[u8],
     format: u32,
     max: (u32, u32),
-    filter: FilterType,
+    filter: Filter,
 ) -> Option<Thumbnail> {
     let (_, expected) = checked_buffer_size(width, height).ok()?;
     if max.0 == 0 || max.1 == 0 {
@@ -840,8 +841,7 @@ fn thumbnail_with_filter(
         // resize only samples channels; their order is immaterial. Keep Wayland's
         // premultiplied samples while filtering to avoid dark transparent edges,
         // then straighten only the small output, not the entire capture.
-        let image = ImageBuffer::<Rgba<u8>, _>::from_raw(width, height, source)?;
-        image::imageops::resize(&image, out_width, out_height, filter).into_raw()
+        resample::resize(source, width, height, out_width, out_height, filter)?
     };
     for pixel in bgra.as_chunks_mut::<4>().0 {
         straighten_pixel(pixel, format);
