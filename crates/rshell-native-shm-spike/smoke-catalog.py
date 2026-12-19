@@ -95,7 +95,46 @@ def run(tools, binaries, runtime, stack, diagnostics, output_percent, repeats, e
     diagnostics["output"] = {"sway_scale": observed["scale"], "logical_rect": observed["rect"],
                              "physical_mode": observed["current_mode"],
                              "true_fractional_client_viewport": False}
-    launch("background", [tool("swaybg"), "-c", "#214263"])
+    background, background_log = launch("background", [tool("swaybg"), "-c", "#214263"])
+
+    def capture(geometry=None):
+        args = [tool("grim")]
+        if geometry:
+            args += ["-g", geometry]
+        return subprocess.check_output(args + ["-"], env=env, stderr=subprocess.PIPE, timeout=2)
+
+    def capture_failure(path):
+        diagnostics["sway_log"] = os.pread(sway_log.fileno(), 65536, 0).decode(errors="replace")
+        diagnostics["background_log"] = os.pread(background_log.fileno(), 65536, 0).decode(errors="replace")
+        diagnostics["background_status"] = background.poll()
+        data = capture()
+        path.write_bytes(data)
+        diagnostics["failure_png"] = {"bytes": len(data), "name": path.name}
+
+    diagnostics["_capture_failure"] = capture_failure
+
+    def image(geometry):
+        return Image.open(io.BytesIO(capture(geometry))).convert("RGB")
+
+    def color(expected, geometry="8,447 8x8"):
+        if background.poll() is not None:
+            raise RuntimeError("private swaybg exited before a calibrated frame")
+        crop = image(geometry)
+        if crop.width < 4 or crop.height < 4:
+            raise RuntimeError(f"capture {geometry}: expected a valid interior, got {crop.size}")
+        cx, cy = crop.width // 2, crop.height // 2
+        center = [crop.getpixel((x, y)) for y in (cy - 1, cy) for x in (cx - 1, cx)]
+        diagnostics.setdefault("color_probes", {})[geometry] = {
+            "size_px": crop.size, "center_rgb": center,
+            "palette_size": len(set(crop.getdata())), "expected_rgb": expected,
+        }
+        return all(pixel == expected for pixel in center)
+
+    # Calibrate both a control patch and the future bar patch before the app is
+    # mapped. Keep exact RGB; avoid the fractional geometry rounding of 1×1.
+    control = "8,412 8x8"
+    wait(lambda: color(BACKGROUND, control) and color(BACKGROUND),
+         "calibrated swaybg before mapping the native surface")
     pipe = runtime / "pointer.pipe"
     os.mkfifo(pipe, 0o600)
     launch("pointer", [str(binaries / "examples/vpointer"), str(pipe), "640", "480"])
@@ -124,13 +163,6 @@ def run(tools, binaries, runtime, stack, diagnostics, output_percent, repeats, e
     def line(starts, since=0):
         return next((text for text in log()[since:].splitlines() if text.startswith(starts)), None)
 
-    def image(geometry):
-        data = subprocess.check_output([tool("grim"), "-g", geometry, "-"], env=env, timeout=2)
-        return Image.open(io.BytesIO(data)).convert("RGB")
-
-    def color(expected):
-        return image("8,447 1x1").getpixel((0, 0)) == expected
-
     def result_frame():
         return image("333,451 150x16").tobytes()
 
@@ -152,10 +184,22 @@ def run(tools, binaries, runtime, stack, diagnostics, output_percent, repeats, e
         path = runtime / "launched"
         return path.read_text().splitlines() if path.is_file() else []
 
-    def timeline(tag, expected_prompt):
-        entry = wait(lambda: line("keyboard-enter", tag), expected_prompt)
-        assert "editing=true" in entry, entry
-        return entry
+    def timeline(tag, trigger, expected_prompt):
+        anchor = timestamp(trigger)
+        record = {"trigger": trigger, "anchor_ns": anchor, "path": expected_prompt,
+                  "idle_keyboard_enters": [], "pre_intent_active_enters": []}
+        diagnostics.setdefault("keyboard_focus_transfers", []).append(record)
+
+        def post_intent_enter():
+            entries = [event for event in log()[tag:].splitlines() if event.startswith("keyboard-enter ")]
+            record["idle_keyboard_enters"] = [event for event in entries if "editing=false" in event.split()]
+            record["pre_intent_active_enters"] = [event for event in entries
+                                                  if "editing=true" in event.split() and timestamp(event) < anchor]
+            return next((event for event in entries if "editing=true" in event.split()
+                         and timestamp(event) >= anchor), None)
+
+        record["accepted"] = wait(post_intent_enter, expected_prompt)
+        return record["accepted"]
 
     def idle_effort(pid):
         proc = pathlib.Path(f"/proc/{pid}")
@@ -190,7 +234,7 @@ def run(tools, binaries, runtime, stack, diagnostics, output_percent, repeats, e
     f10_req = time.monotonic_ns()
     type_key("-k", "F10")
     f10 = wait(lambda: line("hotkey-intent", tag), "actual F10 binder private datagram")
-    first = timeline(tag, "F10 gets real keyboard focus")
+    first = timeline(tag, f10, "F10 gets real keyboard focus")
     f10_seen = wait(visible_at, "F10 visible pixels")
     writer = result_frame()
     diagnostics["editing_kib"] = metrics(bar.pid)
@@ -214,7 +258,7 @@ def run(tools, binaries, runtime, stack, diagnostics, output_percent, repeats, e
     assert line("keyboard-enter", tag) is None, "edge dwell stole keyboard"
     pointer("click left")
     click = wait(lambda: line("pointer-start", tag), "first START click")
-    second = timeline(tag, "START gets real keyboard focus")
+    second = timeline(tag, click, "START gets real keyboard focus")
     # Report is now the most recent result. Find Writer again, then click its
     # actual rendered result; the second action must use the changed selection.
     wait(lambda: result_frame() == report_frame, "START shows initial recent Report")
@@ -248,13 +292,15 @@ def run(tools, binaries, runtime, stack, diagnostics, output_percent, repeats, e
             click = wait(lambda: line("pointer-start", tag), "repeat START click")
             sample = dict(kind="START", edge_enter_ns=timestamp(enter),
                           bar_seen_ns=visible, click_ns=timestamp(click))
+            trigger = click
         else:
             requested = time.monotonic_ns()
             type_key("-k", "F10")
             intent = wait(lambda: line("hotkey-intent", tag), "repeat F10")
             sample = dict(kind="F10", request_ns=requested, intent_ns=timestamp(intent),
                           bar_seen_ns=wait(visible_at, "repeat F10 pixels"))
-        focused = timeline(tag, "repeat actual focus")
+            trigger = intent
+        focused = timeline(tag, trigger, "repeat actual focus")
         wait(lambda: result_frame() == writer, "repeat initial recent Writer")
         tag = len(log())
         key_request = time.monotonic_ns()
@@ -275,7 +321,7 @@ def run(tools, binaries, runtime, stack, diagnostics, output_percent, repeats, e
         # wait for wl_keyboard.enter before submitting the first character.
         type_key("-k", "F10", "-s", "33", "r")
         intent = wait(lambda: line("hotkey-intent", tag), "early F10 binder")
-        focused = timeline(tag, "early F10 actual focus")
+        focused = timeline(tag, intent, "early F10 actual focus")
         seen = wait(visible_at, "early F10 pixels")
         accepted = None
         observed = None
@@ -316,11 +362,23 @@ def main():
     try:
         # Keep socket paths short even in a deeply nested runner checkout.
         with tempfile.TemporaryDirectory(prefix="rshell-shm-lab-", dir="/tmp") as tmp, ExitStack() as stack:
-            run(args.tools.resolve(), args.binaries.resolve(), pathlib.Path(tmp), stack, diagnostics, args.output_percent, args.repeat, args.early_f10)
+            try:
+                run(args.tools.resolve(), args.binaries.resolve(), pathlib.Path(tmp), stack, diagnostics,
+                    args.output_percent, args.repeat, args.early_f10)
+            except Exception:
+                if grab := diagnostics.get("_capture_failure"):
+                    try:
+                        grab(args.report.with_suffix(".failure.png"))
+                    except (OSError, subprocess.SubprocessError) as err:
+                        diagnostics["failure_capture_error"] = str(err)
+                        if getattr(err, "stderr", None):
+                            diagnostics["failure_capture_stderr"] = err.stderr.decode(errors="replace")
+                raise
     except Exception as exc:
         diagnostics["failure"] = str(exc)
         raise
     finally:
+        diagnostics.pop("_capture_failure", None)
         args.report.write_text(json.dumps(diagnostics, indent=2) + "\n")
 
 
