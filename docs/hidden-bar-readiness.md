@@ -130,3 +130,28 @@ advanced from A to B without losing focus. First-card sampled p95 was
 scale and still including the configured hover delay and capture observer.
 The [cached-only pixel replay](https://github.com/krimax409/RSHELL/actions/runs/50458673916)
 is a separate test, not implied by those live-card results.
+
+### Cached-only fixture correction
+
+The [first cached-only replay](https://github.com/krimax409/RSHELL/actions/runs/50458673916/artifacts/17297892841)
+displayed A in all 16 trials after the real source turned B; none started a
+fresh or live capture. Six of eight pairs were RGB-identical, including all
+125% pairs. Two 100% pairs differed by only 72 pixels at the fixture's
+deliberately pulsing corner, with the two versions exchanged across arms.
+The follow-up holds those test pixels static while retaining Wayland damage,
+archives exactly the accepted first colored frame, and still compares every
+RGB pixel. No pixel was masked to make this comparison pass.
+
+## Current unmapped hybrid, early checkpoint
+
+[Same-VM raw first block](https://github.com/krimax409/RSHELL/actions/runs/50458587502/artifacts/17297594314).
+All 18 searches across the three arms succeeded, including 6/6 real hybrid
+clicks that activated the prepared launcher. Cold edge→bar was 98.4–99.4 ms
+for the hybrid, 98.4–99.5 ms for stock, and 274.8–291.9 ms for the sleeper.
+The 100% repeat included a 114.3 ms hybrid observation, so this is not a
+claim that p95 is under 100 ms. At 125% on two outputs, early hidden shared
+buffer maps were 12.39/12.20 MiB in the hybrid versus 12.85/12.27 MiB in stock;
+the earlier extra mapped buffer is not present in this comparison. The
+first confirmed full search metric includes the observer and is distinct
+from the pending one-letter measurement. Do not mix the cold-worker,
+mapped-hybrid and current hybrid runs when computing deltas.
