@@ -81,9 +81,10 @@ pub enum TrayEvent {
     /// Full current list in registration order, Passive items included (the UI filters).
     /// Sent on every change.
     Items(Vec<TrayItem>),
-    /// Reply to [`TrayCmd::OpenMenu`] (or an Activate that fell back to its menu): the
-    /// root node (its children are the top-level entries), tagged with the request id.
-    Menu { request_id: u64, key: String, root: MenuNode },
+    /// Terminal reply for a menu request or activation. `None` means there is no
+    /// popup to open (e.g. Activate succeeded); a present but empty root still
+    /// allows the bar to offer its own Show/Hide action.
+    Menu { request_id: u64, key: String, root: Option<MenuNode> },
 }
 
 #[derive(Clone, Debug)]
@@ -834,14 +835,14 @@ impl Backend {
                 if !self.menus.begin(request_id, target.clone()) {
                     return;
                 }
-                self.spawn_activation(&key, x, y, false, Some((request_id, target)));
+                self.spawn_activation(key, x, y, false, request_id, target);
             }
             TrayCmd::SecondaryActivate { request_id, key, x, y } => {
                 let target = self.menu_target(&key);
                 if !self.menus.begin(request_id, target.clone()) {
                     return;
                 }
-                self.spawn_activation(&key, x, y, true, Some((request_id, target)));
+                self.spawn_activation(key, x, y, true, request_id, target);
             }
             TrayCmd::Scroll {
                 key,
@@ -874,17 +875,19 @@ impl Backend {
                     let _ = self.events.unbounded_send(TrayEvent::Menu {
                         request_id,
                         key,
-                        root: empty_menu_root(),
+                        root: Some(empty_menu_root()),
                     });
                     return;
                 };
                 let Some(conn) = self.conn.clone() else {
+                    let _ = self.events.unbounded_send(TrayEvent::Menu { request_id, key, root: None });
                     return;
                 };
                 let latest = self.menus.latest_handle();
                 let events = self.events.clone();
                 self.jobs.push(Box::pin(async move {
-                    open_menu(&conn, &target.bus, &target.menu, &target.key, request_id, &latest, &events).await;
+                    let root = load_menu(&conn, &target, request_id, &latest).await;
+                    let _ = events.unbounded_send(TrayEvent::Menu { request_id, key, root });
                 }));
             }
             TrayCmd::MenuClicked { request_id, key, id } => {
@@ -919,51 +922,38 @@ impl Backend {
 
     fn spawn_activation(
         &mut self,
-        key: &str,
+        key: String,
         x: i32,
         y: i32,
         secondary: bool,
-        menu_request: Option<(u64, Option<MenuTarget>)>,
+        request_id: u64,
+        fallback: Option<MenuTarget>,
     ) {
-        let Some(entry) = self.entries.get(key) else {
-            return;
-        };
-        let Some(conn) = self.conn.clone() else {
+        let (Some(entry), Some(conn)) = (self.entries.get(&key), self.conn.clone()) else {
+            // The service may have been removed since the icon was drawn. Do not
+            // leave the UI waiting for a popup that can no longer be delivered.
+            let _ = self.events.unbounded_send(TrayEvent::Menu { request_id, key, root: None });
             return;
         };
         let bus = entry.bus.clone();
         let path = entry.path.clone();
-        let fallback = menu_request.and_then(|(request_id, target)| target.map(|target| (request_id, target)));
         let latest = self.menus.latest_handle();
         let events = self.events.clone();
         self.jobs.push(Box::pin(async move {
-            let method = if secondary {
-                "SecondaryActivate"
-            } else {
-                "Activate"
-            };
+            let method = if secondary { "SecondaryActivate" } else { "Activate" };
             let result = with_timeout(
                 ACTION_TIMEOUT,
                 call_item(&conn, &bus, &path, method, &(x, y)),
             )
             .await;
-            // UnknownMethod is common (many items only implement ContextMenu); a tray menu is
-            // the best fallback for a non-activatable icon.
-            if !matches!(result, Some(Ok(_)))
-                && let Some((request_id, target)) = fallback
-                && MenuRequests::is_current(&latest, request_id)
-            {
-                open_menu(
-                    &conn,
-                    &target.bus,
-                    &target.menu,
-                    &target.key,
-                    request_id,
-                    &latest,
-                    &events,
-                )
-                .await;
-            }
+            // Many items only implement ContextMenu. Preserve their popup fallback
+            // when activation fails. Either way, retire this exact UI request.
+            let root = if !matches!(result, Some(Ok(_))) && let Some(target) = fallback {
+                load_menu(&conn, &target, request_id, &latest).await
+            } else {
+                None
+            };
+            let _ = events.unbounded_send(TrayEvent::Menu { request_id, key, root });
         }));
     }
 }
@@ -1292,32 +1282,26 @@ async fn get_all(
     Ok(Props(properties))
 }
 
-async fn open_menu(
+async fn load_menu(
     conn: &Connection,
-    bus: &str,
-    menu: &str,
-    key: &str,
+    target: &MenuTarget,
     request_id: u64,
     latest: &Arc<AtomicU64>,
-    events: &UnboundedSender<TrayEvent>,
-) {
+) -> Option<MenuNode> {
     if !MenuRequests::is_current(latest, request_id) {
-        return;
+        return None;
     }
     let request = async {
-        if !MenuRequests::is_current(latest, request_id) {
-            return None;
-        }
         // Failures here are not fatal: GetLayout often works anyway.
-        let _ = call(conn, bus, menu, MENU_IFACE, "AboutToShow", &(0i32,)).await;
+        let _ = call(conn, &target.bus, &target.menu, MENU_IFACE, "AboutToShow", &(0i32,)).await;
         if !MenuRequests::is_current(latest, request_id) {
             return None;
         }
         let properties: Vec<&str> = Vec::new();
         let reply = call(
             conn,
-            bus,
-            menu,
+            &target.bus,
+            &target.menu,
             MENU_IFACE,
             "GetLayout",
             &(0i32, -1i32, properties),
@@ -1331,18 +1315,8 @@ async fn open_menu(
         Some(parse_layout_wire(layout))
     };
 
-    let root = match with_timeout(MENU_TIMEOUT, request).await {
-        Some(Some(root)) => root,
-        Some(None) | None => empty_menu_root(),
-    };
-    if !MenuRequests::is_current(latest, request_id) {
-        return;
-    }
-    let _ = events.unbounded_send(TrayEvent::Menu {
-        request_id,
-        key: key.to_string(),
-        root,
-    });
+    let root = with_timeout(MENU_TIMEOUT, request).await.flatten();
+    MenuRequests::is_current(latest, request_id).then(|| root.unwrap_or_else(empty_menu_root))
 }
 
 async fn with_timeout<F>(duration: Duration, future: F) -> Option<F::Output>
@@ -2286,6 +2260,19 @@ mod tests {
             owner: ":1.9".into(),
             menu: None,
         }
+    }
+
+    #[test]
+    fn missing_activation_target_retires_the_exact_pending_request() {
+        let (tx, mut rx) = unbounded();
+        let mut backend = Backend::new(tx);
+        backend.handle_cmd(TrayCmd::Activate { request_id: 7, key: "missing".into(), x: 0, y: 0 });
+        assert!(matches!(rx.try_recv().unwrap(),
+            TrayEvent::Menu { request_id: 7, key, root: None } if key == "missing"));
+        backend.handle_cmd(TrayCmd::OpenMenu { request_id: 8, key: "missing".into() });
+        assert!(matches!(rx.try_recv().unwrap(),
+            TrayEvent::Menu { request_id: 8, key, root: Some(root) }
+                if key == "missing" && root.children.is_empty()));
     }
 
     #[test]
