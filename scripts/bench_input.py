@@ -99,15 +99,20 @@ def trial(args, role, number):
                 region = f'{rect["x"]},{rect["y"] + size[1] - 46} {size[0]}x46'
                 bench.first_frame(lab, f"bar output {i + 1}", region, bench.color_plate, bench.monotonic())
                 lab.capture(lab.directory / f"output-{i + 1}.png", region)
-            # Do not mix topology cold starts into the release input stats.
-            return {"pair": number, "role": role, "outputs": active, "events": []}
+            # Topology captures can be the sole check, or run the input paths
+            # on their primary output (reported under this different profile).
+            if not args.topology_input:
+                return {"pair": number, "role": role, "outputs": active, "events": []}
         bench.first_frame(lab, "bar visible", BAR_CROP, bench.color_plate, bench.monotonic())
         # Warm the application by its real tray/bar path. RPC is never the
         # opening stimulus and cannot make a visual/input failure pass.
         target_img = lab.directory / "bar-before.png"
         lab.capture(target_img, BAR_CROP)
-        position = paper_plate(read_png(target_img))
+        position = paper_plate(read_png(target_img), args.scale)
         pointer = lab.directory / "pointer.pipe"
+        if args.second_output:
+            lab.run("swaymsg", "focus", "output", active[0]["name"], capture_output=True)
+            pointer_command(pointer, ("abs", str(position[0]), "40"))
         events = []
         order = ("click", "key") if number % 2 else ("key", "click")
         for repeat in range(args.repeats + 1):
@@ -116,7 +121,8 @@ def trial(args, role, number):
                 result = verify_input_path(lab, kind, pointer, position)
                 if repeat:
                     events.append(result)
-        return {"pair": number, "role": role, "start_position": position, "events": events}
+        return {"pair": number, "role": role, "start_position": position,
+                "outputs": active, "events": events}
 
 
 def summarize(trials):
@@ -146,6 +152,8 @@ def main():
     parser.add_argument("--pause", type=float, default=1)
     parser.add_argument("--scale", type=float, choices=(1, 1.25), default=1)
     parser.add_argument("--second-output", action="store_true")
+    parser.add_argument("--topology-input", action="store_true",
+                        help="also exercise click and keyboard on the primary output")
     args = parser.parse_args()
     args.out = args.out.resolve()
     args.out.mkdir(parents=True, exist_ok=True)
