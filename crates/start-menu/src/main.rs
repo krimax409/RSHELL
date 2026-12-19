@@ -17,7 +17,6 @@ mod assets;
 mod bar;
 mod capture;
 mod hypr;
-mod icons;
 mod live_sleep;
 mod player;
 mod popup;
@@ -28,7 +27,6 @@ mod raster;
 mod search;
 mod state;
 mod theme;
-mod tray;
 mod ui;
 
 use std::collections::HashMap;
@@ -37,6 +35,7 @@ use std::time::{Duration, Instant};
 use futures::StreamExt as _;
 use gpui::AppContext as _;
 use ipc::Command;
+use rshell_tray_core::{icons, tray};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Cli {

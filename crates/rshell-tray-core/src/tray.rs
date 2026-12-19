@@ -7,8 +7,7 @@
 //! hung application cannot delay the others.
 //!
 //! The module is UI-free. [`spawn`] starts the worker on its own thread and returns the
-//! command channel; snapshots and menu trees come back as [`TrayEvent`]s. See `main.rs`
-//! (`tray-dump`) for a read-only debugging client.
+//! command channel; snapshots and menu trees come back as [`TrayEvent`]s.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -55,7 +54,7 @@ pub enum TrayIcon {
     /// A resolved PNG/SVG file.
     Path(PathBuf),
     /// Best pixmap from IconPixmap: the smallest with width >= 32, else the largest.
-    Pixmap(Arc<crate::raster::TrayPixels>),
+    Pixmap(Arc<crate::TrayPixels>),
 }
 
 #[derive(Clone, Debug)]
@@ -1580,7 +1579,7 @@ fn build_icon(
         return TrayIcon::Path(path);
     }
     if let Some((width, height, bgra)) = choose_pixmap(pixmaps()) {
-        return TrayIcon::Pixmap(Arc::new(crate::raster::TrayPixels::new(width, height, bgra)));
+        return TrayIcon::Pixmap(Arc::new(crate::TrayPixels::new(width, height, bgra)));
     }
     TrayIcon::None
 }
@@ -2297,7 +2296,7 @@ mod tests {
         let (tx, _rx) = unbounded();
         let mut backend = Backend::new(tx);
         backend.order = vec!["k".into()];
-        let icon = |w, h| Arc::new(crate::raster::TrayPixels::new(w, h, vec![255; 512 * 32 * 4]));
+        let icon = |w, h| Arc::new(crate::TrayPixels::new(w, h, vec![255; 512 * 32 * 4]));
         let first = icon(512, 32);
         let same = icon(512, 32);
         let reshaped = icon(32, 512);
