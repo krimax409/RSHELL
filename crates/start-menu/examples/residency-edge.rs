@@ -395,7 +395,7 @@ fn run() -> Outcome<()> {
                     &qh,
                     name,
                 );
-                role.set_anchor(layer::Anchor::LEFT | layer::Anchor::RIGHT | layer::Anchor::BOTTOM);
+                role.set_anchor(layer::Anchor::Left | layer::Anchor::Right | layer::Anchor::Bottom);
                 role.set_size(0, EDGE);
                 role.set_exclusive_zone(-1);
                 role.set_keyboard_interactivity(layer::KeyboardInteractivity::None);

@@ -28,6 +28,15 @@ jobs:
             pkg-config libfontconfig1-dev libfreetype-dev libwayland-dev \
             libxkbcommon-dev libxcb1-dev libegl1 libvulkan1 mesa-vulkan-drivers \
             vulkan-tools sway grim dbus-daemon fonts-dejavu-core
+      - name: Restore dependency build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/registry/src
+            target/release
+          key: rshell-edge-release-v1-${{ runner.arch }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'rust-toolchain.toml', 'crates/third-party/**') }}
       - name: Verify the worker and build release programs
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -53,6 +62,9 @@ jobs:
               --keyboard target/release/examples/vkeyboard --tray target/release/examples/gridlines_tray \
               --out ".rshell-idle-edge/${n}-output" --outputs "$n" --pairs "$pairs"
           done
+      - name: Keep only dependencies for future iterations
+        if: ${{ !cancelled() }}
+        run: cargo clean --locked --release -p start-menu
       - name: Save maps, raw timings and test frames
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
