@@ -1,0 +1,2643 @@
+{
+  "run_url": "https://github.com/krimax409/RSHELL/actions/runs/50536114935",
+  "artifact_url": "https://github.com/krimax409/RSHELL/actions/runs/50536114935/artifacts/17329793336",
+  "zip_sha256": "ce66501fcd99b2f70cb6ca35731f8aaf36a6d39b3069f619b614f071237fd5ca",
+  "build": {
+    "sway.txt": "sway version 1.9",
+    "release-build.tsv": "target\tseconds\tcache_hit\ngpui+helpers\t138.05\ttrue",
+    "gpui-executables.sha256": "a01bab670201f0fc6bb28ed3c8c58a40e0203786dbfb497c61b0237c1750b077  /home/runner/work/_temp/classic-gpui/release/start-menu\n4d85e82376d5ba015886e2b896e351591b589632190d6538a2a8a9a3d6ca4b3d  /home/runner/work/_temp/classic-gpui/release/examples/vpointer\n54232b15c117ead18e709bf5246eade910e7bc584f15c72d11b6abb75b445182  /home/runner/work/_temp/classic-gpui/release/examples/vkeyboard\n55b15707dd203c88dd11e143d60a2d362e3543cd4ada4c176b2a726c5d11b5f0  /home/runner/work/_temp/classic-gpui/release/examples/gridlines_tray",
+    "sources.txt": "gpui=feeafd019bc9b507330a2e090539d1963498ab3d\nnative=e343d89627548d22ffa6be0cc59c3154223bbe43\nrunner=e343d89627548d22ffa6be0cc59c3154223bbe43\nout=/nix/store/qzzmk5x911vlcspfjrs42xxizz92n63j-start-menu-0.1.0",
+    "native-executable.sha256": "8d60cfbecafc28508c8f5219cbd95e379137c2f9b026638ab47e589eacf8070f  /nix/store/qzzmk5x911vlcspfjrs42xxizz92n63j-start-menu-0.1.0/bin/start-menu"
+  },
+  "metric_units": {
+    "pss": "KiB",
+    "rss": "KiB",
+    "cpu": "percent of one core",
+    "latency": "ms",
+    "elapsed": "ms"
+  },
+  "entry_smoke": {
+    "cold-show": {
+      "mode": "cold-show",
+      "pass": true
+    },
+    "no-bar": {
+      "mode": "no-bar",
+      "pass": true
+    },
+    "reload": {
+      "mode": "reload",
+      "pass": true
+    }
+  },
+  "cases": {
+    "scale-1.0": {
+      "pass": true,
+      "gates": {
+        "default_dwell": true,
+        "edge": true,
+        "quiet_search": true,
+        "visible_idle": true,
+        "input": true
+      },
+      "edge_ms": {
+        "n": 20,
+        "p50": 17.782930999999998,
+        "p95": 17.862141
+      },
+      "idle_seconds_per_window": 10.0,
+      "exact_rgb_gate": false,
+      "native_hidden_commits": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "quiet_search": [
+        {
+          "quiet_window_ms": 1357.383536,
+          "quiet_commits": 0,
+          "solid_window_ms": 1357.319692,
+          "solid_commits": 0,
+          "explicit_click_changed_pixels": true
+        },
+        {
+          "quiet_window_ms": 1357.402038,
+          "quiet_commits": 0,
+          "solid_window_ms": 1357.658527,
+          "solid_commits": 0,
+          "explicit_click_changed_pixels": true
+        },
+        {
+          "quiet_window_ms": 1357.17633,
+          "quiet_commits": 0,
+          "solid_window_ms": 1357.26401,
+          "solid_commits": 0,
+          "explicit_click_changed_pixels": true
+        },
+        {
+          "quiet_window_ms": 1361.097099,
+          "quiet_commits": 0,
+          "solid_window_ms": 1357.177155,
+          "solid_commits": 0,
+          "explicit_click_changed_pixels": true
+        }
+      ],
+      "compositor": "Sway/Pixman headless (Lavapipe ICD selected for GPU clients); no physical scanout or hardware GPU",
+      "machine": {
+        "cpu": {
+          "model name": "INTEL(R) XEON(R) PLATINUM 8573C",
+          "vendor_id": "GenuineIntel",
+          "cpu family": "6",
+          "model": "207",
+          "stepping": "2",
+          "microcode": "0xffffffff"
+        },
+        "logical_cpus": 4,
+        "cpu_affinity": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "cpu_governor": "schedutil",
+        "runner_cgroup_cpu_max": "max 100000",
+        "ram": "MemTotal:       16366484 kB",
+        "kernel": "7.0.0-1020-azure",
+        "architecture": "x86_64",
+        "os_release": "Ubuntu 24.04.5 LTS",
+        "image_os": "ubuntu24",
+        "image_version": "20261129.29.1",
+        "runner_environment": "github-hosted",
+        "renderer": "software-lavapipe",
+        "compositor_renderer": "pixman",
+        "vulkan_icd": "{\n    \"ICD\": {\n        \"api_version\": \"1.4.318\",\n        \"library_path\": \"libvulkan_lvp.so\"\n    },\n    \"file_format_version\": \"1.0.1\"\n}",
+        "vulkan_summary": "==========\nVULKANINFO\n==========\n\nVulkan Instance Version: 1.3.275\n\n\nInstance Extensions: count = 18\n-------------------------------\nVK_EXT_debug_report                    : extension revision 10\nVK_EXT_debug_utils                     : extension revision 2\nVK_EXT_headless_surface                : extension revision 1\nVK_EXT_surface_maintenance1            : extension revision 1\nVK_EXT_swapchain_colorspace            : extension revision 5\nVK_KHR_device_group_creation           : extension revision 1\nVK_KHR_external_fence_capabilities     : extension revision 1\nVK_KHR_external_memory_capabilities    : extension revision 1\nVK_KHR_external_semaphore_capabilities : extension revision 1\nVK_KHR_get_physical_device_properties2 : extension revision 2\nVK_KHR_get_surface_capabilities2       : extension revision 1\nVK_KHR_portability_enumeration         : extension revision 1\nVK_KHR_surface                         : extension revision 25\nVK_KHR_surface_protected_capabilities  : extension revision 1\nVK_KHR_wayland_surface                 : extension revision 6\nVK_KHR_xcb_surface                     : extension revision 6\nVK_KHR_xlib_surface                    : extension revision 6\nVK_LUNARG_direct_driver_loading        : extension revision 1\n\nInstance Layers: count = 3\n--------------------------\nVK_LAYER_INTEL_nullhw       INTEL NULL HW                1.1.73   version 1\nVK_LAYER_MESA_device_select Linux device selection layer 1.4.303  version 1\nVK_LAYER_MESA_overlay       Mesa Overlay layer           1.4.303  version 1\n\nDevices:\n========\nGPU0:\n\tapiVersion         = 1.4.318\n\tdriverVersion      = 25.2.8\n\tvendorID           = 0x10005\n\tdeviceID           = 0x0000\n\tdeviceType         = PHYSICAL_DEVICE_TYPE_CPU\n\tdeviceName         = llvmpipe (LLVM 20.1.2, 256 bits)\n\tdriverID           = DRIVER_ID_MESA_LLVMPIPE\n\tdriverName         = llvmpipe\n\tdriverInfo         = Mesa 25.2.8-0ubuntu0.24.04.5 (LLVM 20.1.2)\n\tconformanceVersion = 1.3.1.1\n\tdeviceUUID         = 6d657361-3235-2e32-2e38-2d3075627500\n\tdriverUUID         = 6c6c766d-7069-7065-5555-494400000000",
+        "apt": "fonts-dejavu-core 2.37-8\ngrim 1.4.0+ds-2build2\nlibvulkan1 1.3.275.0-1build1\nmesa-vulkan-drivers 25.2.8-0ubuntu0.24.04.5\nsway 1.9-1build2",
+        "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)\nbinary: rustc\ncommit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a\ncommit-date: 2026-11-09\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.0\nLLVM version: 23.1.5",
+        "resolution": [
+          1152,
+          800
+        ]
+      },
+      "hashes": {
+        "config": "c72e69b15e212b984a4a867cb0bffaa2d425ad9c7654cf1d3b72cd9486b4e514",
+        "pointer": "4d85e82376d5ba015886e2b896e351591b589632190d6538a2a8a9a3d6ca4b3d",
+        "keyboard": "54232b15c117ead18e709bf5246eade910e7bc584f15c72d11b6abb75b445182",
+        "tray": "55b15707dd203c88dd11e143d60a2d362e3543cd4ada4c176b2a726c5d11b5f0",
+        "gpui:launch": "a01bab670201f0fc6bb28ed3c8c58a40e0203786dbfb497c61b0237c1750b077",
+        "gpui:toggle": "a01bab670201f0fc6bb28ed3c8c58a40e0203786dbfb497c61b0237c1750b077",
+        "gpui:quit": "a01bab670201f0fc6bb28ed3c8c58a40e0203786dbfb497c61b0237c1750b077",
+        "native:launch": "8d60cfbecafc28508c8f5219cbd95e379137c2f9b026638ab47e589eacf8070f",
+        "native:toggle": "8d60cfbecafc28508c8f5219cbd95e379137c2f9b026638ab47e589eacf8070f",
+        "native:quit": "8d60cfbecafc28508c8f5219cbd95e379137c2f9b026638ab47e589eacf8070f"
+      },
+      "topology": [
+        1,
+        0,
+        1.0
+      ],
+      "fixture_catalog_entries": 27,
+      "key_at_ms": null,
+      "memory": "dedicated app cgroup sampled PSS/RSS; excludes compositor, observer, input and fixture services",
+      "native_budget": {
+        "source": "native whole-tree sampled smaps PSS and edge submission including dwell to Wayland presentation when correlated, otherwise to independently matched readback upper bound",
+        "hidden_pss_kib": {
+          "startup_samples": 4,
+          "warm_samples": 4,
+          "expected_each": 4,
+          "startup_worst": 8506.0,
+          "warm_worst": 10108.0,
+          "limit": 20480,
+          "pass": true
+        },
+        "edge_p95_ms": {
+          "n": 20,
+          "p50": 18.0088235,
+          "p95": 18.099477,
+          "expected": 20,
+          "limit_exclusive": 100,
+          "with_wayland_presentation": 20,
+          "with_readback_only": 0,
+          "pass": true
+        }
+      },
+      "stable_rgb_median_by_state_percent": {
+        "bar": 95.54628856471767,
+        "hidden": 100.0,
+        "home": 91.49568791835196,
+        "search": 97.36353359173127
+      },
+      "arms": {
+        "gpui": {
+          "trials_expected_or_seen": 4,
+          "trial_failures": 0,
+          "trials": [
+            {
+              "block": 1,
+              "error": null,
+              "warm_hidden": {
+                "elapsed_ms": 10003.172442,
+                "pss_kib": 162491.0,
+                "rss_kib": 168732.0,
+                "cpu_percent_of_one_core": 0.017354494387311695
+              },
+              "visible_idle": {
+                "elapsed_ms": 10002.638168,
+                "pss_kib": 162917.0,
+                "rss_kib": 169416.0,
+                "cpu_percent_of_one_core": 0.014836085991269258
+              },
+              "lanes": {
+                "START": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "F10": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "toggle": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ]
+              }
+            },
+            {
+              "block": 2,
+              "error": null,
+              "warm_hidden": {
+                "elapsed_ms": 10003.174941,
+                "pss_kib": 163014.0,
+                "rss_kib": 169224.0,
+                "cpu_percent_of_one_core": 0.025671849339298686
+              },
+              "visible_idle": {
+                "elapsed_ms": 10002.628318,
+                "pss_kib": 164506.0,
+                "rss_kib": 170968.0,
+                "cpu_percent_of_one_core": 0.01219679429460132
+              },
+              "lanes": {
+                "START": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "F10": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "toggle": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ]
+              }
+            },
+            {
+              "block": 3,
+              "error": null,
+              "warm_hidden": {
+                "elapsed_ms": 10003.240979,
+                "pss_kib": 163265.0,
+                "rss_kib": 169532.0,
+                "cpu_percent_of_one_core": 0.01350562285599418
+              },
+              "visible_idle": {
+                "elapsed_ms": 10002.52344,
+                "pss_kib": 164875.0,
+                "rss_kib": 171400.0,
+                "cpu_percent_of_one_core": 0.013066702695974887
+              },
+              "lanes": {
+                "START": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "F10": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "toggle": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ]
+              }
+            },
+            {
+              "block": 4,
+              "error": null,
+              "warm_hidden": {
+                "elapsed_ms": 10003.098828,
+                "pss_kib": 163392.0,
+                "rss_kib": 169640.0,
+                "cpu_percent_of_one_core": 0.014865393470248338
+              },
+              "visible_idle": {
+                "elapsed_ms": 10002.43896,
+                "pss_kib": 163930.0,
+                "rss_kib": 170436.0,
+                "cpu_percent_of_one_core": 0.012546939851557965
+              },
+              "lanes": {
+                "START": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "F10": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "toggle": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ]
+              }
+            }
+          ],
+          "warm_hidden": {
+            "pss_kib_median_sampled": {
+              "n": 4,
+              "p50": 163139.5,
+              "p95": 163392.0
+            },
+            "rss_kib_median_sampled": {
+              "n": 4,
+              "p50": 169378.0,
+              "p95": 169640.0
+            },
+            "cpu_n": 4,
+            "cpu_mean_percent": 0.017849340013213224,
+            "cpu_median_percent": 0.016109943928780016
+          },
+          "visible_idle": {
+            "pss_kib_median_sampled": {
+              "n": 4,
+              "p50": 164218.0,
+              "p95": 164875.0
+            },
+            "rss_kib_median_sampled": {
+              "n": 4,
+              "p50": 170702.0,
+              "p95": 171400.0
+            },
+            "cpu_n": 4,
+            "cpu_mean_percent": 0.013161630708350858,
+            "cpu_median_percent": 0.012806821273766426
+          },
+          "lanes": {
+            "START": {
+              "attempts": 20,
+              "misses": 0,
+              "edge_content_ms": {
+                "n": 20,
+                "p50": 103.4515425,
+                "p95": 103.880346
+              },
+              "action_glyph_ms": {
+                "n": 20,
+                "p50": 70.26649950000001,
+                "p95": 71.305492
+              },
+              "first_key_glyph_ms": {
+                "n": 20,
+                "p50": 32.799686,
+                "p95": 33.318472
+              },
+              "click_delivery_to_glyph_readback_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null
+              },
+              "wayland_enter_to_wayland_present_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null
+              }
+            },
+            "F10": {
+              "attempts": 20,
+              "misses": 0,
+              "edge_content_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null
+              },
+              "action_glyph_ms": {
+                "n": 20,
+                "p50": 73.3244385,
+                "p95": 74.544267
+              },
+              "first_key_glyph_ms": {
+                "n": 20,
+                "p50": 33.128966,
+                "p95": 33.563501
+              },
+              "click_delivery_to_glyph_readback_ms": null,
+              "wayland_enter_to_wayland_present_ms": null
+            },
+            "toggle": {
+              "attempts": 20,
+              "misses": 0,
+              "edge_content_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null
+              },
+              "action_glyph_ms": {
+                "n": 20,
+                "p50": 57.52415,
+                "p95": 59.160759
+              },
+              "first_key_glyph_ms": {
+                "n": 20,
+                "p50": 32.836414000000005,
+                "p95": 34.233216
+              },
+              "click_delivery_to_glyph_readback_ms": null,
+              "wayland_enter_to_wayland_present_ms": null
+            }
+          }
+        },
+        "native": {
+          "trials_expected_or_seen": 4,
+          "trial_failures": 0,
+          "trials": [
+            {
+              "block": 1,
+              "error": null,
+              "warm_hidden": {
+                "elapsed_ms": 10001.006885,
+                "pss_kib": 10108.0,
+                "rss_kib": 10116.0,
+                "cpu_percent_of_one_core": 0.000599939592982292
+              },
+              "visible_idle": {
+                "elapsed_ms": 10000.538196,
+                "pss_kib": 9884.0,
+                "rss_kib": 9892.0,
+                "cpu_percent_of_one_core": 0.013459275627169455
+              },
+              "lanes": {
+                "START": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 17.779083
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 17.966345
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 17.862141
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 17.57762
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 17.758841
+                  }
+                ],
+                "F10": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "toggle": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ]
+              }
+            },
+            {
+              "block": 2,
+              "error": null,
+              "warm_hidden": {
+                "elapsed_ms": 10000.831213,
+                "pss_kib": 9988.0,
+                "rss_kib": 9996.0,
+                "cpu_percent_of_one_core": 0.0006799434822138319
+              },
+              "visible_idle": {
+                "elapsed_ms": 10000.528449,
+                "pss_kib": 9816.0,
+                "rss_kib": 9824.0,
+                "cpu_percent_of_one_core": 0.0
+              },
+              "lanes": {
+                "START": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 17.801477
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 17.679304
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 17.786042
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 17.836604
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 17.833314
+                  }
+                ],
+                "F10": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "toggle": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ]
+              }
+            },
+            {
+              "block": 3,
+              "error": null,
+              "warm_hidden": {
+                "elapsed_ms": 10000.833069,
+                "pss_kib": 10016.0,
+                "rss_kib": 10024.0,
+                "cpu_percent_of_one_core": 0.0007799350260307799
+              },
+              "visible_idle": {
+                "elapsed_ms": 10000.552982,
+                "pss_kib": 9912.0,
+                "rss_kib": 9920.0,
+                "cpu_percent_of_one_core": 0.0
+              },
+              "lanes": {
+                "START": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 17.827236
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 17.799029
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 17.77982
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 17.773401
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 17.759138
+                  }
+                ],
+                "F10": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "toggle": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ]
+              }
+            },
+            {
+              "block": 4,
+              "error": null,
+              "warm_hidden": {
+                "elapsed_ms": 10000.849806,
+                "pss_kib": 10032.0,
+                "rss_kib": 10040.0,
+                "cpu_percent_of_one_core": 0.0004599609122457008
+              },
+              "visible_idle": {
+                "elapsed_ms": 10000.520423,
+                "pss_kib": 9868.0,
+                "rss_kib": 9876.0,
+                "cpu_percent_of_one_core": 0.013869278210862566
+              },
+              "lanes": {
+                "START": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 17.769856
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 17.820539
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 17.828193
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 17.743163
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 17.717017
+                  }
+                ],
+                "F10": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "toggle": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ]
+              }
+            }
+          ],
+          "warm_hidden": {
+            "pss_kib_median_sampled": {
+              "n": 4,
+              "p50": 10024.0,
+              "p95": 10108.0
+            },
+            "rss_kib_median_sampled": {
+              "n": 4,
+              "p50": 10032.0,
+              "p95": 10116.0
+            },
+            "cpu_n": 4,
+            "cpu_mean_percent": 0.0006299447533681512,
+            "cpu_median_percent": 0.000639941537598062
+          },
+          "visible_idle": {
+            "pss_kib_median_sampled": {
+              "n": 4,
+              "p50": 9876.0,
+              "p95": 9912.0
+            },
+            "rss_kib_median_sampled": {
+              "n": 4,
+              "p50": 9884.0,
+              "p95": 9920.0
+            },
+            "cpu_n": 4,
+            "cpu_mean_percent": 0.006832138459508005,
+            "cpu_median_percent": 0.0067296378135847275
+          },
+          "lanes": {
+            "START": {
+              "attempts": 20,
+              "misses": 0,
+              "edge_content_ms": {
+                "n": 20,
+                "p50": 20.1610495,
+                "p95": 20.523293
+              },
+              "action_glyph_ms": {
+                "n": 20,
+                "p50": 43.5892465,
+                "p95": 60.54685
+              },
+              "first_key_glyph_ms": {
+                "n": 20,
+                "p50": 15.7987425,
+                "p95": 32.844231
+              },
+              "click_delivery_to_glyph_readback_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null
+              },
+              "wayland_enter_to_wayland_present_ms": {
+                "n": 20,
+                "p50": 17.782930999999998,
+                "p95": 17.862141
+              }
+            },
+            "F10": {
+              "attempts": 20,
+              "misses": 0,
+              "edge_content_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null
+              },
+              "action_glyph_ms": {
+                "n": 20,
+                "p50": 56.103370999999996,
+                "p95": 57.51249
+              },
+              "first_key_glyph_ms": {
+                "n": 20,
+                "p50": 16.26492,
+                "p95": 33.125257
+              },
+              "click_delivery_to_glyph_readback_ms": null,
+              "wayland_enter_to_wayland_present_ms": null
+            },
+            "toggle": {
+              "attempts": 20,
+              "misses": 0,
+              "edge_content_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null
+              },
+              "action_glyph_ms": {
+                "n": 20,
+                "p50": 57.100421499999996,
+                "p95": 57.889315
+              },
+              "first_key_glyph_ms": {
+                "n": 20,
+                "p50": 33.141894,
+                "p95": 33.527267
+              },
+              "click_delivery_to_glyph_readback_ms": null,
+              "wayland_enter_to_wayland_present_ms": null
+            }
+          }
+        }
+      }
+    },
+    "scale-1.25": {
+      "pass": true,
+      "gates": {
+        "default_dwell": true,
+        "edge": true,
+        "quiet_search": true,
+        "visible_idle": true,
+        "input": true
+      },
+      "edge_ms": {
+        "n": 20,
+        "p50": 18.8236175,
+        "p95": 19.011769
+      },
+      "idle_seconds_per_window": 10.0,
+      "exact_rgb_gate": false,
+      "native_hidden_commits": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "quiet_search": [
+        {
+          "quiet_window_ms": 1359.786123,
+          "quiet_commits": 0,
+          "solid_window_ms": 1360.662218,
+          "solid_commits": 0,
+          "explicit_click_changed_pixels": true
+        },
+        {
+          "quiet_window_ms": 1359.888687,
+          "quiet_commits": 0,
+          "solid_window_ms": 1360.696241,
+          "solid_commits": 0,
+          "explicit_click_changed_pixels": true
+        },
+        {
+          "quiet_window_ms": 1359.723064,
+          "quiet_commits": 0,
+          "solid_window_ms": 1360.942857,
+          "solid_commits": 0,
+          "explicit_click_changed_pixels": true
+        },
+        {
+          "quiet_window_ms": 1360.275623,
+          "quiet_commits": 0,
+          "solid_window_ms": 1362.052514,
+          "solid_commits": 0,
+          "explicit_click_changed_pixels": true
+        }
+      ],
+      "compositor": "Sway/Pixman headless (Lavapipe ICD selected for GPU clients); no physical scanout or hardware GPU",
+      "machine": {
+        "cpu": {
+          "model name": "INTEL(R) XEON(R) PLATINUM 8573C",
+          "vendor_id": "GenuineIntel",
+          "cpu family": "6",
+          "model": "207",
+          "stepping": "2",
+          "microcode": "0xffffffff"
+        },
+        "logical_cpus": 4,
+        "cpu_affinity": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "cpu_governor": "schedutil",
+        "runner_cgroup_cpu_max": "max 100000",
+        "ram": "MemTotal:       16366484 kB",
+        "kernel": "7.0.0-1020-azure",
+        "architecture": "x86_64",
+        "os_release": "Ubuntu 24.04.5 LTS",
+        "image_os": "ubuntu24",
+        "image_version": "20261129.29.1",
+        "runner_environment": "github-hosted",
+        "renderer": "software-lavapipe",
+        "compositor_renderer": "pixman",
+        "vulkan_icd": "{\n    \"ICD\": {\n        \"api_version\": \"1.4.318\",\n        \"library_path\": \"libvulkan_lvp.so\"\n    },\n    \"file_format_version\": \"1.0.1\"\n}",
+        "vulkan_summary": "==========\nVULKANINFO\n==========\n\nVulkan Instance Version: 1.3.275\n\n\nInstance Extensions: count = 18\n-------------------------------\nVK_EXT_debug_report                    : extension revision 10\nVK_EXT_debug_utils                     : extension revision 2\nVK_EXT_headless_surface                : extension revision 1\nVK_EXT_surface_maintenance1            : extension revision 1\nVK_EXT_swapchain_colorspace            : extension revision 5\nVK_KHR_device_group_creation           : extension revision 1\nVK_KHR_external_fence_capabilities     : extension revision 1\nVK_KHR_external_memory_capabilities    : extension revision 1\nVK_KHR_external_semaphore_capabilities : extension revision 1\nVK_KHR_get_physical_device_properties2 : extension revision 2\nVK_KHR_get_surface_capabilities2       : extension revision 1\nVK_KHR_portability_enumeration         : extension revision 1\nVK_KHR_surface                         : extension revision 25\nVK_KHR_surface_protected_capabilities  : extension revision 1\nVK_KHR_wayland_surface                 : extension revision 6\nVK_KHR_xcb_surface                     : extension revision 6\nVK_KHR_xlib_surface                    : extension revision 6\nVK_LUNARG_direct_driver_loading        : extension revision 1\n\nInstance Layers: count = 3\n--------------------------\nVK_LAYER_INTEL_nullhw       INTEL NULL HW                1.1.73   version 1\nVK_LAYER_MESA_device_select Linux device selection layer 1.4.303  version 1\nVK_LAYER_MESA_overlay       Mesa Overlay layer           1.4.303  version 1\n\nDevices:\n========\nGPU0:\n\tapiVersion         = 1.4.318\n\tdriverVersion      = 25.2.8\n\tvendorID           = 0x10005\n\tdeviceID           = 0x0000\n\tdeviceType         = PHYSICAL_DEVICE_TYPE_CPU\n\tdeviceName         = llvmpipe (LLVM 20.1.2, 256 bits)\n\tdriverID           = DRIVER_ID_MESA_LLVMPIPE\n\tdriverName         = llvmpipe\n\tdriverInfo         = Mesa 25.2.8-0ubuntu0.24.04.5 (LLVM 20.1.2)\n\tconformanceVersion = 1.3.1.1\n\tdeviceUUID         = 6d657361-3235-2e32-2e38-2d3075627500\n\tdriverUUID         = 6c6c766d-7069-7065-5555-494400000000",
+        "apt": "fonts-dejavu-core 2.37-8\ngrim 1.4.0+ds-2build2\nlibvulkan1 1.3.275.0-1build1\nmesa-vulkan-drivers 25.2.8-0ubuntu0.24.04.5\nsway 1.9-1build2",
+        "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)\nbinary: rustc\ncommit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a\ncommit-date: 2026-11-09\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.0\nLLVM version: 23.1.5",
+        "resolution": [
+          1152,
+          800
+        ]
+      },
+      "hashes": {
+        "config": "c72e69b15e212b984a4a867cb0bffaa2d425ad9c7654cf1d3b72cd9486b4e514",
+        "pointer": "4d85e82376d5ba015886e2b896e351591b589632190d6538a2a8a9a3d6ca4b3d",
+        "keyboard": "54232b15c117ead18e709bf5246eade910e7bc584f15c72d11b6abb75b445182",
+        "tray": "55b15707dd203c88dd11e143d60a2d362e3543cd4ada4c176b2a726c5d11b5f0",
+        "gpui:launch": "a01bab670201f0fc6bb28ed3c8c58a40e0203786dbfb497c61b0237c1750b077",
+        "gpui:toggle": "a01bab670201f0fc6bb28ed3c8c58a40e0203786dbfb497c61b0237c1750b077",
+        "gpui:quit": "a01bab670201f0fc6bb28ed3c8c58a40e0203786dbfb497c61b0237c1750b077",
+        "native:launch": "8d60cfbecafc28508c8f5219cbd95e379137c2f9b026638ab47e589eacf8070f",
+        "native:toggle": "8d60cfbecafc28508c8f5219cbd95e379137c2f9b026638ab47e589eacf8070f",
+        "native:quit": "8d60cfbecafc28508c8f5219cbd95e379137c2f9b026638ab47e589eacf8070f"
+      },
+      "topology": [
+        1,
+        0,
+        1.25
+      ],
+      "fixture_catalog_entries": 27,
+      "key_at_ms": null,
+      "memory": "dedicated app cgroup sampled PSS/RSS; excludes compositor, observer, input and fixture services",
+      "native_budget": {
+        "source": "native whole-tree sampled smaps PSS and edge submission including dwell to Wayland presentation when correlated, otherwise to independently matched readback upper bound",
+        "hidden_pss_kib": {
+          "startup_samples": 4,
+          "warm_samples": 4,
+          "expected_each": 4,
+          "startup_worst": 8418.0,
+          "warm_worst": 10268.0,
+          "limit": 20480,
+          "pass": true
+        },
+        "edge_p95_ms": {
+          "n": 20,
+          "p50": 19.077217,
+          "p95": 19.256204,
+          "expected": 20,
+          "limit_exclusive": 100,
+          "with_wayland_presentation": 20,
+          "with_readback_only": 0,
+          "pass": true
+        }
+      },
+      "stable_rgb_median_by_state_percent": {
+        "bar": 92.31118373275235,
+        "hidden": 100.0,
+        "home": 89.64295827903152,
+        "search": 94.24897119341564
+      },
+      "arms": {
+        "gpui": {
+          "trials_expected_or_seen": 4,
+          "trial_failures": 0,
+          "trials": [
+            {
+              "block": 1,
+              "error": null,
+              "warm_hidden": {
+                "elapsed_ms": 10003.16534,
+                "pss_kib": 165343.0,
+                "rss_kib": 171812.0,
+                "cpu_percent_of_one_core": 0.014185509803839752
+              },
+              "visible_idle": {
+                "elapsed_ms": 10002.741032,
+                "pss_kib": 164565.0,
+                "rss_kib": 171332.0,
+                "cpu_percent_of_one_core": 0.01329635542642928
+              },
+              "lanes": {
+                "START": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "F10": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "toggle": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ]
+              }
+            },
+            {
+              "block": 2,
+              "error": null,
+              "warm_hidden": {
+                "elapsed_ms": 10003.139448,
+                "pss_kib": 165384.0,
+                "rss_kib": 171896.0,
+                "cpu_percent_of_one_core": 0.015315191875149795
+              },
+              "visible_idle": {
+                "elapsed_ms": 10002.521381,
+                "pss_kib": 164611.0,
+                "rss_kib": 171416.0,
+                "cpu_percent_of_one_core": 0.013416617159640942
+              },
+              "lanes": {
+                "START": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "F10": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "toggle": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ]
+              }
+            },
+            {
+              "block": 3,
+              "error": null,
+              "warm_hidden": {
+                "elapsed_ms": 10003.193849,
+                "pss_kib": 165363.0,
+                "rss_kib": 171896.0,
+                "cpu_percent_of_one_core": 0.027481222912368257
+              },
+              "visible_idle": {
+                "elapsed_ms": 10002.638934,
+                "pss_kib": 165817.0,
+                "rss_kib": 172648.0,
+                "cpu_percent_of_one_core": 0.014656132343405048
+              },
+              "lanes": {
+                "START": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "F10": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "toggle": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ]
+              }
+            },
+            {
+              "block": 4,
+              "error": null,
+              "warm_hidden": {
+                "elapsed_ms": 10003.488005,
+                "pss_kib": 165532.0,
+                "rss_kib": 172044.0,
+                "cpu_percent_of_one_core": 0.01481483257898903
+              },
+              "visible_idle": {
+                "elapsed_ms": 10002.640829,
+                "pss_kib": 164716.0,
+                "rss_kib": 171522.0,
+                "cpu_percent_of_one_core": 0.04673765738389885
+              },
+              "lanes": {
+                "START": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "F10": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "toggle": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ]
+              }
+            }
+          ],
+          "warm_hidden": {
+            "pss_kib_median_sampled": {
+              "n": 4,
+              "p50": 165373.5,
+              "p95": 165532.0
+            },
+            "rss_kib_median_sampled": {
+              "n": 4,
+              "p50": 171896.0,
+              "p95": 172044.0
+            },
+            "cpu_n": 4,
+            "cpu_mean_percent": 0.01794918929258671,
+            "cpu_median_percent": 0.015065012227069413
+          },
+          "visible_idle": {
+            "pss_kib_median_sampled": {
+              "n": 4,
+              "p50": 164663.5,
+              "p95": 165817.0
+            },
+            "rss_kib_median_sampled": {
+              "n": 4,
+              "p50": 171469.0,
+              "p95": 172648.0
+            },
+            "cpu_n": 4,
+            "cpu_mean_percent": 0.02202669057834353,
+            "cpu_median_percent": 0.014036374751522994
+          },
+          "lanes": {
+            "START": {
+              "attempts": 20,
+              "misses": 0,
+              "edge_content_ms": {
+                "n": 20,
+                "p50": 146.0714405,
+                "p95": 150.219312
+              },
+              "action_glyph_ms": {
+                "n": 20,
+                "p50": 73.0313315,
+                "p95": 90.033887
+              },
+              "first_key_glyph_ms": {
+                "n": 20,
+                "p50": 33.6473845,
+                "p95": 49.602383
+              },
+              "click_delivery_to_glyph_readback_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null
+              },
+              "wayland_enter_to_wayland_present_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null
+              }
+            },
+            "F10": {
+              "attempts": 20,
+              "misses": 0,
+              "edge_content_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null
+              },
+              "action_glyph_ms": {
+                "n": 20,
+                "p50": 76.3864355,
+                "p95": 76.796959
+              },
+              "first_key_glyph_ms": {
+                "n": 20,
+                "p50": 33.37554,
+                "p95": 34.027695
+              },
+              "click_delivery_to_glyph_readback_ms": null,
+              "wayland_enter_to_wayland_present_ms": null
+            },
+            "toggle": {
+              "attempts": 20,
+              "misses": 0,
+              "edge_content_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null
+              },
+              "action_glyph_ms": {
+                "n": 20,
+                "p50": 78.3929545,
+                "p95": 80.014894
+              },
+              "first_key_glyph_ms": {
+                "n": 20,
+                "p50": 33.183557,
+                "p95": 34.387685
+              },
+              "click_delivery_to_glyph_readback_ms": null,
+              "wayland_enter_to_wayland_present_ms": null
+            }
+          }
+        },
+        "native": {
+          "trials_expected_or_seen": 4,
+          "trial_failures": 0,
+          "trials": [
+            {
+              "block": 1,
+              "error": null,
+              "warm_hidden": {
+                "elapsed_ms": 10000.84195,
+                "pss_kib": 10268.0,
+                "rss_kib": 10276.0,
+                "cpu_percent_of_one_core": 0.0007199393847035049
+              },
+              "visible_idle": {
+                "elapsed_ms": 10000.544283,
+                "pss_kib": 10100.0,
+                "rss_kib": 10108.0,
+                "cpu_percent_of_one_core": 0.0
+              },
+              "lanes": {
+                "START": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 18.820029
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 18.777003
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 18.827206
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 18.950833
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 18.814129
+                  }
+                ],
+                "F10": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "toggle": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ]
+              }
+            },
+            {
+              "block": 2,
+              "error": null,
+              "warm_hidden": {
+                "elapsed_ms": 10000.932584,
+                "pss_kib": 10108.0,
+                "rss_kib": 10116.0,
+                "cpu_percent_of_one_core": 0.0005999440501777909
+              },
+              "visible_idle": {
+                "elapsed_ms": 10000.520031,
+                "pss_kib": 10000.0,
+                "rss_kib": 10008.0,
+                "cpu_percent_of_one_core": 0.01596916955367878
+              },
+              "lanes": {
+                "START": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 18.792584
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 18.68508
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 18.720136
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 18.800817
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 18.895353
+                  }
+                ],
+                "F10": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "toggle": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ]
+              }
+            },
+            {
+              "block": 3,
+              "error": null,
+              "warm_hidden": {
+                "elapsed_ms": 10000.908201,
+                "pss_kib": 10068.0,
+                "rss_kib": 10076.0,
+                "cpu_percent_of_one_core": 0.0007699300748736069
+              },
+              "visible_idle": {
+                "elapsed_ms": 10000.591966,
+                "pss_kib": 9892.0,
+                "rss_kib": 9900.0,
+                "cpu_percent_of_one_core": 0.0
+              },
+              "lanes": {
+                "START": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 19.066764
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 18.850715
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 18.837763
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 18.932509
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 18.957034
+                  }
+                ],
+                "F10": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "toggle": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ]
+              }
+            },
+            {
+              "block": 4,
+              "error": null,
+              "warm_hidden": {
+                "elapsed_ms": 10001.016367,
+                "pss_kib": 10116.0,
+                "rss_kib": 10124.0,
+                "cpu_percent_of_one_core": 0.0008799105687934927
+              },
+              "visible_idle": {
+                "elapsed_ms": 10000.573747,
+                "pss_kib": 10076.0,
+                "rss_kib": 10084.0,
+                "cpu_percent_of_one_core": 0.0
+              },
+              "lanes": {
+                "START": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 18.83866
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 18.812639
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 18.807509
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 19.011769
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 18.780636
+                  }
+                ],
+                "F10": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "toggle": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ]
+              }
+            }
+          ],
+          "warm_hidden": {
+            "pss_kib_median_sampled": {
+              "n": 4,
+              "p50": 10112.0,
+              "p95": 10268.0
+            },
+            "rss_kib_median_sampled": {
+              "n": 4,
+              "p50": 10120.0,
+              "p95": 10276.0
+            },
+            "cpu_n": 4,
+            "cpu_mean_percent": 0.0007424310196370988,
+            "cpu_median_percent": 0.0007449347297885559
+          },
+          "visible_idle": {
+            "pss_kib_median_sampled": {
+              "n": 4,
+              "p50": 10038.0,
+              "p95": 10100.0
+            },
+            "rss_kib_median_sampled": {
+              "n": 4,
+              "p50": 10046.0,
+              "p95": 10108.0
+            },
+            "cpu_n": 4,
+            "cpu_mean_percent": 0.003992292388419695,
+            "cpu_median_percent": 0.0
+          },
+          "lanes": {
+            "START": {
+              "attempts": 20,
+              "misses": 0,
+              "edge_content_ms": {
+                "n": 20,
+                "p50": 22.7865745,
+                "p95": 23.20878
+              },
+              "action_glyph_ms": {
+                "n": 20,
+                "p50": 71.6740595,
+                "p95": 76.12441
+              },
+              "first_key_glyph_ms": {
+                "n": 20,
+                "p50": 34.137223,
+                "p95": 35.156234
+              },
+              "click_delivery_to_glyph_readback_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null
+              },
+              "wayland_enter_to_wayland_present_ms": {
+                "n": 20,
+                "p50": 18.8236175,
+                "p95": 19.011769
+              }
+            },
+            "F10": {
+              "attempts": 20,
+              "misses": 0,
+              "edge_content_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null
+              },
+              "action_glyph_ms": {
+                "n": 20,
+                "p50": 80.1197475,
+                "p95": 82.56359
+              },
+              "first_key_glyph_ms": {
+                "n": 20,
+                "p50": 34.9976025,
+                "p95": 35.550304
+              },
+              "click_delivery_to_glyph_readback_ms": null,
+              "wayland_enter_to_wayland_present_ms": null
+            },
+            "toggle": {
+              "attempts": 20,
+              "misses": 0,
+              "edge_content_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null
+              },
+              "action_glyph_ms": {
+                "n": 20,
+                "p50": 79.012899,
+                "p95": 80.931468
+              },
+              "first_key_glyph_ms": {
+                "n": 20,
+                "p50": 34.9535075,
+                "p95": 35.56786
+              },
+              "click_delivery_to_glyph_readback_ms": null,
+              "wayland_enter_to_wayland_present_ms": null
+            }
+          }
+        }
+      }
+    },
+    "two-outputs-secondary": {
+      "pass": true,
+      "gates": {
+        "default_dwell": true,
+        "edge": true,
+        "quiet_search": true,
+        "visible_idle": true,
+        "input": true
+      },
+      "edge_ms": {
+        "n": 4,
+        "p50": 18.8608265,
+        "p95": 18.945103
+      },
+      "idle_seconds_per_window": 10.0,
+      "exact_rgb_gate": false,
+      "native_hidden_commits": [
+        0,
+        0
+      ],
+      "quiet_search": [
+        {
+          "quiet_window_ms": 1360.268574,
+          "quiet_commits": 0,
+          "solid_window_ms": 1360.875777,
+          "solid_commits": 0,
+          "explicit_click_changed_pixels": true
+        },
+        {
+          "quiet_window_ms": 1359.734862,
+          "quiet_commits": 0,
+          "solid_window_ms": 1360.670007,
+          "solid_commits": 0,
+          "explicit_click_changed_pixels": true
+        }
+      ],
+      "compositor": "Sway/Pixman headless (Lavapipe ICD selected for GPU clients); no physical scanout or hardware GPU",
+      "machine": {
+        "cpu": {
+          "model name": "INTEL(R) XEON(R) PLATINUM 8573C",
+          "vendor_id": "GenuineIntel",
+          "cpu family": "6",
+          "model": "207",
+          "stepping": "2",
+          "microcode": "0xffffffff"
+        },
+        "logical_cpus": 4,
+        "cpu_affinity": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "cpu_governor": "schedutil",
+        "runner_cgroup_cpu_max": "max 100000",
+        "ram": "MemTotal:       16366484 kB",
+        "kernel": "7.0.0-1020-azure",
+        "architecture": "x86_64",
+        "os_release": "Ubuntu 24.04.5 LTS",
+        "image_os": "ubuntu24",
+        "image_version": "20261129.29.1",
+        "runner_environment": "github-hosted",
+        "renderer": "software-lavapipe",
+        "compositor_renderer": "pixman",
+        "vulkan_icd": "{\n    \"ICD\": {\n        \"api_version\": \"1.4.318\",\n        \"library_path\": \"libvulkan_lvp.so\"\n    },\n    \"file_format_version\": \"1.0.1\"\n}",
+        "vulkan_summary": "==========\nVULKANINFO\n==========\n\nVulkan Instance Version: 1.3.275\n\n\nInstance Extensions: count = 18\n-------------------------------\nVK_EXT_debug_report                    : extension revision 10\nVK_EXT_debug_utils                     : extension revision 2\nVK_EXT_headless_surface                : extension revision 1\nVK_EXT_surface_maintenance1            : extension revision 1\nVK_EXT_swapchain_colorspace            : extension revision 5\nVK_KHR_device_group_creation           : extension revision 1\nVK_KHR_external_fence_capabilities     : extension revision 1\nVK_KHR_external_memory_capabilities    : extension revision 1\nVK_KHR_external_semaphore_capabilities : extension revision 1\nVK_KHR_get_physical_device_properties2 : extension revision 2\nVK_KHR_get_surface_capabilities2       : extension revision 1\nVK_KHR_portability_enumeration         : extension revision 1\nVK_KHR_surface                         : extension revision 25\nVK_KHR_surface_protected_capabilities  : extension revision 1\nVK_KHR_wayland_surface                 : extension revision 6\nVK_KHR_xcb_surface                     : extension revision 6\nVK_KHR_xlib_surface                    : extension revision 6\nVK_LUNARG_direct_driver_loading        : extension revision 1\n\nInstance Layers: count = 3\n--------------------------\nVK_LAYER_INTEL_nullhw       INTEL NULL HW                1.1.73   version 1\nVK_LAYER_MESA_device_select Linux device selection layer 1.4.303  version 1\nVK_LAYER_MESA_overlay       Mesa Overlay layer           1.4.303  version 1\n\nDevices:\n========\nGPU0:\n\tapiVersion         = 1.4.318\n\tdriverVersion      = 25.2.8\n\tvendorID           = 0x10005\n\tdeviceID           = 0x0000\n\tdeviceType         = PHYSICAL_DEVICE_TYPE_CPU\n\tdeviceName         = llvmpipe (LLVM 20.1.2, 256 bits)\n\tdriverID           = DRIVER_ID_MESA_LLVMPIPE\n\tdriverName         = llvmpipe\n\tdriverInfo         = Mesa 25.2.8-0ubuntu0.24.04.5 (LLVM 20.1.2)\n\tconformanceVersion = 1.3.1.1\n\tdeviceUUID         = 6d657361-3235-2e32-2e38-2d3075627500\n\tdriverUUID         = 6c6c766d-7069-7065-5555-494400000000",
+        "apt": "fonts-dejavu-core 2.37-8\ngrim 1.4.0+ds-2build2\nlibvulkan1 1.3.275.0-1build1\nmesa-vulkan-drivers 25.2.8-0ubuntu0.24.04.5\nsway 1.9-1build2",
+        "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)\nbinary: rustc\ncommit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a\ncommit-date: 2026-11-09\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.0\nLLVM version: 23.1.5",
+        "resolution": [
+          1152,
+          800
+        ]
+      },
+      "hashes": {
+        "config": "c72e69b15e212b984a4a867cb0bffaa2d425ad9c7654cf1d3b72cd9486b4e514",
+        "pointer": "4d85e82376d5ba015886e2b896e351591b589632190d6538a2a8a9a3d6ca4b3d",
+        "keyboard": "54232b15c117ead18e709bf5246eade910e7bc584f15c72d11b6abb75b445182",
+        "tray": "55b15707dd203c88dd11e143d60a2d362e3543cd4ada4c176b2a726c5d11b5f0",
+        "gpui:launch": "a01bab670201f0fc6bb28ed3c8c58a40e0203786dbfb497c61b0237c1750b077",
+        "gpui:toggle": "a01bab670201f0fc6bb28ed3c8c58a40e0203786dbfb497c61b0237c1750b077",
+        "gpui:quit": "a01bab670201f0fc6bb28ed3c8c58a40e0203786dbfb497c61b0237c1750b077",
+        "native:launch": "8d60cfbecafc28508c8f5219cbd95e379137c2f9b026638ab47e589eacf8070f",
+        "native:toggle": "8d60cfbecafc28508c8f5219cbd95e379137c2f9b026638ab47e589eacf8070f",
+        "native:quit": "8d60cfbecafc28508c8f5219cbd95e379137c2f9b026638ab47e589eacf8070f"
+      },
+      "topology": [
+        2,
+        1,
+        1.25
+      ],
+      "fixture_catalog_entries": 27,
+      "key_at_ms": 50,
+      "memory": "dedicated app cgroup sampled PSS/RSS; excludes compositor, observer, input and fixture services",
+      "native_budget": {
+        "source": "native whole-tree sampled smaps PSS and edge submission including dwell to Wayland presentation when correlated, otherwise to independently matched readback upper bound",
+        "hidden_pss_kib": {
+          "startup_samples": 2,
+          "warm_samples": 2,
+          "expected_each": 2,
+          "startup_worst": 8326.0,
+          "warm_worst": 10268.0,
+          "limit": 20480,
+          "pass": true
+        },
+        "edge_p95_ms": {
+          "n": 4,
+          "p50": 19.058804000000002,
+          "p95": 19.209909,
+          "expected": 4,
+          "limit_exclusive": 100,
+          "with_wayland_presentation": 4,
+          "with_readback_only": 0,
+          "pass": true
+        }
+      },
+      "stable_rgb_median_by_state_percent": {
+        "bar": 81.35057471264368,
+        "hidden": 100.0,
+        "home": 89.64295827903152,
+        "search": 94.24897119341564
+      },
+      "arms": {
+        "gpui": {
+          "trials_expected_or_seen": 2,
+          "trial_failures": 0,
+          "trials": [
+            {
+              "block": 1,
+              "error": null,
+              "warm_hidden": {
+                "elapsed_ms": 10003.189783,
+                "pss_kib": 168493.0,
+                "rss_kib": 175564.0,
+                "cpu_percent_of_one_core": 0.014895248738879194
+              },
+              "visible_idle": {
+                "elapsed_ms": 10002.749543,
+                "pss_kib": 164417.0,
+                "rss_kib": 171216.0,
+                "cpu_percent_of_one_core": 0.014875909804632804
+              },
+              "lanes": {
+                "START": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "F10": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "toggle": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ]
+              }
+            },
+            {
+              "block": 2,
+              "error": null,
+              "warm_hidden": {
+                "elapsed_ms": 10003.351127,
+                "pss_kib": 168055.0,
+                "rss_kib": 175076.0,
+                "cpu_percent_of_one_core": 0.035967946684273173
+              },
+              "visible_idle": {
+                "elapsed_ms": 10002.628888,
+                "pss_kib": 162954.0,
+                "rss_kib": 169700.0,
+                "cpu_percent_of_one_core": 0.017905292899036123
+              },
+              "lanes": {
+                "START": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "F10": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "toggle": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ]
+              }
+            }
+          ],
+          "warm_hidden": {
+            "pss_kib_median_sampled": {
+              "n": 2,
+              "p50": 168274.0,
+              "p95": 168493.0
+            },
+            "rss_kib_median_sampled": {
+              "n": 2,
+              "p50": 175320.0,
+              "p95": 175564.0
+            },
+            "cpu_n": 2,
+            "cpu_mean_percent": 0.025431597711576184,
+            "cpu_median_percent": 0.025431597711576184
+          },
+          "visible_idle": {
+            "pss_kib_median_sampled": {
+              "n": 2,
+              "p50": 163685.5,
+              "p95": 164417.0
+            },
+            "rss_kib_median_sampled": {
+              "n": 2,
+              "p50": 170458.0,
+              "p95": 171216.0
+            },
+            "cpu_n": 2,
+            "cpu_mean_percent": 0.016390601351834462,
+            "cpu_median_percent": 0.016390601351834462
+          },
+          "lanes": {
+            "START": {
+              "attempts": 4,
+              "misses": 0,
+              "edge_content_ms": {
+                "n": 4,
+                "p50": 140.865104,
+                "p95": 143.265871
+              },
+              "action_glyph_ms": {
+                "n": 4,
+                "p50": 88.5296285,
+                "p95": 91.747283
+              },
+              "first_key_glyph_ms": {
+                "n": 4,
+                "p50": 38.462217,
+                "p95": 41.669831
+              },
+              "click_delivery_to_glyph_readback_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null
+              },
+              "wayland_enter_to_wayland_present_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null
+              }
+            },
+            "F10": {
+              "attempts": 4,
+              "misses": 0,
+              "edge_content_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null
+              },
+              "action_glyph_ms": {
+                "n": 4,
+                "p50": 86.48902749999999,
+                "p95": 87.057405
+              },
+              "first_key_glyph_ms": {
+                "n": 4,
+                "p50": 36.4169725,
+                "p95": 36.853622
+              },
+              "click_delivery_to_glyph_readback_ms": null,
+              "wayland_enter_to_wayland_present_ms": null
+            },
+            "toggle": {
+              "attempts": 4,
+              "misses": 0,
+              "edge_content_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null
+              },
+              "action_glyph_ms": {
+                "n": 4,
+                "p50": 81.953442,
+                "p95": 85.425303
+              },
+              "first_key_glyph_ms": {
+                "n": 4,
+                "p50": 31.8828225,
+                "p95": 35.35667
+              },
+              "click_delivery_to_glyph_readback_ms": null,
+              "wayland_enter_to_wayland_present_ms": null
+            }
+          }
+        },
+        "native": {
+          "trials_expected_or_seen": 2,
+          "trial_failures": 0,
+          "trials": [
+            {
+              "block": 1,
+              "error": null,
+              "warm_hidden": {
+                "elapsed_ms": 10000.867245,
+                "pss_kib": 10268.0,
+                "rss_kib": 10276.0,
+                "cpu_percent_of_one_core": 0.0007399358294351601
+              },
+              "visible_idle": {
+                "elapsed_ms": 10000.554991,
+                "pss_kib": 10178.0,
+                "rss_kib": 10186.0,
+                "cpu_percent_of_one_core": 0.015029165894819087
+              },
+              "lanes": {
+                "START": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 18.891754
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 18.829899
+                  }
+                ],
+                "F10": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "toggle": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ]
+              }
+            },
+            {
+              "block": 2,
+              "error": null,
+              "warm_hidden": {
+                "elapsed_ms": 10000.951367,
+                "pss_kib": 10112.0,
+                "rss_kib": 10120.0,
+                "cpu_percent_of_one_core": 0.0007799258004331021
+              },
+              "visible_idle": {
+                "elapsed_ms": 10000.542978,
+                "pss_kib": 10084.0,
+                "rss_kib": 10092.0,
+                "cpu_percent_of_one_core": 0.0
+              },
+              "lanes": {
+                "START": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 18.595484
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": 18.945103
+                  }
+                ],
+                "F10": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ],
+                "toggle": [
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  },
+                  {
+                    "miss": null,
+                    "actual_edge_ms": null
+                  }
+                ]
+              }
+            }
+          ],
+          "warm_hidden": {
+            "pss_kib_median_sampled": {
+              "n": 2,
+              "p50": 10190.0,
+              "p95": 10268.0
+            },
+            "rss_kib_median_sampled": {
+              "n": 2,
+              "p50": 10198.0,
+              "p95": 10276.0
+            },
+            "cpu_n": 2,
+            "cpu_mean_percent": 0.000759930814934131,
+            "cpu_median_percent": 0.000759930814934131
+          },
+          "visible_idle": {
+            "pss_kib_median_sampled": {
+              "n": 2,
+              "p50": 10131.0,
+              "p95": 10178.0
+            },
+            "rss_kib_median_sampled": {
+              "n": 2,
+              "p50": 10139.0,
+              "p95": 10186.0
+            },
+            "cpu_n": 2,
+            "cpu_mean_percent": 0.007514582947409544,
+            "cpu_median_percent": 0.007514582947409544
+          },
+          "lanes": {
+            "START": {
+              "attempts": 4,
+              "misses": 0,
+              "edge_content_ms": {
+                "n": 4,
+                "p50": 22.905795,
+                "p95": 23.037807
+              },
+              "action_glyph_ms": {
+                "n": 4,
+                "p50": 73.265113,
+                "p95": 87.042737
+              },
+              "first_key_glyph_ms": {
+                "n": 4,
+                "p50": 22.4947875,
+                "p95": 36.259148
+              },
+              "click_delivery_to_glyph_readback_ms": {
+                "n": 4,
+                "p50": 72.5988555,
+                "p95": 86.371988
+              },
+              "wayland_enter_to_wayland_present_ms": {
+                "n": 4,
+                "p50": 18.8608265,
+                "p95": 18.945103
+              }
+            },
+            "F10": {
+              "attempts": 4,
+              "misses": 0,
+              "edge_content_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null
+              },
+              "action_glyph_ms": {
+                "n": 4,
+                "p50": 84.1634415,
+                "p95": 87.589186
+              },
+              "first_key_glyph_ms": {
+                "n": 4,
+                "p50": 34.093484000000004,
+                "p95": 37.516291
+              },
+              "click_delivery_to_glyph_readback_ms": null,
+              "wayland_enter_to_wayland_present_ms": null
+            },
+            "toggle": {
+              "attempts": 4,
+              "misses": 0,
+              "edge_content_ms": {
+                "n": 0,
+                "p50": null,
+                "p95": null
+              },
+              "action_glyph_ms": {
+                "n": 4,
+                "p50": 82.8437035,
+                "p95": 84.549305
+              },
+              "first_key_glyph_ms": {
+                "n": 4,
+                "p50": 32.772474,
+                "p95": 34.485295
+              },
+              "click_delivery_to_glyph_readback_ms": null,
+              "wayland_enter_to_wayland_present_ms": null
+            }
+          }
+        }
+      }
+    }
+  },
+  "runtime_source_sha": "6d70e8ec13fef8da79711d0913c187b6db6a9889",
+  "benchmarked_ci_sha": "e343d89627548d22ffa6be0cc59c3154223bbe43",
+  "changes_vs_runtime_source": [
+    ".github/workflows/classic-parity.yml",
+    "scripts/bench_classic_parity.py",
+    "scripts/test_classic_parity.py"
+  ],
+  "application_source_sha": "6d70e8ec13fef8da79711d0913c187b6db6a9889",
+  "measured_head": "e343d89627548d22ffa6be0cc59c3154223bbe43",
+  "stock_gpui_base_sha": "feeafd019bc9b507330a2e090539d1963498ab3d",
+  "additional_successful_checks": {
+    "workspace_smoke": "https://github.com/krimax409/RSHELL/actions/runs/50536114842",
+    "native_catalog_tray": "https://github.com/krimax409/RSHELL/actions/runs/50536114829"
+  }
+}

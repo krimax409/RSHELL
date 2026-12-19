@@ -52,7 +52,7 @@ nix build
 
 `еуд` → `tel` → Telegram. Results appear as you type, with app details to the right.
 Use the arrow keys to select a result, <kbd>Enter</kbd> to launch it, or <kbd>Esc</kbd>
-to clear the query. Drag pinned apps on the home screen to arrange or group them.
+to clear the query. Existing pins and folders are shown; drag editing is still part of the GPUI opt-in.
 
 [![The RSHELL search field contains «еуд», with Telegram as the best match and its details open](showcase/search.webp)](showcase/search.gif)
 
@@ -69,7 +69,7 @@ you move the pointer to the bottom edge.
 
 [▶ Watch workspace switching · GIF](showcase/workspaces.gif)
 
-<sub>Captured from the real RSHELL in an isolated GPUI renderer. The catalogue
+<sub>Historical GPUI captures, not current Native Classic screenshots. The catalogue
 and window data are fixtures. <a href="showcase/README.md">Capture notes</a>.</sub>
 
 ## Configuration
@@ -89,10 +89,13 @@ Use `start-menu daemon --no-bar` to keep only the launcher. Window and workspace
 controls use Hyprland 0.57's Lua API.
 
 - **Launcher** · `~/.config/rshell/start-menu.json`: `{"opacity":0.86,"scale":1.05}`.
-  Changes are read each time the launcher opens.
-- **Bar** · `~/.config/rshell/bar.json`: `{"autohide":true,"live_preview":"auto"}`.
-  Apply changes with `start-menu reload`. Window previews depend on compositor
-  capture support; off-screen previews require a [Hyprland patch](../LIVE_PREVIEW.md#поведение).
+  Apply changes with `start-menu reload`.
+- **Bar** · `~/.config/rshell/bar.json`: `{"autohide":true}`.
+  Reload with `start-menu reload`. [Live previews](../LIVE_PREVIEW.md) are GPUI-only.
+
+## Performance and known gaps
+
+See the Russian README's [paired measurements](../README.md#память-и-отклик) for process-tree PSS/RSS, 10-second CPU windows and actual presentation latency. The default is not pixel-identical to GPUI. Use the explicit `#gpui` package if you need live previews, native unread/DND status, IME/Compose, persistent pin editing or complete keyboard navigation in tray submenus.
 
 ## Development
 

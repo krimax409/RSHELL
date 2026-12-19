@@ -87,3 +87,5 @@ physical pixels. The cache exists only while a surface is visible, and the
 new Wayland buffer still contains a complete valid image. This prototype
 continues copying that image into SHM; damage is not a claim that buffer
 transfer itself is partial. See the [paired motion workflow](../benchmarks/native-classic-motion-ab.md).
+
+The default package has a separate [same-VM evidence report](../benchmarks/native-classic-default-results.json). The primary README links to its original captures and records the exact measured application/head.
