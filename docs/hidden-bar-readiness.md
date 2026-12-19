@@ -104,7 +104,29 @@ The additional Wayland test failed identically on all three arms because it
 targeted a tray icon collapsed into the overflow drawer. The corrected probe
 tracks the original pixels of a visible item through NewIcon and restoration.
 Focus, tray, popup and frame/intent tests run independently so one broken
-fixture cannot hide the others' results. The [live
-thumbnail job](https://github.com/krimax409/RSHELL/actions/runs/50457314874)
-is independent. Use the full crossover for the final candidate and keep
-different capture observers distinct.
+fixture cannot hide the others' results. The [full
+crossover](https://github.com/krimax409/RSHELL/actions/runs/50458587502) pins
+the current application to `6ff03c1`. Its early observational checkpoint and
+long comparisons share the same VM; keep different observers distinct.
+
+## Real preview retention (same diagnostic ELF)
+
+[Successful Sway capture job](https://github.com/krimax409/RSHELL/actions/runs/50457314874/artifacts/17297921312),
+four pairs per scale, eight actual captured windows per arm with playback
+policy held constant. The following deltas are medians of **within-pair**
+differences, not subtraction of independent medians.
+
+| Scale | Retained image payload, raw → QOI | Hidden PSS Δ, MiB | Hidden RSS Δ, MiB | CPU Δ, percentage points of one core |
+| --- | ---: | ---: | ---: | ---: |
+| 100% | 1,535,104 → 7,180 bytes | −0.53 | −0.49 | +0.013 |
+| 125% | 2,408,448 → 10,853 bytes | −0.69 | −0.73 | +0.012 |
+| 200% | 6,163,328 → 25,964 bytes | −5.54 | −5.56 | +0.027 |
+
+The actual captures in this lab compress unusually well; large, noisy or
+video-like frames can stay raw. This saving is not the fixed GPUI/graphics
+floor. On a separate live-card replay at 100% and 125%, every tested card
+advanced from A to B without losing focus. First-card sampled p95 was
+691.3 → 686.4 ms at 100% and 681.6 → 683.8 ms at 125%, only two pairs per
+scale and still including the configured hover delay and capture observer.
+The [cached-only pixel replay](https://github.com/krimax409/RSHELL/actions/runs/50458673916)
+is a separate test, not implied by those live-card results.
