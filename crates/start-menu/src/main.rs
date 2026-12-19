@@ -204,6 +204,10 @@ fn main() {
                             bar::peek(cx);
                             false
                         }
+                        Command::ResearchEdgePeek(output) => {
+                            bar::research_peek_output(output, cx);
+                            false
+                        }
                         Command::Reload => {
                             bar::reload_config(cx);
                             false

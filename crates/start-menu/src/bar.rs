@@ -392,6 +392,7 @@ pub struct Bars {
     peek_until: Option<Instant>,
     /// Bumped on every peek so an older expiry timer cannot hide a newer peek.
     peek_gen: u64,
+    edge_peeks: HashMap<DisplayId, Instant>,
     /// Open popup menus; the bar stays up while any is open.
     holds: usize,
     tray: Vec<TrayItem>,
@@ -437,9 +438,9 @@ pub fn menu_state_changed(open: bool, cx: &mut App) {
 /// Reveals an auto-hidden bar for `PEEK_DURATION` (the `peek` command).
 pub fn peek(cx: &mut App) {
     let Some(bars) = global_bars(cx) else { return };
-    // The intent listener issues peek only after continuous dwell and model readiness.
-    if research_edge_blocks_visibility() {
-        RESEARCH_INTENT_RELEASED.store(true, Ordering::Relaxed);
+    // The hosted intent fixture identifies the real source output explicitly.
+    if research_edge_intent_enabled() {
+        return;
     }
     let deadline = Instant::now() + PEEK_DURATION;
     let generation = bars.update(cx, |b, cx| {
@@ -459,6 +460,35 @@ pub fn peek(cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// Hosted lab only: authorize and briefly hold one named Wayland output.
+pub(crate) fn research_peek_output(output: uuid::Uuid, cx: &mut App) {
+    if !research_edge_intent_enabled() {
+        return;
+    }
+    let Some(display) = cx.displays().into_iter()
+        .find(|display| display.uuid().ok() == Some(output)) else {
+        eprintln!("rshell-edge: requested output UUID {output} was not found");
+        return;
+    };
+    let Some(bars) = global_bars(cx) else { return };
+    let display = display.id();
+    let deadline = Instant::now() + PEEK_DURATION;
+    bars.update(cx, |b, cx| {
+        b.edge_peeks.insert(display, deadline);
+        cx.notify();
+    });
+    eprintln!("rshell-edge: model revealed output {output}");
+    let weak = bars.downgrade();
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(PEEK_DURATION).await;
+        let _ = weak.update(cx, |b, cx| {
+            if b.edge_peeks.get(&display) == Some(&deadline) {
+                cx.notify();
+            }
+        });
+    }).detach();
 }
 
 /// Re-reads bar.json (the `reload` command).
@@ -506,6 +536,7 @@ pub fn start(shell: &Entity<Shell>, cx: &mut App) {
             menu_open: false,
             peek_until: None,
             peek_gen: 0,
+            edge_peeks: HashMap::new(),
             holds: 0,
             tray: Vec::new(),
             tray_tx: None,
@@ -963,14 +994,26 @@ fn research_edge_marker() -> Option<&'static PathBuf> {
     }).as_ref()
 }
 
-static RESEARCH_INTENT_RELEASED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-fn research_edge_blocks_visibility() -> bool {
+pub(crate) fn research_edge_intent_enabled() -> bool {
     static INTENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *INTENT.get_or_init(|| research_edge_marker().is_some()
         && std::env::var_os("RSHELL_EDGE_TEST_INTENT").is_some())
-        && !RESEARCH_INTENT_RELEASED.load(Ordering::Relaxed)
+}
+
+fn research_edge_signal(marker: &std::path::Path) {
+    if let Err(err) = std::fs::OpenOptions::new().create_new(true).write(true).open(marker) {
+        eprintln!("rshell-edge: ready marker failed: {err}");
+    } else if research_edge_intent_enabled() {
+        // The marker remains definitive, so notification loss only falls back
+        // to the listener's bounded polling while an activation is in flight.
+        let result = std::os::unix::net::UnixDatagram::unbound().and_then(|socket| {
+            socket.set_nonblocking(true)?;
+            socket.send_to(b"r", marker.with_file_name("edge-notify"))
+        });
+        if let Err(err) = result {
+            eprintln!("rshell-edge: ready notification failed: {err}");
+        }
+    }
 }
 
 fn research_edge_snapshot_ready(model: &Bars) {
@@ -979,12 +1022,17 @@ fn research_edge_snapshot_ready(model: &Bars) {
     let Some(marker) = research_edge_marker() else { return };
     // These are benchmark predicates, not general production readiness rules.
     if !model.snap.monitors.is_empty() && model.tray.len() == 8 {
-        WRITTEN.call_once(|| {
-            if let Err(err) = std::fs::OpenOptions::new().create_new(true).write(true).open(marker) {
-                eprintln!("rshell-edge: ready marker failed: {err}");
-            }
-        });
+        WRITTEN.call_once(|| research_edge_signal(marker));
     }
+}
+
+fn research_edge_frame_submitted(display: DisplayId, cx: &App) {
+    // A next-frame callback follows submission of the previous visible frame,
+    // not necessarily scanout. The test still checks actual compositor pixels.
+    let Some(marker) = research_edge_marker() else { return };
+    let Some(output) = cx.displays().into_iter()
+        .find(|d| d.id() == display).and_then(|d| d.uuid().ok()) else { return };
+    research_edge_signal(&marker.with_file_name(format!("edge-worker-frame-{}", output.simple())));
 }
 
 impl Bars {
@@ -1216,6 +1264,7 @@ pub struct BarView {
     live_gen: u64,
     /// Window scale factor; background captures are sized for it.
     scale: f32,
+    edge_frame_queued: bool,
 }
 
 #[derive(Clone)]
@@ -1271,6 +1320,7 @@ impl BarView {
             preview_address: None,
             hovered_task: None,
             preview_cache: HashMap::new(),
+            edge_frame_queued: false,
             live: None,
             live_address: None,
             live_gen: 0,
@@ -1408,8 +1458,9 @@ impl BarView {
 
     /// Updates the bar visibility and the input region for the current state.
     fn settle(&mut self, fullscreen: bool, held: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let config = &self.model.read(cx).config;
-        let blocked = research_edge_blocks_visibility();
+        let model = self.model.read(cx);
+        let config = &model.config;
+        let blocked = research_edge_intent_enabled() && !model.edge_peeks.contains_key(&self.display_id);
         let autohide = config.autohide || blocked;
         if self.zone != Some(autohide) {
             window.set_exclusive_zone(px(if autohide { 0. } else { BAR_H }));
@@ -2074,10 +2125,16 @@ impl Render for BarView {
         let held = menu_open
             || model.holds > 0
             || self.preview.is_some()
-            || model.peek_until.is_some_and(|until| until > Instant::now());
+            || model.peek_until.is_some_and(|until| until > Instant::now())
+            || model.edge_peeks.get(&self.display_id).is_some_and(|until| *until > Instant::now());
         let monitor = self.monitor(&snap, cx).cloned();
         let fullscreen = monitor.as_ref().is_some_and(|m| snap.active_fullscreen_on(m));
         self.settle(fullscreen, held, window, cx);
+        if self.shown && !self.edge_frame_queued && research_edge_intent_enabled() {
+            self.edge_frame_queued = true;
+            let display = self.display_id;
+            window.on_next_frame(move |_, cx| research_edge_frame_submitted(display, cx));
+        }
 
         let root = div()
             .id("bar")

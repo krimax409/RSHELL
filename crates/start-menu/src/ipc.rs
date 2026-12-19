@@ -33,6 +33,7 @@ pub enum Command {
     Hide,
     /// Briefly reveal the auto-hidden bar (keyboard focus jumps).
     Peek,
+    ResearchEdgePeek(uuid::Uuid),
     Quit,
     /// Re-read the bar config.
     Reload,
@@ -51,15 +52,16 @@ impl Command {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    fn as_str(self) -> std::borrow::Cow<'static, str> {
         match self {
             Self::Toggle => "toggle",
             Self::Show => "show",
             Self::Hide => "hide",
             Self::Peek => "peek",
+            Self::ResearchEdgePeek(output) => return format!("edge-peek {output}").into(),
             Self::Quit => "quit",
             Self::Reload => "reload",
-        }
+        }.into()
     }
 }
 
@@ -305,7 +307,13 @@ fn handle_client(mut stream: UnixStream, tx: &UnboundedSender<Command>) {
         return;
     }
     let Ok(line) = read_line(&mut stream, MAX_LINE_BYTES, SERVER_READ_TIMEOUT) else { return };
-    let Some(cmd) = Command::parse(&line) else { return };
+    let Some(cmd) = Command::parse(&line).or_else(|| {
+        let output = line.trim().strip_prefix("edge-peek ")?;
+        if !crate::bar::research_edge_intent_enabled() {
+            return None;
+        }
+        uuid::Uuid::parse_str(output).ok().map(Command::ResearchEdgePeek)
+    }) else { return };
     if tx.unbounded_send(cmd).is_ok() {
         let _ = stream.write_all(ACK);
     }

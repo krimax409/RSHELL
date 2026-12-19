@@ -4575,6 +4575,7 @@ dependencies = [
  "resvg",
  "serde",
  "serde_json",
+ "uuid",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-misc",
