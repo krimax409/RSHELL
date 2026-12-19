@@ -73,8 +73,8 @@ results have not been repeated for this candidate.
 ## Gates and next work
 
 - `bench/residency/budget` triggers quick development A/B and ordinary Rust and
-  UI checks. `bench/residency/budget-release` explicitly triggers the full
-  comparisons (same VM for base and candidate in each job), stable visual
+  UI checks. On `bench/residency/budget-release`, an explicit `[full-residency]`
+  commit triggers the full comparisons (same VM for base and candidate in each job), stable visual
   crops, true input paths, and separate 1/10/60/300 s warm intervals. A small
   sample's p95 or p99 is only an observed tail, not a population estimate.
 - The release preview job uses the pinned protocol-capable Sway and an actual

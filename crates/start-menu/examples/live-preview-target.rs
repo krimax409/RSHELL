@@ -110,7 +110,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for [red, green, blue] in [[0xef, 0x24, 0xb5], [0x12, 0xda, 0xea]] {
         let mut pixels = [blue, green, red, 0xff].repeat((WIDTH * HEIGHT) as usize);
         for shade in [0x12, 0xf0] {
-            for row in pixels.chunks_exact_mut(STRIDE as usize).take(16) {
+            for row in pixels.as_chunks_mut::<{ STRIDE as usize }>().0.iter_mut().take(16) {
                 for pixel in row.as_chunks_mut::<4>().0.iter_mut().take(16) {
                     *pixel = [shade, shade, shade, 0xff];
                 }
