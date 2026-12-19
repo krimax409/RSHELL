@@ -581,7 +581,7 @@ impl Ctx {
         session: &CaptureSession,
         buffer: &FrameBuffer,
         stop: Option<&AtomicBool>,
-        timeout: Duration,
+        timeout: Option<Duration>,
     ) -> Result<(), String> {
         if self.state.stopped {
             return Err("capture session stopped".into());
@@ -609,14 +609,21 @@ impl Ctx {
                 frame.destroy();
                 return Err("stream stopped".into());
             }
-            if started.elapsed() > timeout {
-                break;
-            }
-            if let Err(err) = self.queue.roundtrip(&mut self.state) {
+            if let Some(timeout) = timeout {
+                if started.elapsed() > timeout {
+                    break;
+                }
+                if let Err(err) = self.queue.roundtrip(&mut self.state) {
+                    frame.destroy();
+                    return Err(format!("roundtrip: {err}"));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            } else if let Err(err) = self.queue.blocking_dispatch(&mut self.state) {
+                // A verified native caller shuts down its duplicate of this
+                // connection to cancel an otherwise indefinite damage wait.
                 frame.destroy();
-                return Err(format!("roundtrip: {err}"));
+                return Err(format!("dispatch: {err}"));
             }
-            std::thread::sleep(Duration::from_millis(1));
         }
         let ready = self.state.ready;
         let failed = self.state.failed;
@@ -643,7 +650,7 @@ impl Ctx {
                 return Err(err);
             }
         };
-        if let Err(err) = self.capture_frame(&session, &buffer, None, FRAME_TIMEOUT) {
+        if let Err(err) = self.capture_frame(&session, &buffer, None, Some(FRAME_TIMEOUT)) {
             drop(buffer);
             session.destroy();
             return Err(err);
@@ -693,6 +700,7 @@ fn live_worker(
                 let _ = wake.try_send(());
             },
             &stop,
+            false,
         )
     };
     match result {
@@ -712,8 +720,8 @@ fn live_worker(
 }
 
 /// Runs capture on an already authenticated connection. The caller retains a
-/// duplicate of the fd to wake a stalled initial roundtrip on cancellation. A zero
-/// frame rate requests only one frame (native battery policy).
+/// duplicate of the fd to cancel either initial roundtrips or an indefinite
+/// wait for source damage. A zero frame rate requests a single frame.
 #[allow(dead_code)]
 pub fn stream_verified(
     socket: std::os::unix::net::UnixStream,
@@ -729,11 +737,12 @@ pub fn stream_verified(
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
-    stream_frames(&mut ctx, stable_id, max, fps, latest, &mut wake, stop)
+    stream_frames(&mut ctx, stable_id, max, fps, latest, &mut wake, stop, true)
 }
 
 /// One session for the whole hover: the compositor keeps sending frames for a window
 /// that is on screen.
+#[allow(clippy::too_many_arguments)]
 fn stream_frames(
     ctx: &mut Ctx,
     stable_id: &str,
@@ -742,6 +751,7 @@ fn stream_frames(
     latest: &Latest,
     wake: &mut dyn FnMut(),
     stop: &AtomicBool,
+    wait_for_damage: bool,
 ) -> Result<(), String> {
     let handle = ctx.source(stable_id)?;
     let session = match ctx.open(&handle) {
@@ -761,9 +771,11 @@ fn stream_frames(
     };
     let interval = Duration::from_secs_f64(1. / fps.max(1) as f64);
     let result = (|| -> Result<(), String> {
+        let mut timeout = Some(FRAME_TIMEOUT);
         while !stop.load(Ordering::Acquire) {
             let started = Instant::now();
-            ctx.capture_frame(&session, &buffer, Some(stop), FRAME_TIMEOUT)?;
+            ctx.capture_frame(&session, &buffer, Some(stop), timeout)?;
+            let captured = if wait_for_damage { Instant::now() } else { started };
             let thumbnail = thumbnail_from_bgra(
                 session.width,
                 session.height,
@@ -779,7 +791,17 @@ fn stream_frames(
             if fps == 0 {
                 break;
             }
-            pace(started, interval, stop);
+            if wait_for_damage {
+                // The compositor may intentionally withhold further frames
+                // until the content changes. Only successful frames are paced;
+                // there is no timer while waiting for damage.
+                timeout = None;
+                if !stop.load(Ordering::Acquire) {
+                    std::thread::sleep(interval.saturating_sub(captured.elapsed()));
+                }
+            } else {
+                pace(started, interval, stop);
+            }
         }
         Ok(())
     })();
@@ -816,7 +838,7 @@ fn poll_frames(
         while !stop.load(Ordering::Acquire) {
             let started = Instant::now();
             let session = ctx.open(&handle)?;
-            let frame = ctx.capture_frame(&session, &buffer, Some(stop), FRAME_TIMEOUT);
+            let frame = ctx.capture_frame(&session, &buffer, Some(stop), Some(FRAME_TIMEOUT));
             let scaled = frame.and_then(|()| {
                 publish_frame(session.width, session.height, &buffer, max, latest, wake)
             });
@@ -901,6 +923,34 @@ fn thumbnail_with_filter(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn client_socket_shutdown_wakes_damage_dispatch() {
+        use std::{net::Shutdown, os::unix::net::UnixStream, sync::mpsc as channels};
+
+        let (client, peer) = UnixStream::pair().unwrap();
+        let cancel = client.try_clone().unwrap();
+        let (entered, waiting) = channels::channel();
+        let (done, result) = channels::channel();
+        let worker = std::thread::spawn(move || {
+            let conn = Connection::from_socket(client).unwrap();
+            let mut queue = conn.new_event_queue::<State>();
+            let mut state = State::default();
+            entered.send(()).unwrap();
+            done.send(queue.blocking_dispatch(&mut state).is_err()).unwrap();
+        });
+        let limit = Duration::from_secs(2);
+        waiting.recv_timeout(limit).unwrap();
+        assert_eq!(
+            result.recv_timeout(Duration::from_millis(30)),
+            Err(channels::RecvTimeoutError::Timeout)
+        );
+        cancel.shutdown(Shutdown::Both).unwrap();
+        let stopped = result.recv_timeout(limit);
+        drop(peer);
+        worker.join().unwrap();
+        assert_eq!(stopped, Ok(true));
+    }
+
     use super::*;
 
 

@@ -165,6 +165,13 @@ def preview(lab, group, daemon, source, move, *, one_shot=False):
     first = observed(lab, region, lambda rows: colors(rows, A))
     commit_png(lab, "preview-color-a", first)
     ident, control = source["window"]
+    static_live = None
+    if not one_shot:
+        # The compositor may intentionally withhold further frames while a
+        # source is unchanged. Go beyond the old 260 ms deadline before B.
+        static_live = pulse_sample(group, daemon, seconds=.85)
+        if not colors(bench.frame_at(lab, region)[2], A):
+            raise RuntimeError("live preview disappeared while the source was unchanged")
     control.write_text("B\n")
     if one_shot:
         read = log.read_text()
@@ -265,7 +272,7 @@ def preview(lab, group, daemon, source, move, *, one_shot=False):
     return {"identifier": ident, "source_rect": source["rect"], "target_loss": True,
             "card_focus_and_close_request": True, "short_hover_no_capture": True, "first_color_ms": (first[0]["capture_end_ns"]-started)/1e6,
             "source_update_ns": changes, "rendered_color_observations": frame_colors,
-            "before": before, "active": active, "after": after, "hidden_after": hidden_after}
+            "before": before, "static_live": static_live, "active": active, "after": after, "hidden_after": hidden_after}
 
 
 def run(args, cfg, case, scale):
