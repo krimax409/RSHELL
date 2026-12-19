@@ -204,6 +204,7 @@ impl Catalog {
             return Err("invalid Classic fixture state".into());
         }
         catalog.state = read_classic_state(&state_path)?.0;
+        catalog.recent_path = Some(state_path);
         catalog.launch_mode = LaunchMode::ClassicLab {
             root: root.to_owned(),
         };
@@ -266,12 +267,46 @@ impl Catalog {
         changed
     }
 
-    /// In this opt-in experiment the input state stays read-only on disk.
     pub fn toggle_classic_pin(&mut self, index: usize) -> bool {
         let Some(app) = self.apps.get(index) else {
             return false;
         };
-        self.state.toggle_pin(&app.id);
+        let mut next = self.state.clone();
+        next.toggle_pin(&app.id);
+        self.install_pins(next.pinned)
+    }
+
+    pub fn drop_classic_pin(&mut self, dragged: &state::Dragged, at: &state::DropAt) -> bool {
+        let mut next = self.state.clone();
+        if !next.apply_drop(dragged, at) || next.pinned == self.state.pinned {
+            return false;
+        }
+        self.install_pins(next.pinned)
+    }
+
+    fn install_pins(&mut self, pins: Vec<state::Pin>) -> bool {
+        if let Some(path) = self.recent_path.as_deref() {
+            let result = if self.recent_first_run {
+                // Initial pins need the same private, atomic creation as a first launch.
+                let mut next = classic_defaults();
+                next.pinned = pins.clone();
+                create_classic_document(path, &next)
+            } else {
+                persist_classic_document(path, |doc, validated| {
+                    if validated.pinned != self.state.pinned {
+                        return Err("pinned state changed since the launcher opened".into());
+                    }
+                    doc["pinned"] = serde_json::to_value(&pins)?;
+                    Ok(())
+                })
+            };
+            if let Err(err) = result {
+                eprintln!("start-menu: could not save pinned order: {err}");
+                return false;
+            }
+            self.recent_first_run = false;
+        }
+        self.state.pinned = pins;
         true
     }
 
@@ -513,6 +548,12 @@ fn virgin_state(path: &Path) -> Result<()> {
 }
 
 fn create_recent(path: &Path, id: &str) -> Result<()> {
+    let mut state = classic_defaults();
+    state.record_launch(id);
+    create_classic_document(path, &state)
+}
+
+fn create_classic_document(path: &Path, state: &state::State) -> Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::{
         io::Write,
@@ -540,9 +581,7 @@ fn create_recent(path: &Path, id: &str) -> Result<()> {
         .mode(0o600)
         .open(&temp)?;
     let result = (|| -> Result<()> {
-        let mut state = classic_defaults();
-        state.record_launch(id);
-        serde_json::to_writer_pretty(&mut file, &state)?;
+        serde_json::to_writer_pretty(&mut file, state)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
         virgin_state(path)?;
@@ -565,6 +604,17 @@ fn create_recent(path: &Path, id: &str) -> Result<()> {
 // The launcher IPC lock excludes simultaneous stock/native daemons. Re-read the
 // current file for each launch and fail closed on replacements during the write.
 fn persist_recent(path: &Path, id: &str) -> Result<()> {
+    persist_classic_document(path, |value, mut validated| {
+        validated.record_launch(id);
+        value["recent"] = serde_json::to_value(validated.recent)?;
+        Ok(())
+    })
+}
+
+fn persist_classic_document(
+    path: &Path,
+    edit: impl FnOnce(&mut serde_json::Value, state::State) -> Result<()>,
+) -> Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -579,12 +629,11 @@ fn persist_recent(path: &Path, id: &str) -> Result<()> {
     if meta.nlink() != 1 || meta.mode() & 0o222 == 0 || meta.mode() & 0o022 != 0 {
         return Err("managed state cannot be updated".into());
     }
-    let mut validated: state::State = serde_json::from_value(value.clone())?;
+    let validated: state::State = serde_json::from_value(value.clone())?;
     if validated.version != 3 {
         return Err("older or unknown state cannot be updated".into());
     }
-    validated.record_launch(id);
-    value["recent"] = serde_json::to_value(validated.recent)?;
+    edit(&mut value, validated)?;
     let mut bytes = serde_json::to_vec_pretty(&value)?;
     bytes.push(b'\n');
     if bytes.len() as u64 > MAX_STATE {
@@ -613,7 +662,7 @@ fn persist_recent(path: &Path, id: &str) -> Result<()> {
             || meta.ctime_nsec() != latest.ctime_nsec()
             || latest.nlink() != 1
         {
-            return Err("state changed while updating launch history".into());
+            return Err("state changed while updating its document".into());
         }
         fs::rename(&temp, path)?;
         fs::File::open(parent)?.sync_all()?;
@@ -821,6 +870,65 @@ mod tests {
             assert!(!authorized(&app, &dir));
             app.exec[0] = "/bin/false".into();
             assert!(!authorized(&app, &dir));
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        result
+    }
+
+    #[test]
+    fn drag_order_reopens_and_keeps_recent_unknown_fields_and_external_changes() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("rshell-pins-reopen-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let result = (|| {
+            let path = dir.join("start-menu.json");
+            fs::write(
+                &path,
+                r#"{"version":3,"pinned":["a","b"],"recent":["z"],"extension":{"keep":true}}"#,
+            )?;
+            let app = |id: &str| apps::AppEntry {
+                id: id.into(),
+                name: id.into(),
+                generic_name: None,
+                comment: None,
+                keywords: vec![],
+                categories: vec![],
+                icon: None,
+                icon_path: None,
+                exec: vec!["/bin/true".into()],
+                terminal: false,
+                working_dir: None,
+                wm_class: None,
+            };
+            let first = read_classic_state(&path)?.0;
+            let mut catalog = Catalog::fixture(vec![app("a"), app("b"), app("c")], first.pinned);
+            catalog.recent_path = Some(path.clone());
+            assert!(catalog.drop_classic_pin(
+                &state::Dragged::App("c".into()),
+                &state::DropAt::Before("a".into())
+            ));
+            assert!(catalog.drop_classic_pin(
+                &state::Dragged::App("b".into()),
+                &state::DropAt::Before("c".into())
+            ));
+            let resumed = read_classic_state(&path)?.0;
+            assert_eq!(
+                resumed.pinned,
+                ["b", "c", "a"].map(|id| state::Pin::App(id.into()))
+            );
+            assert_eq!(resumed.recent, ["z"]);
+            assert_eq!(read_classic_document(&path)?.0["extension"]["keep"], true);
+            fs::write(
+                &path,
+                r#"{"version":3,"pinned":["external"],"recent":["z"]}"#,
+            )?;
+            assert!(
+                !catalog.drop_classic_pin(&state::Dragged::App("b".into()), &state::DropAt::End)
+            );
+            assert_eq!(
+                read_classic_state(&path)?.0.pinned,
+                vec![state::Pin::App("external".into())]
+            );
             Ok(())
         })();
         let _ = fs::remove_dir_all(&dir);

@@ -6,7 +6,9 @@ use crate::{
         ACCENT, Canvas, Color, INK, INK2, INK3, ON_PAPER, RULE, Rect, STRONG, TILE_HEIGHT,
         TILE_WIDTH, ground,
     },
-    classic_menu_model::{ClassicMenu, FOLDER_COLS, Item, Row, ScrollTarget, Section, View},
+    classic_menu_model::{
+        ClassicMenu, FOLDER_COLS, HOME_COLS, Item, Row, ScrollTarget, Section, View,
+    },
     classic_painter::{Align, Painter},
     classic_text::Weight,
     native_catalog::Catalog,
@@ -26,6 +28,8 @@ const FOLDER_BODY_MAX: f32 = 720. - FOLDER_TILE_TOP - 17.;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum MenuHit {
     Item(Item),
+    PinTile(Item),
+    PinEnd,
     Pin(usize),
     Power,
     Expand,
@@ -621,6 +625,7 @@ fn home(
             Row::EmptyPins => {
                 let inset = Rect::new(33., r.y, 574., r.h);
                 c.frame(inset, 1., RULE);
+                hit(hits, c, inset, MenuHit::PinEnd);
                 label(
                     p,
                     c,
@@ -648,11 +653,25 @@ fn home(
                             m.home_selection() == Some((index, col)),
                             s,
                         );
-                        hit(hits, c, r, MenuHit::Item(item));
+                        hit(
+                            hits,
+                            c,
+                            r,
+                            if matches!(row, Row::Pins { .. }) {
+                                MenuHit::PinTile(item)
+                            } else {
+                                MenuHit::Item(item)
+                            },
+                        );
                     }
                 }
+                if matches!(row, Row::Pins { .. }) && len < HOME_COLS {
+                    let x = 33. + len as f32 * TILE_WIDTH;
+                    hit(hits, c, Rect::new(x, r.y, 607. - x, r.h), MenuHit::PinEnd);
+                }
             }
-            Row::Gap(_) | Row::EndZone => {}
+            Row::EndZone => hit(hits, c, Rect::new(33., r.y, 574., r.h), MenuHit::PinEnd),
+            Row::Gap(_) => {}
         }
     }
     c.clip = clip;
