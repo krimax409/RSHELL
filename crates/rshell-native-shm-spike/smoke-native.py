@@ -1,5 +1,5 @@
 """Private one-output Wayland smoke, never connects to an inherited session."""
-import argparse, io, json, os, pathlib, re, select, socket, statistics, subprocess, tempfile, time
+import argparse, errno, io, json, os, pathlib, re, socket, statistics, subprocess, tempfile, time
 from contextlib import ExitStack
 from PIL import Image
 
@@ -73,7 +73,14 @@ def probe(bin_dir, binaries, runtime, stack, count, dwell, diagnostics):
     os.mkfifo(pipe)
     pointer, log = spawn("pointer", [str(binaries / "examples/vpointer"), str(pipe), "640", "480"])
     wait(lambda: "vpointer: ready" in (runtime / "pointer.log").read_text())
-    fifo = os.open(pipe, os.O_WRONLY | os.O_NONBLOCK)
+    def connect_fifo():
+        try:
+            return os.open(pipe, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as err:
+            if err.errno != errno.ENXIO:
+                raise
+            return None
+    fifo = wait(connect_fifo, label="private pointer FIFO reader")
     stack.callback(os.close, fifo)
     def input_(command):
         os.write(fifo, (command+"\n").encode())
@@ -83,16 +90,17 @@ def probe(bin_dir, binaries, runtime, stack, count, dwell, diagnostics):
     action.bind(str(runtime / "action.sock"))
     action.listen()
     action.settimeout(2)
-    bar, _ = spawn("bar", [str(binaries / "rshell-native-shm-spike")], stdout=subprocess.PIPE)
-    assert bar.stdout is not None
-    os.set_blocking(bar.stdout.fileno(), False)
+    # Do not let a full diagnostic pipe throttle a compositor client.
+    trace_file = stack.enter_context((runtime / "bar-events.log").open("w+b", buffering=0))
+    bar, _ = spawn("bar", [str(binaries / "rshell-native-shm-spike")], stdout=trace_file)
     buffered = b""
+    offset = 0
     trace = diagnostics.setdefault("trace", [])
     def pump():
-        nonlocal buffered
-        if not select.select([bar.stdout], [], [], 0)[0]:
-            return
-        buffered += os.read(bar.stdout.fileno(), 16384)
+        nonlocal buffered, offset
+        chunk = os.pread(trace_file.fileno(), 65536, offset)
+        offset += len(chunk)
+        buffered += chunk
         while b"\n" in buffered:
             line, buffered = buffered.split(b"\n", 1)
             trace.append((time.monotonic_ns(), line.decode()))
@@ -102,6 +110,15 @@ def probe(bin_dir, binaries, runtime, stack, count, dwell, diagnostics):
         if bar.poll() is not None:
             raise RuntimeError((runtime / "bar.log").read_text())
         return next(((ts, line) for ts,line in trace[since:] if line.startswith(prefix)), None)
+    def require_focus_idle(since=0):
+        pump()
+        events = [line for _, line in trace[since:] if line.startswith("keyboard-enter")]
+        assert not events, f"keyboard focus acquired before Search click: {events}"
+    def require_zero_commits(since, label):
+        pump()
+        commits = [line for _, line in trace[since:] if line.startswith("commit")]
+        assert not commits, f"{label} had {len(commits)} extra commits: {commits[:4]}"
+        return 0
     def timestamp(line):
         match = re.search(r" t_ns=(\d+)(?: |$)", line)
         if not match:
@@ -126,9 +143,15 @@ def probe(bin_dir, binaries, runtime, stack, count, dwell, diagnostics):
                 maps[k[:-1] + "_kib"] = int(n)
         maps["cpu_ticks"] = int(stats[11]) + int(stats[12])
         return maps
+    # Allow any one-time setup event to settle, then watch a full idle second.
+    time.sleep(.15)
+    pump()
+    idle_since = len(trace)
     idle_before = metrics()
     time.sleep(1)
     idle_after = metrics()
+    hidden_idle_extra_commits = require_zero_commits(idle_since, "settled hidden idle")
+    require_focus_idle()
     stage = "brief-contact"
     # Short contact must never reveal or dispatch.
     input_("abs 18 479")
@@ -140,7 +163,10 @@ def probe(bin_dir, binaries, runtime, stack, count, dwell, diagnostics):
         raise RuntimeError(f"brush was not shorter than {dwell} ms: {brush_ms:.3f} ms")
     time.sleep(.11)
     assert seen(BACKGROUND) and next_line("commit visible=true") is None, "brush revealed the bar"
-    commit_ms, pixel_ms, request_pixel_ms, click_ms, shown_metrics = [], [], [], [], []
+    completed = diagnostics.setdefault("completed_start_cycles", [])
+    diagnostics["hidden_idle"] = {"start":idle_before, "end":idle_after,
+                                  "extra_commits":hidden_idle_extra_commits}
+    visible_idle_extra_commits = None
     for n in range(1, count+1):
         stage = f"cycle-{n}-reveal"
         pump()
@@ -159,17 +185,28 @@ def probe(bin_dir, binaries, runtime, stack, count, dwell, diagnostics):
         enter_ns, commit_ns = timestamp(enter), timestamp(commit)
         assert edge <= enter_ns <= commit_ns <= pixel
         assert commit.split("surface=")[1] == expected_surface
+        require_focus_idle(since)
         stage = f"cycle-{n}-first-click"
         stamp = time.monotonic_ns()
         input_("click left")
         assert cmd_received() == "show"
-        click_ms.append((time.monotonic_ns()-stamp)/1e6)
+        received_ns = time.monotonic_ns()
         _, event = wait(lambda: next_line("pointer-start serial=", since))
         assert int(event.rsplit("=",1)[1]) > 0
-        commit_ms.append((commit_ns-enter_ns)/1e6)
-        pixel_ms.append((pixel-enter_ns)/1e6)
-        request_pixel_ms.append((pixel-edge)/1e6)
-        shown_metrics.append(metrics())
+        record = {"cycle":n, "enter_to_commit_ms":(commit_ns-enter_ns)/1e6,
+                  "enter_to_readback_ms":(pixel-enter_ns)/1e6, "request_to_readback_ms":(pixel-edge)/1e6,
+                  "readback_to_click_ms":(stamp-pixel)/1e6,
+                  "click_to_ipc_ms":(received_ns-stamp)/1e6, "shown":metrics(), "verified_hide":False}
+        completed.append(record)
+        require_focus_idle(since)
+        if n == 1:
+            time.sleep(.15)
+            pump()
+            visible_idle_since = len(trace)
+            time.sleep(.5)
+            visible_idle_extra_commits = require_zero_commits(visible_idle_since, "settled visible idle")
+            diagnostics["visible_idle_extra_commits"] = visible_idle_extra_commits
+            require_focus_idle(since)
         stage = f"cycle-{n}-hide"
         post_click = len(trace)
         input_("abs 18 380")
@@ -178,30 +215,58 @@ def probe(bin_dir, binaries, runtime, stack, count, dwell, diagnostics):
         assert hide.split("surface=")[1] == expected_surface
         assert timestamp(hide) > timestamp(leave)
         wait(lambda: seen(BACKGROUND), label=f"{stage} calibrated background (control and bar site)")
+        record["verified_hide"] = True
+        require_focus_idle(since)
     # One real pointer click plus one R and one Enter, no retries.
     stage = "search-reveal"
     pump()
     since = len(trace)
     input_("abs 130 479")
     wait(lambda: seen(START), label=stage)
+    _, search_shown = wait(lambda: next_line("commit visible=true", since), label="Search reveal on existing surface")
+    assert search_shown.split("surface=")[1] == expected_surface
+    assert "keyboard=None" in search_shown
+    require_focus_idle()
+    stage = "search-first-click-focus"
+    search_click_ns = time.monotonic_ns()
     input_("click left")
-    wait(lambda: next_line("pointer-search serial=", since))
-    wait(lambda: next_line("keyboard-enter serial=", since))
+    _, search_click = wait(lambda: next_line("pointer-search serial=", since), label=stage)
+    _, focus = wait(lambda: next_line("keyboard-enter serial=", since), label="compositor grants Search focus")
+    assert search_click_ns <= timestamp(search_click) <= timestamp(focus) and "editing=true" in focus
+    def exclusive_commit():
+        pump()
+        return next((line for _,line in trace[since:] if line.startswith("commit visible=true")
+                     and "keyboard=Exclusive" in line), None)
+    grab = wait(exclusive_commit, label="Search requests keyboard exactly after real click")
+    assert timestamp(search_click) <= timestamp(grab) <= timestamp(focus)
+    stage = "search-single-key-sequence"
     subprocess.run([tool("wtype"), "r", "-k", "Return"], env=env, check=True, timeout=2)
     assert cmd_received() == "reload"
-    wait(lambda: next_line("key serial=", since))
-    def stats(x):
+    search_action_ns = time.monotonic_ns()
+    _, key = wait(lambda: next_line("key serial=", since), label="real first search key")
+    assert "evdev=19 " in key and timestamp(key) >= timestamp(focus)
+    wait(lambda: next_line("keyboard-leave", since), label="release exclusive focus after selection")
+    stage = "search-after-selection-hide"
+    input_("abs 130 380")
+    wait(lambda: seen(BACKGROUND), label=stage)
+    def stats(values):
+        x = list(values)
         return {"n": len(x), "median": round(statistics.median(x),3), "p95_nearest_rank": round(sorted(x)[(95*len(x)+99)//100 - 1],3), "samples": [round(v,3) for v in x]}
     return {"dwell_ms": dwell,
-            "actual_enter_to_commit_ms": stats(commit_ms),
-            "actual_enter_to_grim_readback_upper_bound_ms": stats(pixel_ms),
-            "pointer_request_to_grim_readback_upper_bound_ms": stats(request_pixel_ms),
-            "click_to_fixture_ipc_ms": stats(click_ms), "same_surface": expected_surface,
+            "actual_enter_to_commit_ms": stats(r["enter_to_commit_ms"] for r in completed),
+            "actual_enter_to_grim_readback_upper_bound_ms": stats(r["enter_to_readback_ms"] for r in completed),
+            "pointer_request_to_grim_readback_upper_bound_ms": stats(r["request_to_readback_ms"] for r in completed),
+            "click_to_fixture_ipc_ms": stats(r["click_to_ipc_ms"] for r in completed), "same_surface": expected_surface,
             "first_click_verified": count, "short_contact_cancelled": True, "brush_ms":brush_ms,
             "known_background_rgb": BACKGROUND, "probe_geometry":PROBE, "samples": observed,
             "search_pointer_keyboard_focus_single_shot": "reload",
+            "search_click_to_focus_ms":(timestamp(focus)-search_click_ns)/1e6,
+            "first_search_key_to_fixture_receipt_upper_bound_ms":(search_action_ns-timestamp(key))/1e6,
+            "hidden_idle_extra_commits":hidden_idle_extra_commits,
+            "visible_idle_extra_commits":visible_idle_extra_commits,
             "idle_start_1s": idle_before, "idle_end_1s": idle_after,
-            "proc_clk_tck": os.sysconf("SC_CLK_TCK"), "shown_process_metrics": shown_metrics,
+            "proc_clk_tck": os.sysconf("SC_CLK_TCK"), "shown_process_metrics": [r["shown"] for r in completed],
+            "completed_start_cycles":completed,
             "trace": trace}
 
 def main():

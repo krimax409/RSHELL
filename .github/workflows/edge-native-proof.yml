@@ -46,13 +46,14 @@ jobs:
           set -o pipefail
           failed=0
           native() {
-            local dwell="$1" round="$2"
+            local dwell="$1" round="$2" count="${3:-12}"
             /usr/bin/python3 -B crates/rshell-native-shm-spike/smoke-native.py \
               --tools /usr/bin --binaries "$RUNNER_TEMP/rshell-native/release" \
-              --dwell "$dwell" --count 12 \
+              --dwell "$dwell" --count "$count" \
               --report "$PWD/.rshell-native-proof/native-$dwell-$round.json" \
               2>&1 | tee ".rshell-native-proof/native-$dwell-$round.log"
           }
+          native 60 smoke 3
           for dwell in 80 60 40; do native "$dwell" 1 || failed=1; done
           for dwell in 40 60 80; do native "$dwell" 2 || failed=1; done
           exit "$failed"

@@ -9,7 +9,7 @@ A single permanent overlay layer and surface with a fixed 40 logical px frame
 are created once. Its sparse transparent hidden buffer accepts input only
 in the lowest 2 px. Real pointer entry starts the ordinary 80 ms dwell; a
 brief brush cancels it. After dwell, actual CPU-rasterized pixels, a 40 px input
-region, and OnDemand keyboard focus are submitted in one commit on that
+region, and keyboard focus only after a deliberate Search click are submitted in one commit on that
 same surface. It switches back after 450 ms out, stays put while editing,
 doesn't reserve desktop space, and doesn't create, replay, or share a
 Wayland pointer serial. A click delivered before reveal is not replayed.
@@ -60,3 +60,12 @@ pointer/commit/buffer trace; neighboring .probe.png and .output.png files
 preserve the last comparison and a best-effort full screencopy. A restored
 background is required after every hidden commit, and every reveal still
 requires the first actual Wayland click without retry.
+
+Repeated identical role configures are acknowledged without scheduling a
+redraw. Keyboard interactivity stays off while hidden or showing the
+ordinary bar, becomes exclusive only after a real Search click, and is
+released after selection, Escape or actual focus loss. The smoke checks
+zero extra commits in settled hidden and visible idle, no focus before
+Search, same-surface activation, a one-click/one-key-sequence search and
+focus release. Even on a later failure the JSON keeps completed START
+click/hide timings separately from Search.

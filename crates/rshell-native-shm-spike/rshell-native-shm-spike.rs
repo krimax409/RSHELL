@@ -67,6 +67,13 @@ struct Ui {
     query: String,
 }
 impl Ui {
+    fn keyboard_mode(&self) -> layer::KeyboardInteractivity {
+        if self.visible && self.editing {
+            layer::KeyboardInteractivity::Exclusive
+        } else {
+            layer::KeyboardInteractivity::None
+        }
+    }
     fn enter(&mut self, now: Instant, dwell: Duration) {
         self.inside = true;
         self.deadline = (!self.visible).then_some(now + dwell);
@@ -124,6 +131,7 @@ struct Bar {
 
     width: u32,
     scale: u32,
+    keyboard_mode: layer::KeyboardInteractivity,
     runtime: PathBuf,
     action: PathBuf,
     ui: Ui,
@@ -188,8 +196,9 @@ impl Dispatch<wl_output::WlOutput, ()> for Bar {
     ) {
         if let wl_output::Event::Scale { factor } = ev {
             if (1..=4).contains(&factor) {
-                st.scale = factor as u32;
-                st.dirty = true;
+                if update_if_changed(&mut st.scale, factor as u32) {
+                    st.dirty = true;
+                }
             } else {
                 st.failure = Some("unsupported integer scale".into());
             }
@@ -239,8 +248,9 @@ impl Dispatch<layer::ZwlrLayerSurfaceV1, ()> for Bar {
             } => {
                 role.ack_configure(serial);
                 if (320..=8192).contains(&width) && height == HEIGHT {
-                    st.width = width;
-                    st.dirty = true;
+                    if update_if_changed(&mut st.width, width) {
+                        st.dirty = true;
+                    }
                 } else {
                     st.failure = Some(format!("unsupported layer size {width}x{height}"));
                 }
@@ -309,7 +319,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Bar {
                     st.send("show");
                 }
                 Hit::Search => {
-                    st.report(format_args!("pointer-search serial={serial}"));
+                    st.report(format_args!(
+                        "pointer-search serial={serial} t_ns={}",
+                        monotonic_ns()
+                    ));
                     st.ui.editing = true;
                     st.ui.deadline = None;
                     st.dirty = true;
@@ -332,13 +345,24 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Bar {
             wl_keyboard::Event::Enter {
                 surface, serial, ..
             } if st.owns(&surface) => {
-                st.ui.focused = true;
-                st.report(format_args!("keyboard-enter serial={serial}"));
-                st.dirty = true;
+                st.report(format_args!(
+                    "keyboard-enter serial={serial} t_ns={} editing={}",
+                    monotonic_ns(),
+                    st.ui.editing
+                ));
+                if st.ui.editing && update_if_changed(&mut st.ui.focused, true) {
+                    st.dirty = true;
+                }
             }
-            wl_keyboard::Event::Leave { surface, .. } if st.owns(&surface) => {
+            wl_keyboard::Event::Leave { surface, serial } if st.owns(&surface) => {
+                st.report(format_args!(
+                    "keyboard-leave serial={serial} t_ns={}",
+                    monotonic_ns()
+                ));
                 st.ui.focused = false;
-                st.end_edit();
+                if st.ui.editing {
+                    st.end_edit();
+                }
             }
             wl_keyboard::Event::Key {
                 key,
@@ -346,7 +370,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Bar {
                 state: WEnum::Value(wl_keyboard::KeyState::Pressed),
                 ..
             } if st.ui.visible && st.ui.editing && st.ui.focused => {
-                st.report(format_args!("key serial={serial} evdev={key}"));
+                st.report(format_args!(
+                    "key serial={serial} evdev={key} t_ns={}",
+                    monotonic_ns()
+                ));
                 match key {
                     1 => st.end_edit(),
                     14 => {
@@ -370,6 +397,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Bar {
             }
             _ => {}
         }
+    }
+}
+fn update_if_changed<T: PartialEq>(current: &mut T, new: T) -> bool {
+    if *current == new {
+        false
+    } else {
+        *current = new;
+        true
     }
 }
 fn us_letter(key: u32) -> Option<char> {
@@ -449,11 +484,10 @@ impl Bar {
         region.add(0, y as i32, self.width as i32, (HEIGHT - y) as i32);
         surf.set_input_region(Some(&region));
         region.destroy();
-        role.set_keyboard_interactivity(if self.ui.visible {
-            layer::KeyboardInteractivity::OnDemand
-        } else {
-            layer::KeyboardInteractivity::None
-        });
+        let mode = self.ui.keyboard_mode();
+        if update_if_changed(&mut self.keyboard_mode, mode) {
+            role.set_keyboard_interactivity(mode);
+        }
         surf.set_buffer_scale(self.scale as i32);
         surf.attach(Some(&buf), 0, 0);
         surf.damage_buffer(0, 0, w as i32, h as i32);
@@ -462,7 +496,7 @@ impl Bar {
         self.dirty = false;
         if self.trace {
             self.report(format_args!(
-                "commit visible={} scale={} t_ns={} input_y={y} buffer={} pattern={} pending={} surface={}",
+                "commit visible={} scale={} t_ns={} input_y={y} keyboard={mode:?} buffer={} pattern={} pending={} surface={}",
                 self.ui.visible,
                 self.scale,
                 monotonic_ns(),
@@ -697,6 +731,7 @@ fn run() -> Result<()> {
         keyboard: None,
         width: 0,
         scale: 1,
+        keyboard_mode: layer::KeyboardInteractivity::None,
         action: root.join("action.sock"),
         runtime: root,
         ui: Ui::default(),
@@ -755,6 +790,21 @@ mod tests {
         assert!(dwell_policy(Some("0")).is_err());
     }
 
+    #[test]
+    fn configure_state_and_focus_modes_are_idempotent() {
+        let mut width = 0;
+        assert!(update_if_changed(&mut width, 640));
+        assert!(!update_if_changed(&mut width, 640));
+        assert!(update_if_changed(&mut width, 800));
+        let mut ui = Ui::default();
+        assert_eq!(ui.keyboard_mode(), layer::KeyboardInteractivity::None);
+        ui.visible = true;
+        assert_eq!(ui.keyboard_mode(), layer::KeyboardInteractivity::None);
+        ui.editing = true;
+        assert_eq!(ui.keyboard_mode(), layer::KeyboardInteractivity::Exclusive);
+        ui.visible = false;
+        assert_eq!(ui.keyboard_mode(), layer::KeyboardInteractivity::None);
+    }
     #[test]
     fn brief_edge_contact_never_reveals() {
         let now = Instant::now();
