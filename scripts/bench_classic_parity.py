@@ -261,7 +261,7 @@ def trial(args, arm, n, cfg):
     with bench.daemon_group() as (group, membership), open_lab(
         cfg["launch"][0], size=(W, H), fixture="bar-worst", pointer=args.pointer,
         keyboard=args.keyboard, tray=args.tray, tray_count=8, extra_apps=24,
-        defer_daemon=True, artifacts=destination, keyboard_preload=True, prepare_fixture=outputs_fixture,
+        defer_daemon=True, artifacts=destination, prepare_fixture=outputs_fixture,
         output_scale=args.scale, second_output=args.outputs == 2,
         bar={"autohide": True, "seconds": False}, menu={"scale": 1.0},
     ) as lab:

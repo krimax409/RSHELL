@@ -166,6 +166,7 @@ class Lab:
         self.directory, self.env, self.stack = directory, env, stack
         self.binary, self.size = binary, size
         self.services = {}
+        self.shutdown_argv = (str(binary), "quit")
 
     def spawn(self, name, *command, pass_fds=()):
         if name in self.services:
@@ -196,7 +197,7 @@ class Lab:
         if proc is None or proc.poll() is not None or not is_socket(self.ipc):
             status = None if proc is None else proc.returncode
             raise RuntimeError(f"RSHELL daemon stopped before quit (exit {status})")
-        self.run(self.binary, "quit")
+        self.run(*self.shutdown_argv)
         if proc.wait(timeout=6) != 0 or self.ipc.exists():
             raise RuntimeError("quit did not shut down the daemon and unlink its socket")
 

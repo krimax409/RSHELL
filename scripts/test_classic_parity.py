@@ -1,10 +1,22 @@
 """Pure parity observer fixtures; no compositor or socket binds."""
+import inspect
 import unittest
+
+import bench_github
+import ui_lab
 
 from bench_classic_parity import anchored, block_order, masks, summary, visual_score
 
 
 class Parity(unittest.TestCase):
+    def test_checked_in_lab_and_gate_entry_contract(self):
+        inspect.signature(ui_lab.open_lab).bind(
+            "/abs/start-menu", pointer="/abs/vpointer", keyboard="/abs/vkeyboard",
+            tray="/abs/tray", second_output=True, prepare_fixture=lambda *_: None,
+            defer_daemon=True, output_scale=1.25, artifacts="/out")
+        inspect.signature(bench_github.gated_launch).bind(
+            None, None, None, command=["/abs/native", "--classic-lab"])
+
     def test_schedule(self):
         order = [a for n in (1, 2, 3, 4) for a in block_order(n)]
         self.assertEqual(order, "gpui native native gpui gpui native native gpui".split())

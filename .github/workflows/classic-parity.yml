@@ -76,8 +76,20 @@ jobs:
           git fetch --no-tags --depth=1 origin "$GPUI_SHA"
           git worktree add --detach "$RUNNER_TEMP/classic-gpui-src" "$GPUI_SHA"
           test "$(git -C "$RUNNER_TEMP/classic-gpui-src" rev-parse HEAD)" = "$GPUI_SHA"
-          cargo build --locked --release --target-dir "$RUNNER_TEMP/classic-gpui"             --manifest-path "$RUNNER_TEMP/classic-gpui-src/Cargo.toml" -p start-menu --bin start-menu
-          cargo build --locked --release --target-dir "$RUNNER_TEMP/classic-helpers"             -p start-menu --example vpointer --example vkeyboard --example gridlines_tray
+          # One build/target for pinned production GPUI and all shared examples.
+          # Some historical controls lack SNI Activate counters. Overlay only
+          # this lab executable's source (not code linked into start-menu).
+          gpui_src="$RUNNER_TEMP/classic-gpui-src"
+          fixture=crates/start-menu/examples/gridlines_tray.rs
+          pinned_fixture="$gpui_src/$fixture"
+          cp crates/rshell-tray-core/examples/gridlines_tray.rs "$pinned_fixture"
+          test "$(git -C "$gpui_src" diff --name-only)" = "$fixture" ||
+            git -C "$gpui_src" diff --quiet
+          git -C "$gpui_src" diff --exit-code -- crates/start-menu/src Cargo.lock Cargo.toml
+          sha256sum "$pinned_fixture" > .classic-parity/sni-fixture-source.txt
+          cargo build --locked --release --target-dir "$RUNNER_TEMP/classic-gpui" \
+            --manifest-path "$gpui_src/Cargo.toml" -p start-menu --bin start-menu \
+            --example vpointer --example vkeyboard --example gridlines_tray
           if [[ -n "$NATIVE_SHA" ]]; then
             [[ "$NATIVE_SHA" =~ ^[0-9a-f]{40}$ ]]
             if ! git cat-file -e "$NATIVE_SHA^{commit}" 2>/dev/null; then
@@ -109,9 +121,9 @@ jobs:
           Path(".classic-parity/arms.json").write_text(json.dumps(cfg, indent=2))
           PY
           opts=(--config .classic-parity/arms.json
-                --pointer "$RUNNER_TEMP/classic-helpers/release/examples/vpointer"
-                --keyboard "$RUNNER_TEMP/classic-helpers/release/examples/vkeyboard"
-                --tray "$RUNNER_TEMP/classic-helpers/release/examples/gridlines_tray"
+                --pointer "$RUNNER_TEMP/classic-gpui/release/examples/vpointer"
+                --keyboard "$RUNNER_TEMP/classic-gpui/release/examples/vkeyboard"
+                --tray "$RUNNER_TEMP/classic-gpui/release/examples/gridlines_tray"
                 --sni-action)
           blocks=2; repeats=1
           if [[ "$FULL" == true ]]; then blocks=4; repeats=5; fi
