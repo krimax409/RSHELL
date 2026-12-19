@@ -11,13 +11,14 @@ concurrency:
 
 jobs:
   preview:
-    if: ${{ contains(github.event.head_commit.message, '[hybrid-preview]') }}
+    if: ${{ contains(github.event.head_commit.message, '[hybrid-preview]') || contains(github.event.head_commit.message, '[hybrid-last-seen]') }}
     name: Identical binary, controlled preview policy, same Wayland VM
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: "0"
       CANDIDATE_SHA: ${{ github.sha }}
+      CACHED_ONLY: ${{ contains(github.event.head_commit.message, '[hybrid-last-seen]') }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -55,6 +56,7 @@ jobs:
             sha256sum start-menu examples/{live-preview-target,vpointer,vkeyboard,gridlines_tray}
           ) | tee .rshell-hybrid-previews/binaries.sha256
       - name: Measure hidden real-preview retention at 1x, 125% and 2x
+        if: ${{ env.CACHED_ONLY != 'true' }}
         run: |
           export XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/rshell-preview-vulkan.XXXXXX")"
           trap 'rmdir "$XDG_RUNTIME_DIR" 2>/dev/null || true' EXIT
@@ -66,7 +68,7 @@ jobs:
               --app-sha "$CANDIDATE_SHA" --pairs 4 --scales 1 1.25 2 --cache-snapshot \
               --out .rshell-hybrid-previews/hidden
       - name: Check that the real live preview changes color without losing focus
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.CACHED_ONLY != 'true' }}
         run: |
           export XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/rshell-preview-vulkan.XXXXXX")"
           trap 'rmdir "$XDG_RUNTIME_DIR" 2>/dev/null || true' EXIT
@@ -77,6 +79,18 @@ jobs:
               --pointer "$release/examples/vpointer" --keyboard "$release/examples/vkeyboard" \
               --fixture "$release/examples/live-preview-target" --app-sha "$CANDIDATE_SHA" --pairs 2 \
               --out .rshell-hybrid-previews/live
+      - name: Verify the actually captured, then cached A-frame after a real update to B
+        if: ${{ !cancelled() }}
+        run: |
+          export XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/rshell-preview-vulkan.XXXXXX")"
+          trap 'rmdir "$XDG_RUNTIME_DIR" 2>/dev/null || true' EXIT
+          release="$RUNNER_TEMP/rshell-hybrid-preview/release"
+          test -x "$release/start-menu"
+          nix shell --max-jobs 0 "$SWAY_PKGS#sway" "$SWAY_PKGS#grim" "$SWAY_PKGS#wayland-utils" --command \
+            python3 -B scripts/ui_compact_preview.py --binary "$release/start-menu" \
+              --pointer "$release/examples/vpointer" --keyboard "$release/examples/vkeyboard" \
+              --fixture "$release/examples/live-preview-target" --app-sha "$CANDIDATE_SHA" --pairs 4 \
+              --cached-last-seen --out .rshell-hybrid-previews/offscreen-cache
       - name: Preserve exact maps, retained bytes and Wayland frames
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
