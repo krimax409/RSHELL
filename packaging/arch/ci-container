@@ -37,6 +37,8 @@ rustc -vV > /evidence/rustc.txt
 desktop=/usr/share/applications/rshell-start-menu.desktop
 test -f "$desktop"
 grep -Fx 'Exec=start-menu show' "$desktop"
+cmp /candidate/crates/start-menu/assets/fonts/OFL.txt /usr/share/licenses/rshell/Geist-OFL.txt
+sha256sum /usr/share/licenses/rshell/Geist-OFL.txt > /evidence/embedded-font-notice.sha256
 runuser -u builder -- /candidate/packaging/check-installed /usr/bin/start-menu /evidence
 
 # Arch's sway post_install grants CAP_SYS_NICE+ep. The container bounding

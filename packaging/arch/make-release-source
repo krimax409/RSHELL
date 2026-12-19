@@ -16,6 +16,7 @@ repo="$(git rev-parse --show-toplevel)"
 # Don't generate a recipe for a pre-packaging SHA that can't supply its desktop file.
 git -C "$repo" cat-file -e "$commit:packaging/share/rshell-start-menu.desktop"
 git -C "$repo" cat-file -e "$commit:crates/rshell-native-shm-spike/Cargo.lock"
+git -C "$repo" cat-file -e "$commit:crates/start-menu/assets/fonts/OFL.txt"
 mkdir -p "$dest"
 work="$(mktemp -d "$dest/.rshell-source.XXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
@@ -23,8 +24,8 @@ archive="rshell-$version-$commit.tar.gz"
 git -C "$repo" -c tar.umask=0022 archive --format=tar --prefix="rshell-$commit/" "$commit" |
     gzip -n > "$work/$archive"
 sha="$(sha256sum "$work/$archive" | cut -d ' ' -f1)"
-sed -e "s/@VERSION@/$version/g" -e "s/@COMMIT@/$commit/g" -e "s/@SHA256@/$sha/g" \
-    "$repo/packaging/arch/PKGBUILD.in" > "$work/PKGBUILD"
+git -C "$repo" show "$commit:packaging/arch/PKGBUILD.in" |
+    sed -e "s/@VERSION@/$version/g" -e "s/@COMMIT@/$commit/g" -e "s/@SHA256@/$sha/g" > "$work/PKGBUILD"
 printf '%s  %s\n' "$sha" "$archive" > "$work/SHA256SUMS"
 cargo_lock_sha="$(git -C "$repo" show "$commit:crates/rshell-native-shm-spike/Cargo.lock" |
     sha256sum | cut -d ' ' -f1)"

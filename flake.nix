@@ -58,6 +58,9 @@
           pkgs.makeWrapper
         ];
         buildInputs = runtimeLibs ++ [ pkgs.libxcb ];
+        postInstall = ''
+          install -Dm644 ${./crates/start-menu/assets/fonts/OFL.txt} "$out/share/licenses/rshell/Geist-OFL.txt"
+        '';
         # GPUI dlopens these, so they must be on the library path at run time.
         postFixup = ''
           wrapProgram $out/bin/start-menu \
@@ -77,6 +80,9 @@
         cargoTestFlags = [ "--bin" "rshell-native-shm-spike" ];
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [ pkgs.wayland pkgs.libxkbcommon ];
+        postInstall = ''
+          install -Dm644 ${./crates/start-menu/assets/fonts/OFL.txt} "$out/share/licenses/rshell/Geist-OFL.txt"
+        '';
         meta.mainProgram = "rshell-native-shm-spike";
       };
     in

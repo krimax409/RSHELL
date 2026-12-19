@@ -67,8 +67,13 @@ competing providers of `start-menu`.
 3. **Public release blocker: maintainer license confirmation.** The workspace
    `Cargo.toml` declares Apache-2.0, but the repository root has no
    `LICENSE` or `NOTICE` and the separate native Cargo workspace has no
-   `package.license` declaration. Embedded Geist has an upstream OFL-1.1
-   notice. Do not treat this packaging or its CI as approval to distribute;
+   `package.license` declaration. Both packages (including the Nix legacy
+   choice) include the upstream [Geist OFL-1.1 notice at v1.9.0](https://github.com/vercel/geist-font/blob/v1.9.0/OFL.txt),
+   matching the 2024 copyright year and OFL version recorded in the
+   embedded TrueType metadata. The checked-in TTFs report version 1.900
+   but do not match the binary hashes in the [upstream release ZIP](https://github.com/vercel/geist-font/releases/tag/v1.9.0);
+   no font is replaced or claimed to match the upstream release bytes.
+   Do not treat this packaging or its CI as approval to distribute;
    confirm the native crate's terms and required notices before publishing.
    For an approved release, upload the exact
    checksum-listed source archive alongside its matching PKGBUILD and .SRCINFO

@@ -54,6 +54,8 @@ jobs:
           out="$(nix build --no-write-lock-file --no-link --print-out-paths .#default)"
           test -d "$out/share/applications"
           grep -Fx "Exec=$out/bin/start-menu show" "$out/share/applications/rshell-start-menu.desktop"
+          cmp crates/start-menu/assets/fonts/OFL.txt "$out/share/licenses/rshell/Geist-OFL.txt"
+          sha256sum "$out/share/licenses/rshell/Geist-OFL.txt" > packaging-evidence/embedded-font-notice.sha256
           nix-store -qR "$out" > packaging-evidence/nix-closure.txt
           if grep -Ei '(^|[- /])(gpui|wgpu|mesa|libglvnd|vulkan-loader|llvm)([- ./]|$)' packaging-evidence/nix-closure.txt; then
             echo "GPU library found in the default Nix closure" >&2
@@ -69,6 +71,7 @@ jobs:
           test -x "$out/bin/start-menu"
           "$out/bin/start-menu" --help > packaging-evidence/gpui-help.txt
           grep -q 'start-menu' packaging-evidence/gpui-help.txt
+          cmp crates/start-menu/assets/fonts/OFL.txt "$out/share/licenses/rshell/Geist-OFL.txt"
           sha256sum "$out/bin/start-menu" > packaging-evidence/gpui-executable.sha256
           native="$(cat packaging-evidence/native-start-menu.txt)"
           # Reuse the pinned UI shell for its private Sway/DBus tools and
