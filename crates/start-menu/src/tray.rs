@@ -736,7 +736,12 @@ impl Backend {
                 if is_icon_signal(member) {
                     forget_cached_icons();
                 }
-                self.request_owner_reads(sender.as_str());
+                let path = header.path();
+                // NewIcon refers to the object emitting it, not to every item sharing
+                // the same D-Bus service. Other signals keep their old owner-wide
+                // semantics; malformed/legacy paths fall back to the same behavior.
+                let changed_path = if member == "NewIcon" { path.as_ref().map(|p| p.as_str()) } else { None };
+                self.request_owner_reads(sender.as_str(), changed_path);
             }
             _ => {}
         }
@@ -777,13 +782,18 @@ impl Backend {
         }
     }
 
-    fn request_owner_reads(&mut self, owner: &str) {
-        let keys: Vec<String> = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| entry.owner == owner || entry.bus == owner)
-            .map(|(key, _)| key.clone())
-            .collect();
+    fn request_owner_reads(&mut self, owner: &str, path: Option<&str>) {
+        let matches_owner = |entry: &Entry| entry.owner == owner || entry.bus == owner;
+        let mut keys: Vec<String> = path.map_or_else(Vec::new, |path| {
+            self.entries.iter()
+                .filter(|(_, entry)| matches_owner(entry) && entry.path == path)
+                .map(|(key, _)| key.clone())
+                .collect()
+        });
+        if keys.is_empty() {
+            keys.extend(self.entries.iter().filter(|(_, entry)| matches_owner(entry))
+                .map(|(key, _)| key.clone()));
+        }
         for key in keys {
             self.request_read(&key);
         }
@@ -2073,6 +2083,43 @@ mod tests {
         assert_eq!(miss(&mut cache), None);
         assert_eq!(miss(&mut cache), None);
         assert_eq!(misses.get(), 1);
+    }
+
+    #[test]
+    fn new_icon_refreshes_the_sender_object_or_falls_back_to_its_owner() {
+        let (tx, _rx) = unbounded();
+        let mut backend = Backend::new(tx);
+        for (key, owner, path) in [("a", ":1.9", "/ItemA"), ("b", ":1.9", "/ItemB"),
+            ("other", ":1.12", "/ItemA")] {
+            let mut item = test_entry(key);
+            item.owner = owner.into();
+            item.bus = format!("org.test.Status.{key}");
+            item.path = path.into();
+            backend.entries.insert(key.into(), item);
+            // Without a live connection immediate reads are intentionally skipped.
+            // Mark reads in flight so the backend records the requested refreshes.
+            backend.in_flight.insert(key.into());
+        }
+        let signal = |path, member| Message::signal(path, SNI_IFACE, member).unwrap()
+            .sender(":1.9").unwrap().build(&()).unwrap();
+
+        backend.handle_signal(signal("/ItemA", "NewIcon"));
+        assert_eq!(backend.pending.keys().map(String::as_str).collect::<Vec<_>>(), ["a"]);
+        backend.pending.clear();
+
+        backend.handle_signal(signal("/Legacy", "NewIcon"));
+        assert_eq!(backend.pending.len(), 2);
+        assert!(backend.pending.contains_key("a"));
+        assert!(backend.pending.contains_key("b"));
+        assert!(!backend.pending.contains_key("other"));
+        backend.pending.clear();
+
+        for member in ["NewStatus", "NewAttentionIcon", "NewToolTip"] {
+            backend.handle_signal(signal("/ItemA", member));
+            assert_eq!(backend.pending.len(), 2, "{member}");
+            assert!(!backend.pending.contains_key("other"), "{member}");
+            backend.pending.clear();
+        }
     }
 
     #[test]
