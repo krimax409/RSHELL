@@ -78,6 +78,11 @@ fail; exact glyph calibration is 1× only.
 
 ## Interpretation and manual repro
 
+Re-run the branch workflow intentionally: a commit with `[edge-smoke]` runs
+the short matrix; `[full-edge]` runs the full matrix. Results-only and other
+unrelated pushes do not rebuild both release applications.
+
+
 The workflow pins the unmodified stock control to `ab01678548e328849db9110ec582e042ff2cca4e`.
 The same guarded ELF is used for control80, direct80, early80, short and hot
 profiles, changing only the authenticated listener's policy. The stock

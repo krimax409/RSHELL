@@ -1,12 +1,12 @@
 //! One native layer, fixed geometry: 2 px input when hidden, CPU UI when visible.
 use std::{
     env,
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Write},
     os::{
-        fd::{AsFd, AsRawFd},
+        fd::{AsFd, AsRawFd, OwnedFd},
         unix::{
-            fs::{MetadataExt, OpenOptionsExt},
+            fs::{FileExt, MetadataExt, OpenOptionsExt},
             net::UnixStream,
         },
     },
@@ -24,11 +24,14 @@ use wayland_client::{
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1 as shell, zwlr_layer_surface_v1 as layer,
 };
+use xkbcommon::xkb;
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HEIGHT: u32 = 40;
 const EDGE: u32 = 2;
 const DWELL: Duration = Duration::from_millis(80);
 const HIDE: Duration = Duration::from_millis(450);
+const FOCUS_LOSS_GRACE: Duration = Duration::from_millis(18);
 const START_END: f64 = 108.0;
 const SEARCH_END: f64 = 320.0;
 const ITEMS: [(&str, &str); 3] = [("SHOW", "show"), ("HIDE", "hide"), ("RELOAD", "reload")];
@@ -62,11 +65,19 @@ struct Ui {
     focused: bool,
     inside: bool,
     deadline: Option<Instant>,
+    focus_loss_deadline: Option<Instant>,
     x: f64,
     y: f64,
     query: String,
 }
 impl Ui {
+    fn keyboard_mode(&self) -> layer::KeyboardInteractivity {
+        if self.visible && self.editing {
+            layer::KeyboardInteractivity::Exclusive
+        } else {
+            layer::KeyboardInteractivity::None
+        }
+    }
     fn enter(&mut self, now: Instant, dwell: Duration) {
         self.inside = true;
         self.deadline = (!self.visible).then_some(now + dwell);
@@ -77,6 +88,46 @@ impl Ui {
     }
     fn schedule_hide(&mut self, now: Instant) {
         self.deadline = (self.visible && !self.editing && !self.inside).then_some(now + HIDE);
+    }
+    fn next_deadline(&self) -> Option<Instant> {
+        [self.deadline, self.focus_loss_deadline]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+    fn keyboard_enter(&mut self, now: Instant) -> bool {
+        if self.expire_focus_loss(now) {
+            return true;
+        }
+        let was_pending = self.focus_loss_deadline.take().is_some();
+        let gained = self.editing && update_if_changed(&mut self.focused, true);
+        // Keep the focused styling through a transient leave; no focus-only
+        // redraw is necessary when its matching enter comes in time.
+        gained && !was_pending
+    }
+    fn keyboard_leave(&mut self, now: Instant) {
+        self.focused = false;
+        if self.editing {
+            self.focus_loss_deadline
+                .get_or_insert(now + FOCUS_LOSS_GRACE);
+        }
+    }
+    fn expire_focus_loss(&mut self, now: Instant) -> bool {
+        if self
+            .focus_loss_deadline
+            .is_some_and(|deadline| deadline <= now)
+        {
+            self.end_edit(now);
+            true
+        } else {
+            false
+        }
+    }
+    fn end_edit(&mut self, now: Instant) {
+        self.editing = false;
+        self.focus_loss_deadline = None;
+        self.query.clear();
+        self.schedule_hide(now);
     }
     fn tick(&mut self, now: Instant) -> bool {
         if self.deadline.is_some_and(|deadline| deadline <= now) {
@@ -121,9 +172,11 @@ struct Bar {
     role: Option<layer::ZwlrLayerSurfaceV1>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    keyboard_xkb: Option<xkb::State>,
 
     width: u32,
     scale: u32,
+    keyboard_mode: layer::KeyboardInteractivity,
     runtime: PathBuf,
     action: PathBuf,
     ui: Ui,
@@ -151,6 +204,14 @@ impl Dispatch<wl_buffer::WlBuffer, ()> for Bar {
     ) {
         if let wl_buffer::Event::Release = ev {
             st.pending_buffers = st.pending_buffers.saturating_sub(1);
+            if st.trace {
+                st.report(format_args!(
+                    "buffer-release id={} pending={} t_ns={}",
+                    buf.id(),
+                    st.pending_buffers,
+                    monotonic_ns()
+                ));
+            }
             buf.destroy();
         }
     }
@@ -180,8 +241,9 @@ impl Dispatch<wl_output::WlOutput, ()> for Bar {
     ) {
         if let wl_output::Event::Scale { factor } = ev {
             if (1..=4).contains(&factor) {
-                st.scale = factor as u32;
-                st.dirty = true;
+                if update_if_changed(&mut st.scale, factor as u32) {
+                    st.dirty = true;
+                }
             } else {
                 st.failure = Some("unsupported integer scale".into());
             }
@@ -231,8 +293,9 @@ impl Dispatch<layer::ZwlrLayerSurfaceV1, ()> for Bar {
             } => {
                 role.ack_configure(serial);
                 if (320..=8192).contains(&width) && height == HEIGHT {
-                    st.width = width;
-                    st.dirty = true;
+                    if update_if_changed(&mut st.width, width) {
+                        st.dirty = true;
+                    }
                 } else {
                     st.failure = Some(format!("unsupported layer size {width}x{height}"));
                 }
@@ -269,10 +332,16 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Bar {
                     ));
                 }
             }
-            wl_pointer::Event::Leave { surface, .. } if st.owns(&surface) => {
+            wl_pointer::Event::Leave { surface, serial } if st.owns(&surface) => {
                 st.ui.leave(now);
                 if st.trace {
-                    st.report(format_args!("pointer-leave t_ns={}", monotonic_ns()));
+                    st.report(format_args!(
+                        "pointer-leave t_ns={} serial={serial} visible={} editing={} hide_armed={}",
+                        monotonic_ns(),
+                        st.ui.visible,
+                        st.ui.editing,
+                        st.ui.deadline.is_some()
+                    ));
                 }
             }
             wl_pointer::Event::Motion {
@@ -295,7 +364,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Bar {
                     st.send("show");
                 }
                 Hit::Search => {
-                    st.report(format_args!("pointer-search serial={serial}"));
+                    st.report(format_args!(
+                        "pointer-search serial={serial} t_ns={}",
+                        monotonic_ns()
+                    ));
                     st.ui.editing = true;
                     st.ui.deadline = None;
                     st.dirty = true;
@@ -305,6 +377,63 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Bar {
         }
     }
 }
+const MAX_KEYMAP_BYTES: u32 = 1024 * 1024;
+const EVDEV_XKB_OFFSET: u32 = 8;
+
+fn compile_keymap(text: String) -> Option<xkb::State> {
+    // xkbcommon::new_from_string constructs CString internally.
+    if text.as_bytes().contains(&0) {
+        return None;
+    }
+    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let keymap = xkb::Keymap::new_from_string(
+        &ctx,
+        text,
+        xkb::KEYMAP_FORMAT_TEXT_V1,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )?;
+    Some(xkb::State::new(&keymap))
+}
+fn read_keymap(fd: OwnedFd, size: u32) -> Option<xkb::State> {
+    if !(2..=MAX_KEYMAP_BYTES).contains(&size) {
+        return None;
+    }
+    let mut bytes = vec![0; size as usize];
+    File::from(fd).read_exact_at(&mut bytes, 0).ok()?;
+    // wl_keyboard requires the size to include the final NUL byte.
+    if bytes.pop()? != 0 {
+        return None;
+    }
+    compile_keymap(String::from_utf8(bytes).ok()?)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SearchKey {
+    Escape,
+    Backspace,
+    Submit,
+    Letter(char),
+}
+fn search_key(map: &xkb::State, evdev: u32) -> Option<SearchKey> {
+    let code = xkb::Keycode::new(evdev.checked_add(EVDEV_XKB_OFFSET)?);
+    let sym = map.key_get_one_sym(code);
+    let decoded = match sym.raw() {
+        xkb::keysyms::KEY_Escape => SearchKey::Escape,
+        xkb::keysyms::KEY_BackSpace => SearchKey::Backspace,
+        xkb::keysyms::KEY_Return | xkb::keysyms::KEY_KP_Enter => SearchKey::Submit,
+        _ => {
+            let utf8 = map.key_get_utf8(code);
+            let mut chars = utf8.chars();
+            let ch = chars.next()?;
+            if !ch.is_ascii_alphabetic() || chars.next().is_some() {
+                return None;
+            }
+            SearchKey::Letter(ch.to_ascii_uppercase())
+        }
+    };
+    Some(decoded)
+}
+
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for Bar {
     fn event(
         st: &mut Self,
@@ -315,16 +444,50 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Bar {
         _: &QueueHandle<Self>,
     ) {
         match ev {
+            wl_keyboard::Event::Keymap { format, fd, size } => {
+                // A virtual input device may replace the active keymap while
+                // this surface is already focused; never retain an old one.
+                st.keyboard_xkb = match format {
+                    WEnum::Value(wl_keyboard::KeymapFormat::XkbV1) => read_keymap(fd, size),
+                    _ => None,
+                };
+                if st.trace {
+                    st.report(format_args!(
+                        "keymap loaded={} size={size} t_ns={}",
+                        st.keyboard_xkb.is_some(),
+                        monotonic_ns()
+                    ));
+                }
+            }
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => {
+                if let Some(map) = &mut st.keyboard_xkb {
+                    map.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
+                }
+            }
             wl_keyboard::Event::Enter {
                 surface, serial, ..
             } if st.owns(&surface) => {
-                st.ui.focused = true;
-                st.report(format_args!("keyboard-enter serial={serial}"));
-                st.dirty = true;
+                st.report(format_args!(
+                    "keyboard-enter serial={serial} t_ns={} editing={}",
+                    monotonic_ns(),
+                    st.ui.editing
+                ));
+                st.dirty |= st.ui.keyboard_enter(Instant::now());
             }
-            wl_keyboard::Event::Leave { surface, .. } if st.owns(&surface) => {
-                st.ui.focused = false;
-                st.end_edit();
+            wl_keyboard::Event::Leave { surface, serial } if st.owns(&surface) => {
+                st.ui.keyboard_leave(Instant::now());
+                st.report(format_args!(
+                    "keyboard-leave serial={serial} t_ns={} editing={} grace={}",
+                    monotonic_ns(),
+                    st.ui.editing,
+                    st.ui.focus_loss_deadline.is_some()
+                ));
             }
             wl_keyboard::Event::Key {
                 key,
@@ -332,40 +495,46 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Bar {
                 state: WEnum::Value(wl_keyboard::KeyState::Pressed),
                 ..
             } if st.ui.visible && st.ui.editing && st.ui.focused => {
-                st.report(format_args!("key serial={serial} evdev={key}"));
-                match key {
-                    1 => st.end_edit(),
-                    14 => {
-                        st.ui.query.pop();
+                let Some(decoded) = st
+                    .keyboard_xkb
+                    .as_ref()
+                    .and_then(|map| search_key(map, key))
+                else {
+                    return;
+                };
+                st.report(format_args!(
+                    "key serial={serial} evdev={key} decoded={decoded:?} t_ns={}",
+                    monotonic_ns()
+                ));
+                match decoded {
+                    SearchKey::Escape => st.end_edit(),
+                    SearchKey::Backspace => {
+                        st.dirty |= st.ui.query.pop().is_some();
                     }
-                    28 => {
+                    SearchKey::Submit => {
                         if let Some((_, cmd)) = st.ui.selected() {
                             st.send(cmd);
                             st.end_edit();
                         }
                     }
-                    _ => {
-                        if st.ui.query.len() < 12
-                            && let Some(ch) = us_letter(key)
-                        {
-                            st.ui.query.push(ch);
-                        }
+                    SearchKey::Letter(ch) if st.ui.query.len() < 12 => {
+                        st.ui.query.push(ch);
+                        st.dirty = true;
                     }
+                    SearchKey::Letter(_) => {}
                 }
-                st.dirty = true;
             }
             _ => {}
         }
     }
 }
-fn us_letter(key: u32) -> Option<char> {
-    let (keys, offset) = match key {
-        16..=25 => (b"QWERTYUIOP".as_slice(), 16),
-        30..=38 => (b"ASDFGHJKL".as_slice(), 30),
-        44..=50 => (b"ZXCVBNM".as_slice(), 44),
-        _ => return None,
-    };
-    Some(char::from(keys[(key - offset) as usize]))
+fn update_if_changed<T: PartialEq>(current: &mut T, new: T) -> bool {
+    if *current == new {
+        false
+    } else {
+        *current = new;
+        true
+    }
 }
 impl Bar {
     fn owns(&self, surface: &wl_surface::WlSurface) -> bool {
@@ -388,9 +557,7 @@ impl Bar {
         }
     }
     fn end_edit(&mut self) {
-        self.ui.editing = false;
-        self.ui.query.clear();
-        self.ui.schedule_hide(Instant::now());
+        self.ui.end_edit(Instant::now());
         self.dirty = true;
     }
     fn draw(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
@@ -435,11 +602,10 @@ impl Bar {
         region.add(0, y as i32, self.width as i32, (HEIGHT - y) as i32);
         surf.set_input_region(Some(&region));
         region.destroy();
-        role.set_keyboard_interactivity(if self.ui.visible {
-            layer::KeyboardInteractivity::OnDemand
-        } else {
-            layer::KeyboardInteractivity::None
-        });
+        let mode = self.ui.keyboard_mode();
+        if update_if_changed(&mut self.keyboard_mode, mode) {
+            role.set_keyboard_interactivity(mode);
+        }
         surf.set_buffer_scale(self.scale as i32);
         surf.attach(Some(&buf), 0, 0);
         surf.damage_buffer(0, 0, w as i32, h as i32);
@@ -448,10 +614,13 @@ impl Bar {
         self.dirty = false;
         if self.trace {
             self.report(format_args!(
-                "commit visible={} scale={} t_ns={} surface={}",
+                "commit visible={} scale={} t_ns={} input_y={y} keyboard={mode:?} buffer={} pattern={} pending={} surface={}",
                 self.ui.visible,
                 self.scale,
                 monotonic_ns(),
+                buf.id(),
+                if self.ui.visible { "cpu-rgba" } else { "sparse-zero-argb" },
+                self.pending_buffers,
                 surf.id()
             ));
         }
@@ -478,7 +647,7 @@ fn pixels(ui: &Ui, logical_width: u32, scale: u32) -> Vec<u8> {
         5,
         201,
         30,
-        if ui.editing && ui.focused {
+        if ui.editing && (ui.focused || ui.focus_loss_deadline.is_some()) {
             0x575174
         } else {
             0x343b47
@@ -678,8 +847,10 @@ fn run() -> Result<()> {
         role: Some(role),
         pointer: None,
         keyboard: None,
+        keyboard_xkb: None,
         width: 0,
         scale: 1,
+        keyboard_mode: layer::KeyboardInteractivity::None,
         action: root.join("action.sock"),
         runtime: root,
         ui: Ui::default(),
@@ -695,11 +866,14 @@ fn run() -> Result<()> {
         if let Some(reason) = bar.failure.take() {
             return Err(reason.into());
         }
-        if bar.ui.tick(Instant::now()) {
+        let now = Instant::now();
+        if bar.ui.expire_focus_loss(now) {
+            bar.report(format_args!("search-focus-expired t_ns={}", monotonic_ns()));
             bar.dirty = true;
         }
+        bar.dirty |= bar.ui.tick(now);
         bar.draw(&qh)?;
-        poll_wayland(&conn, bar.ui.deadline)?;
+        poll_wayland(&conn, bar.ui.next_deadline())?;
     }
 }
 fn main() -> Result<()> {
@@ -727,6 +901,55 @@ mod tests {
         assert!(ui.tick(now + DWELL + HIDE));
     }
     #[test]
+    fn keyboard_leave_and_reenter_preserve_the_search_and_cancel_the_timer() {
+        let start = Instant::now();
+        let mut ui = Ui {
+            visible: true,
+            editing: true,
+            focused: true,
+            query: "R".into(),
+            ..Ui::default()
+        };
+        ui.keyboard_leave(start);
+        assert!(ui.editing);
+        assert!(!ui.focused);
+        assert_eq!(ui.next_deadline(), Some(start + FOCUS_LOSS_GRACE));
+        assert_eq!(ui.keyboard_mode(), layer::KeyboardInteractivity::Exclusive);
+        assert!(!ui.keyboard_enter(start + Duration::from_millis(1)));
+        assert!(ui.focused && ui.editing);
+        assert_eq!(ui.query, "R");
+        assert_eq!(ui.next_deadline(), None);
+        assert!(!ui.expire_focus_loss(start + FOCUS_LOSS_GRACE));
+    }
+
+    #[test]
+    fn sustained_keyboard_loss_exits_and_timer_never_extends_on_repeated_leave() {
+        let start = Instant::now();
+        let mut ui = Ui {
+            visible: true,
+            editing: true,
+            focused: true,
+            query: "R".into(),
+            ..Ui::default()
+        };
+        ui.keyboard_leave(start);
+        ui.keyboard_leave(start + Duration::from_millis(2));
+        let expires = start + FOCUS_LOSS_GRACE;
+        assert_eq!(ui.next_deadline(), Some(expires));
+        assert!(!ui.expire_focus_loss(expires - Duration::from_millis(1)));
+        // A late Enter, even before the poll callback runs, cannot resurrect.
+        assert!(ui.keyboard_enter(expires));
+        assert!(!ui.focused && !ui.editing);
+        assert!(ui.query.is_empty());
+        assert_eq!(ui.keyboard_mode(), layer::KeyboardInteractivity::None);
+        assert_eq!(ui.next_deadline(), Some(expires + HIDE));
+        assert!(ui.tick(expires + HIDE));
+        assert_eq!(ui.next_deadline(), None);
+        // Ordinary hidden keyboard loss never wakes an idle process.
+        ui.keyboard_leave(expires + HIDE);
+        assert_eq!(ui.next_deadline(), None);
+    }
+    #[test]
     fn selectable_dwell_preserves_strict_gate() {
         let start = Instant::now();
         let short = dwell_policy(Some("60")).unwrap();
@@ -739,12 +962,46 @@ mod tests {
     }
 
     #[test]
+    fn configure_state_and_focus_modes_are_idempotent() {
+        let mut width = 0;
+        assert!(update_if_changed(&mut width, 640));
+        assert!(!update_if_changed(&mut width, 640));
+        assert!(update_if_changed(&mut width, 800));
+        let mut ui = Ui::default();
+        assert_eq!(ui.keyboard_mode(), layer::KeyboardInteractivity::None);
+        ui.visible = true;
+        assert_eq!(ui.keyboard_mode(), layer::KeyboardInteractivity::None);
+        ui.editing = true;
+        assert_eq!(ui.keyboard_mode(), layer::KeyboardInteractivity::Exclusive);
+        ui.visible = false;
+        assert_eq!(ui.keyboard_mode(), layer::KeyboardInteractivity::None);
+    }
+    #[test]
     fn brief_edge_contact_never_reveals() {
         let now = Instant::now();
         let mut ui = Ui::default();
         ui.enter(now, DWELL);
         ui.leave(now + Duration::from_millis(10));
         assert!(!ui.tick(now + DWELL));
+    }
+    #[test]
+    fn virtual_device_map_can_assign_raw_one_to_letter_r() {
+        let map = compile_keymap(r#"xkb_keymap {
+            xkb_keycodes { minimum = 8; maximum = 255; <RKEY> = 9; <ESCP> = 10; <KENT> = 11; <BKSP> = 12; };
+            xkb_types { type "ONE_LEVEL" { modifiers = None; level_name[Level1] = "Any"; }; };
+            xkb_compatibility {};
+            xkb_symbols {
+                key <RKEY> { type = "ONE_LEVEL", [ r ] };
+                key <ESCP> { type = "ONE_LEVEL", [ Escape ] };
+                key <KENT> { type = "ONE_LEVEL", [ KP_Enter ] };
+                key <BKSP> { type = "ONE_LEVEL", [ BackSpace ] };
+            };
+        };"#.to_string()).unwrap();
+        assert_eq!(search_key(&map, 1), Some(SearchKey::Letter('R')));
+        assert_eq!(search_key(&map, 2), Some(SearchKey::Escape));
+        assert_eq!(search_key(&map, 3), Some(SearchKey::Submit));
+        assert_eq!(search_key(&map, 4), Some(SearchKey::Backspace));
+        assert_eq!(search_key(&map, u32::MAX), None);
     }
     #[test]
     fn rendered_cpu_pixels_and_query_results_change() {
@@ -754,7 +1011,7 @@ mod tests {
         assert_eq!(original.len(), 640 * 40 * 4);
         ui.editing = true;
         ui.focused = true;
-        ui.query.push(us_letter(19).unwrap());
+        ui.query.push('R');
         assert_eq!(ui.selected(), Some(("RELOAD", "reload")));
         assert_ne!(original, pixels(&ui, 640, 1));
     }

@@ -1,0 +1,1351 @@
+{
+  "run": 50479899194,
+  "artifact_id": 17307020428,
+  "zip_sha256": "0971a00bcfa6c56f0292b2978df4dec1be7c55b550d2b3bbca006fd069d8e5ac",
+  "matrix": [
+    {
+      "session": "native-40-1.json",
+      "dwell_ms": 40,
+      "completed_start_cycles": [
+        {
+          "cycle": 1,
+          "enter_to_commit_ms": 40.274737,
+          "enter_to_readback_ms": 47.818474,
+          "request_to_readback_ms": 47.939343,
+          "readback_to_click_ms": 0.049964,
+          "click_to_ipc_ms": 0.265675,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2560,
+            "Pss_kib": 877,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 2,
+          "enter_to_commit_ms": 40.220817,
+          "enter_to_readback_ms": 47.396122,
+          "request_to_readback_ms": 47.732238,
+          "readback_to_click_ms": 0.044403,
+          "click_to_ipc_ms": 0.271983,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2560,
+            "Pss_kib": 877,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 3,
+          "enter_to_commit_ms": 40.204155,
+          "enter_to_readback_ms": 47.75664,
+          "request_to_readback_ms": 47.895583,
+          "readback_to_click_ms": 0.040756,
+          "click_to_ipc_ms": 0.227453,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2560,
+            "Pss_kib": 877,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 4,
+          "enter_to_commit_ms": 40.204878,
+          "enter_to_readback_ms": 47.641657,
+          "request_to_readback_ms": 47.784947,
+          "readback_to_click_ms": 0.045113,
+          "click_to_ipc_ms": 0.229097,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2560,
+            "Pss_kib": 877,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 5,
+          "enter_to_commit_ms": 40.215282,
+          "enter_to_readback_ms": 47.650537,
+          "request_to_readback_ms": 47.796776,
+          "readback_to_click_ms": 0.043151,
+          "click_to_ipc_ms": 0.241791,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2560,
+            "Pss_kib": 877,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 6,
+          "enter_to_commit_ms": 40.201947,
+          "enter_to_readback_ms": 47.470673,
+          "request_to_readback_ms": 47.620649,
+          "readback_to_click_ms": 0.045394,
+          "click_to_ipc_ms": 0.262179,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2560,
+            "Pss_kib": 877,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 7,
+          "enter_to_commit_ms": 40.215102,
+          "enter_to_readback_ms": 47.865541,
+          "request_to_readback_ms": 48.004243,
+          "readback_to_click_ms": 0.048991,
+          "click_to_ipc_ms": 0.250678,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2560,
+            "Pss_kib": 877,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 8,
+          "enter_to_commit_ms": 40.238946,
+          "enter_to_readback_ms": 47.647275,
+          "request_to_readback_ms": 47.801676,
+          "readback_to_click_ms": 0.040886,
+          "click_to_ipc_ms": 0.232323,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2560,
+            "Pss_kib": 877,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 9,
+          "enter_to_commit_ms": 40.222455,
+          "enter_to_readback_ms": 47.575745,
+          "request_to_readback_ms": 47.726493,
+          "readback_to_click_ms": 0.043441,
+          "click_to_ipc_ms": 0.251051,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2560,
+            "Pss_kib": 877,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 10,
+          "enter_to_commit_ms": 40.217025,
+          "enter_to_readback_ms": 47.582568,
+          "request_to_readback_ms": 47.750715,
+          "readback_to_click_ms": 0.040986,
+          "click_to_ipc_ms": 0.245724,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2560,
+            "Pss_kib": 877,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 11,
+          "enter_to_commit_ms": 40.247121,
+          "enter_to_readback_ms": 47.738943,
+          "request_to_readback_ms": 47.894279,
+          "readback_to_click_ms": 0.041557,
+          "click_to_ipc_ms": 0.270774,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2560,
+            "Pss_kib": 877,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 12,
+          "enter_to_commit_ms": 40.218789,
+          "enter_to_readback_ms": 47.729154,
+          "request_to_readback_ms": 47.898546,
+          "readback_to_click_ms": 0.042058,
+          "click_to_ipc_ms": 0.253483,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2560,
+            "Pss_kib": 877,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        }
+      ],
+      "warmed_hidden_idle_after_search": {
+        "start": {
+          "tree_processes": 1,
+          "Rss_kib": 3372,
+          "Pss_kib": 1505,
+          "cpu_ticks": 1
+        },
+        "end": {
+          "tree_processes": 1,
+          "Rss_kib": 3372,
+          "Pss_kib": 1505,
+          "cpu_ticks": 1
+        },
+        "extra_commits": 0,
+        "duration_s": 1,
+        "proc_clk_tck": 100
+      },
+      "wayland_focus": {
+        "target_id": 5,
+        "app_id": "rshell-proof-focus",
+        "rect": {
+          "x": 25,
+          "y": 24,
+          "width": 300,
+          "height": 120
+        },
+        "before_search_bytes": "a",
+        "after_selection_bytes": "ab",
+        "after_escape_bytes": "abc"
+      },
+      "search_first_key_decoded": "R",
+      "search_click_to_focus_ms": 0.366537,
+      "first_search_key_to_fixture_receipt_upper_bound_ms": 5.634656,
+      "hidden_idle_extra_commits": 0,
+      "visible_idle_extra_commits": 0,
+      "brush_ms": 5.066207,
+      "short_contact_cancelled": true,
+      "same_surface": "wl_surface@6"
+    },
+    {
+      "session": "native-40-2.json",
+      "dwell_ms": 40,
+      "completed_start_cycles": [
+        {
+          "cycle": 1,
+          "enter_to_commit_ms": 40.279792,
+          "enter_to_readback_ms": 47.73615,
+          "request_to_readback_ms": 47.891973,
+          "readback_to_click_ms": 0.074619,
+          "click_to_ipc_ms": 0.258862,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2488,
+            "Pss_kib": 859,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 2,
+          "enter_to_commit_ms": 40.24692,
+          "enter_to_readback_ms": 47.620594,
+          "request_to_readback_ms": 47.786827,
+          "readback_to_click_ms": 0.046767,
+          "click_to_ipc_ms": 0.292225,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2488,
+            "Pss_kib": 859,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 3,
+          "enter_to_commit_ms": 40.206405,
+          "enter_to_readback_ms": 47.607249,
+          "request_to_readback_ms": 47.744318,
+          "readback_to_click_ms": 0.039274,
+          "click_to_ipc_ms": 0.249134,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2488,
+            "Pss_kib": 859,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 4,
+          "enter_to_commit_ms": 40.232223,
+          "enter_to_readback_ms": 47.691817,
+          "request_to_readback_ms": 47.838073,
+          "readback_to_click_ms": 0.050113,
+          "click_to_ipc_ms": 0.247962,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2488,
+            "Pss_kib": 859,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 5,
+          "enter_to_commit_ms": 40.212145,
+          "enter_to_readback_ms": 47.832068,
+          "request_to_readback_ms": 47.969076,
+          "readback_to_click_ms": 0.052538,
+          "click_to_ipc_ms": 0.277205,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2488,
+            "Pss_kib": 859,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 6,
+          "enter_to_commit_ms": 40.255787,
+          "enter_to_readback_ms": 47.737274,
+          "request_to_readback_ms": 47.898252,
+          "readback_to_click_ms": 0.046828,
+          "click_to_ipc_ms": 0.253467,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2488,
+            "Pss_kib": 859,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 7,
+          "enter_to_commit_ms": 40.248724,
+          "enter_to_readback_ms": 47.706776,
+          "request_to_readback_ms": 47.865454,
+          "readback_to_click_ms": 0.068127,
+          "click_to_ipc_ms": 0.251288,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2488,
+            "Pss_kib": 859,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 8,
+          "enter_to_commit_ms": 40.227464,
+          "enter_to_readback_ms": 47.471244,
+          "request_to_readback_ms": 47.641567,
+          "readback_to_click_ms": 0.044463,
+          "click_to_ipc_ms": 0.23603,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2488,
+            "Pss_kib": 859,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 9,
+          "enter_to_commit_ms": 40.248855,
+          "enter_to_readback_ms": 47.705476,
+          "request_to_readback_ms": 47.875035,
+          "readback_to_click_ms": 0.048,
+          "click_to_ipc_ms": 0.271592,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2488,
+            "Pss_kib": 859,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 10,
+          "enter_to_commit_ms": 40.253953,
+          "enter_to_readback_ms": 47.805819,
+          "request_to_readback_ms": 47.975133,
+          "readback_to_click_ms": 0.046787,
+          "click_to_ipc_ms": 0.287596,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2488,
+            "Pss_kib": 859,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 11,
+          "enter_to_commit_ms": 40.240579,
+          "enter_to_readback_ms": 46.510551,
+          "request_to_readback_ms": 46.66644,
+          "readback_to_click_ms": 0.048892,
+          "click_to_ipc_ms": 0.257489,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2488,
+            "Pss_kib": 859,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 12,
+          "enter_to_commit_ms": 40.26849,
+          "enter_to_readback_ms": 47.623504,
+          "request_to_readback_ms": 47.808388,
+          "readback_to_click_ms": 0.051496,
+          "click_to_ipc_ms": 0.277998,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2488,
+            "Pss_kib": 859,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        }
+      ],
+      "warmed_hidden_idle_after_search": {
+        "start": {
+          "tree_processes": 1,
+          "Rss_kib": 3368,
+          "Pss_kib": 1503,
+          "cpu_ticks": 1
+        },
+        "end": {
+          "tree_processes": 1,
+          "Rss_kib": 3368,
+          "Pss_kib": 1503,
+          "cpu_ticks": 1
+        },
+        "extra_commits": 0,
+        "duration_s": 1,
+        "proc_clk_tck": 100
+      },
+      "wayland_focus": {
+        "target_id": 5,
+        "app_id": "rshell-proof-focus",
+        "rect": {
+          "x": 25,
+          "y": 24,
+          "width": 300,
+          "height": 120
+        },
+        "before_search_bytes": "a",
+        "after_selection_bytes": "ab",
+        "after_escape_bytes": "abc"
+      },
+      "search_first_key_decoded": "R",
+      "search_click_to_focus_ms": 0.435377,
+      "first_search_key_to_fixture_receipt_upper_bound_ms": 5.746801,
+      "hidden_idle_extra_commits": 0,
+      "visible_idle_extra_commits": 0,
+      "brush_ms": 5.111544,
+      "short_contact_cancelled": true,
+      "same_surface": "wl_surface@6"
+    },
+    {
+      "session": "native-60-1.json",
+      "dwell_ms": 60,
+      "completed_start_cycles": [
+        {
+          "cycle": 1,
+          "enter_to_commit_ms": 60.284496,
+          "enter_to_readback_ms": 63.776257,
+          "request_to_readback_ms": 63.926364,
+          "readback_to_click_ms": 0.055093,
+          "click_to_ipc_ms": 0.271476,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2540,
+            "Pss_kib": 857,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 2,
+          "enter_to_commit_ms": 60.254501,
+          "enter_to_readback_ms": 63.701095,
+          "request_to_readback_ms": 63.862621,
+          "readback_to_click_ms": 0.051415,
+          "click_to_ipc_ms": 0.275483,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2540,
+            "Pss_kib": 857,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 3,
+          "enter_to_commit_ms": 60.222652,
+          "enter_to_readback_ms": 63.54819,
+          "request_to_readback_ms": 63.684368,
+          "readback_to_click_ms": 0.054211,
+          "click_to_ipc_ms": 0.255606,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2540,
+            "Pss_kib": 857,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 4,
+          "enter_to_commit_ms": 60.237969,
+          "enter_to_readback_ms": 63.552537,
+          "request_to_readback_ms": 63.691401,
+          "readback_to_click_ms": 0.069009,
+          "click_to_ipc_ms": 0.231531,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2540,
+            "Pss_kib": 857,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 5,
+          "enter_to_commit_ms": 60.215088,
+          "enter_to_readback_ms": 63.509077,
+          "request_to_readback_ms": 63.650645,
+          "readback_to_click_ms": 0.074149,
+          "click_to_ipc_ms": 0.228195,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2540,
+            "Pss_kib": 857,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 6,
+          "enter_to_commit_ms": 60.251105,
+          "enter_to_readback_ms": 63.66044,
+          "request_to_readback_ms": 63.805725,
+          "readback_to_click_ms": 0.046436,
+          "click_to_ipc_ms": 0.248132,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2540,
+            "Pss_kib": 857,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 7,
+          "enter_to_commit_ms": 60.277865,
+          "enter_to_readback_ms": 63.8219,
+          "request_to_readback_ms": 63.984224,
+          "readback_to_click_ms": 0.050304,
+          "click_to_ipc_ms": 0.309326,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2540,
+            "Pss_kib": 857,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 8,
+          "enter_to_commit_ms": 60.247177,
+          "enter_to_readback_ms": 63.675121,
+          "request_to_readback_ms": 63.827799,
+          "readback_to_click_ms": 0.051235,
+          "click_to_ipc_ms": 0.254079,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2540,
+            "Pss_kib": 857,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 9,
+          "enter_to_commit_ms": 60.242779,
+          "enter_to_readback_ms": 63.650043,
+          "request_to_readback_ms": 63.807942,
+          "readback_to_click_ms": 0.069149,
+          "click_to_ipc_ms": 0.246419,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2540,
+            "Pss_kib": 857,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 10,
+          "enter_to_commit_ms": 60.254281,
+          "enter_to_readback_ms": 63.737727,
+          "request_to_readback_ms": 63.905444,
+          "readback_to_click_ms": 0.051385,
+          "click_to_ipc_ms": 0.277978,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2540,
+            "Pss_kib": 857,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 11,
+          "enter_to_commit_ms": 60.284428,
+          "enter_to_readback_ms": 63.868008,
+          "request_to_readback_ms": 64.0167,
+          "readback_to_click_ms": 0.051787,
+          "click_to_ipc_ms": 0.293647,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2540,
+            "Pss_kib": 857,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 12,
+          "enter_to_commit_ms": 60.255565,
+          "enter_to_readback_ms": 64.016926,
+          "request_to_readback_ms": 64.183892,
+          "readback_to_click_ms": 0.050915,
+          "click_to_ipc_ms": 0.267138,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2540,
+            "Pss_kib": 857,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        }
+      ],
+      "warmed_hidden_idle_after_search": {
+        "start": {
+          "tree_processes": 1,
+          "Rss_kib": 3344,
+          "Pss_kib": 1482,
+          "cpu_ticks": 0
+        },
+        "end": {
+          "tree_processes": 1,
+          "Rss_kib": 3344,
+          "Pss_kib": 1482,
+          "cpu_ticks": 0
+        },
+        "extra_commits": 0,
+        "duration_s": 1,
+        "proc_clk_tck": 100
+      },
+      "wayland_focus": {
+        "target_id": 5,
+        "app_id": "rshell-proof-focus",
+        "rect": {
+          "x": 25,
+          "y": 24,
+          "width": 300,
+          "height": 120
+        },
+        "before_search_bytes": "a",
+        "after_selection_bytes": "ab",
+        "after_escape_bytes": "abc"
+      },
+      "search_first_key_decoded": "R",
+      "search_click_to_focus_ms": 0.341336,
+      "first_search_key_to_fixture_receipt_upper_bound_ms": 7.592218,
+      "hidden_idle_extra_commits": 0,
+      "visible_idle_extra_commits": 0,
+      "brush_ms": 5.063158,
+      "short_contact_cancelled": true,
+      "same_surface": "wl_surface@6"
+    },
+    {
+      "session": "native-60-2.json",
+      "dwell_ms": 60,
+      "completed_start_cycles": [
+        {
+          "cycle": 1,
+          "enter_to_commit_ms": 60.303499,
+          "enter_to_readback_ms": 63.86586,
+          "request_to_readback_ms": 64.017038,
+          "readback_to_click_ms": 0.047919,
+          "click_to_ipc_ms": 0.311471,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2536,
+            "Pss_kib": 857,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 2,
+          "enter_to_commit_ms": 60.209725,
+          "enter_to_readback_ms": 63.922982,
+          "request_to_readback_ms": 64.077031,
+          "readback_to_click_ms": 0.048992,
+          "click_to_ipc_ms": 0.274261,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2536,
+            "Pss_kib": 857,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 3,
+          "enter_to_commit_ms": 60.250942,
+          "enter_to_readback_ms": 63.741935,
+          "request_to_readback_ms": 63.906924,
+          "readback_to_click_ms": 0.046196,
+          "click_to_ipc_ms": 0.265905,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2536,
+            "Pss_kib": 857,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 4,
+          "enter_to_commit_ms": 60.256021,
+          "enter_to_readback_ms": 63.874522,
+          "request_to_readback_ms": 64.015707,
+          "readback_to_click_ms": 0.052247,
+          "click_to_ipc_ms": 0.245268,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2536,
+            "Pss_kib": 857,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 5,
+          "enter_to_commit_ms": 60.231957,
+          "enter_to_readback_ms": 63.815071,
+          "request_to_readback_ms": 63.959572,
+          "readback_to_click_ms": 0.045225,
+          "click_to_ipc_ms": 0.246359,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2536,
+            "Pss_kib": 857,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 6,
+          "enter_to_commit_ms": 60.241043,
+          "enter_to_readback_ms": 63.72362,
+          "request_to_readback_ms": 63.86718,
+          "readback_to_click_ms": 0.048751,
+          "click_to_ipc_ms": 0.244606,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2536,
+            "Pss_kib": 857,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 7,
+          "enter_to_commit_ms": 60.29842,
+          "enter_to_readback_ms": 63.901107,
+          "request_to_readback_ms": 64.072458,
+          "readback_to_click_ms": 0.051716,
+          "click_to_ipc_ms": 0.307012,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2536,
+            "Pss_kib": 857,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 8,
+          "enter_to_commit_ms": 60.253536,
+          "enter_to_readback_ms": 63.692613,
+          "request_to_readback_ms": 63.85608,
+          "readback_to_click_ms": 0.047999,
+          "click_to_ipc_ms": 0.251769,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2536,
+            "Pss_kib": 857,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 9,
+          "enter_to_commit_ms": 60.237457,
+          "enter_to_readback_ms": 63.687163,
+          "request_to_readback_ms": 63.834288,
+          "readback_to_click_ms": 0.046336,
+          "click_to_ipc_ms": 0.256569,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2536,
+            "Pss_kib": 857,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 10,
+          "enter_to_commit_ms": 60.24632,
+          "enter_to_readback_ms": 63.845254,
+          "request_to_readback_ms": 64.004192,
+          "readback_to_click_ms": 0.046847,
+          "click_to_ipc_ms": 0.253933,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2536,
+            "Pss_kib": 857,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 11,
+          "enter_to_commit_ms": 60.250289,
+          "enter_to_readback_ms": 63.695005,
+          "request_to_readback_ms": 63.840888,
+          "readback_to_click_ms": 0.046546,
+          "click_to_ipc_ms": 0.243835,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2536,
+            "Pss_kib": 857,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 12,
+          "enter_to_commit_ms": 60.248305,
+          "enter_to_readback_ms": 63.57949,
+          "request_to_readback_ms": 63.753876,
+          "readback_to_click_ms": 0.047418,
+          "click_to_ipc_ms": 0.275924,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2536,
+            "Pss_kib": 857,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        }
+      ],
+      "warmed_hidden_idle_after_search": {
+        "start": {
+          "tree_processes": 1,
+          "Rss_kib": 3340,
+          "Pss_kib": 1483,
+          "cpu_ticks": 1
+        },
+        "end": {
+          "tree_processes": 1,
+          "Rss_kib": 3340,
+          "Pss_kib": 1483,
+          "cpu_ticks": 1
+        },
+        "extra_commits": 0,
+        "duration_s": 1,
+        "proc_clk_tck": 100
+      },
+      "wayland_focus": {
+        "target_id": 5,
+        "app_id": "rshell-proof-focus",
+        "rect": {
+          "x": 25,
+          "y": 24,
+          "width": 300,
+          "height": 120
+        },
+        "before_search_bytes": "a",
+        "after_selection_bytes": "ab",
+        "after_escape_bytes": "abc"
+      },
+      "search_first_key_decoded": "R",
+      "search_click_to_focus_ms": 0.374498,
+      "first_search_key_to_fixture_receipt_upper_bound_ms": 5.978046,
+      "hidden_idle_extra_commits": 0,
+      "visible_idle_extra_commits": 0,
+      "brush_ms": 5.074404,
+      "short_contact_cancelled": true,
+      "same_surface": "wl_surface@6"
+    },
+    {
+      "session": "native-80-1.json",
+      "dwell_ms": 80,
+      "completed_start_cycles": [
+        {
+          "cycle": 1,
+          "enter_to_commit_ms": 80.311677,
+          "enter_to_readback_ms": 95.692758,
+          "request_to_readback_ms": 95.817445,
+          "readback_to_click_ms": 0.071694,
+          "click_to_ipc_ms": 0.277497,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2528,
+            "Pss_kib": 849,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 2,
+          "enter_to_commit_ms": 80.274182,
+          "enter_to_readback_ms": 95.707382,
+          "request_to_readback_ms": 95.845534,
+          "readback_to_click_ms": 0.038041,
+          "click_to_ipc_ms": 0.249485,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2528,
+            "Pss_kib": 849,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 3,
+          "enter_to_commit_ms": 80.26246,
+          "enter_to_readback_ms": 95.656657,
+          "request_to_readback_ms": 95.812592,
+          "readback_to_click_ms": 0.045014,
+          "click_to_ipc_ms": 0.26836,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2528,
+            "Pss_kib": 849,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 4,
+          "enter_to_commit_ms": 80.294349,
+          "enter_to_readback_ms": 95.879056,
+          "request_to_readback_ms": 96.038037,
+          "readback_to_click_ms": 0.04823,
+          "click_to_ipc_ms": 0.316992,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2528,
+            "Pss_kib": 849,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 5,
+          "enter_to_commit_ms": 80.288669,
+          "enter_to_readback_ms": 95.750962,
+          "request_to_readback_ms": 95.936923,
+          "readback_to_click_ms": 0.043151,
+          "click_to_ipc_ms": 0.30075,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2528,
+            "Pss_kib": 849,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 6,
+          "enter_to_commit_ms": 80.24058,
+          "enter_to_readback_ms": 95.784455,
+          "request_to_readback_ms": 95.95085,
+          "readback_to_click_ms": 0.040385,
+          "click_to_ipc_ms": 0.294529,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2528,
+            "Pss_kib": 849,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 7,
+          "enter_to_commit_ms": 80.290042,
+          "enter_to_readback_ms": 95.690339,
+          "request_to_readback_ms": 95.854961,
+          "readback_to_click_ms": 0.038672,
+          "click_to_ipc_ms": 0.250207,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2528,
+            "Pss_kib": 849,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 8,
+          "enter_to_commit_ms": 80.284932,
+          "enter_to_readback_ms": 95.671735,
+          "request_to_readback_ms": 95.845664,
+          "readback_to_click_ms": 0.040495,
+          "click_to_ipc_ms": 0.260766,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2528,
+            "Pss_kib": 849,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 9,
+          "enter_to_commit_ms": 80.302615,
+          "enter_to_readback_ms": 95.851679,
+          "request_to_readback_ms": 95.997797,
+          "readback_to_click_ms": 0.038161,
+          "click_to_ipc_ms": 0.276907,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2528,
+            "Pss_kib": 849,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 10,
+          "enter_to_commit_ms": 80.270085,
+          "enter_to_readback_ms": 95.804323,
+          "request_to_readback_ms": 95.953265,
+          "readback_to_click_ms": 0.039433,
+          "click_to_ipc_ms": 0.264503,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2528,
+            "Pss_kib": 849,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 11,
+          "enter_to_commit_ms": 80.26795,
+          "enter_to_readback_ms": 95.639388,
+          "request_to_readback_ms": 95.854716,
+          "readback_to_click_ms": 0.041327,
+          "click_to_ipc_ms": 0.251583,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2528,
+            "Pss_kib": 849,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 12,
+          "enter_to_commit_ms": 80.265095,
+          "enter_to_readback_ms": 95.827228,
+          "request_to_readback_ms": 95.979464,
+          "readback_to_click_ms": 0.038191,
+          "click_to_ipc_ms": 0.260425,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2528,
+            "Pss_kib": 849,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        }
+      ],
+      "warmed_hidden_idle_after_search": {
+        "start": {
+          "tree_processes": 1,
+          "Rss_kib": 3344,
+          "Pss_kib": 1482,
+          "cpu_ticks": 1
+        },
+        "end": {
+          "tree_processes": 1,
+          "Rss_kib": 3344,
+          "Pss_kib": 1482,
+          "cpu_ticks": 1
+        },
+        "extra_commits": 0,
+        "duration_s": 1,
+        "proc_clk_tck": 100
+      },
+      "wayland_focus": {
+        "target_id": 5,
+        "app_id": "rshell-proof-focus",
+        "rect": {
+          "x": 25,
+          "y": 24,
+          "width": 300,
+          "height": 120
+        },
+        "before_search_bytes": "a",
+        "after_selection_bytes": "ab",
+        "after_escape_bytes": "abc"
+      },
+      "search_first_key_decoded": "R",
+      "search_click_to_focus_ms": 0.40249,
+      "first_search_key_to_fixture_receipt_upper_bound_ms": 5.821602,
+      "hidden_idle_extra_commits": 0,
+      "visible_idle_extra_commits": 0,
+      "brush_ms": 5.097046,
+      "short_contact_cancelled": true,
+      "same_surface": "wl_surface@6"
+    },
+    {
+      "session": "native-80-2.json",
+      "dwell_ms": 80,
+      "completed_start_cycles": [
+        {
+          "cycle": 1,
+          "enter_to_commit_ms": 80.327022,
+          "enter_to_readback_ms": 95.861478,
+          "request_to_readback_ms": 96.021511,
+          "readback_to_click_ms": 0.040987,
+          "click_to_ipc_ms": 0.274561,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2576,
+            "Pss_kib": 893,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 2,
+          "enter_to_commit_ms": 80.263994,
+          "enter_to_readback_ms": 95.72324,
+          "request_to_readback_ms": 95.869297,
+          "readback_to_click_ms": 0.041087,
+          "click_to_ipc_ms": 0.258662,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2576,
+            "Pss_kib": 892,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 3,
+          "enter_to_commit_ms": 80.273241,
+          "enter_to_readback_ms": 95.730925,
+          "request_to_readback_ms": 95.880188,
+          "readback_to_click_ms": 0.039333,
+          "click_to_ipc_ms": 0.24731,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2576,
+            "Pss_kib": 892,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 4,
+          "enter_to_commit_ms": 80.321613,
+          "enter_to_readback_ms": 95.73861,
+          "request_to_readback_ms": 95.917398,
+          "readback_to_click_ms": 0.044483,
+          "click_to_ipc_ms": 0.283689,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2576,
+            "Pss_kib": 892,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 5,
+          "enter_to_commit_ms": 80.271599,
+          "enter_to_readback_ms": 95.815763,
+          "request_to_readback_ms": 95.99934,
+          "readback_to_click_ms": 0.063178,
+          "click_to_ipc_ms": 0.283588,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2576,
+            "Pss_kib": 892,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 6,
+          "enter_to_commit_ms": 80.249868,
+          "enter_to_readback_ms": 95.673278,
+          "request_to_readback_ms": 95.822221,
+          "readback_to_click_ms": 0.043441,
+          "click_to_ipc_ms": 0.238524,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2576,
+            "Pss_kib": 892,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 7,
+          "enter_to_commit_ms": 80.27721,
+          "enter_to_readback_ms": 95.792105,
+          "request_to_readback_ms": 95.960523,
+          "readback_to_click_ms": 0.038051,
+          "click_to_ipc_ms": 0.24952,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2576,
+            "Pss_kib": 892,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 8,
+          "enter_to_commit_ms": 80.335468,
+          "enter_to_readback_ms": 95.856444,
+          "request_to_readback_ms": 95.999325,
+          "readback_to_click_ms": 0.036789,
+          "click_to_ipc_ms": 0.257975,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2576,
+            "Pss_kib": 892,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 9,
+          "enter_to_commit_ms": 80.301605,
+          "enter_to_readback_ms": 95.892767,
+          "request_to_readback_ms": 96.040327,
+          "readback_to_click_ms": 0.046687,
+          "click_to_ipc_ms": 0.248303,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2576,
+            "Pss_kib": 892,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 10,
+          "enter_to_commit_ms": 80.271208,
+          "enter_to_readback_ms": 95.818539,
+          "request_to_readback_ms": 95.995624,
+          "readback_to_click_ms": 0.072014,
+          "click_to_ipc_ms": 0.298386,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2576,
+            "Pss_kib": 892,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 11,
+          "enter_to_commit_ms": 80.277039,
+          "enter_to_readback_ms": 95.985609,
+          "request_to_readback_ms": 96.141567,
+          "readback_to_click_ms": 0.0373,
+          "click_to_ipc_ms": 0.258291,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2576,
+            "Pss_kib": 892,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        },
+        {
+          "cycle": 12,
+          "enter_to_commit_ms": 80.252704,
+          "enter_to_readback_ms": 95.772433,
+          "request_to_readback_ms": 95.916206,
+          "readback_to_click_ms": 0.047528,
+          "click_to_ipc_ms": 0.246089,
+          "shown": {
+            "tree_processes": 1,
+            "Rss_kib": 2576,
+            "Pss_kib": 892,
+            "cpu_ticks": 0
+          },
+          "verified_hide": true
+        }
+      ],
+      "warmed_hidden_idle_after_search": {
+        "start": {
+          "tree_processes": 1,
+          "Rss_kib": 3380,
+          "Pss_kib": 1516,
+          "cpu_ticks": 0
+        },
+        "end": {
+          "tree_processes": 1,
+          "Rss_kib": 3380,
+          "Pss_kib": 1516,
+          "cpu_ticks": 0
+        },
+        "extra_commits": 0,
+        "duration_s": 1,
+        "proc_clk_tck": 100
+      },
+      "wayland_focus": {
+        "target_id": 5,
+        "app_id": "rshell-proof-focus",
+        "rect": {
+          "x": 25,
+          "y": 24,
+          "width": 300,
+          "height": 120
+        },
+        "before_search_bytes": "a",
+        "after_selection_bytes": "ab",
+        "after_escape_bytes": "abc"
+      },
+      "search_first_key_decoded": "R",
+      "search_click_to_focus_ms": 0.433718,
+      "first_search_key_to_fixture_receipt_upper_bound_ms": 7.297784,
+      "hidden_idle_extra_commits": 0,
+      "visible_idle_extra_commits": 0,
+      "brush_ms": 5.052001,
+      "short_contact_cancelled": true,
+      "same_surface": "wl_surface@6"
+    }
+  ]
+}

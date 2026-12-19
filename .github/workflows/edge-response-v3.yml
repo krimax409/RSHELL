@@ -11,6 +11,7 @@ concurrency:
 
 jobs:
   compare:
+    if: ${{ contains(github.event.head_commit.message, '[edge-smoke]') || contains(github.event.head_commit.message, '[full-edge]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -29,7 +30,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config libfontconfig1-dev libfreetype-dev libwayland-dev \
             libxkbcommon-dev libxcb1-dev libegl1 libvulkan1 mesa-vulkan-drivers \
-            sway grim wtype python3-pil vulkan-tools dbus-daemon fonts-dejavu-core
+            sway swaybg grim wtype foot python3-pil vulkan-tools dbus-daemon fonts-dejavu-core
           sway --version
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
@@ -63,6 +64,7 @@ jobs:
         id: native
         continue-on-error: true
         run: |
+          set -o pipefail
           side="$RUNNER_TEMP/rshell-sidecars"
           cargo build --locked --release --manifest-path crates/rshell-native-shm-spike/Cargo.toml \
             --target-dir "$side" --bin rshell-native-shm-spike --example vpointer
