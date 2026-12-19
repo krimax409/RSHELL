@@ -133,6 +133,24 @@ pub struct CompositorGpuHint {
     pub device_id: u32,
 }
 
+#[cfg(not(target_family = "wasm"))]
+struct NativeSelection {
+    reject_software: bool,
+    require_preferred_vulkan: bool,
+    memory_hints: wgpu::MemoryHints,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Default for NativeSelection {
+    fn default() -> Self {
+        Self {
+            reject_software: false,
+            require_preferred_vulkan: false,
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+        }
+    }
+}
+
 impl WgpuContext {
     #[cfg(not(target_family = "wasm"))]
     pub fn new(
@@ -142,7 +160,11 @@ impl WgpuContext {
         compositor_gpu: Option<CompositorGpuHint>,
     ) -> anyhow::Result<Self> {
         Self::new_with_options(
-            instance, surface, config, compositor_gpu, false, wgpu::MemoryHints::MemoryUsage,
+            instance,
+            surface,
+            config,
+            compositor_gpu,
+            NativeSelection::default(),
         )
     }
 
@@ -154,7 +176,14 @@ impl WgpuContext {
         compositor_gpu: Option<CompositorGpuHint>,
     ) -> anyhow::Result<Self> {
         Self::new_with_options(
-            instance, surface, config, compositor_gpu, true, wgpu::MemoryHints::MemoryUsage,
+            instance,
+            surface,
+            config,
+            compositor_gpu,
+            NativeSelection {
+                reject_software: true,
+                ..Default::default()
+            },
         )
     }
 
@@ -174,9 +203,31 @@ impl WgpuContext {
             surface,
             config,
             compositor_gpu,
-            reject_software,
-            wgpu::MemoryHints::Manual {
-                suballocated_device_memory_block_size: 4 * MIB..16 * MIB,
+            NativeSelection {
+                reject_software,
+                memory_hints: wgpu::MemoryHints::Manual {
+                    suballocated_device_memory_block_size: 4 * MIB..16 * MIB,
+                },
+                ..Default::default()
+            },
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn new_rank_guarded_vulkan(
+        instance: wgpu::Instance,
+        surface: &wgpu::Surface<'_>,
+        config: &WgpuSurfaceConfig,
+        compositor_gpu: Option<CompositorGpuHint>,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_options(
+            instance,
+            surface,
+            config,
+            compositor_gpu,
+            NativeSelection {
+                require_preferred_vulkan: true,
+                ..Default::default()
             },
         )
     }
@@ -187,8 +238,7 @@ impl WgpuContext {
         surface: &wgpu::Surface<'_>,
         config: &WgpuSurfaceConfig,
         compositor_gpu: Option<CompositorGpuHint>,
-        reject_software: bool,
-        memory_hints: wgpu::MemoryHints,
+        selection: NativeSelection,
     ) -> anyhow::Result<Self> {
         let device_id_filter = Self::device_id_filter();
 
@@ -201,8 +251,7 @@ impl WgpuContext {
                 surface,
                 config,
                 compositor_gpu.as_ref(),
-                reject_software,
-                memory_hints,
+                selection,
             ))?;
 
         Ok(Self::from_native_adapter_and_device(
@@ -472,7 +521,12 @@ impl WgpuContext {
         Ok(PreparedWebGraphics { context, surface })
     }
 
-    #[cfg(any(target_family = "wasm", test, feature = "bench-support", feature = "test-support"))]
+    #[cfg(any(
+        target_family = "wasm",
+        test,
+        feature = "bench-support",
+        feature = "test-support"
+    ))]
     pub(crate) async fn create_device(
         adapter: &wgpu::Adapter,
     ) -> anyhow::Result<(wgpu::Device, wgpu::Queue, bool, TextureFormat)> {
@@ -579,8 +633,7 @@ impl WgpuContext {
         surface: &wgpu::Surface<'_>,
         config: &WgpuSurfaceConfig,
         compositor_gpu: Option<&CompositorGpuHint>,
-        reject_software: bool,
-        memory_hints: wgpu::MemoryHints,
+        selection: NativeSelection,
     ) -> anyhow::Result<(
         wgpu::Adapter,
         wgpu::Device,
@@ -618,7 +671,16 @@ impl WgpuContext {
         for adapter in adapters {
             let info = adapter.get_info();
 
-            if reject_software && info.device_type == wgpu::DeviceType::Cpu {
+            if selection.require_preferred_vulkan
+                && !Self::ranks_ahead_of_gles(&info, device_id_filter, compositor_gpu)
+            {
+                // Vulkan candidates are already sorted by the ordinary key. If
+                // this one can lose to an unprobed GLES adapter, let the ordinary
+                // mixed instance resolve the remainder rather than guessing.
+                anyhow::bail!("No usable Vulkan adapter provably ahead of unprobed GLES");
+            }
+
+            if selection.reject_software && info.device_type == wgpu::DeviceType::Cpu {
                 log::info!(
                     "Skipping software renderer: {} ({:?})",
                     info.name,
@@ -629,8 +691,13 @@ impl WgpuContext {
 
             log::info!("Testing adapter: {} ({:?})...", info.name, info.backend);
 
-            match Self::try_adapter_with_surface(&adapter, surface, config, memory_hints.clone())
-                .await
+            match Self::try_adapter_with_surface(
+                &adapter,
+                surface,
+                config,
+                selection.memory_hints.clone(),
+            )
+            .await
             {
                 Ok((device, queue, dual_source_blending, color_atlas_texture_format)) => {
                     log::info!(
@@ -674,43 +741,66 @@ impl WgpuContext {
         compositor_gpu: Option<&CompositorGpuHint>,
     ) {
         adapters.sort_by_key(|adapter| {
-            let info = adapter.get_info();
-            // Backends like OpenGL report device=0 for all adapters, so
-            // device-based matching is only meaningful when non-zero.
-            let device_known = info.device != 0;
-            let user_override: u8 = match device_id_filter {
-                Some(id) if device_known && info.device == id => 0,
-                _ => 1,
-            };
-            let compositor_match: u8 = match compositor_gpu {
-                Some(hint)
-                    if device_known
-                        && info.vendor == hint.vendor_id
-                        && info.device == hint.device_id =>
-                {
-                    0
-                }
-                _ => 1,
-            };
-            let type_priority: u8 = match info.device_type {
-                wgpu::DeviceType::DiscreteGpu => 0,
-                wgpu::DeviceType::IntegratedGpu => 1,
-                wgpu::DeviceType::Other => 2,
-                wgpu::DeviceType::VirtualGpu => 3,
-                wgpu::DeviceType::Cpu => 4,
-            };
-            let backend_priority: u8 = match info.backend {
-                wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::Dx12 => 0,
-                _ => 1,
-            };
-
-            (
-                user_override,
-                compositor_match,
-                type_priority,
-                backend_priority,
-            )
+            Self::adapter_priority(&adapter.get_info(), device_id_filter, compositor_gpu)
         });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn adapter_priority(
+        info: &wgpu::AdapterInfo,
+        device_id_filter: Option<u32>,
+        compositor_gpu: Option<&CompositorGpuHint>,
+    ) -> (u8, u8, u8, u8) {
+        // Backends like OpenGL report device=0 for all adapters, so
+        // device-based matching is only meaningful when non-zero.
+        let device_known = info.device != 0;
+        let user_override: u8 = match device_id_filter {
+            Some(id) if device_known && info.device == id => 0,
+            _ => 1,
+        };
+        let compositor_match: u8 = match compositor_gpu {
+            Some(hint)
+                if device_known
+                    && info.vendor == hint.vendor_id
+                    && info.device == hint.device_id =>
+            {
+                0
+            }
+            _ => 1,
+        };
+        let type_priority: u8 = match info.device_type {
+            wgpu::DeviceType::DiscreteGpu => 0,
+            wgpu::DeviceType::IntegratedGpu => 1,
+            wgpu::DeviceType::Other => 2,
+            wgpu::DeviceType::VirtualGpu => 3,
+            wgpu::DeviceType::Cpu => 4,
+        };
+        let backend_priority: u8 = match info.backend {
+            wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::Dx12 => 0,
+            _ => 1,
+        };
+
+        (
+            user_override,
+            compositor_match,
+            type_priority,
+            backend_priority,
+        )
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn ranks_ahead_of_gles(
+        info: &wgpu::AdapterInfo,
+        device_id_filter: Option<u32>,
+        compositor_gpu: Option<&CompositorGpuHint>,
+    ) -> bool {
+        // Audit when updating wgpu-hal: pinned 30.0.2 GLES adapter.rs returns
+        // device ID 0 and ranks at best IntegratedGpu, never DiscreteGpu.
+        // Thus GLES cannot receive either exact-device tier.
+        let best_gles = wgpu::AdapterInfo::new(wgpu::DeviceType::IntegratedGpu, wgpu::Backend::Gl);
+        info.backend == wgpu::Backend::Vulkan
+            && Self::adapter_priority(info, device_id_filter, compositor_gpu)
+                < Self::adapter_priority(&best_gles, device_id_filter, compositor_gpu)
     }
 
     /// Try to use an adapter with a surface by creating a device and testing configuration.
@@ -852,6 +942,39 @@ fn parse_pci_id(id: &str) -> anyhow::Result<u32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn guarded_vulkan_respects_best_possible_gles_rank_and_hints() {
+        use super::CompositorGpuHint;
+        use wgpu::DeviceType::*;
+        let compositor = CompositorGpuHint {
+            vendor_id: 0x10de,
+            device_id: 0x2705,
+        };
+        for (device_type, device, override_id, display, expected) in [
+            (DiscreteGpu, 0, None, None, true),
+            (IntegratedGpu, 0, None, None, true),
+            (Other, 0, None, None, false),
+            (VirtualGpu, 0, None, None, false),
+            (Cpu, 0, None, None, false),
+            (Other, 0x2705, Some(0x2705), None, true),
+            (Other, 0x2705, None, Some(&compositor), true),
+            (Other, 0x2704, Some(0x2705), Some(&compositor), false),
+            (Other, 0, Some(0), None, false),
+        ] {
+            let info = wgpu::AdapterInfo {
+                vendor: 0x10de,
+                device,
+                ..wgpu::AdapterInfo::new(device_type, wgpu::Backend::Vulkan)
+            };
+            assert_eq!(
+                super::WgpuContext::ranks_ahead_of_gles(&info, override_id, display),
+                expected,
+                "{device_type:?} device={device:#06x}"
+            );
+        }
+    }
+
     use super::{DeviceErrorState, parse_pci_id};
 
     #[test]

@@ -457,21 +457,30 @@ impl WgpuRenderer {
     where
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
-        if !matches!(handle, raw_window_handle::RawWindowHandle::Wayland(_))
-            || std::env::var_os("RSHELL_GPU_POLICY").as_deref()
-                != Some(std::ffi::OsStr::new("vulkan-preferred"))
-        {
+        if !matches!(handle, raw_window_handle::RawWindowHandle::Wayland(_)) {
             return None;
         }
+        let policy = std::env::var_os("RSHELL_GPU_POLICY");
+        let guarded = match policy.as_deref().and_then(std::ffi::OsStr::to_str) {
+            Some("vulkan-preferred") => false,
+            // Research only; normal startup and this mode's device recovery
+            // still use the full mixed selection until native validation.
+            Some("research-vulkan-guarded") if !reject_software => true,
+            _ => return None,
+        };
         let attempt = || {
             let instance = WgpuContext::instance_with_backends(
                 Some(Box::new(window.clone())),
                 wgpu::Backends::VULKAN,
             );
             let surface = create_surface(&instance, handle)?;
-            let context = WgpuContext::new_compact_vulkan(
-                instance, &surface, config, compositor_gpu, reject_software,
-            )?;
+            let context = if guarded {
+                WgpuContext::new_rank_guarded_vulkan(instance, &surface, config, compositor_gpu)?
+            } else {
+                WgpuContext::new_compact_vulkan(
+                    instance, &surface, config, compositor_gpu, reject_software,
+                )?
+            };
             anyhow::Ok((surface, context))
         };
         match attempt() {
