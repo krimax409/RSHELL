@@ -1161,7 +1161,7 @@ impl Menu {
         window.focus(&self.focus, cx);
         window.refresh();
         // The Wayland parked layer applies input and keyboard focus only on
-        // first content submission, not while the transparent frame is shown.
+        // first content submission. The parked layer has no committed buffer.
         window.activate_window();
         cx.notify();
         true

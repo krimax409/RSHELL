@@ -2109,6 +2109,17 @@ impl PlatformWindow for WaylandWindow {
     fn draw(&self, scene: &Scene) {
         let mut state = self.borrow_mut();
         let state = &mut *state;
+        let content = !(scene.monochrome_sprites.is_empty() && scene.subpixel_sprites.is_empty());
+        if let WaylandSurfaceState::LayerShell(layer) = &state.surface_state
+            && (layer.prepared == Prepared::Dormant || (layer.prepared == Prepared::Armed && !content))
+        {
+            // Complete the protocol configure but never map a speculative layer.
+            // A transparent mapped buffer can be blurred by compositor rules, and
+            // an invisible surface is not guaranteed to receive frame callbacks.
+            // No frame callback can be outstanding before the first visible frame.
+            state.redraw_requested = false;
+            return;
+        }
         let Some(renderer) = &mut state.renderer else {
             return;
         };
@@ -2147,9 +2158,6 @@ impl PlatformWindow for WaylandWindow {
         }
         let presented = if let WaylandSurfaceState::LayerShell(layer) = &mut state.surface_state
             && layer.prepared == Prepared::Armed
-            // The parked RSHELL render must not paint any text. A cached blank
-            // scene during a configure/resize tick cannot activate input.
-            && !(scene.monochrome_sprites.is_empty() && scene.subpixel_sprites.is_empty())
         {
             renderer.draw_before_present(scene, || {
                 // Queue::present attaches and commits the new Wayland buffer.
