@@ -2,6 +2,9 @@ name: RSHELL All launcher probe
 on:
   push:
     branches: ["bench/residency/all-virtualization"]
+concurrency:
+  group: launcher-all-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:

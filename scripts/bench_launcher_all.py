@@ -108,7 +108,6 @@ def run(args, binary, count, role, pair):
         record["pinned_after_drag"] = json.loads(state.read_text())["pinned"]
         ptr("abs", 20, 20)
         snap("after-drag", lambda: key("Home"))
-        lab.shutdown()
         return record
 
 
