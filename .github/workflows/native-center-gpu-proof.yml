@@ -1,0 +1,62 @@
+name: Native RSHELL Center GPU telemetry fixture
+on:
+  push:
+    branches:
+      - 'ci-lab/native-center-gpu-*'
+permissions:
+  contents: read
+jobs:
+  system:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev dbus-daemon fonts-dejavu-core
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build exact installed Center and standalone Wayland input clients
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=.classic-center-gpu
+          mkdir -p "$out"
+          git rev-parse HEAD HEAD:crates > "$out/source.txt"
+          cargo build --jobs 2 --locked --release --example vpointer --example vkeyboard \
+            --manifest-path scripts/fixtures/classic-rust/Cargo.toml \
+            --target-dir "$RUNNER_TEMP/native-gpu-helpers" > "$out/fixtures.log" 2>&1 &
+          fixtures=$!
+          nix build --no-write-lock-file --out-link "$RUNNER_TEMP/native-gpu-app" .#default \
+            > "$out/package.log" 2>&1 &
+          package=$!
+          ok=0
+          wait "$fixtures" || ok=1
+          wait "$package" || ok=1
+          if [[ "$ok" != 0 ]]; then
+            tail -70 "$out/fixtures.log" "$out/package.log"
+            exit 1
+          fi
+          sha256sum "$(readlink -f "$RUNNER_TEMP/native-gpu-app/bin/start-menu")" > "$out/executable.sha256"
+      - name: Draw changing GPU readings and unknown values inside a guarded private compositor
+        shell: bash
+        run: |
+          set -euo pipefail
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          p="github:NixOS/nixpkgs/$rev"
+          helpers="$RUNNER_TEMP/native-gpu-helpers/release/examples"
+          nix shell --max-jobs 0 "$p#sway" "$p#grim" "$p#wayland-utils" --command \
+            python3 -B scripts/ui_classic_center_smoke.py \
+              --cli "$RUNNER_TEMP/native-gpu-app/bin/start-menu" \
+              --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --out .classic-center-gpu/ui
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: native-center-system-drm-fixture
+          path: .classic-center-gpu/
+          include-hidden-files: true
+          retention-days: 30

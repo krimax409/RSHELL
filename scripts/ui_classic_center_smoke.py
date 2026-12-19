@@ -29,13 +29,25 @@ def fixtures(root):
         tmp = file.with_suffix(".new")
         tmp.write_text(data)
         tmp.replace(file)
-    def advance(busy, idle):
+    def advance(busy, idle, gpu_load=None):
         put("center-proc/stat", f"cpu {busy} 0 0 {idle}\ncpu0 {busy} 0 0 {idle}\n")
+        if gpu_load is not None:
+            put("center-drm/card0/device/gpu_busy_percent", f"{gpu_load}\n")
     advance(100, 100)
     put("center-proc/meminfo", "MemTotal: 1024000 kB\nMemAvailable: 614400 kB\n")
     put("center-hwmon/hwmon0/name", "fixture-chip\n")
     put("center-hwmon/hwmon0/temp1_label", "fixture sensor\n")
     put("center-hwmon/hwmon0/temp1_input", "42500\n")
+    put("center-drm/card0/device/vendor", "0x1002\n")
+    put("center-drm/card0/device/device", "0x164e\n")
+    put("center-drm/card0/device/product_name", "Radeon fixture\n")
+    put("center-drm/card0/device/gpu_busy_percent", "37\n")
+    put("center-drm/card0/device/mem_info_vram_used", "536870912\n")
+    put("center-drm/card0/device/mem_info_vram_total", "2147483648\n")
+    put("center-drm/card0/device/hwmon/hwmon0/temp1_input", "47875\n")
+    put("center-drm/card1/device/vendor", "0x10de\n")
+    put("center-drm/card1/device/device", "0x2705\n")
+    put("center-drm/card0-DP-1/device/vendor", "0x8086\n")
     fields = ["0"] * 22
     fields[0], fields[11], fields[19], fields[21] = "S", "12", "101", "64"
     put("center-proc/4242/stat", f"4242 (fixture-task) {' '.join(fields)}\n")
@@ -77,13 +89,19 @@ def run(args, scale):
             start = len(log.read_text())
             time.sleep(2.2)  # two full sampler periods
             tail = log.read_text()[start:]
-            if re.search(r"^classic-center-(?:request|frame|sample) ", tail, re.M):
+            if re.search(r"^classic-center-(?:request|frame|sample|gpu) ", tail, re.M):
                 raise RuntimeError("center sampled or committed after settling")
         def center_mark(tab, start=0):
-            match = receipt(rf"^classic-center-frame id=(\d+) seq=(\d+) tab={tab} ", start)
-            identifier, seq = match.groups()
-            receipt(rf"^classic-motion-present seq={seq} ", start)
-            return identifier
+            def actually_presented():
+                tail = log.read_text()[start:]
+                sequences = set(re.findall(r"^classic-motion-present seq=(\d+) ", tail, re.M))
+                for identifier, seq in re.findall(
+                    rf"^classic-center-frame id=(\d+) seq=(\d+) tab={tab} ", tail, re.M
+                ):
+                    if seq in sequences:
+                        return identifier
+                return None
+            return lab.wait(f"real presented Center frame for {tab}", actually_presented)
         move(W//2, H-1)
         def button(kind):
             line = receipt(rf"^classic-center-button {kind} x=([\d.]+) y=([\d.]+) w=([\d.]+) h=([\d.]+)$")
@@ -93,15 +111,21 @@ def run(args, scale):
         popup = center_mark("System")
         receipt(r"^classic-tray-keyboard focused=true$")
         receipt(r"^classic-center-sample tab=System cpu=none ram=419430400 temp=42500 rows=0 pid=0$")
-        advance(160, 140)
-        sample = receipt(r"^classic-center-sample tab=System cpu=60 ram=419430400 temp=42500 rows=0 pid=0$")
-        center_mark("System", sample.end())
+        receipt(r"^classic-center-gpu card=0 load=Some\(37\) used=Some\(536870912\) total=Some\(2147483648\) temp=Some\(47875\)$")
+        receipt(r"^classic-center-gpu card=1 load=None used=None total=None temp=None$")
+        mark = len(log.read_text())
+        advance(160, 140, gpu_load=61)
+        sample = receipt(r"^classic-center-sample tab=System cpu=60 ram=419430400 temp=42500 rows=0 pid=0$", mark)
+        gpu = receipt(r"^classic-center-gpu card=0 load=Some\(61\) used=Some\(536870912\) total=Some\(2147483648\) temp=Some\(47875\)$", mark)
+        center_mark("System", mark + max(sample.end(), gpu.end()))
         lab.capture(lab.directory / "center-system.png")
         mark = len(log.read_text())
         press("Right")
         if center_mark("Tasks", mark) != popup:
             raise RuntimeError("tab switch unnecessarily recreated the Wayland popup")
         receipt(r"^classic-center-sample tab=Tasks cpu=\S+ ram=0 temp=0 rows=1 pid=4242$", mark)
+        if re.search(r"^classic-center-gpu ", log.read_text()[mark:], re.M):
+            raise RuntimeError("System GPU sampling continued into Tasks")
         mark = len(log.read_text())
         press("Down")
         selected = receipt(r"^classic-center-frame id=\d+ seq=(\d+) tab=Tasks selected=4242$", mark)
@@ -131,6 +155,10 @@ def run(args, scale):
             observed(lab, badge, lambda pixels: not paper(pixels))
     bench.write_json(output/"result.json", {"scale": scale, "system": True, "tasks": True,
                      "private_fixtures": True, "idle_after_switch_and_close": True,
+                     "gpu_test_fixture": {"amd_load_change_pct": [37, 61],
+                                          "amd_vram_used_bytes": 536870912,
+                                          "amd_temp_millic": 47875,
+                                          "nvidia_missing_load_vram_temp": True},
                      "start": True, "f10": True})
 
 

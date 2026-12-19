@@ -11,6 +11,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "classic_system_gpu.rs"]
+mod gpu;
+pub(crate) use gpu::Gpu;
+
 const PERIOD: Duration = Duration::from_secs(1);
 const MAX_CORES: usize = 1024;
 const MAX_PROC_ENTRIES: usize = 8192;
@@ -33,6 +37,7 @@ pub(crate) struct Ticket {
 pub(crate) struct Sampler {
     proc: PathBuf,
     hwmon: PathBuf,
+    drm: PathBuf,
     page_bytes: u64,
     cpu_model: OnceCell<Option<Arc<str>>>,
 }
@@ -41,13 +46,19 @@ impl Sampler {
     pub fn linux() -> Self {
         // SAFETY: sysconf takes a constant and does not dereference a pointer.
         let page_bytes = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(0);
-        Self::new("/proc".into(), "/sys/class/hwmon".into(), page_bytes)
+        Self::new(
+            "/proc".into(),
+            "/sys/class/hwmon".into(),
+            "/sys/class/drm".into(),
+            page_bytes,
+        )
     }
 
-    pub fn new(proc: PathBuf, hwmon: PathBuf, page_bytes: u64) -> Self {
+    pub fn new(proc: PathBuf, hwmon: PathBuf, drm: PathBuf, page_bytes: u64) -> Self {
         Self {
             proc,
             hwmon,
+            drm,
             page_bytes,
             cpu_model: OnceCell::new(),
         }
@@ -65,15 +76,16 @@ impl Sampler {
         let cpus = text(&self.proc.join("stat"), 512 * 1024)
             .ok()
             .map_or_else(Cpus::default, |s| parse_cpus(&s, ticket.tab));
-        let (memory, temperatures, tasks) = match ticket.tab {
+        let (memory, temperatures, gpus, tasks) = match ticket.tab {
             Tab::System => (
                 text(&self.proc.join("meminfo"), 64 * 1024)
                     .ok()
                     .and_then(|s| parse_memory(&s)),
                 self.temperatures(&cancelled),
+                gpu::sample(&self.drm, &cancelled),
                 None,
             ),
-            Tab::Tasks => (None, Vec::new(), self.tasks(&cancelled).ok()),
+            Tab::Tasks => (None, Vec::new(), Vec::new(), self.tasks(&cancelled).ok()),
         };
         let cpu_model = if !cancelled() && ticket.tab == Tab::System {
             self.cpu_model
@@ -94,6 +106,7 @@ impl Sampler {
             cpu_model,
             memory,
             temperatures,
+            gpus,
             tasks,
         })
     }
@@ -389,6 +402,7 @@ pub(crate) struct Sample {
     cpu_model: Option<Arc<str>>,
     memory: Option<Memory>,
     temperatures: Vec<Temperature>,
+    gpus: Vec<Gpu>,
     tasks: Option<Tasks>,
 }
 
@@ -405,6 +419,7 @@ pub(crate) struct Model {
     pub per_core: Vec<(u32, Option<f32>)>,
     pub memory: Option<Memory>,
     pub temperatures: Vec<Temperature>,
+    pub gpus: Vec<Gpu>,
     pub tasks: Vec<TaskRow>,
     pub tasks_available: bool,
     pub tasks_truncated: bool,
@@ -472,6 +487,7 @@ impl Model {
                 self.cpu_model = sample.cpu_model;
                 self.memory = sample.memory;
                 self.temperatures = sample.temperatures;
+                self.gpus = sample.gpus;
                 if self.graph.len() == GRAPH_SAMPLES {
                     self.graph.pop_front();
                 }
@@ -572,7 +588,12 @@ mod tests {
         }
 
         fn sampler(&self) -> Sampler {
-            Sampler::new(self.0.join("proc"), self.0.join("hwmon"), 4096)
+            Sampler::new(
+                self.0.join("proc"),
+                self.0.join("hwmon"),
+                self.0.join("drm"),
+                4096,
+            )
         }
 
         fn task(&self, pid: u32, name: &str, start: u64, ticks: u64, rss: i64) {
@@ -598,6 +619,131 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn gpu_sysfs_samples_are_bounded_device_local_and_hotplug_safe() {
+        use std::os::unix::fs::symlink;
+        let f = Fixture::new();
+        let card = "drm/card2/device";
+        f.write(
+            &format!("{card}/vendor"),
+            "0x1002\n",
+        );
+        f.write(
+            &format!("{card}/device"),
+            "0x164e\n",
+        );
+        f.write(
+            &format!("{card}/product_name"),
+            "Radeon Fixture\n",
+        );
+        f.write(
+            &format!("{card}/gpu_busy_percent"),
+            "37\n",
+        );
+        f.write(
+            &format!("{card}/mem_info_vram_used"),
+            "536870912\n",
+        );
+        f.write(
+            &format!("{card}/mem_info_vram_total"),
+            "2147483648\n",
+        );
+        f.write(
+            &format!("{card}/hwmon/hwmon0/temp1_input"),
+            "46000\n",
+        );
+        f.write(
+            &format!("{card}/hwmon/hwmon0/temp2_input"),
+            "47875\n",
+        );
+        f.write(
+            &format!("{card}/hwmon/hwmon0/temp_bad_input"),
+            "90000\n",
+        );
+        f.write(
+            &format!("{card}/hwmon/hwmon0/temp3_input"),
+            "400001\n",
+        );
+        f.write(
+            "drm/card5/device/vendor",
+            "0x10de\n",
+        );
+        f.write(
+            "drm/card5/device/device",
+            "0x2705\n",
+        );
+        f.write(
+            "drm/card5/device/gpu_busy_percent",
+            "101\n",
+        );
+        f.write(
+            "drm/card5/device/mem_info_vram_total",
+            "1024\n",
+        );
+        f.write(
+            "drm/card5/device/mem_info_vram_used",
+            "2048\n",
+        );
+        f.write("drm/card2-DP-1/device/vendor", "0x8086");
+        f.write("drm/renderD128/device/vendor", "0x8086");
+        f.write("outside/vendor", "0x8086");
+        fs::create_dir(f.0.join("drm/card6")).unwrap();
+        symlink(f.0.join(card), f.0.join("drm/card6/device")).unwrap();
+        fs::create_dir(f.0.join("drm/card8")).unwrap();
+        symlink(f.0.join("outside"), f.0.join("drm/card8/device")).unwrap();
+
+        let sampler = f.sampler();
+        let now = Instant::now();
+        let mut model = Model::default();
+        model.set_visible_tab(Some(Tab::System), now);
+        let ticket = model.take_due(now).unwrap();
+        assert!(model.accept(sampler.sample(ticket), now));
+        assert_eq!(
+            model.gpus.iter().map(|g| g.card).collect::<Vec<_>>(),
+            [2, 5]
+        );
+        let amd = &model.gpus[0];
+        assert_eq!(amd.label(), "AMD · Radeon Fixture");
+        assert_eq!(amd.load_percent, Some(37));
+        assert_eq!(amd.vram_used_bytes, Some(512 * 1024 * 1024));
+        assert_eq!(amd.vram_total_bytes, Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(amd.temp_milli_c, Some(47875));
+        let nv = &model.gpus[1];
+        assert_eq!(nv.label(), "NVIDIA · PCI 2705");
+        assert_eq!(
+            (nv.load_percent, nv.vram_used_bytes, nv.temp_milli_c),
+            (None, None, None)
+        );
+        assert_eq!(nv.vram_total_bytes, Some(1024));
+
+        f.write(&format!("{card}/power/runtime_status"), "suspended");
+        fs::remove_dir_all(f.0.join("drm/card5")).unwrap();
+        f.write(
+            "drm/card7/device/vendor",
+            "0x8086\n",
+        );
+        let later = model.next_deadline().unwrap();
+        let ticket = model.take_due(later).unwrap();
+        assert!(model.accept(sampler.sample(ticket), later));
+        assert_eq!(
+            model.gpus.iter().map(|g| g.card).collect::<Vec<_>>(),
+            [2, 7]
+        );
+        let suspended = &model.gpus[0];
+        assert_eq!(
+            (
+                suspended.load_percent,
+                suspended.vram_total_bytes,
+                suspended.temp_milli_c
+            ),
+            (None, None, None)
+        );
+        model.set_visible_tab(Some(Tab::Tasks), later);
+        let tasks = sampler.sample(model.take_due(later).unwrap());
+        assert!(tasks.gpus.is_empty());
+        assert!(model.gpus.is_empty());
     }
 
     #[test]

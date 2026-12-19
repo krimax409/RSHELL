@@ -1,0 +1,143 @@
+name: Native Center redesign visual and functional A/B
+on:
+  push:
+    branches:
+      - 'ci-lab/native-center-redesign-*'
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      BASELINE: 94e62feada03d270a510aa464c896999b9aab48d
+      PAIRS: "6"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 94e62feada03d270a510aa464c896999b9aab48d
+          path: .center-old-src
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          [[ "$BASELINE" =~ ^[0-9a-f]{40}$ && "$BASELINE" != "$GITHUB_SHA" ]]
+          [[ "$PAIRS" =~ ^([2-9]|1[0-9]|20)$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C .center-old-src rev-parse HEAD)" = "$BASELINE"
+          test "$(git -C .center-old-src rev-parse HEAD:crates)" = 835ed470f4025c68226c1239d9fac42bc7b2b40a
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev pkg-config dbus-daemon fonts-dejavu-core
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build exact native aliases and standalone clients
+        run: |
+          set -euo pipefail
+          mkdir -p .center-redesign/png
+          printf 'baseline=%s\ncandidate=%s\n' "$BASELINE" "$GITHUB_SHA" > .center-redesign/png/source.txt
+          target="$RUNNER_TEMP/center-redesign-helpers"
+          (
+            cargo build --jobs 2 --locked --release --example vpointer --example vkeyboard \
+              --manifest-path scripts/fixtures/classic-rust/Cargo.toml --target-dir "$target"
+            cargo build --jobs 2 --locked --release --example classic-center-mpris-peer \
+              -p rshell-tray-core --target-dir "$target"
+          ) &
+          helpers=$!
+          nix build --max-jobs 2 --cores 2 --no-write-lock-file .#default \
+            --out-link "$RUNNER_TEMP/center-candidate" &
+          candidate=$!
+          nix build --max-jobs 2 --cores 2 --no-write-lock-file "path:$GITHUB_WORKSPACE/.center-old-src#default" \
+            --out-link "$RUNNER_TEMP/center-baseline" &
+          baseline=$!
+          ok=0
+          for p in "$helpers" "$candidate" "$baseline"; do wait "$p" || ok=1; done
+          test "$ok" = 0
+          for arm in baseline candidate; do
+            cli="$RUNNER_TEMP/center-$arm/bin/start-menu"
+            test -x "$cli"
+            if timeout 4 "$cli" daemon --classic-lab; then exit 1; else test "$?" -ne 124; fi
+            sha256sum "$(readlink -f "$cli")"
+          done > .center-redesign/png/aliases.sha256
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          cat >"$RUNNER_TEMP/center-redesign-run" <<'DRIVER'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          arm="$1"; shift
+          h="$RUNNER_TEMP/center-redesign-helpers/release/examples"
+          exec python3 -B scripts/ui_classic_center_redesign.py --cli "$RUNNER_TEMP/center-$arm/bin/start-menu" \
+            --pointer "$h/vpointer" --keyboard "$h/vkeyboard" --mpris-peer "$h/classic-center-mpris-peer" "$@"
+          DRIVER
+          printf 'CENTER_SWAY=github:NixOS/nixpkgs/%s\n' "$rev" >> "$GITHUB_ENV"
+      - name: Capture candidate Audio and System, then exact baseline on the same VM
+        run: |
+          set -euo pipefail
+          for combo in candidate:1 candidate:1.25 baseline:1; do
+            arm="${combo%:*}"; scale="${combo#*:}"
+            nix shell --max-jobs 0 "$CENTER_SWAY#sway" "$CENTER_SWAY#grim" "$CENTER_SWAY#wayland-utils" --command \
+              bash "$RUNNER_TEMP/center-redesign-run" "$arm" --quick --scale "$scale" \
+                --out ".center-redesign/png/$arm-$scale"
+          done
+      - name: Publish real PNGs first
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: center-redesign-wayland-png
+          path: .center-redesign/png/
+          include-hidden-files: true
+          retention-days: 30
+      - name: Test actions and run paired closed PSS/presented-hit latency
+        if: success()
+        run: |
+          set -euo pipefail
+          root=.center-redesign/proof
+          mkdir -p "$root"
+          lscpu > "$root/lscpu.txt"
+          (
+            cd "$root"
+            uname -a > uname.txt
+          )
+          run() {
+            nix shell --max-jobs 0 "$CENTER_SWAY#sway" "$CENTER_SWAY#grim" "$CENTER_SWAY#wayland-utils" --command \
+              bash "$RUNNER_TEMP/center-redesign-run" "$@"
+          }
+          for scale in 1 1.25; do
+            run candidate --quick --actions --scale "$scale" --out "$root/functional/$scale"
+            for ((pair=0; pair<PAIRS; pair++)); do
+              order=(baseline candidate)
+              ((pair % 2 == 0)) || order=(candidate baseline)
+              for arm in "${order[@]}"; do
+                run "$arm" --metrics --scale "$scale" --out "$root/paired/$scale/$pair/$arm"
+              done
+            done
+          done
+          python3 - "$root" <<'PY'
+          import json, math, statistics, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          data = {}
+          for scale in ("1", "1.25"):
+              data[scale] = {}
+              for arm in ("baseline", "candidate"):
+                  rows = [json.loads(p.read_text())["measured"]
+                          for p in (root/"paired"/scale).glob(f"*/{arm}/capture.json")]
+                  elapsed = sorted(x["request_to_present_ms"] for x in rows)
+                  data[scale][arm] = {
+                      "n": len(elapsed), "p50_ms": statistics.median(elapsed),
+                      "p95_nearest_rank_ms": elapsed[math.ceil(.95*len(elapsed))-1],
+                      "before_open_pss_median_kib": statistics.median(x["closed_before"]["pss_kib"] for x in rows),
+                      "after_close_pss_median_kib": statistics.median(x["closed_after"]["pss_kib"] for x in rows),
+                      "closed_cpu_mean_percent_one_core": 100 * statistics.mean(
+                          x["closed_settled"]["cpu_tree_cores"] for x in rows),
+                  }
+          (root/"summary.json").write_text(json.dumps(data, indent=2))
+          PY
+      - name: Publish raw AB/BA metrics and action logs separately
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: center-redesign-functional-and-metrics
+          path: .center-redesign/proof/
+          include-hidden-files: true
+          retention-days: 30

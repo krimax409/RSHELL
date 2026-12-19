@@ -9,9 +9,14 @@ use crate::{
 
 use rshell_tray_core::{media, media_state::Command};
 
-const PAD: f32 = 18.;
+const PAD: f32 = 20.;
 const ROW: f32 = 28.;
-const BODY: f32 = 97.;
+const BODY: f32 = 68.;
+const CENTER_SURFACE: Color = [0x1b, 0x1a, 0x18, 255];
+const CENTER_INK: Color = [0xec, 0xeb, 0xe6, 255];
+const CENTER_MUTED: Color = [0xb5, 0xae, 0xa2, 255];
+const CENTER_RULE: Color = [0x46, 0x41, 0x3a, 255];
+const CENTER_FOCUS: Color = [0xf8, 0xe2, 0xcb, 255];
 const CARD: Color = [0x19, 0x19, 0x18, 255];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -284,113 +289,311 @@ fn card(p: &mut Painter, c: &mut Canvas<'_>, r: Rect, title: &str, value: &str, 
     label(p, c, at(53., 17.), detail, 11., false, g::INK2);
 }
 
+/// A single, low-cost plot with a common 0–100 scale. The timestamps are not
+/// drawn because the model can skip samples; x represents sample order.
+fn metric_graph(
+    p: &mut Painter,
+    c: &mut Canvas<'_>,
+    plot: Rect,
+    samples: &std::collections::VecDeque<sys::GraphPoint>,
+    metric: impl Fn(&sys::GraphPoint) -> Option<f32>,
+    ink: Color,
+) {
+    if plot.w < 18. || plot.h < 18. {
+        return;
+    }
+    for (fraction, scale) in [(0., "100"), (0.5, "50"), (1., "0")] {
+        let y = plot.y + fraction * (plot.h - 1.);
+        c.fill(Rect::new(plot.x, y, plot.w, 1.), CENTER_RULE);
+        p.label(
+            c,
+            Rect::new(plot.right() + 6., y - 7., 27., 14.),
+            Align::Right,
+            scale,
+            11.,
+            Weight::Medium,
+            CENTER_MUTED,
+            0.,
+        );
+    }
+    let bottom = plot.bottom() - 3.;
+    let right = plot.right() - 2.;
+    let intervals = samples.len().min(60).saturating_sub(1).max(1);
+    let x_step = (plot.w - 4.) / intervals as f32;
+    let mut previous: Option<(f32, f32)> = None;
+    let mut observed = false;
+    for (i, sample) in samples.iter().rev().take(60).enumerate() {
+        let Some(value) = metric(sample).filter(|v| v.is_finite()) else {
+            // A failed/unavailable read breaks the path. Do not invent 0%.
+            previous = None;
+            continue;
+        };
+        let x = right - x_step * i as f32;
+        let y = bottom - value.clamp(0., 100.) * (plot.h - 6.) / 100.;
+        let dot = |c: &mut Canvas<'_>, x, y| {
+            c.fill(
+                Rect::new(x - 0.9, y - 0.9, 1.8, 1.8).intersection(plot),
+                ink,
+            )
+        };
+        if let Some((px, py)) = previous {
+            let steps = ((px - x).abs().max((py - y).abs()).ceil() as u32).max(1);
+            for t in 0..steps {
+                let t = t as f32 / steps as f32;
+                dot(c, x + (px - x) * t, y + (py - y) * t);
+            }
+        }
+        dot(c, x, y);
+        previous = Some((x, y));
+        observed = true;
+    }
+    if !observed {
+        label(
+            p,
+            c,
+            Rect::new(plot.x + 8., plot.y + 13., plot.w - 16., plot.h - 26.),
+            "No samples yet",
+            12.,
+            false,
+            CENTER_MUTED,
+        );
+    }
+}
+
 fn system(p: &mut Painter, c: &mut Canvas<'_>, body: Rect, m: &Model, v: View) {
-    let gap = 8.;
-    let w = ((body.w - gap) / 2.).max(0.);
-    let at = |col: u8, row: u8| {
-        Rect::new(
-            body.x + f32::from(col) * (w + gap),
-            body.y + f32::from(row) * (78. + gap),
-            w,
-            78.,
-        )
-        .intersection(body)
-    };
-    let cpu_detail = if m.per_core.is_empty() {
-        "Per-core data unavailable".into()
-    } else {
-        format!("{} logical CPUs sampled", m.per_core.len())
-    };
-    let mem_detail = m.memory.map_or_else(
-        || "No memory sample".into(),
-        |mem| format!("{} / {}", bytes(mem.used_bytes), bytes(mem.total_bytes)),
-    );
-    let hottest = m.temperatures.iter().max_by_key(|s| s.milli_c);
-    let temp_value = hottest.map_or_else(
-        || status(v.loading).into(),
-        |s| format!("{:.1} °C", s.milli_c as f64 / 1000.),
-    );
-    let temp_detail = hottest.map_or_else(
-        || "No readable hwmon sensor".into(),
-        |s| format!("{} · {}", s.chip, s.label),
-    );
-    let hw_value = if m.per_core.is_empty() {
-        status(v.loading).into()
-    } else {
-        format!("{} logical CPUs", m.per_core.len())
-    };
-    let hw_detail = m.cpu_model.as_deref().map_or_else(
-        || format!("{} readable temperature sensors", m.temperatures.len()),
-        str::to_owned,
-    );
-    card(
-        p,
-        c,
-        at(0, 0),
-        "CPU load",
-        &percent(m.cpu_percent, v.loading),
-        &cpu_detail,
-    );
-    card(
-        p,
-        c,
-        at(1, 0),
-        "Memory used",
-        &percent(m.memory.map(|x| x.percent()), v.loading),
-        &mem_detail,
-    );
-    card(
-        p,
-        c,
-        at(0, 1),
-        "Highest temperature",
-        &temp_value,
-        &temp_detail,
-    );
-    card(p, c, at(1, 1), "Hardware observed", &hw_value, &hw_detail);
-    let title = Rect::new(body.x, body.y + 174., body.w, 22.).intersection(body);
+    let area = |x, y, w, h| Rect::new(body.x + x, body.y + y, w, h).intersection(body);
     label(
         p,
         c,
-        title,
-        "History · CPU / Memory · last 60 samples",
-        12.,
+        area(0., 0., 200., 28.),
+        "System",
+        22.,
         true,
-        g::INK,
+        CENTER_INK,
     );
-    let chart =
-        Rect::new(body.x, body.y + 201., body.w, (body.h - 201.).max(0.)).intersection(body);
-    c.fill(chart, CARD);
-    c.frame(chart, 1., g::RULE);
-    if chart.h < 10. {
-        return;
-    }
-    let plot = Rect::new(
-        chart.x + 5.,
-        chart.y + 5.,
-        (chart.w - 10.).max(0.),
-        chart.h - 10.,
+    // Label what is actually on the x axis rather than assuming a perfect
+    // wall-clock sampling cadence across pause, close or tab switch.
+    let count = match m.graph.len() {
+        0 => "History · no samples".into(),
+        1 => "History · 1 sample".into(),
+        n => format!("History · {n} samples"),
+    };
+    p.label(
+        c,
+        area((body.w - 232.).max(0.), 4., 232., 20.),
+        Align::Right,
+        &count,
+        12.,
+        Weight::Regular,
+        CENTER_MUTED,
+        0.,
     );
-    let dx = plot.w / 60.;
-    // Oldest slot on the left; missing samples are gaps, not zeros. The model
-    // owns the bounded ring, and painting visits at most 60 elements.
-    for (i, point) in m.graph.iter().rev().take(60).enumerate() {
-        let x = plot.right() - (1 + i) as f32 * dx;
-        for (j, value, ink) in [
-            (0., point.cpu_percent, g::ACCENT),
-            (0.5, point.memory_percent, g::INK2),
-        ] {
-            if let Some(value) = value.filter(|x| x.is_finite()) {
-                let h = value.clamp(0., 100.) * plot.h / 100.;
-                c.fill(
-                    Rect::new(x + j * dx, plot.bottom() - h, dx * 0.44, h).intersection(plot),
-                    ink,
-                );
-            }
+
+    let mut metric = |y: f32, title, value: Option<f32>, detail: &str, cpu: bool| {
+        let ink = if cpu { g::ACCENT } else { CENTER_INK };
+        label(p, c, area(0., y, 184., 20.), title, 14., true, CENTER_INK);
+        if let Some(value) = value.filter(|v| v.is_finite()) {
+            label(
+                p,
+                c,
+                area(0., y + 22., 184., 32.),
+                &format!("{:.1}%", value.clamp(0., 100.)),
+                26.,
+                true,
+                ink,
+            );
+        } else {
+            label(
+                p,
+                c,
+                area(0., y + 23., 184., 27.),
+                status(v.loading),
+                14.,
+                false,
+                CENTER_MUTED,
+            );
         }
+        label(
+            p,
+            c,
+            area(0., y + 53., 188., 16.),
+            detail,
+            12.,
+            false,
+            CENTER_MUTED,
+        );
+        metric_graph(
+            p,
+            c,
+            area(200., y + 8., (body.w - 236.).max(0.), 49.),
+            &m.graph,
+            |sample| {
+                if cpu {
+                    sample.cpu_percent
+                } else {
+                    sample.memory_percent
+                }
+            },
+            ink,
+        );
+    };
+    let memory = m.memory.map_or_else(
+        || "No memory data".into(),
+        |mem| format!("{} / {}", bytes(mem.used_bytes), bytes(mem.total_bytes)),
+    );
+    metric(40., "CPU load", m.cpu_percent, "", true);
+    metric(
+        124.,
+        "Memory used",
+        m.memory.map(|x| x.percent()),
+        &memory,
+        false,
+    );
+    c.fill(area(0., 116., body.w, 1.), CENTER_RULE);
+    c.fill(area(0., 200., body.w, 1.), CENTER_RULE);
+
+    label(
+        p,
+        c,
+        area(0., 208., body.w, 24.),
+        "Hardware",
+        14.,
+        true,
+        CENTER_INK,
+    );
+    let columns = (body.w - 16.).max(0.) * 0.61;
+    let hardware = m.cpu_model.as_deref().unwrap_or(if v.loading {
+        "Detecting processor…"
+    } else {
+        "Processor model unavailable"
+    });
+    let logical = match m.per_core.len() {
+        0 => "Core count unavailable".into(),
+        1 => "1 logical core".into(),
+        n => format!("{n} logical cores"),
+    };
+    label(
+        p,
+        c,
+        area(0., 238., columns, 20.),
+        hardware,
+        14.,
+        true,
+        CENTER_INK,
+    );
+    label(
+        p,
+        c,
+        area(0., 258., columns, 16.),
+        &logical,
+        12.,
+        false,
+        CENTER_MUTED,
+    );
+    let col2 = columns + 16.;
+    let col2_w = (body.w - col2).max(0.);
+    let hottest = m.temperatures.iter().max_by_key(|s| s.milli_c);
+    let temp = hottest.map_or_else(
+        || status(v.loading).to_owned(),
+        |s| format!("{:.1} °C", f64::from(s.milli_c) / 1000.),
+    );
+    let sensor = hottest.map_or_else(
+        || "No temperature sensor data".into(),
+        |s| format!("{} · {}", s.chip, s.label),
+    );
+    label(
+        p,
+        c,
+        area(col2, 238., col2_w, 20.),
+        &temp,
+        14.,
+        true,
+        CENTER_INK,
+    );
+    label(
+        p,
+        c,
+        area(col2, 258., col2_w, 16.),
+        &sensor,
+        12.,
+        false,
+        CENTER_MUTED,
+    );
+
+    let visible_gpus = m.gpus.len().min(2);
+    let graphics = if m.gpus.len() > visible_gpus {
+        format!("Graphics · {} additional", m.gpus.len() - visible_gpus)
+    } else {
+        "Graphics".into()
+    };
+    c.fill(area(0., 284., body.w, 1.), CENTER_RULE);
+    label(
+        p,
+        c,
+        area(0., 292., body.w, 22.),
+        &graphics,
+        14.,
+        true,
+        CENTER_INK,
+    );
+    if m.gpus.is_empty() {
+        label(
+            p,
+            c,
+            area(0., 318., body.w, 20.),
+            if v.loading {
+                status(true)
+            } else {
+                "No DRM adapters available"
+            },
+            12.,
+            false,
+            CENTER_MUTED,
+        );
     }
-    if m.graph.is_empty() {
-        label(p, c, plot, "No history yet", 11., false, g::INK2);
+    for (i, gpu) in m.gpus.iter().take(visible_gpus).enumerate() {
+        let y = 316. + i as f32 * 33.;
+        let label_w = 182_f32.min(body.w * 0.37);
+        label(
+            p,
+            c,
+            area(0., y, label_w, 22.),
+            &gpu.label(),
+            13.,
+            true,
+            CENTER_INK,
+        );
+        let vram = match (gpu.vram_used_bytes, gpu.vram_total_bytes) {
+            (Some(used), Some(total)) => format!("{} / {}", bytes(used), bytes(total)),
+            (Some(used), None) => format!("{} / —", bytes(used)),
+            (None, Some(total)) => format!("— / {}", bytes(total)),
+            _ => "—".into(),
+        };
+        let load = gpu
+            .load_percent
+            .map_or_else(|| "—".into(), |v| format!("{v}%"));
+        let temperature = gpu
+            .temp_milli_c
+            .map_or_else(|| "—".into(), |v| format!("{:.1} °C", f64::from(v) / 1000.));
+        let unavailable = gpu.load_percent.is_none()
+            && gpu.vram_used_bytes.is_none()
+            && gpu.vram_total_bytes.is_none()
+            && gpu.temp_milli_c.is_none();
+        let data = if unavailable {
+            "Driver telemetry unavailable".into()
+        } else {
+            format!("Load {load} · VRAM {vram} · Temp {temperature}")
+        };
+        let start = label_w + 12.;
+        label(
+            p,
+            c,
+            area(start, y, (body.w - start).max(0.), 22.),
+            &data,
+            12.,
+            false,
+            CENTER_MUTED,
+        );
     }
 }
 
@@ -607,6 +810,105 @@ fn scroll(l: &mut Layout, v: View, bounds: Rect, extent: f32) -> f32 {
     }
 }
 
+const AUDIO_TEXT: g::Color = CENTER_MUTED;
+const AUDIO_MUTED: g::Color = [0xab, 0xa5, 0x9d, 255];
+const AUDIO_TRACK: g::Color = [0x75, 0x6e, 0x65, 255];
+
+fn audio_text(
+    p: &mut Painter,
+    c: &mut Canvas<'_>,
+    r: Rect,
+    align: Align,
+    text: &str,
+    size: f32,
+    weight: Weight,
+    color: g::Color,
+) {
+    if c.painting(r) {
+        let fit = p.ellipsis(c, text, r.w, size, weight, 0.);
+        p.label(c, r, align, &fit, size, weight, color, 0.);
+    }
+}
+
+fn audio_action(
+    p: &mut Painter,
+    c: &mut Canvas<'_>,
+    l: &mut Layout,
+    v: View,
+    clip: Rect,
+    rect: Rect,
+    target: Option<Target>,
+    name: &str,
+    size: f32,
+) {
+    let hit = rect.intersection(clip);
+    if let Some(target) = target.filter(|_| hit.w >= 16. && hit.h >= 16.) {
+        l.push(hit, clip, target);
+    }
+    let old = c.clip;
+    c.clip = c.clip.intersection(clip);
+    if target.is_some() && target == v.hover {
+        c.fill(rect, g::HOVER);
+    }
+    if target.is_some() && target == v.focus {
+        c.frame(rect, 2., CENTER_FOCUS);
+    }
+    audio_text(
+        p,
+        c,
+        rect,
+        Align::Center,
+        name,
+        size,
+        Weight::Medium,
+        if target.is_some() {
+            CENTER_INK
+        } else {
+            AUDIO_MUTED
+        },
+    );
+    c.clip = old;
+}
+
+fn default_audio_badge(p: &mut Painter, c: &mut Canvas<'_>, badge: Rect) {
+    // The existing embedded Geist face has no U+2713. Paint the mark with
+    // the same device-independent Canvas geometry rather than a tofu glyph
+    // or a new resident fallback font.
+    if !c.painting(badge) {
+        return;
+    }
+    let text = "Default";
+    let w = p.measure(c, text, 12., Weight::Medium, 0.);
+    let x = badge.right() - w - 14.;
+    let y = badge.mid_y() - 3.;
+    for (dx, dy) in [
+        (0., 4.),
+        (1., 5.),
+        (2., 6.),
+        (3., 5.),
+        (4., 4.),
+        (5., 3.),
+        (6., 2.),
+        (7., 1.),
+        (8., 0.),
+    ] {
+        c.fill(
+            Rect::new(x + dx, y + dy, 1.5, 1.5).intersection(badge),
+            g::ACCENT,
+        );
+    }
+    audio_text(
+        p,
+        c,
+        badge,
+        Align::Right,
+        text,
+        12.,
+        Weight::Medium,
+        g::ACCENT,
+    );
+}
+
 fn audio_page(
     p: &mut Painter,
     c: &mut Canvas<'_>,
@@ -615,70 +917,143 @@ fn audio_page(
     v: View,
     e: Extras<'_>,
 ) {
-    let refresh = Rect::new(body.right() - 112., body.y, 112., 25.);
-    control(
+    if body.w < 228. {
+        return;
+    }
+    audio_text(
+        p,
+        c,
+        Rect::new(body.x, body.y, body.w - 108., 28.),
+        Align::Left,
+        "Audio",
+        22.,
+        Weight::Semibold,
+        CENTER_INK,
+    );
+    audio_action(
         p,
         c,
         l,
         v,
         body,
-        refresh,
+        Rect::new(body.right() - 96., body.y, 96., 28.),
         (e.audio_refresh && !e.audio_loading).then_some(Target::AudioRefresh),
-        "Refresh",
-    );
-    let body = Rect::new(body.x, body.y + 32., body.w, (body.h - 32.).max(0.));
-    let Some(s) = e.audio else {
-        let value = if e.audio_loading {
-            "Loading…"
+        if e.audio_loading {
+            "Refreshing…"
         } else {
-            "Unavailable"
+            "Refresh"
+        },
+        12.,
+    );
+    let view = Rect::new(body.x, body.y + 40., body.w, (body.h - 40.).max(0.));
+    let Some(s) = e.audio else {
+        let (title, detail) = match e.audio_error {
+            Some(audio::Error::Timeout) => {
+                ("Audio unavailable", "The audio server did not respond.")
+            }
+            Some(audio::Error::Stale) => (
+                "Devices changed",
+                "Refresh to read the current audio devices.",
+            ),
+            Some(_) => ("Audio unavailable", "Could not read the audio server."),
+            None if e.audio_loading => (
+                "Loading audio…",
+                "Reading devices and playback applications.",
+            ),
+            None => ("Audio unavailable", "No audio backend is connected."),
         };
-        let detail = match e.audio_error {
-            Some(audio::Error::Timeout) => "The audio server did not respond.",
-            Some(audio::Error::Stale) => "The audio devices changed. Refreshing…",
-            Some(_) => "Could not read the audio server.",
-            None if e.audio_loading => "Reading devices and playback applications.",
-            None => "No audio backend is connected.",
-        };
-        absence(p, c, body, "Audio", value, detail);
+        let old = c.clip;
+        c.clip = c.clip.intersection(view);
+        audio_text(
+            p,
+            c,
+            Rect::new(view.x, view.y, view.w, 20.),
+            Align::Left,
+            title,
+            14.,
+            Weight::Semibold,
+            CENTER_INK,
+        );
+        audio_text(
+            p,
+            c,
+            Rect::new(view.x, view.y + 24., view.w, 16.),
+            Align::Left,
+            detail,
+            12.,
+            Weight::Regular,
+            AUDIO_TEXT,
+        );
+        c.clip = old;
         return;
     };
     let groups = [
-        (audio::Kind::Output, "Outputs", &s.outputs),
-        (audio::Kind::Input, "Inputs", &s.inputs),
-        (audio::Kind::Playback, "Playback applications", &s.playback),
+        (
+            audio::Kind::Output,
+            "Output",
+            "No output devices",
+            &s.outputs,
+        ),
+        (audio::Kind::Input, "Input", "No input devices", &s.inputs),
+        (
+            audio::Kind::Playback,
+            "Playback apps",
+            "No apps are playing audio",
+            &s.playback,
+        ),
     ];
-    const HEADER: f32 = 22.;
-    const AUDIO_ROW: f32 = 48.;
-    let view = body;
+    const HEADER: f32 = 24.;
+    const AUDIO_ROW: f32 = 56.;
+    const GROUP_GAP: f32 = 8.;
     let extent = groups
         .iter()
-        .map(|(_, _, rows)| HEADER + AUDIO_ROW * rows.len().max(1) as f32 + 5.)
-        .sum();
+        .map(|(_, _, _, rows)| {
+            HEADER
+                + if rows.is_empty() {
+                    24.
+                } else {
+                    AUDIO_ROW * rows.len() as f32
+                }
+        })
+        .sum::<f32>()
+        + 2. * GROUP_GAP;
     let mut y = view.y - scroll(l, v, view, extent);
     let writes = !e.audio_loading && e.audio_error.is_none();
-    for (kind, title, rows) in groups {
-        let head = Rect::new(view.x, y, view.w, HEADER).intersection(view);
-        label(p, c, head, title, 12., true, g::INK2);
+    let outer_clip = c.clip;
+    c.clip = c.clip.intersection(view);
+    for (kind, title, empty, rows) in groups {
+        if y >= view.bottom() {
+            break;
+        }
+        audio_text(
+            p,
+            c,
+            Rect::new(view.x, y, view.w, 20.),
+            Align::Left,
+            title,
+            14.,
+            Weight::Semibold,
+            CENTER_INK,
+        );
         y += HEADER;
         if rows.is_empty() {
-            label(
+            audio_text(
                 p,
                 c,
-                Rect::new(view.x, y, view.w, AUDIO_ROW).intersection(view),
-                "None detected",
+                Rect::new(view.x, y, view.w, 16.),
+                Align::Left,
+                empty,
                 12.,
-                false,
-                g::INK2,
+                Weight::Regular,
+                AUDIO_TEXT,
             );
-            y += AUDIO_ROW;
+            y += 24. + GROUP_GAP;
+            continue;
         }
         let start = ((view.y - y) / AUDIO_ROW).floor().max(0.) as usize;
         let end = ((view.bottom() - y) / AUDIO_ROW).ceil().max(0.) as usize;
         for (index, row) in rows.iter().enumerate().take(end).skip(start) {
             let r = Rect::new(view.x, y + index as f32 * AUDIO_ROW, view.w, AUDIO_ROW);
-            let clipped = r.intersection(view);
-            c.fill(clipped, CARD);
             let target = |action| {
                 (writes && row.allows(action)).then_some(Target::Audio {
                     kind,
@@ -686,96 +1061,118 @@ fn audio_page(
                     action,
                 })
             };
-            label(
+            let device = kind != audio::Kind::Playback;
+            let name_w = if device { r.w - 124. } else { r.w };
+            audio_text(
                 p,
                 c,
-                Rect::new(r.x + 7., r.y, (r.w - 14.).max(0.), 20.).intersection(view),
+                Rect::new(r.x, r.y, name_w, 20.),
+                Align::Left,
                 &row.label,
-                12.,
-                true,
-                g::INK,
+                14.,
+                Weight::Medium,
+                CENTER_INK,
             );
-            let step = r.w / 5.;
-            let cell = |i: u8| {
-                Rect::new(
-                    r.x + f32::from(i) * step,
-                    r.y + 20.,
-                    (step - 2.).max(0.),
-                    25.,
-                )
-            };
-            let volume = row
-                .volume_percent
-                .map_or_else(|| "No volume".into(), |n| format!("{n}%"));
-            label(
-                p,
-                c,
-                cell(0).intersection(view),
-                &volume,
-                12.,
-                false,
-                g::INK2,
-            );
-            let lower = row
-                .volume_percent
-                .filter(|n| *n > 0)
-                .and_then(|n| target(audio::Action::SetVolume(n.saturating_sub(5).min(100) as u8)));
-            let raise = row
-                .volume_percent
-                .filter(|n| *n < 100)
-                .and_then(|n| target(audio::Action::SetVolume(n.saturating_add(5).min(100) as u8)));
-            let mute = row.muted.and_then(|m| target(audio::Action::SetMute(!m)));
-            let def = (!row.is_default)
-                .then(|| target(audio::Action::Default))
-                .flatten();
-            control(
-                p,
-                c,
-                l,
-                v,
-                view,
-                cell(1),
-                lower,
-                if row.volume_percent.is_some_and(|n| n > 105) {
-                    "Set to 100%"
+            if device {
+                let badge = Rect::new(r.right() - 112., r.y, 112., 20.);
+                if row.is_default {
+                    default_audio_badge(p, c, badge);
                 } else {
-                    "− 5%"
-                },
+                    audio_action(
+                        p,
+                        c,
+                        l,
+                        v,
+                        view,
+                        badge,
+                        target(audio::Action::Default),
+                        "Make default",
+                        12.,
+                    );
+                }
+            }
+
+            let y = r.y + 24.;
+            let mute = Rect::new(r.x, y, 84., 24.);
+            let minus = Rect::new(r.x + 92., y, 36., 24.);
+            let plus = Rect::new(r.right() - 92., y, 32., 24.);
+            let percent = Rect::new(r.right() - 52., y, 52., 24.);
+            let track = Rect::new(
+                minus.right() + 8.,
+                y + 10.,
+                (plus.x - minus.right() - 16.).max(0.),
+                4.,
             );
-            control(p, c, l, v, view, cell(2), raise, "+ 5%");
-            control(
-                p,
-                c,
-                l,
-                v,
-                view,
-                cell(3),
-                mute,
-                match row.muted {
-                    Some(true) => "Unmute",
-                    Some(false) => "Mute",
-                    None => "Mute unknown",
-                },
-            );
-            if kind != audio::Kind::Playback {
-                control(
-                    p,
-                    c,
-                    l,
-                    v,
-                    view,
-                    cell(4),
-                    def,
-                    if row.is_default {
-                        "Default"
-                    } else {
-                        "Set default"
-                    },
+            let volume = row.volume_percent;
+            let is_muted = row.muted == Some(true);
+            c.fill(track, AUDIO_TRACK);
+            if let Some(n) = volume {
+                c.fill(
+                    Rect::new(
+                        track.x,
+                        track.y,
+                        track.w * f32::from(n.min(100)) / 100.,
+                        track.h,
+                    ),
+                    if is_muted { AUDIO_MUTED } else { g::ACCENT },
                 );
             }
+            audio_text(
+                p,
+                c,
+                percent,
+                Align::Right,
+                &volume.map_or_else(|| "—".into(), |n| format!("{n}%")),
+                12.,
+                Weight::Medium,
+                if is_muted || volume.is_none() {
+                    AUDIO_TEXT
+                } else {
+                    CENTER_INK
+                },
+            );
+            let lower = volume
+                .filter(|n| *n > 0)
+                .and_then(|n| target(audio::Action::SetVolume(n.saturating_sub(5).min(100) as u8)));
+            let raise = volume
+                .filter(|n| *n < 100)
+                .and_then(|n| target(audio::Action::SetVolume(n.saturating_add(5).min(100) as u8)));
+            audio_action(
+                p,
+                c,
+                l,
+                v,
+                view,
+                mute,
+                row.muted.and_then(|m| target(audio::Action::SetMute(!m))),
+                match row.muted {
+                    Some(true) => "Muted",
+                    Some(false) => "Mute",
+                    None => "Mute —",
+                },
+                12.,
+            );
+            audio_action(
+                p,
+                c,
+                l,
+                v,
+                view,
+                minus,
+                lower,
+                if volume.is_some_and(|n| n > 105) {
+                    "100%"
+                } else {
+                    "−"
+                },
+                14.,
+            );
+            audio_action(p, c, l, v, view, plus, raise, "+", 14.);
+            c.fill(Rect::new(r.x, r.bottom() - 1., r.w, 1.), g::RULE);
         }
-        y += AUDIO_ROW * rows.len() as f32 + 5.;
+        y += AUDIO_ROW * rows.len() as f32 + GROUP_GAP;
     }
+    c.clip = outer_clip;
 }
 
 fn media_page(
@@ -1029,8 +1426,8 @@ pub(crate) fn paint_with_extras(
     v: View,
     extras: Extras<'_>,
 ) -> Layout {
-    c.fill(bounds, g::ground(1.));
-    c.frame(bounds, 1., g::RULE);
+    c.fill(bounds, CENTER_SURFACE);
+    c.frame(bounds, 1., CENTER_RULE);
     let body = Rect::new(
         bounds.x + PAD,
         bounds.y + BODY,
@@ -1043,24 +1440,64 @@ pub(crate) fn paint_with_extras(
         hits: Vec::new(),
         max_scroll: 0.,
     };
-    let header = Rect::new(body.x, bounds.y + 9., body.w, 38.).intersection(bounds);
-    label(p, c, header, "Control center", 22., true, g::INK);
-    let tabs = Rect::new(body.x, bounds.y + 55., body.w, 29.).intersection(bounds);
+    let nav = Rect::new(body.x, bounds.y + 12., body.w, 38.).intersection(bounds);
+    let brand = (nav.w * 0.18).min(96.);
+    label(
+        p,
+        c,
+        Rect::new(nav.x, nav.y, brand, nav.h),
+        "RSHELL",
+        16.,
+        true,
+        CENTER_INK,
+    );
+    c.fill(
+        Rect::new(nav.x + brand, nav.y + 10., 1., (nav.h - 20.).max(0.)),
+        CENTER_RULE,
+    );
+    let tabs = Rect::new(
+        nav.x + brand + 8.,
+        nav.y,
+        (nav.w - brand - 8.).max(0.),
+        nav.h,
+    );
     let width = tabs.w / Tab::ALL.len() as f32;
     for (i, tab) in Tab::ALL.into_iter().enumerate() {
-        let r = Rect::new(tabs.x + width * i as f32, tabs.y, width, tabs.h);
-        field(
-            p,
+        let r = Rect::new(tabs.x + width * i as f32, tabs.y, width, tabs.h).intersection(tabs);
+        let target = Target::Tab(tab);
+        let active = v.tab == tab;
+        layout.push(r, tabs, target);
+        if v.hover == Some(target) {
+            c.fill(r, g::HOVER);
+        }
+        if active {
+            c.fill(
+                Rect::new(r.x + 7., r.bottom() - 5., (r.w - 14.).max(0.), 2.),
+                g::ACCENT,
+            );
+        }
+        if v.focus == Some(target) {
+            c.frame(r, 2., CENTER_FOCUS);
+        }
+        p.label(
             c,
-            &mut layout,
-            v,
-            tabs,
             r,
-            Target::Tab(tab),
+            Align::Center,
             tab.label(),
-            v.tab == tab,
+            13.,
+            if active {
+                Weight::Semibold
+            } else {
+                Weight::Regular
+            },
+            if active { CENTER_INK } else { CENTER_MUTED },
+            0.,
         );
     }
+    c.fill(
+        Rect::new(body.x, bounds.y + 56., body.w, 1.).intersection(bounds),
+        CENTER_RULE,
+    );
     match v.tab {
         Tab::System => system(p, c, body, m, v),
         Tab::Tasks => table(p, c, &mut layout, body, m, v),
@@ -1116,8 +1553,8 @@ mod tests {
         let b = draw(700, 588);
         assert!(a.max_scroll > 0.);
         assert_eq!(a.hits, b.hits);
-        assert_eq!(a.hit(25., 70.), Some(Target::Tab(Tab::System)));
-        assert_eq!(a.hit(25., 108.), Some(Target::Sort(Sort::Name)));
+        assert_eq!(a.hit(155., 30.), Some(Target::Tab(Tab::System)));
+        assert_eq!(a.hit(25., 81.), Some(Target::Sort(Sort::Name)));
         let hits: Vec<_> = a
             .hits
             .iter()
@@ -1168,7 +1605,11 @@ mod tests {
             v,
         );
         let before = px.clone();
-        let damage = Rect::new(18., 298., 524., 154.);
+        let damage = Rect::new(212., 108., 328., 68.);
+        m.graph.push_back(GraphPoint {
+            cpu_percent: Some(19.),
+            memory_percent: None,
+        });
         m.graph.push_back(GraphPoint {
             cpu_percent: Some(50.),
             memory_percent: None,
@@ -1359,5 +1800,136 @@ mod tests {
             },
         );
         assert!(loading.iter().all(|t| matches!(t, Target::Tab(_))));
+    }
+
+    #[test]
+    fn audio_control_geometry_is_compact_stable_clipped_and_track_is_inert() {
+        let body = Rect::new(20., 68., 520., 382.);
+        let mut snapshot = audio::scene_fixture();
+        snapshot.outputs[0].label = "Длинное имя выхода для кириллицы и клиппинга ".repeat(9);
+        let playback = snapshot.playback[0].clone();
+        snapshot.playback.resize(25, playback);
+        let raise = Target::Audio {
+            kind: audio::Kind::Output,
+            index: 0,
+            action: audio::Action::SetVolume(25),
+        };
+        let draw = |w: u32, h: u32, v: View| {
+            let mut px = vec![0; (w * h * 4) as usize];
+            let mut c = Canvas::new(&mut px, w, h, 560., 470.).unwrap();
+            let mut l = Layout {
+                viewport: body,
+                hits: Vec::new(),
+                max_scroll: 0.,
+            };
+            audio_page(
+                &mut Painter::new(),
+                &mut c,
+                &mut l,
+                body,
+                v,
+                Extras {
+                    audio: Some(&snapshot),
+                    audio_refresh: true,
+                    ..Extras::default()
+                },
+            );
+            (l, px)
+        };
+        let (normal, normal_px) = draw(560, 470, View::default());
+        let (focus, focus_px) = draw(
+            560,
+            470,
+            View {
+                hover: Some(raise),
+                focus: Some(raise),
+                ..View::default()
+            },
+        );
+        let (scaled, _) = draw(700, 588, View::default());
+        assert_eq!(normal.hits, focus.hits);
+        assert_eq!(normal.hits, scaled.hits);
+        assert_ne!(normal_px, focus_px);
+        assert!(normal.max_scroll > 0.);
+        assert!(normal.hits.iter().any(|(_, t)| *t == raise));
+        assert!(normal.hits.iter().any(|(_, t)| *t == Target::AudioRefresh));
+        assert!(normal.hits.iter().enumerate().all(|(i, (r, t))| {
+            (*t == Target::AudioRefresh || l_contains(normal.viewport, *r))
+                && normal.hits[i + 1..]
+                    .iter()
+                    .all(|(later, _)| !r.intersects(*later))
+        }));
+        assert_eq!(normal.hit(340., 167.), None);
+        let (end, _) = draw(
+            560,
+            470,
+            View {
+                scroll: f32::MAX,
+                ..View::default()
+            },
+        );
+        assert!(end.hits.iter().any(|(_, t)| matches!(
+            t,
+            Target::Audio {
+                kind: audio::Kind::Playback,
+                index: 24,
+                ..
+            }
+        )));
+        assert!(!end.hits.iter().any(|(_, t)| matches!(
+            t,
+            Target::Audio {
+                kind: audio::Kind::Playback,
+                index: 0,
+                ..
+            }
+        )));
+    }
+
+    fn l_contains(outer: Rect, inner: Rect) -> bool {
+        outer.intersection(inner) == inner
+    }
+
+    #[test]
+    fn audio_clearly_disables_unknown_controls_and_keeps_refresh_for_recovery() {
+        let body = Rect::new(20., 68., 520., 382.);
+        let mut snapshot = audio::scene_fixture();
+        snapshot.outputs[0].volume_percent = None;
+        snapshot.outputs[0].muted = None;
+        snapshot.outputs[0].is_default = true;
+        snapshot.playback.clear();
+        let draw = |extras: Extras<'_>| {
+            let mut px = vec![0; 560 * 470 * 4];
+            let mut c = Canvas::new(&mut px, 560, 470, 560., 470.).unwrap();
+            let mut l = Layout {
+                viewport: body,
+                hits: Vec::new(),
+                max_scroll: 0.,
+            };
+            audio_page(
+                &mut Painter::new(),
+                &mut c,
+                &mut l,
+                body,
+                View::default(),
+                extras,
+            );
+            assert_eq!(
+                l.hits.iter().map(|(_, t)| *t).collect::<Vec<_>>(),
+                [Target::AudioRefresh]
+            );
+            px
+        };
+        let unavailable = draw(Extras {
+            audio_error: Some(audio::Error::Timeout),
+            audio_refresh: true,
+            ..Extras::default()
+        });
+        let ready = draw(Extras {
+            audio: Some(&snapshot),
+            audio_refresh: true,
+            ..Extras::default()
+        });
+        assert_ne!(unavailable, ready);
     }
 }

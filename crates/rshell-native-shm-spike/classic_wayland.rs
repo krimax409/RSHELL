@@ -1562,6 +1562,16 @@ impl Classic {
                             m.tasks.len(),
                             m.tasks.first().map_or(0, |v| v.id.pid),
                         );
+                        for gpu in &m.gpus {
+                            println!(
+                                "classic-center-gpu card={} load={:?} used={:?} total={:?} temp={:?}",
+                                gpu.card,
+                                gpu.load_percent,
+                                gpu.vram_used_bytes,
+                                gpu.vram_total_bytes,
+                                gpu.temp_milli_c,
+                            );
+                        }
                     }
                     center.view.loading = false;
                     p.dirty = true;
@@ -1592,6 +1602,7 @@ impl Classic {
                         SystemWorker::for_sampler(system::Sampler::new(
                             lab.join("center-proc"),
                             lab.join("center-hwmon"),
+                            lab.join("center-drm"),
                             4096,
                         ))
                     });
