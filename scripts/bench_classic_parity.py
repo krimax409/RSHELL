@@ -149,9 +149,33 @@ def expand(argv, lab):
     return [fields.get(i, i) for i in argv]
 
 
+F10_FIXTURE_KEYS = (
+    "RSHELL_LAB_DIR", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+    "HYPRLAND_INSTANCE_SIGNATURE", "XDG_CONFIG_HOME", "XDG_STATE_HOME",
+    "XDG_DATA_HOME", "XDG_DATA_DIRS", "RSHELL_CLASSIC_LAB_COMPOSITOR_PID",
+    "RSHELL_CLASSIC_LAB_DBUS_PID", "RSHELL_CLASSIC_LAB_HYPR_PID",
+)
+
+
+def hotkey_script(argv, fixture_env, log):
+    lines = ["#!/bin/sh"]
+    if "--classic-lab" in argv[1:]:
+        # Sway was started before the test had collected the exact socket peer
+        # PIDs. A real F10 dispatch still launches the packaged CLI; give it
+        # the same guarded fixture identity as the direct CLI lane, never fake
+        # a runner flag or reuse an arbitrary environment.
+        missing = [key for key in F10_FIXTURE_KEYS if not fixture_env.get(key)]
+        if missing:
+            raise RuntimeError(f"unverified private F10 fixture: {missing}")
+        lines.extend(f"export {key}={shlex.quote(fixture_env[key])}"
+                     for key in F10_FIXTURE_KEYS)
+    lines.append("exec " + shlex.join(argv) + " >>" + shlex.quote(str(log)) + " 2>&1")
+    return "\n".join(lines) + "\n"
+
+
 def hotkey(lab, argv):
     path = lab.directory / "classic-f10"
-    path.write_text("#!/bin/sh\nexec " + shlex.join(argv) + "\n")
+    path.write_text(hotkey_script(argv, lab.env, lab.directory / "hotkey.log"))
     path.chmod(0o700)
     answer = lab.run("swaymsg", "-r", "bindsym", "F10", "exec", str(path),
                      capture_output=True, text=True)

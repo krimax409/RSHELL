@@ -12,7 +12,8 @@ import ui_lab
 from bench_classic_parity import LAUNCH_KEY, anchored, block_order, correlate_presentation, first_menu_leaf, masks, native_budget, native_output_view, summary, visual_score
 
 from bench_classic_motion import evidence, motion_trace
-from bench_classic_parity import check_click_pacing, native_ab_metrics, start_deliveries
+from bench_classic_parity import (F10_FIXTURE_KEYS, check_click_pacing, hotkey_script,
+                                  native_ab_metrics, start_deliveries)
 
 
 class Parity(unittest.TestCase):
@@ -23,6 +24,23 @@ class Parity(unittest.TestCase):
             defer_daemon=True, output_scale=1.25, artifacts="/out")
         inspect.signature(bench_github.gated_launch).bind(
             None, None, None, command=["/abs/native", "--classic-lab"])
+
+    def test_f10_wrapper_forwards_only_existing_private_session_proofs(self):
+        env = {key: f"fixture-{key.lower()}" for key in F10_FIXTURE_KEYS}
+        env.update(GITHUB_ACTIONS="unforwarded", RUNNER_ENVIRONMENT="unforwarded", HOME="unforwarded")
+        env["XDG_CONFIG_HOME"] = "/tmp/private path"
+        cli = ["/nix/store/pkg/bin/start-menu", "toggle", "--classic-lab"]
+        script = hotkey_script(cli, env, "/tmp/private path/hotkey.log")
+        self.assertIn("export XDG_CONFIG_HOME='/tmp/private path'", script)
+        self.assertIn("exec /nix/store/pkg/bin/start-menu toggle --classic-lab", script)
+        self.assertIn(">>'/tmp/private path/hotkey.log' 2>&1", script)
+        self.assertEqual(len([s for s in script.splitlines() if s.startswith("export ")]),
+                         len(F10_FIXTURE_KEYS))
+        self.assertNotIn("unforwarded", script)
+        self.assertNotIn("export", hotkey_script(cli[:-1], env, "/tmp/log"))
+        del env["RSHELL_CLASSIC_LAB_HYPR_PID"]
+        with self.assertRaisesRegex(RuntimeError, "unverified private F10 fixture"):
+            hotkey_script(cli, env, "/tmp/log")
 
     def test_fake_ipc_survives_peer_probe_and_disconnected_request(self):
         path = Path(__file__).with_name("fake-hyprland.py")
