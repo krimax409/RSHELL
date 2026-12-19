@@ -98,8 +98,13 @@ def capture(args):
         assert (w,h)==(560,470) and 0<=x<=W-w and 0<=y<=H-h, (x,y,w,h)
 
         def presented_frame(tab,mark=0):
-            found=receipt(rf"^classic-center-frame id={identifier} seq=(\d+) tab={tab} ",mark)
-            receipt(rf"^classic-motion-present seq={found[1]} ",mark)
+            # A ready data commit can replace a loading frame before a vblank.
+            # Only a genuinely presented frame of this exact popup/tab counts.
+            pattern=re.compile(rf"^classic-center-frame id={identifier} seq=(\d+) tab={tab} ",re.M)
+            def match():
+                s=view(); shown=set(re.findall(r"^classic-motion-present seq=(\d+) ",s,re.M))
+                return next((h for h in reversed(list(pattern.finditer(s[mark:]))) if h[1] in shown),None)
+            return lab.wait(f"presented {tab} frame",match)
         def presented_hit(tab,action,mark=0):
             pattern=re.compile(rf"^classic-center-hit id={identifier} seq=(\d+) tab={tab} action={action} "
                                rf"x={COORD} y={COORD} w={COORD} h={COORD}$",re.M)

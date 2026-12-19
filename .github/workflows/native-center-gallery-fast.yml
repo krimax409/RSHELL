@@ -1,0 +1,89 @@
+name: Real RSHELL Center gallery without GPUI
+on:
+  push:
+    branches:
+      - 'ci-lab/center-gallery-fast-*'
+permissions:
+  contents: read
+jobs:
+  native_gallery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Pin sources and install private test link dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p .classic-center-gallery
+          printf 'head=%s\napp_tree=%s\n' "$GITHUB_SHA" "$(git rev-parse HEAD:crates)" > .classic-center-gallery/pins.txt
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev pkg-config dbus-daemon fonts-dejavu-core
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build exact native Nix package and only the required private Wayland/D-Bus clients
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=.classic-center-gallery
+          target="$RUNNER_TEMP/center-native-fixtures"
+          manifest=scripts/fixtures/classic-rust/Cargo.toml
+          (
+            cargo build --jobs 2 --locked --release --example vpointer --example vkeyboard \
+              --manifest-path "$manifest" --target-dir "$target"
+            cargo build --jobs 2 --locked --release --example classic-center-mpris-peer \
+              -p rshell-tray-core --target-dir "$target"
+            if "$target/release/examples/classic-center-mpris-peer"; then
+              echo "MPRIS fixture accepted an unverified session" >&2
+              exit 1
+            fi
+          ) > "$out/fixtures-build.log" 2>&1 &
+          fixtures=$!
+          (
+            nix build --max-jobs 2 --cores 2 --no-write-lock-file --out-link "$RUNNER_TEMP/center-native-package" .#default
+          ) > "$out/native-build.log" 2>&1 &
+          native=$!
+          ok=0
+          wait "$fixtures" || ok=1
+          wait "$native" || ok=1
+          if [[ "$ok" != 0 ]]; then
+            tail -80 "$out/fixtures-build.log" "$out/native-build.log"
+            exit 1
+          fi
+          pkg="$(readlink -f "$RUNNER_TEMP/center-native-package")"
+          cli="$pkg/bin/start-menu"
+          test -x "$cli"
+          "$cli" --help > "$out/native-help.txt"
+          if timeout 4 "$cli" daemon --classic-lab > "$out/native-invalid-fixture.txt" 2>&1; then
+            echo "Native package accepted a nonfixture launch" >&2
+            exit 1
+          else
+            test "$?" -ne 124
+          fi
+          sha256sum "$(readlink -f "$cli")" "$target/release/examples/"{vpointer,vkeyboard,classic-center-mpris-peer} > "$out/executables.sha256"
+      - name: Capture the five real Center tabs using matching Sway geometry
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=.classic-center-gallery
+          helpers="$RUNNER_TEMP/center-native-fixtures/release/examples"
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          pkgs="github:NixOS/nixpkgs/$rev"
+          nix shell --max-jobs 0 "$pkgs#sway" "$pkgs#grim" "$pkgs#wayland-utils" --command \
+            python3 -B scripts/ui_classic_center_gallery.py \
+              --cli "$RUNNER_TEMP/center-native-package/bin/start-menu" \
+              --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" \
+              --mpris-peer "$helpers/classic-center-mpris-peer" --out "$out"
+      - name: Publish real Center PNGs and guarded test receipts
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-center-gallery-100
+          path: .classic-center-gallery/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30
