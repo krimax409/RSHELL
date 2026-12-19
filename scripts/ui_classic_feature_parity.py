@@ -12,6 +12,8 @@ import time
 
 import bench_github as bench
 import bench_input
+import bench_maps
+import bench_proc
 from bench_classic_parity import (BASE_REGIONS, H, W, commit_png, expand, green,
                                   native_lab_env, observed, paper, rectangle,
                                   rgb_count, tray_menu_action)
@@ -142,7 +144,7 @@ def notifications(lab, pointer, move):
             "successful_open_clears": True, "dnd_toggle_and_suppression": True, "backend_error": True}
 
 
-def preview(lab, group, daemon, source, move, *, scale, one_shot=False):
+def preview(lab, group, daemon, source, move, *, scale, one_shot=False, profile_threads=False):
     log = lab.directory / "daemon.log"
     pattern = re.compile(rf"classic-preview-target x={COORD} y={COORD} w={COORD} h={COORD}")
     coords = lab.wait("real preview target on visible bar", lambda: pattern.search(log.read_text()))
@@ -237,6 +239,7 @@ def preview(lab, group, daemon, source, move, *, scale, one_shot=False):
     sampler = bench.Samples(group, daemon.pid, "software")
     frame_colors = []
     a = sampler.sample()
+    thread_start = bench_maps.thread_activity(group) if profile_threads else None
     sampler.thread.start()
     driver.start()
     try:
@@ -249,9 +252,13 @@ def preview(lab, group, daemon, source, move, *, scale, one_shot=False):
     finally:
         done.set()
         driver.join()
+        thread_end = bench_maps.thread_activity(group) if profile_threads else None
         b = sampler.sample()
         sampler.close()
     active = bench.phase_metrics(a, b, sampler.raw)
+    if thread_start is not None and thread_end is not None:
+        active["thread_cpu_profile"] = bench_maps.thread_activity_delta(thread_start, thread_end)
+        active["thread_cpu_profile"]["clock_ticks_per_second"] = bench_proc._HZ
     bench.write_json(lab.directory / "preview-stress.log", {
         "region": spot, "phase": active, "static_live": static_live,
         "first_color_ms": (first[0]["capture_end_ns"]-started)/1e6,
@@ -363,7 +370,8 @@ def run(args, cfg, case, scale):
                 observed(lab, region, lambda rows: rgb_count(rows, (117, 194, 181)) >= 24)
                 result = tray_menu_action(lab, pointer, move, 0, 0, scale, region, keyboard=True)
             else:
-                result = preview(lab, group, daemon, source, move, scale=scale, one_shot=case == "preview-static")
+                result = preview(lab, group, daemon, source, move, scale=scale, one_shot=case == "preview-static",
+                             profile_threads=getattr(args, "profile_threads", False))
     # `open_lab` creates the artifact directory and copies observations
     # at exit. Only publish success after its orderly daemon shutdown.
     bench.write_json(output / "result.json", {"case": case, "scale": scale, **result})

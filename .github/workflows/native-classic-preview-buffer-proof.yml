@@ -1,8 +1,8 @@
-name: Native Classic active-preview SHM buffer crossover
+name: Native Classic pixel-exact thumbnail canvas crossover
 on:
   push:
     branches:
-      - 'ci-lab/native-preview-buffer-reuse-*'
+      - 'ci-lab/native-preview-thread-profile-*'
 permissions:
   contents: read
 jobs:
@@ -11,7 +11,7 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: "0"
-      BASE_SHA: a3adc77cc0cc66a6ffb15cb73ee8c6c89a0bcbfb
+      BASE_SHA: 3f553a38372dbde9b0638395caa4643b7ca46b1d
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -62,7 +62,7 @@ jobs:
           base="$(readlink -f "$RUNNER_TEMP/preview-baseline/bin/start-menu")"
           candidate="$(readlink -f "$RUNNER_TEMP/preview-candidate/bin/start-menu")"
           sha256sum "$base" "$candidate" > "$out/native-executables.sha256"
-          test "$(sha256sum "$base" | cut -d' ' -f1)" = 856bf63db83bbc72edc562f8a2382c4c3076f9ec4e2c332d564807e5ab66a0e7
+          test "$(sha256sum "$base" | cut -d' ' -f1)" = 636cc9bfd7fa15f3c2fd59c4a92bcc1f3a2850b966bda4417bbd8857b3e560b2
           test "$(sha256sum "$base" | cut -d' ' -f1)" != "$(sha256sum "$candidate" | cut -d' ' -f1)"
       - name: Real changing preview on one VM, alternating arms at 100 and 125 percent
         shell: bash
@@ -76,12 +76,12 @@ jobs:
             python3 -B scripts/bench_classic_preview_ab.py --baseline "$RUNNER_TEMP/preview-baseline/bin/start-menu" \
               --candidate "$RUNNER_TEMP/preview-candidate/bin/start-menu" \
               --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" \
-              --preview-target "$helpers/live-preview-target" --out "$out/proof" --blocks 4
+              --preview-target "$helpers/live-preview-target" --out "$out/proof" --blocks 4 --profile-threads
       - name: Publish raw frames, exact entry points and PSS/RSS/CPU timing receipts
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: native-classic-preview-buffer-ab
+          name: native-classic-preview-canvas-ab
           path: .classic-preview-buffers/
           include-hidden-files: true
           if-no-files-found: warn

@@ -38,6 +38,8 @@ def compact(item):
     result.update({k:{metric:item[k][metric] for metric in (
         "elapsed_ms","cpu_tree_cores","pss_kib_median_sampled","pss_kib_peak_sampled",
         "rss_kib_peak_sampled")} for k in ("before","static_live","active","after","hidden_after")})
+    if "thread_cpu_profile" in item["active"]:
+        result["active"]["thread_cpu_profile"] = item["active"]["thread_cpu_profile"]
     return result
 
 
@@ -84,6 +86,8 @@ def main():
     for n in ("baseline","candidate","pointer","keyboard","preview-target","out"):
         parser.add_argument("--"+n,type=Path,required=True)
     parser.add_argument("--blocks",type=int,choices=(2,4,6),default=4)
+    parser.add_argument("--profile-threads", action="store_true",
+                        help="also save stable cgroup thread CPU and scheduling counters around stress")
     args=parser.parse_args()
     bench.hosted_only()
     args.out.mkdir(parents=True,exist_ok=False)
@@ -106,7 +110,8 @@ def main():
                 alias=str(aliases[role])
                 cfg={"launch":[alias,"daemon","--classic-lab"],"quit":[alias,"quit","--classic-lab"]}
                 destination=dir/f"block-{block:03}"/role
-                cli=argparse.Namespace(out=destination,pointer=args.pointer,keyboard=args.keyboard,preview_target=args.preview_target)
+                cli=argparse.Namespace(out=destination,pointer=args.pointer,keyboard=args.keyboard,
+                                       preview_target=args.preview_target, profile_threads=args.profile_threads)
                 try:
                     feature_run(cli,cfg,"preview",scale)
                     row=compact(data(destination/str(scale)/"preview"/"result.json"))
