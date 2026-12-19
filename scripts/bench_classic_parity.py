@@ -542,6 +542,7 @@ def check_quiet_search(lab, pointer, move, region, field_click, timeout=1.35):
 def trial(args, arm, n, cfg):
     destination = args.out / f"block-{n:03}" / arm
     destination.mkdir(parents=True)
+    packaged = args.default_gate or getattr(args, "packaged_native_ab", False)
     result = {"role": arm, "block": n, "events": []}
     def outputs_fixture(lab, fixture):
         if args.sni_menu:
@@ -680,7 +681,7 @@ def trial(args, arm, n, cfg):
             if actual is None or any(actual[key] != value for key, value in expected_view.items()):
                 raise RuntimeError("actual native edge uses the wrong output's workspace or task list")
         result["visible_sample"] = bench_proc.sample(group, exe.pid)
-        if args.default_gate:
+        if packaged:
             activity = bench_maps.thread_activity(group) if diagnostic_maps else None
             a = bench_proc.sample(group, exe.pid)
             t0 = bench.monotonic()
@@ -697,7 +698,7 @@ def trial(args, arm, n, cfg):
         observed(lab, region["menu-badge"], paper)
         state_artifacts(lab, "home", whole)
         diagnostic("launcher-home")
-        if args.default_gate and is_native(arm):
+        if packaged and is_native(arm):
             fx, fy, fw, fh = BASE_REGIONS["field"]
             result["quiet_search"] = check_quiet_search(
                 lab, pointer, move, region, (x + fx + fw // 2, y + fy + fh // 2))
@@ -732,7 +733,7 @@ def trial(args, arm, n, cfg):
                     ev["action_ns"] = bench.monotonic()
                     if lane == "START":
                         pointer_command(pointer, ("click", "left"))
-                        if is_native(arm) and (args.native_ab or args.default_gate) and args.key_at_ms is not None:
+                        if is_native(arm) and (args.native_ab or packaged) and args.key_at_ms is not None:
                             ev["click_delivery_ns"] = wait_actual_start(lab.directory / "daemon.log", ev["action_ns"])
                     elif lane == "F10":
                         bench_input.key(lab, keys=["F10"])
@@ -793,7 +794,7 @@ def trial(args, arm, n, cfg):
         # Do not let a cold hidden sample stand in for residency after fonts,
         # launcher, application icons and real SNI state were touched.
         result["warm_hidden"], t0, t1 = settled_hidden("warm-hidden")
-        if args.default_gate and is_native(arm):
+        if packaged and is_native(arm):
             # Preserve the measured boundaries before collecting attribution.
             # Exclude only the first 100 ms of the validated hidden interval.
             t0 += 100_000_000
@@ -1073,6 +1074,8 @@ def main():
     mode.add_argument("--reference-only", action="store_true")
     mode.add_argument("--native-ab", action="store_true",
                       help="native control/candidate on one runner, strict present and candidate quiescence")
+    parser.add_argument("--packaged-native-ab", action="store_true",
+                        help="require both real native package CLIs, quiet search, and 10 s idle")
     parser.add_argument("--enforce-visual", action="store_true")
     parser.add_argument("--default-entry-smoke", action="store_true")
     parser.add_argument("--residency-maps", action="store_true",
@@ -1105,7 +1108,16 @@ def main():
         socket_name = profile.get("ready_socket", "")
         if socket_name and (socket_name in {".", ".."} or Path(socket_name).name != socket_name):
             parser.error("readiness socket must be a basename in the private runtime")
-    if args.default_gate:
+    if args.packaged_native_ab:
+        if not args.native_ab or args.default_gate or args.idle_s < 10:
+            parser.error("packaged native crossover requires --native-ab and 10 s idle")
+        for arm in spec.values():
+            binary = arm["launch"][0]
+            if (Path(binary).name != "start-menu"
+                    or any(arm[k] != [binary, verb, "--classic-lab"]
+                           for k, verb in (("launch", "daemon"), ("toggle", "toggle"), ("quit", "quit")))):
+                parser.error("use the same installed start-menu binary on all routes for each arm")
+    elif args.default_gate:
         if args.native_ab or args.reference_only or args.idle_s < 10:
             parser.error("default gate requires GPUI/native crossover with at least 10 s idle")
         n = spec["native"]
@@ -1178,7 +1190,25 @@ def main():
             row, delayed_pass = {"error": str(err)}, False
         bench.write_json(args.out/"native-dwell-80.json", {
             "explicit_edge_dwell_ms": 80, "pass": delayed_pass, "trial": row})
-        budget_failure = not (metrics["pass"] and delayed_pass)
+        packaged_pass = True
+        if args.packaged_native_ab:
+            package_rows = [r for r in rows if r.get("block", 0) <= args.blocks]
+            package_evidence = {
+                role: [{"block": r["block"], "cold_hidden": r.get("hidden"),
+                        "warm_hidden": r.get("warm_hidden"), "visible_idle": r.get("visible_idle"),
+                        "hidden_commits": r.get("hidden_commits"), "quiet_search": r.get("quiet_search"),
+                        "sni_menu": r.get("sni_menu")} for r in package_rows if r["role"] == role]
+                for role in NATIVE_AB_ROLES}
+            packaged_pass = all(
+                len(cohort) == args.blocks and all(
+                    (r.get("visible_idle") or {}).get("observed_seconds", 0.) >= 10.
+                    and r.get("hidden_commits") == 0 and bool(r.get("quiet_search"))
+                    and (not args.sni_menu or bool(r.get("sni_menu")))
+                    for r in cohort)
+                for cohort in package_evidence.values())
+            bench.write_json(args.out/"native-packaged-ab.json", {
+                "pass": packaged_pass, "arms": package_evidence})
+        budget_failure = not (metrics["pass"] and delayed_pass and packaged_pass)
         if budget_failure:
             print("Native immediate or explicit-dwell gate not proved; see native-ab.json and native-dwell-80.json", flush=True)
     elif not args.reference_only:

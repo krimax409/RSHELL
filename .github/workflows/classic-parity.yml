@@ -5,6 +5,7 @@ on:
     branches:
       - 'ci-lab/native-feature-*'
       - 'ci-lab/native-idle-maps-*'
+      - 'ci-lab/native-fat-*'
   pull_request:
     paths:
       - ".github/workflows/classic-parity.yml"
@@ -60,6 +61,7 @@ jobs:
       DEFAULT_GATE: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
       FEATURE_ONLY: ${{ startsWith(github.ref, 'refs/heads/ci-lab/native-feature-') }}
       RESIDENCY_ONLY: ${{ startsWith(github.ref, 'refs/heads/ci-lab/native-idle-maps-') }}
+      FAT_ONLY: ${{ startsWith(github.ref, 'refs/heads/ci-lab/native-fat-') }}
       OLD_NATIVE_SHA: b7258cf7801e08d85dedb569ba2c779aae41f401
       CARGO_INCREMENTAL: "0"
     steps:
@@ -236,7 +238,12 @@ jobs:
           set -euo pipefail
           src="$RUNNER_TEMP/classic-native-src"
           test "$(git -C "$src" rev-parse HEAD)" = "$NATIVE_SHA"
-          out="$(nix build --no-write-lock-file --out-link "$RUNNER_TEMP/classic-default" --print-out-paths "path:$src#default")"
+          if [[ "$FAT_ONLY" == true ]]; then
+            mkdir -p .classic-parity/native-fat
+            out="$(/usr/bin/time -ao .classic-parity/native-fat/control-build-sec.txt -f '%e' nix build --no-write-lock-file --out-link "$RUNNER_TEMP/classic-default" --print-out-paths "path:$src#default")"
+          else
+            out="$(nix build --no-write-lock-file --out-link "$RUNNER_TEMP/classic-default" --print-out-paths "path:$src#default")"
+          fi
           cli="$out/bin/start-menu"
           test -x "$cli"
           "$cli" --help > .classic-parity/default-help.txt
@@ -454,9 +461,87 @@ jobs:
         if: ${{ env.DEFAULT_GATE == 'true' && env.NATIVE_SHA != '' }}
         continue-on-error: true
         run: bash "$RUNNER_TEMP/rshell-classic-lane" --default-entry-smoke --scale 1.0 --out .classic-parity/default-entry-smoke
+      - name: Build the exact Nix fat-LTO package and verify ELF hardening
+        id: fat-build
+        if: ${{ env.FAT_ONLY == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir=.classic-parity/native-fat
+          mkdir -p "$dir"
+          src="$RUNNER_TEMP/classic-native-src"
+          test "$(git -C "$src" rev-parse HEAD)" = "$NATIVE_SHA"
+          printf '%s\n' "$NATIVE_SHA" > "$dir/source-commit.txt"
+          git -C "$src" rev-parse HEAD:crates > "$dir/app-tree.txt"
+          sha256sum "$src/flake.lock" > "$dir/flake-lock.sha256"
+          /usr/bin/time -ao "$dir/candidate-build-sec.txt" -f '%e' nix build --no-write-lock-file \
+            --out-link "$RUNNER_TEMP/classic-fat" "path:$src#native-fat-proof"
+          for role in default fat; do
+            bin="$(readlink -f "$RUNNER_TEMP/classic-$role/bin/start-menu")"
+            test -x "$bin"
+            stat -c '%s %n' "$bin" > "$dir/$role-elf-size.txt"
+            sha256sum "$bin" > "$dir/$role-executable.sha256"
+            readelf -W -l -S -d -V "$bin" > "$dir/$role-elf.txt"
+            nix-store -qR "$(readlink -f "$RUNNER_TEMP/classic-$role")" | sort > "$dir/$role-closure.txt"
+            grep -F '(NEEDED)' "$dir/$role-elf.txt" | sed 's/^[[:space:]]*//' | sort > "$dir/$role-needed.txt"
+            sed '/ld-linux-x86-64[.]so[.]2/d' "$dir/$role-needed.txt" > "$dir/$role-shared.txt"
+            grep -F 'Requesting program interpreter' "$dir/$role-elf.txt" > "$dir/$role-interpreter.txt"
+            grep -q 'GNU_RELRO' "$dir/$role-elf.txt"
+            grep -Eq 'BIND_NOW|Flags: NOW' "$dir/$role-elf.txt"
+          done
+          cmp "$dir/default-interpreter.txt" "$dir/fat-interpreter.txt"
+          cmp "$dir/default-shared.txt" "$dir/fat-shared.txt"
+          ! grep -Fq '(RELR)' "$dir/default-elf.txt"
+          ! grep -Fq '(RELR)' "$dir/fat-elf.txt"
+          test "$(cut -d' ' -f1 "$dir/default-executable.sha256")" != "$(cut -d' ' -f1 "$dir/fat-executable.sha256")"
+      - name: Compare thin and fat LTO Nix packages on this VM at 100 and 125 percent
+        if: ${{ !cancelled() && env.FAT_ONLY == 'true' && steps.fat-build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          dir=.classic-parity/native-fat
+          helpers="$RUNNER_TEMP/classic-gpui/release/examples"
+          python3 -B - <<'PYSET'
+          import json, os
+          from pathlib import Path
+          t = Path(os.environ["RUNNER_TEMP"])
+          out = Path(".classic-parity/native-fat")
+          def arm(role):
+              b = str(t / f"classic-{role}/bin/start-menu")
+              return dict(launch=[b,"daemon","--classic-lab"],toggle=[b,"toggle","--classic-lab"],
+                          quit=[b,"quit","--classic-lab"],expected_edge_dwell_ms=0,
+                          env={"RSHELL_CLASSIC_LAB_TRACE":"1"})
+          cfg = {"native_control":arm("default"),"native_candidate":arm("fat")}
+          (out/"arms.json").write_text(json.dumps(cfg, indent=2))
+          g = str(t/"classic-gpui/release/start-menu")
+          (out/"candidate-entry.json").write_text(json.dumps({
+              "gpui":dict(launch=[g,"daemon"],toggle=[g,"toggle"],quit=[g,"quit"]),
+              "native":cfg["native_candidate"]}))
+          PYSET
+          flags=(--pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --tray "$helpers/gridlines_tray" --idle-s 10)
+          fail=0
+          for scale in 1.0 1.25; do
+            python3 -B scripts/bench_classic_parity.py "${flags[@]}" --native-ab --packaged-native-ab \
+              --config "$dir/arms.json" --residency-maps --enforce-visual --sni-action --sni-menu \
+              --blocks 4 --repeats 5 --key-at-ms 50 --scale "$scale" --out "$dir/scale-$scale" || fail=1
+            python3 -B scripts/bench_classic_parity.py "${flags[@]}" --default-gate --default-entry-smoke \
+              --config "$dir/candidate-entry.json" --scale "$scale" --out "$dir/entry-$scale" || fail=1
+          done
+          exit "$fail"
+      - name: Publish ELF, raw residency, frames, latency and first input receipts
+        if: ${{ always() && env.FAT_ONLY == 'true' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-classic-fat-ab
+          path: .classic-parity/native-fat/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30
       - name: Compare 100% primary on this VM
         id: primary
-        if: ${{ env.FEATURE_ONLY != 'true' }}
+        if: ${{ env.FEATURE_ONLY != 'true' && env.FAT_ONLY != 'true' }}
         shell: bash
         continue-on-error: true
         run: bash "$RUNNER_TEMP/rshell-classic-lane" --scale 1.0 --out .classic-parity/scale-1.0
@@ -476,7 +561,7 @@ jobs:
           include-hidden-files: true
           retention-days: 30
       - name: Compare 125%, first key, and real tray on the same VM
-        if: ${{ env.FEATURE_ONLY != 'true' && env.RESIDENCY_ONLY != 'true' }}
+        if: ${{ env.FEATURE_ONLY != 'true' && env.RESIDENCY_ONLY != 'true' && env.FAT_ONLY != 'true' }}
         shell: bash
         env:
           PRIMARY_OUTCOME: ${{ steps.primary.outcome }}
@@ -513,7 +598,7 @@ jobs:
         run: |
           test "$PRIMARY" = success && test "$FRACTIONAL" = success
       - name: Publish raw screenshots, timing records and visual scores
-        if: ${{ always() && env.FEATURE_ONLY != 'true' }}
+        if: ${{ always() && env.FEATURE_ONLY != 'true' && env.FAT_ONLY != 'true' }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: classic-pair-evidence
@@ -524,7 +609,7 @@ jobs:
           retention-days: 30
       - name: Build genuine private input-method and preview target clients
         id: feature-clients
-        if: ${{ !cancelled() && env.DEFAULT_GATE == 'true' && env.RESIDENCY_ONLY != 'true' && env.NATIVE_SHA != '' && steps.gpui-build.outcome == 'success' }}
+        if: ${{ !cancelled() && env.DEFAULT_GATE == 'true' && env.RESIDENCY_ONLY != 'true' && env.FAT_ONLY != 'true' && env.NATIVE_SHA != '' && steps.gpui-build.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail

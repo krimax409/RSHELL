@@ -79,15 +79,23 @@
         buildInputs = [ pkgs.wayland pkgs.libxkbcommon ];
         meta.mainProgram = "rshell-native-shm-spike";
       };
+      nativeDefault = native-test.overrideAttrs (old: {
+        pname = "start-menu";
+        postInstall = (old.postInstall or "") + ''
+          ln -s rshell-native-shm-spike "$out/bin/start-menu"
+        '';
+        meta = old.meta // { mainProgram = "start-menu"; };
+      });
     in
     {
       packages.${system} = {
-        default = native-test.overrideAttrs (old: {
-          pname = "start-menu";
-          postInstall = (old.postInstall or "") + ''
-            ln -s rshell-native-shm-spike "$out/bin/start-menu"
-          '';
-          meta = old.meta // { mainProgram = "start-menu"; };
+        default = nativeDefault;
+        # Evidence only. Exact same source and native package, with only
+        # the release-profile LTO mode different from the normal thin LTO.
+        native-fat-proof = nativeDefault.overrideAttrs (old: {
+          env = (old.env or { }) // {
+            CARGO_PROFILE_RELEASE_LTO = "fat";
+          };
         });
         inherit native-test gpui;
       };
