@@ -28,13 +28,15 @@ share a pass.
 
 Current scope: visible Classic-style controls and launcher, workspace/task
 focus, layout cycling, the normal catalog and configured pins, Unicode
-search/navigation, folder selection, launcher actions and left/middle SNI
-activation. Open/action confirmations are local to the authenticated
+search/navigation, folder selection, launcher actions, SNI left/middle activation, and pointer-operated context
+and overflow menus. Tray Hide/Show is trial-local; the live config is not
+rewritten. A D-Bus reply cannot borrow a Wayland grab serial from a different
+surface or an old input event, so the first context path is pointer-only. Open/action confirmations are local to the authenticated
 session; the CI lane cannot invoke desktop power/control commands.
 An opt-in Classic launch reads existing state without recovery or mutation;
 pin changes and launch history are session-local at this checkpoint.
-Do not claim complete Classic parity: SNI context/overflow popups, task
-overflow and context menus, tray-name fallback edge cases, writable
+Do not claim complete Classic parity: context/overflow keyboard grabbing and
+submenu parity, tray-name fallback edge cases, writable
 drag/reorder/rename, IME/compose, live preview and hotplug/lifecycle edges
 still need separate evidence or implementation. No physical GPU
 performance or live Hyprland presentation test is inferred from Sway.

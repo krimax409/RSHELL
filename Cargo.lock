@@ -4169,6 +4169,7 @@ version = "0.1.0"
 dependencies = [
  "async-io",
  "futures",
+ "libc",
  "qoi",
  "serde",
  "zbus 5.19.0",

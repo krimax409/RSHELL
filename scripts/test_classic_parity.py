@@ -8,7 +8,7 @@ import unittest
 import bench_github
 import ui_lab
 
-from bench_classic_parity import anchored, block_order, masks, native_budget, summary, visual_score
+from bench_classic_parity import anchored, block_order, correlate_presentation, first_menu_leaf, masks, native_budget, summary, visual_score
 
 
 class Parity(unittest.TestCase):
@@ -60,6 +60,15 @@ class Parity(unittest.TestCase):
         self.assertTrue(match(samples["t"][1]))
         self.assertFalse(match(samples["r"][0]))
 
+    def test_first_menu_leaf_requires_new_visible_header(self):
+        black, ink = (0, 0, 0), (236, 235, 230)
+        before = [[black] * 200 for _ in range(90)]
+        after = [row[:] for row in before]
+        for y in range(10, 25):
+            after[y][40:169] = [ink] * 129
+        self.assertIsNone(first_menu_leaf(before, before, 1))
+        self.assertEqual(first_menu_leaf(before, after, 1), (104, 55))
+
     def test_fractional_edges_map_to_same_pixels(self):
         f = [[(i, j, 0, 255) for i in range(10)] for j in range(10)]
         self.assertEqual(anchored(f, (576, 400, 576, 400))[0][0], (5, 5, 0))
@@ -78,6 +87,20 @@ class Parity(unittest.TestCase):
         missing = native_budget([row(None, 80)], 1, 2)
         self.assertFalse(missing["hidden_pss_kib"]["pass"])
         self.assertFalse(missing["edge_p95_ms"]["pass"])
+
+    def test_only_unique_monotonic_presentation_inside_confirmed_readback(self):
+        row = {"events": [{"lane": "START", "edge_request_ns": 10,
+                           "bar": {"capture_end_ns": 110}},
+                          {"lane": "START", "edge_request_ns": 200,
+                           "bar": {"capture_end_ns": 270}}]}
+        correlate_presentation(row, "\n".join([
+            "classic-edge-presentation clock=monotonic enter_ns=18 present_ns=95 flags=Vsync",
+            "classic-edge-presentation clock=realtime enter_ns=20 present_ns=95 flags=Vsync",
+            "classic-edge-presentation clock=monotonic enter_ns=18 present_ns=130 flags=Vsync",
+            "classic-edge-presentation clock=monotonic enter_ns=205 present_ns=258 flags=Vsync",
+            "classic-edge-presentation clock=monotonic enter_ns=208 present_ns=264 flags=Vsync"]))
+        self.assertEqual(row["events"][0]["bar"]["present_ns"], 95)
+        self.assertNotIn("present_ns", row["events"][1]["bar"])
 
     def test_summary_distinguishes_miss_and_upper_bound(self):
         res = summary([{"role": "gpui", "events": [

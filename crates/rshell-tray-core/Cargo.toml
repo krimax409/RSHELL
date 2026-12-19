@@ -12,3 +12,6 @@ futures = { version = "0.3.34", default-features = false, features = ["std", "ex
 qoi = "0.4.1"
 serde = { version = "1.0.230", features = ["derive"] }
 zbus = { version = "5.19", default-features = false, features = ["async-io"] }
+
+[dev-dependencies]
+libc = "0.2.191"

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import math
+import re
 import shlex
 import socket
 import struct
@@ -236,11 +237,131 @@ def tray_action(lab, pointer, move, x, y, scale, bar):
     return result
 
 
+def first_menu_leaf(before, pixels, scale):
+    """Locate only newly painted Classic paper; no guessed absolute click."""
+    rows = []
+    min_width = round(100 * scale)
+    for y, row in enumerate(pixels):
+        points = [x for x, p in enumerate(row) if p[:3] == PAPER and before[y][x][:3] != PAPER]
+        if len(points) >= min_width:
+            rows.append((y, points))
+    if len(rows) < round(6*scale):
+        return None
+    y0 = rows[0][0]
+    band = [p for y, row in rows if y < y0 + round(27 * scale) for p in row]
+    covers = len({y for y, _ in rows if y < y0 + round(27 * scale)})
+    if covers < round(6*scale) or max(band)-min(band) > round(460 * scale):
+        return None
+    # RhinE popup header=26, top pad=4, first row=30 logical; near
+    # its center, past the glyph gutter and away from margins.
+    return (round((min(band)+max(band))/(2*scale)), round(y0/scale)+45)
+
+
+def tray_menu_action(lab, pointer, move, x, y, scale, bar):
+    """Real tray right-click -> popup -> first visible enabled leaf."""
+    base, changed = (117, 194, 181), (238, 40, 250)
+    path = lab.directory / "dbus-menu-proof.log"
+    proof = {"stage": "calibrate-icon"}
+    try:
+        lab.capture(lab.directory / "sni-menu-icon-before.png", bar)
+        initial = read_png(lab.directory / "sni-menu-icon-before.png")
+        pixels = [(px, py) for py, row in enumerate(initial) for px, rgb in enumerate(row)
+                  if rgb[:3] == base]
+        if len(pixels) < 24:
+            raise RuntimeError("inline Item0 reference color is absent")
+        def call(bus_path, iface, method, *argv):
+            return lab.run("busctl", f"--address={lab.env['DBUS_SESSION_BUS_ADDRESS']}", "--timeout=2s",
+                           "call", "org.kde.StatusNotifierWatcher", bus_path, iface, method,
+                           *argv, capture_output=True, text=True).stdout.split()
+        def counts():
+            row = call("/Menu0", "com.canonical.dbusmenu", "BenchMenuEvents")
+            if len(row) != 6 or row[0] != "uuuui":
+                raise RuntimeError(f"unrecognized private DBusMenu event reply signature: {row[:1]}")
+            return dict(zip(("requests", "opened", "closed", "clicked", "last_id"), map(int,row[1:])))
+        def set_icon(on):
+            call("/Item0", "org.kde.StatusNotifierItem", "BenchSetIcon", "b", str(on).lower())
+        def overlapping(rows):
+            return [(px,py) for px,py in pixels if rows[py][px][:3] == changed]
+
+        before = counts()
+        set_icon(True)
+        try:
+            frame = observed(lab, bar, lambda rows: len(overlapping(rows)) >= 16)
+            spots = overlapping(decode_png(frame[1]))
+            if max(px for px,_ in spots)-min(px for px,_ in spots) > 24*scale:
+                raise RuntimeError("ambiguous painted Item0")
+            icon_x = round(sum(px for px,_ in spots)/len(spots)/scale)
+            icon_y = 754 + round(sum(py for _,py in spots)/len(spots)/scale)
+            crop = (max(0, icon_x - 550), 410, min(W, icon_x + 320) - max(0, icon_x - 550), 339)
+            region = rectangle(crop, x, y)
+            lab.capture(lab.directory/"sni-menu-popup-before.png", region)
+            closed_frame = read_png(lab.directory/"sni-menu-popup-before.png")
+            move(x+icon_x,y+icon_y)
+            proof["stage"] = "right-click"
+            pointer_command(pointer, ("click","right"))
+            opened = observed(lab, region, lambda rows: first_menu_leaf(closed_frame, rows, scale) is not None, timeout=2.5)
+            proof["popup"] = commit_png(lab, "sni-menu-popup", opened)
+            leaf_x,leaf_y = first_menu_leaf(closed_frame, decode_png(opened[1]), scale)
+            if not (0 <= leaf_x < crop[2] and 0 <= leaf_y < crop[3]):
+                raise RuntimeError("first visible leaf lies outside popup capture")
+            proof["stage"] = "dbusmenu-layout"
+            lab.wait("actual root GetLayout from right click", lambda: counts()["requests"] > before["requests"], timeout=2)
+            move(x+crop[0]+leaf_x,y+crop[1]+leaf_y)
+            proof["stage"] = "first-leaf"
+            pointer_command(pointer, ("click","left"))
+            lab.wait("actual DBusMenu first leaf Event", lambda: counts()["clicked"] > before["clicked"], timeout=2)
+            after = counts()
+            if after["clicked"] != before["clicked"] + 1 or after["last_id"] != 1:
+                raise RuntimeError("clicked a different/duplicate DBusMenu node")
+            proof["events"] = {k: after[k]-before[k] for k in ("requests","opened","closed","clicked")}
+            proof["node"] = after["last_id"]
+            proof["stage"] = "dismissal"
+            gone = observed(lab, region, lambda rows: first_menu_leaf(closed_frame, rows, scale) is None, timeout=2)
+            proof["dismissal"] = commit_png(lab, "sni-menu-popup-dismissed", gone)
+            proof["stage"] = "verified"
+        finally:
+            move(x+W//2,y+H-1)
+            set_icon(False)
+        return proof
+    except (OSError, RuntimeError, subprocess.SubprocessError) as err:
+        proof["error"] = str(err)
+        try:
+            lab.capture(lab.directory/"sni-menu-failure.png", rectangle((0,0,W,H),x,y))
+        except (OSError, subprocess.SubprocessError):
+            pass
+        raise
+    finally:
+        bench.write_json(path, proof)
+
+
+PRESENTED_EDGE = re.compile(r"^classic-edge-presentation clock=monotonic enter_ns=(\d+) present_ns=(\d+)(?: |$)", re.M)
+
+
+def correlate_presentation(result, trace):
+    """Role must show the expected readback; use monotonic same-cycle feedback if unique."""
+    pairs = [(int(a), int(b)) for a, b in PRESENTED_EDGE.findall(trace)]
+    def attach(bounds, request, final):
+        if request is None or final is None:
+            return
+        fits = [(enter, present) for enter, present in pairs if request <= enter <= present <= final]
+        if len(fits) == 1:
+            bounds["wayland_enter_ns"], bounds["present_ns"] = fits[0]
+    cold = result.get("first_edge", {})
+    attach(cold, cold.get("request_ns"), cold.get("capture_end_ns"))
+    for event in result.get("events", []):
+        seen = event.get("bar", {})
+        attach(seen, event.get("edge_request_ns"), seen.get("capture_end_ns"))
+
+
 def trial(args, arm, n, cfg):
     destination = args.out / f"block-{n:03}" / arm
     destination.mkdir(parents=True)
     result = {"role": arm, "block": n, "events": []}
     def outputs_fixture(lab, fixture):
+        if args.sni_menu:
+            lab.env["GRIDLINES_DBUS_MENU_PID"] = str(lab.services["dbus"].pid)
+        else:
+            lab.env.pop("GRIDLINES_DBUS_MENU_PID", None)
         if not args.target_output:
             return
         obj = json.loads(fixture.read_text())
@@ -393,6 +514,15 @@ def trial(args, arm, n, cfg):
             result["sni"] = tray_action(lab, pointer, move, x, y, args.scale, region["bar"])
             hidden()
             bench.write_json(destination / "partial.json", result)
+        if args.sni_menu:
+            move(*edge)
+            observed(lab, region["bar"], start_in)
+            result["sni_menu"] = tray_menu_action(lab, pointer, move, x, y, args.scale, region["bar"])
+            hidden()
+            bench.write_json(destination / "partial.json", result)
+        if arm == "native":
+            correlate_presentation(result, (lab.directory / "daemon.log").read_text(errors="replace"))
+            bench.write_json(destination / "partial.json", result)
     return result
 
 
@@ -422,6 +552,13 @@ def summary(rows):
                                     ("first_key_glyph", "key_ns", "glyph")):
                 stat[key + "_ms"] = bench.numeric_summary(
                     (e[end]["capture_end_ns"] - e[start]) / 1e6 for e in events if start in e and end in e)
+            if lane == "START":
+                stat["edge_request_to_wayland_present_ms"] = bench.numeric_summary(
+                    (e["bar"]["present_ns"] - e["edge_request_ns"]) / 1e6 for e in events
+                    if "edge_request_ns" in e and "present_ns" in e.get("bar", {}))
+                stat["wayland_enter_to_wayland_present_ms"] = bench.numeric_summary(
+                    (e["bar"]["present_ns"] - e["bar"]["wayland_enter_ns"]) / 1e6 for e in events
+                    if "wayland_enter_ns" in e.get("bar", {}))
             for k in ("pss_kib_peak_sampled", "rss_kib_peak_sampled", "cpu_tree_cores"):
                 stat[k] = bench.numeric_summary(e.get("peak", {}).get(k) for e in events)
             summary[lane] = stat
@@ -435,18 +572,25 @@ def native_budget(rows, blocks, repeats):
     idle = [r.get("hidden", {}).get("pss_kib_median_sampled") for r in native]
     measured_idle = [v for v in idle if isinstance(v, (int, float)) and math.isfinite(v) and v >= 0]
     starts = [e for row in native for e in row.get("events", []) if e["lane"] == "START"]
-    latency = [(e["bar"]["capture_end_ns"] - e["edge_request_ns"]) / 1e6 for e in starts
-               if not e.get("miss") and "edge_request_ns" in e and "capture_end_ns" in e.get("bar", {})]
+    complete = [e for e in starts if not e.get("miss") and "edge_request_ns" in e
+                and "capture_end_ns" in e.get("bar", {})]
+    presented = [e for e in complete if "present_ns" in e["bar"]]
+    # Compare request-to-presentation when actual Wayland evidence is available.
+    # A missing callback never improves the number: use the later readback upper bound.
+    latency = [(e["bar"].get("present_ns", e["bar"]["capture_end_ns"]) - e["edge_request_ns"]) / 1e6
+               for e in complete]
     latency = [ms for ms in latency if math.isfinite(ms) and ms >= 0]
     ranks = bench.numeric_summary(latency)
     expected_edges = blocks * repeats
     return {
-        "source": "native whole-tree sampled smaps PSS and edge submission to first Classic frame readback (upper bound, includes dwell)",
+        "source": "native whole-tree sampled smaps PSS and edge submission including dwell to Wayland presentation when correlated, otherwise to independently matched readback upper bound",
         "hidden_pss_kib": {"samples": len(measured_idle), "expected": blocks,
                            "worst": max(measured_idle, default=None), "limit": 20 * 1024,
                            "pass": len(native) == len(measured_idle) == blocks
                                and all(v <= 20 * 1024 for v in measured_idle)},
         "edge_p95_ms": {**ranks, "expected": expected_edges, "limit_exclusive": 100,
+                        "with_wayland_presentation": len(presented),
+                        "with_readback_only": len(complete) - len(presented),
                         "pass": len(starts) == len(latency) == expected_edges
                             and ranks["p95"] is not None and ranks["p95"] < 100},
     }
@@ -485,6 +629,7 @@ def main():
     parser.add_argument("--key-at-ms", type=int, choices=(0, 8, 16, 33, 50, 67, 83))
     parser.add_argument("--reference-only", action="store_true")
     parser.add_argument("--enforce-visual", action="store_true")
+    parser.add_argument("--sni-menu", action="store_true", help="actual private SNI right-click and first DBusMenu leaf")
     parser.add_argument("--sni-action", action="store_true", help="untimed actual private SNI NewIcon/Activate/restore")
     parser.add_argument("--min-stable-coverage", type=float, default=.98)
     parser.add_argument("--min-stable-match", type=float, default=1.)

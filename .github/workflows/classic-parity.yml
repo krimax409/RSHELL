@@ -136,7 +136,10 @@ jobs:
           done
           if [[ "$FULL" == true && -n "$NATIVE_SHA" ]]; then
             python3 -B scripts/bench_classic_parity.py "${opts[@]}" --scale 1.0 --key-at-ms 33               --blocks 2 --repeats 4 --out .classic-parity/one-shot-input || fail=1
-            python3 -B scripts/bench_classic_parity.py "${opts[@]}" --scale 1.25 --outputs 2               --target-output 1 --blocks 2 --repeats 1 --out .classic-parity/two-outputs-secondary || fail=1
+            python3 -B scripts/bench_classic_parity.py "${opts[@]}" --scale 1.0 --sni-menu \
+              --blocks 1 --repeats 1 --out .classic-parity/sni-context-primary || fail=1
+            python3 -B scripts/bench_classic_parity.py "${opts[@]}" --scale 1.25 --outputs 2 --sni-menu \
+              --target-output 1 --blocks 2 --repeats 1 --out .classic-parity/two-outputs-secondary || fail=1
           fi
           exit "$fail"
       - name: Publish raw screenshots, timing records and visual scores

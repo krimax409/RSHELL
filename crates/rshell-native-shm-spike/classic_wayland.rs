@@ -3,6 +3,7 @@
 use crate::{
     Result,
     classic_bar_data::{BarAction, BarSettings, Clock},
+    classic_bar_popup_scene::{self, PopupMenu},
     classic_bar_scene::{self, BarFrame, BarHit, TrayCell},
     classic_endpoint::Endpoint,
     classic_geometry::{BAR_HEIGHT, Canvas, HOT_EDGE, MenuPlacement, Rect},
@@ -10,12 +11,15 @@ use crate::{
     classic_menu_model::{Action, ClassicMenu, Key},
     classic_menu_scene::{self, MenuHit, MenuStyle, ScrollState},
     classic_painter::{IconRequest, Painter},
+    classic_popup_model::{self, PopupAction, PopupModel},
+    classic_popup_transport::{AnchorRect, LogicalSize, Popup, PopupId},
     classic_power::{PowerChoice, PowerView, external_panel},
-    classic_tray::{ClassicTray, TrayTarget},
+    classic_task_popup::{TaskAction, TaskPopup},
+    classic_tray::{ClassicTray, TrayMenuReply, TrayRequest, TrayTarget},
     live_native::Command,
     monotonic_ns, read_keymap,
 };
-use rshell_tray_core::tray::{Status, TrayIcon};
+use rshell_tray_core::tray::{MenuNode, Status, TrayIcon};
 use std::{
     collections::{BTreeMap, HashSet},
     fs::File,
@@ -42,6 +46,7 @@ use wayland_protocols::wp::{
     presentation_time::client::{wp_presentation, wp_presentation_feedback},
     viewporter::client::{wp_viewport, wp_viewporter},
 };
+use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_wm_base};
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1 as shell, zwlr_layer_surface_v1 as layer,
 };
@@ -52,6 +57,8 @@ const HIDE: Duration = Duration::from_millis(450);
 const PEEK: Duration = Duration::from_millis(1600);
 const FOCUS_GRACE: Duration = Duration::from_millis(18);
 const CARET_BLINK: Duration = Duration::from_millis(530);
+const POPUP_PREPARE: Duration = Duration::from_millis(1400);
+const POPUP_LEAVE: Duration = Duration::from_millis(290);
 const MAX_OUTPUTS: usize = 8;
 const MAX_PIXEL_BYTES: usize = 128 * 1024 * 1024;
 const MAX_ICON_REQUESTS: usize = 48;
@@ -60,6 +67,7 @@ const MAX_ICON_REQUESTS: usize = 48;
 enum SurfaceId {
     Bar(u32),
     Menu(u64),
+    Popup(PopupId),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -67,6 +75,13 @@ enum DrawBuffer {
     Blank,
     Bar(u32),
     Panel(u64),
+    Popup(PopupId),
+}
+
+struct PresentationMark {
+    surface: SurfaceId,
+    // Timestamp at delivery of the actual wl_pointer.enter on the hidden bar.
+    edge_ns: Option<i128>,
 }
 
 #[derive(Default)]
@@ -135,6 +150,7 @@ struct Output {
     pending: u8,
     hits: Vec<(Rect, BarHit)>,
     tray_targets: Vec<Option<TrayTarget>>,
+    lab_edge_ns: Option<i128>,
 }
 struct Menu {
     generation: u64,
@@ -164,6 +180,75 @@ impl Menu {
         self.panel.destroy();
         self.layer.destroy();
     }
+}
+
+#[derive(Clone)]
+enum BarPopupAction {
+    Task(TaskAction),
+    Tray(PopupAction),
+}
+
+enum PopupView {
+    Tasks(TaskPopup),
+    Tray(PopupModel),
+    Context {
+        model: PopupModel,
+        request: TrayRequest,
+        root: Box<MenuNode>,
+        path: Vec<usize>,
+        hidden: bool,
+    },
+}
+impl PopupView {
+    fn size(&self) -> (u32, u32) {
+        match self {
+            Self::Tasks(m) => m.with_menu(classic_bar_popup_scene::preferred_size),
+            Self::Tray(m) | Self::Context { model: m, .. } => {
+                m.with_menu(classic_bar_popup_scene::preferred_size)
+            }
+        }
+    }
+
+    fn request(&self) -> Option<&TrayRequest> {
+        match self {
+            Self::Context { request, .. } => Some(request),
+            _ => None,
+        }
+    }
+
+    fn path(&self) -> Option<&[usize]> {
+        match self {
+            Self::Context { path, .. } => Some(path),
+            _ => None,
+        }
+    }
+}
+struct PopupRow {
+    index: usize,
+    rect: Rect,
+    primary: Option<BarPopupAction>,
+    secondary: Option<BarPopupAction>,
+}
+struct BarPopup {
+    id: PopupId,
+    output: u32,
+    anchor: Rect,
+    transport: Popup,
+    view: PopupView,
+    size: Option<LogicalSize>,
+    opened: bool,
+    dirty: bool,
+    pending_buffers: u8,
+    exit: Option<Instant>,
+    scroll: f32,
+    hover: Option<usize>,
+    hits: Vec<PopupRow>,
+}
+struct PendingPopup {
+    output: u32,
+    anchor: Rect,
+    request: TrayRequest,
+    expire: Instant,
 }
 
 enum IconWork {
@@ -284,6 +369,9 @@ struct Classic {
     fractions: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     presentation: Option<wp_presentation::WpPresentation>,
     presentation_clock: Option<u32>,
+    wm: Option<xdg_wm_base::XdgWmBase>,
+    popup: Option<BarPopup>,
+    pending_popup: Option<PendingPopup>,
     outputs: BTreeMap<u32, Output>,
     menu: Option<Menu>,
     generation: u64,
@@ -471,6 +559,7 @@ impl Classic {
                 pending: 0,
                 hits: Vec::new(),
                 tray_targets: Vec::new(),
+                lab_edge_ns: None,
             },
         );
     }
@@ -493,6 +582,7 @@ impl Classic {
         if self.menu.is_some() {
             return;
         }
+        self.close_popup();
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         // A START click already identifies the output. For hotkeys match the
@@ -554,7 +644,13 @@ impl Classic {
     }
 
     fn pointer_id(&self, surface: &wl_surface::WlSurface) -> Option<SurfaceId> {
-        if let Some((&id, _)) = self
+        if let Some(p) = self
+            .popup
+            .as_ref()
+            .filter(|p| &p.transport.surface == surface)
+        {
+            Some(SurfaceId::Popup(p.id))
+        } else if let Some((&id, _)) = self
             .outputs
             .iter()
             .find(|(_, o)| &o.layer.surface == surface)
@@ -576,6 +672,9 @@ impl Classic {
         }
         if let Some(m) = &mut self.menu {
             m.dirty = true;
+        }
+        if let Some(p) = &mut self.popup {
+            p.dirty = true;
         }
     }
 
@@ -622,18 +721,10 @@ impl Classic {
     fn click(&mut self, id: SurfaceId, x: f64, y: f64, qh: &QueueHandle<Self>) {
         match id {
             SurfaceId::Bar(i) => {
-                let hit = self.outputs.get(&i).and_then(|o| {
-                    if o.visibility.shown {
-                        o.hits
-                            .iter()
-                            .rev()
-                            .find(|(r, _)| r.contains(x, y))
-                            .map(|(_, h)| h.clone())
-                    } else {
-                        None
-                    }
-                });
-                match hit {
+                let hit = self.bar_hit(i, x, y);
+                self.close_popup();
+                let anchor = hit.as_ref().map(|(r, _)| *r);
+                match hit.map(|(_, hit)| hit) {
                     Some(BarHit::Start) => {
                         if self.lab {
                             println!("pointer-start t_ns={}", monotonic_ns());
@@ -654,14 +745,40 @@ impl Classic {
                         let _ = self.data.action(BarAction::NextLayout);
                     }
                     Some(BarHit::Tray(index)) => {
-                        let target = self
-                            .outputs
-                            .get(&i)
-                            .and_then(|o| o.tray_targets.get(index))
-                            .and_then(Option::as_ref);
-                        let coords = self.output_point(i, x, y);
-                        if let Some(target) = target {
-                            let _ = self.tray.activate(target, coords);
+                        if let (Some(anchor), Some(target)) = (
+                            anchor,
+                            self.outputs
+                                .get(&i)
+                                .and_then(|o| o.tray_targets.get(index))
+                                .and_then(Clone::clone),
+                        ) {
+                            self.tray_trigger(i, anchor, &target, false, (x, y));
+                        }
+                    }
+                    Some(BarHit::TrayDrawer(indices)) => {
+                        if let Some(anchor) = anchor
+                            && let Some(o) = self.outputs.get(&i)
+                        {
+                            let targets = indices
+                                .into_iter()
+                                .filter_map(|index| {
+                                    o.tray_targets.get(index).and_then(Clone::clone)
+                                })
+                                .collect::<Vec<_>>();
+                            if let Some(view) = classic_popup_model::drawer(&self.tray, &targets) {
+                                self.show_popup(i, anchor, PopupView::Tray(view), qh);
+                            }
+                        }
+                    }
+                    Some(BarHit::TasksDrawer(addresses)) => {
+                        if let Some(anchor) = anchor
+                            && let Some(view) = TaskPopup::drawer(
+                                &self.catalog,
+                                &self.data.snapshot().hypr,
+                                &addresses,
+                            )
+                        {
+                            self.show_popup(i, anchor, PopupView::Tasks(view), qh);
                         }
                     }
                     Some(BarHit::Notifications) if !self.lab => external_panel("notifications"),
@@ -670,6 +787,7 @@ impl Classic {
                     _ => {}
                 }
             }
+            SurfaceId::Popup(id) => self.popup_click(id, x, y, false),
             SurfaceId::Menu(g) => {
                 let Some(m) = self.menu.as_mut().filter(|m| m.generation == g) else {
                     return;
@@ -729,6 +847,372 @@ impl Classic {
                 self.action(action);
             }
         }
+    }
+
+    fn close_popup(&mut self) {
+        self.pending_popup = None;
+        self.tray.cancel_pending();
+        if let Some(p) = self.popup.take() {
+            if p.opened
+                && let Some(request) = p.view.request()
+            {
+                self.tray.menu_closed(request);
+            }
+            if self
+                .pointer_at
+                .is_some_and(|s| s.0 == SurfaceId::Popup(p.id))
+            {
+                self.pointer_at = None;
+                self.left_down = None;
+            }
+        }
+    }
+
+    fn show_popup(&mut self, output: u32, anchor: Rect, view: PopupView, qh: &QueueHandle<Self>) {
+        let Some(wm) = &self.wm else { return };
+        let Some(owner) = self.outputs.get(&output).filter(|o| o.visibility.shown) else {
+            return;
+        };
+        let (width, height) = view.size();
+        if self.popup.is_some() || self.menu.is_some() {
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let id = PopupId(self.generation);
+        // SNI preparation is asynchronous. Deliberately never reuse a stale
+        // pointer serial for a grab. This first native popup path is pointer-only.
+        let popup = Popup::create(
+            &self.compositor,
+            wm,
+            &owner.layer.role,
+            self.viewporter.as_ref(),
+            qh,
+            id,
+            AnchorRect {
+                x: anchor.x.floor() as i32,
+                y: anchor.y.floor() as i32,
+                width: anchor.w.ceil() as i32,
+                height: anchor.h.ceil() as i32,
+            },
+            LogicalSize {
+                width: width as i32,
+                height: height as i32,
+            },
+            None,
+        );
+        if let Ok(transport) = popup {
+            self.popup = Some(BarPopup {
+                id,
+                output,
+                anchor,
+                transport,
+                view,
+                size: None,
+                opened: false,
+                dirty: true,
+                pending_buffers: 0,
+                exit: Some(Instant::now() + POPUP_PREPARE),
+                scroll: 0.,
+                hover: None,
+                hits: Vec::new(),
+            });
+        }
+    }
+
+    fn tray_trigger(
+        &mut self,
+        output: u32,
+        anchor: Rect,
+        target: &TrayTarget,
+        context: bool,
+        at: (f64, f64),
+    ) {
+        self.close_popup();
+        let result = if context {
+            self.tray.request_menu(target)
+        } else {
+            self.tray
+                .activate(target, self.output_point(output, at.0, at.1))
+        };
+        if let Some(request) = result {
+            self.pending_popup = Some(PendingPopup {
+                output,
+                anchor,
+                request,
+                expire: Instant::now() + POPUP_PREPARE,
+            });
+        }
+    }
+
+    fn popup_reply(&mut self, reply: TrayMenuReply, qh: &QueueHandle<Self>) {
+        if self
+            .pending_popup
+            .as_ref()
+            .is_none_or(|p| p.request != reply.request)
+        {
+            return;
+        }
+        let Some(waiting) = self.pending_popup.take() else {
+            return;
+        };
+        if Instant::now() >= waiting.expire {
+            self.close_popup();
+            return;
+        }
+        let Some(root) = reply.root else { return };
+        let hidden = self
+            .tray
+            .entries()
+            .iter()
+            .find(|item| item.key == waiting.request.target.key())
+            .map(classic_popup_model::persisted_id)
+            .is_some_and(|id| self.settings.tray_hidden.iter().any(|entry| entry == id));
+        if let Some(model) =
+            classic_popup_model::context(&self.tray, &waiting.request, &root, &[], hidden)
+        {
+            self.show_popup(
+                waiting.output,
+                waiting.anchor,
+                PopupView::Context {
+                    model,
+                    request: waiting.request,
+                    root: Box::new(root),
+                    path: Vec::new(),
+                    hidden,
+                },
+                qh,
+            );
+        }
+        if self.popup.is_none() {
+            self.tray.cancel_pending();
+        }
+    }
+
+    fn popup_level(&mut self, path: Vec<usize>) {
+        let Some(p) = self.popup.as_mut() else { return };
+        let PopupView::Context {
+            model,
+            request,
+            root,
+            path: current,
+            hidden,
+        } = &mut p.view
+        else {
+            return;
+        };
+        if let Some(next) = classic_popup_model::context(&self.tray, request, root, &path, *hidden)
+        {
+            *model = next;
+            *current = path;
+            p.scroll = 0.;
+            p.hover = None;
+            p.hits.clear();
+            p.dirty = true;
+        }
+    }
+
+    fn popup_click(&mut self, id: PopupId, x: f64, y: f64, secondary: bool) {
+        let Some(p) = self.popup.as_ref().filter(|p| p.id == id) else {
+            return;
+        };
+        if y < 24.
+            && let Some(path) = p.view.path().filter(|path| !path.is_empty())
+        {
+            let parent = path[..path.len() - 1].to_vec();
+            self.popup_level(parent);
+            return;
+        }
+        let action = p
+            .hits
+            .iter()
+            .find(|row| row.rect.contains(x, y))
+            .and_then(|r| {
+                if secondary {
+                    r.secondary.as_ref()
+                } else {
+                    r.primary.as_ref()
+                }
+            })
+            .cloned();
+        match action {
+            Some(BarPopupAction::Tray(action))
+                if action.is_current(&self.tray, p.view.request()) =>
+            {
+                match action {
+                    PopupAction::Activate(ref target) | PopupAction::RequestMenu(ref target) => {
+                        let context = matches!(action, PopupAction::RequestMenu(_));
+                        let anchor = p.anchor;
+                        self.tray_trigger(
+                            p.output,
+                            anchor,
+                            target,
+                            context,
+                            (f64::from(anchor.mid_x()), f64::from(anchor.mid_y())),
+                        );
+                    }
+                    PopupAction::OpenSubmenu { path, .. } => self.popup_level(path),
+                    PopupAction::SniClick { request, id } => {
+                        self.tray.menu_clicked(&request, id);
+                        self.close_popup();
+                    }
+                    PopupAction::SetHidden { id, hidden, .. } => {
+                        // Trial changes remain in memory. Do not rewrite the live GPUI config.
+                        self.settings.tray_hidden.retain(|entry| entry != &id);
+                        if hidden {
+                            self.settings.tray_hidden.push(id);
+                        }
+                        self.close_popup();
+                        self.changed = true;
+                    }
+                }
+            }
+            Some(BarPopupAction::Task(action)) => {
+                self.close_popup();
+                match action {
+                    TaskAction::Focus(addr) => {
+                        let _ = self.data.action(BarAction::Focus(addr));
+                    }
+                    TaskAction::NewWindow(i) => self.action(Action::Launch(i)),
+                    TaskAction::Close(addr) => {
+                        let _ = self.data.action(BarAction::Close(addr));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn bar_hit(&self, id: u32, x: f64, y: f64) -> Option<(Rect, BarHit)> {
+        self.outputs
+            .get(&id)
+            .filter(|o| o.visibility.shown)?
+            .hits
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(x, y))
+            .cloned()
+    }
+
+    fn secondary_click(&mut self, at: SurfaceId, x: f64, y: f64, qh: &QueueHandle<Self>) {
+        if let SurfaceId::Popup(id) = at {
+            self.popup_click(id, x, y, true);
+            return;
+        }
+        let SurfaceId::Bar(id) = at else { return };
+        match self.bar_hit(id, x, y) {
+            Some((anchor, BarHit::Tray(index))) => {
+                if let Some(target) = self
+                    .outputs
+                    .get(&id)
+                    .and_then(|o| o.tray_targets.get(index))
+                    .and_then(Clone::clone)
+                {
+                    self.tray_trigger(id, anchor, &target, true, (x, y));
+                }
+            }
+            Some((anchor, BarHit::Task(address))) => {
+                self.close_popup();
+                if let Some(model) =
+                    TaskPopup::context(&self.catalog, &self.data.snapshot().hypr, &address)
+                {
+                    self.show_popup(id, anchor, PopupView::Tasks(model), qh);
+                }
+            }
+            _ => self.close_popup(),
+        }
+    }
+
+    fn draw_popup(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
+        let Some(p) = self
+            .popup
+            .as_mut()
+            .filter(|p| p.dirty && p.pending_buffers < 2)
+        else {
+            return Ok(());
+        };
+        let Some(size) = p.size else { return Ok(()) };
+        let out = self
+            .outputs
+            .get(&p.output)
+            .ok_or("popup parent output disappeared")?;
+        let integer = out.integer_scale;
+        let scale = scale_120(&out.layer, integer);
+        let w = size.width as u32;
+        let h = size.height as u32;
+        let bw = pixels(w, scale);
+        let bh = pixels(h, scale);
+        let mut frame = vec![0; rgba_size(bw, bh)?];
+        let mut canvas = Canvas::new(&mut frame, bw, bh, w as f32, h as f32)
+            .ok_or("invalid Classic popup canvas")?;
+        let bounds = Rect::new(0., 0., w as f32, h as f32);
+        fn paint<T: Clone>(
+            menu: &PopupMenu<'_, T>,
+            canvas: &mut Canvas<'_>,
+            painter: &mut Painter,
+            bounds: Rect,
+            scroll: &mut f32,
+            hover: Option<usize>,
+            wrap: impl Fn(T) -> BarPopupAction,
+        ) -> Vec<PopupRow> {
+            *scroll = classic_bar_popup_scene::clamp_scroll(menu, bounds, *scroll);
+            classic_bar_popup_scene::paint_popup(canvas, painter, bounds, menu, *scroll, hover)
+                .into_iter()
+                .map(|h| PopupRow {
+                    index: h.index,
+                    rect: h.rect,
+                    primary: h.primary.cloned().map(&wrap),
+                    secondary: h.secondary.cloned().map(&wrap),
+                })
+                .collect()
+        }
+        p.hits = match &p.view {
+            PopupView::Tasks(model) => model.with_menu(|menu| {
+                paint(
+                    menu,
+                    &mut canvas,
+                    &mut self.painter,
+                    bounds,
+                    &mut p.scroll,
+                    p.hover,
+                    BarPopupAction::Task,
+                )
+            }),
+            PopupView::Tray(model) | PopupView::Context { model, .. } => model.with_menu(|menu| {
+                paint(
+                    menu,
+                    &mut canvas,
+                    &mut self.painter,
+                    bounds,
+                    &mut p.scroll,
+                    p.hover,
+                    BarPopupAction::Tray,
+                )
+            }),
+        };
+        let buf = buffer(&self.shm, qh, bw, bh, Some(&frame), DrawBuffer::Popup(p.id))?;
+        if !p.opened
+            && let Some(request) = p.view.request()
+            && !self.tray.menu_opened(request)
+        {
+            buf.destroy();
+            self.close_popup();
+            return Ok(());
+        }
+        attach(
+            &p.transport.surface,
+            p.transport.viewport.as_ref(),
+            &buf,
+            (w, h),
+            (bw, bh),
+            integer,
+        );
+        if !p.opened {
+            p.opened = true;
+            p.exit = None;
+        }
+        p.pending_buffers += 1;
+        p.dirty = false;
+        Ok(())
     }
 
     fn bar_axis(&mut self, id: u32, x: f64, y: f64, value: f64, horizontal: bool) {
@@ -807,6 +1291,15 @@ impl Classic {
 
     fn update(&mut self, now: Instant) {
         if self
+            .popup
+            .as_ref()
+            .and_then(|p| p.exit)
+            .is_some_and(|at| at <= now)
+            || self.pending_popup.as_ref().is_some_and(|p| p.expire <= now)
+        {
+            self.close_popup();
+        }
+        if self
             .menu
             .as_ref()
             .and_then(|m| m.focus_loss)
@@ -834,12 +1327,22 @@ impl Classic {
             self.peek_until = None;
         }
         let held = self.menu.is_some() || self.peek_until.is_some();
+        let popup_held = self
+            .popup
+            .as_ref()
+            .map(|p| p.output)
+            .or_else(|| self.pending_popup.as_ref().map(|p| p.output));
         let wanted = self.outputs.values().any(|o| o.visibility.shown);
-        for o in self.outputs.values_mut() {
+        for (&id, o) in &mut self.outputs {
             let full = source
                 .output_info(&o.name)
                 .is_some_and(|out| source.hypr.active_fullscreen_on(out.monitor));
-            o.dirty |= o.visibility.settle(now, self.settings.autohide, full, held);
+            o.dirty |= o.visibility.settle(
+                now,
+                self.settings.autohide,
+                full,
+                held || popup_held == Some(id),
+            );
         }
         let shown = self.outputs.values().any(|o| o.visibility.shown);
         if shown {
@@ -870,6 +1373,8 @@ impl Classic {
             .chain(self.menu.as_ref().and_then(|m| m.focus_loss))
             .chain(self.menu.as_ref().and_then(|m| m.caret_due))
             .chain(self.repeat.map(|(_, at, _)| at))
+            .chain(self.popup.as_ref().and_then(|p| p.exit))
+            .chain(self.pending_popup.as_ref().map(|p| p.expire))
             .min()
     }
 
@@ -973,9 +1478,17 @@ impl Classic {
             o.layer.surface.set_input_region(Some(&region));
             region.destroy();
             if o.visibility.shown
+                && let Some(edge_ns) = o.lab_edge_ns.take()
                 && let Some(presentation) = &self.presentation
             {
-                presentation.feedback(&o.layer.surface, qh, SurfaceId::Bar(id));
+                presentation.feedback(
+                    &o.layer.surface,
+                    qh,
+                    PresentationMark {
+                        surface: SurfaceId::Bar(id),
+                        edge_ns: Some(edge_ns),
+                    },
+                );
             }
             attach(
                 &o.layer.surface,
@@ -1046,7 +1559,14 @@ impl Classic {
                 DrawBuffer::Panel(m.generation),
             )?;
             if let Some(presentation) = &self.presentation {
-                presentation.feedback(&m.panel, qh, SurfaceId::Menu(m.generation));
+                presentation.feedback(
+                    &m.panel,
+                    qh,
+                    PresentationMark {
+                        surface: SurfaceId::Menu(m.generation),
+                        edge_ns: None,
+                    },
+                );
             }
             attach(
                 &m.panel,
@@ -1081,7 +1601,7 @@ impl Classic {
                 );
             }
         }
-        Ok(())
+        self.draw_popup(qh)
     }
 }
 
@@ -1114,6 +1634,106 @@ impl Dispatch<wl_surface::WlSurface, ()> for Classic {
 delegate_noop!(Classic: ignore shell::ZwlrLayerShellV1);
 delegate_noop!(Classic: ignore wp_viewport::WpViewport);
 delegate_noop!(Classic: ignore wp_viewporter::WpViewporter);
+delegate_noop!(Classic: ignore xdg_positioner::XdgPositioner);
+
+impl Dispatch<wl_surface::WlSurface, PopupId> for Classic {
+    fn event(
+        _: &mut Self,
+        _: &wl_surface::WlSurface,
+        _: wl_surface::Event,
+        _: &PopupId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+impl Dispatch<wp_viewport::WpViewport, PopupId> for Classic {
+    fn event(
+        _: &mut Self,
+        _: &wp_viewport::WpViewport,
+        _: wp_viewport::Event,
+        _: &PopupId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Classic {
+    fn event(
+        _: &mut Self,
+        wm: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm.pong(serial);
+        }
+    }
+}
+impl Dispatch<xdg_popup::XdgPopup, PopupId> for Classic {
+    fn event(
+        st: &mut Self,
+        _: &xdg_popup::XdgPopup,
+        event: xdg_popup::Event,
+        id: &PopupId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(p) = st.popup.as_mut().filter(|p| p.id == *id) else {
+            return;
+        };
+        match event {
+            xdg_popup::Event::Configure {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if p.transport.on_popup_configure(x, y, width, height).is_err() {
+                    st.close_popup();
+                }
+            }
+            xdg_popup::Event::PopupDone => {
+                p.transport.on_done();
+                st.close_popup();
+            }
+            _ => {}
+        }
+    }
+}
+impl Dispatch<xdg_surface::XdgSurface, PopupId> for Classic {
+    fn event(
+        st: &mut Self,
+        _: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        id: &PopupId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(p) = st.popup.as_mut().filter(|p| p.id == *id) else {
+            return;
+        };
+        if let xdg_surface::Event::Configure { serial } = event {
+            match p.transport.on_surface_configure(serial) {
+                Ok(Some(_)) => {
+                    p.size = p
+                        .transport
+                        .prepare_viewport()
+                        .filter(|s| s.width <= 460 && s.height <= 720);
+                    if p.size.is_none() {
+                        st.close_popup();
+                    } else {
+                        p.dirty = true;
+                    }
+                }
+                Err(_) => st.close_popup(),
+                _ => {}
+            }
+        }
+    }
+}
 
 fn presentation_ns(hi: u32, lo: u32, nanos: u32) -> Option<u128> {
     (nanos < 1_000_000_000).then(|| {
@@ -1135,12 +1755,12 @@ impl Dispatch<wp_presentation::WpPresentation, ()> for Classic {
         }
     }
 }
-impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, SurfaceId> for Classic {
+impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, PresentationMark> for Classic {
     fn event(
         st: &mut Self,
         _: &wp_presentation_feedback::WpPresentationFeedback,
         event: wp_presentation_feedback::Event,
-        surface: &SurfaceId,
+        marker: &PresentationMark,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -1158,9 +1778,16 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, SurfaceId> for C
         } = event
             && let Some(ns) = presentation_ns(tv_sec_hi, tv_sec_lo, tv_nsec)
         {
-            println!(
-                "classic-presentation surface={surface:?} clock=monotonic ns={ns} flags={flags:?}"
-            );
+            if let Some(edge_ns) = marker.edge_ns {
+                println!(
+                    "classic-edge-presentation clock=monotonic enter_ns={edge_ns} present_ns={ns} flags={flags:?}"
+                );
+            } else {
+                println!(
+                    "classic-presentation surface={:?} clock=monotonic ns={ns} flags={flags:?}",
+                    marker.surface
+                );
+            }
         }
     }
 }
@@ -1186,6 +1813,11 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Classic {
                 }
             }
             wl_registry::Event::GlobalRemove { name } if st.outputs.contains_key(&name) => {
+                if st.popup.as_ref().is_some_and(|p| p.output == name)
+                    || st.pending_popup.as_ref().is_some_and(|p| p.output == name)
+                {
+                    st.close_popup();
+                }
                 if st.menu.as_ref().is_some_and(|m| m.output == Some(name)) {
                     st.close_menu();
                 }
@@ -1248,6 +1880,9 @@ impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, SurfaceId> for Classi
                     if let Some(o) = st.outputs.get_mut(&id) {
                         o.layer.preferred = Some(scale);
                         o.dirty = true;
+                        if let Some(p) = st.popup.as_mut().filter(|p| p.output == id) {
+                            p.dirty = true;
+                        }
                     }
                 }
                 SurfaceId::Menu(g) => {
@@ -1256,6 +1891,7 @@ impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, SurfaceId> for Classi
                         m.dirty = true;
                     }
                 }
+                SurfaceId::Popup(_) => {}
             }
         }
     }
@@ -1299,10 +1935,16 @@ impl Dispatch<layer::ZwlrLayerSurfaceV1, SurfaceId> for Classic {
                             }
                         }
                     }
+                    SurfaceId::Popup(_) => {}
                 }
             }
             layer::Event::Closed => match *id {
                 SurfaceId::Bar(i) => {
+                    if st.popup.as_ref().is_some_and(|p| p.output == i)
+                        || st.pending_popup.as_ref().is_some_and(|p| p.output == i)
+                    {
+                        st.close_popup();
+                    }
                     if let Some(o) = st.outputs.remove(&i) {
                         o.layer.destroy();
                         if o.proxy.version() >= 3 {
@@ -1336,6 +1978,11 @@ impl Dispatch<wl_buffer::WlBuffer, DrawBuffer> for Classic {
             DrawBuffer::Bar(i) => {
                 if let Some(o) = st.outputs.get_mut(&i) {
                     o.pending = o.pending.saturating_sub(1);
+                }
+            }
+            DrawBuffer::Popup(id) => {
+                if let Some(p) = st.popup.as_mut().filter(|p| p.id == id) {
+                    p.pending_buffers = p.pending_buffers.saturating_sub(1);
                 }
             }
             DrawBuffer::Panel(g) => {
@@ -1402,7 +2049,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
                     if let SurfaceId::Bar(i) = id {
                         st.last_bar = Some(i);
                         if let Some(o) = st.outputs.get_mut(&i) {
+                            if st.lab && !o.visibility.shown && !o.visibility.armed {
+                                o.lab_edge_ns = Some(monotonic_ns());
+                            }
                             o.visibility.enter(now);
+                        }
+                    }
+                    if let Some(p) = &mut st.popup {
+                        if id == SurfaceId::Popup(p.id) || id == SurfaceId::Bar(p.output) {
+                            p.exit = None;
                         }
                     }
                     st.mark_changed();
@@ -1413,7 +2068,19 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
                     if let SurfaceId::Bar(i) = id
                         && let Some(o) = st.outputs.get_mut(&i)
                     {
+                        o.lab_edge_ns = None;
                         o.visibility.leave(now);
+                    }
+                    if let Some(p) = &mut st.popup {
+                        if id == SurfaceId::Popup(p.id) || id == SurfaceId::Bar(p.output) {
+                            p.exit = Some(now + POPUP_LEAVE);
+                        }
+                    } else if st
+                        .pending_popup
+                        .as_ref()
+                        .is_some_and(|p| id == SurfaceId::Bar(p.output))
+                    {
+                        st.close_popup();
                     }
                     st.pointer_at = None;
                     st.left_down = None;
@@ -1434,6 +2101,19 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
                                 let index =
                                     |x, y| o.hits.iter().position(|(r, _)| r.contains(x, y));
                                 o.dirty |= index(old_x, old_y) != index(x, y);
+                            }
+                        }
+                        SurfaceId::Popup(id) => {
+                            if let Some(p) = st.popup.as_mut().filter(|p| p.id == id) {
+                                let index = p
+                                    .hits
+                                    .iter()
+                                    .find(|r| r.rect.contains(x, y))
+                                    .map(|r| r.index);
+                                if p.hover != index {
+                                    p.hover = index;
+                                    p.dirty = true;
+                                }
                             }
                         }
                         SurfaceId::Menu(g) => {
@@ -1470,6 +2150,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
                 }
             }
             wl_pointer::Event::Button {
+                button: 0x111,
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } => {
+                if let Some((id, x, y)) = st.pointer_at {
+                    st.secondary_click(id, x, y, qh);
+                }
+            }
+            wl_pointer::Event::Button {
                 button: 0x112,
                 state: WEnum::Value(wl_pointer::ButtonState::Pressed),
                 ..
@@ -1500,6 +2189,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
             } => match st.pointer_at {
                 Some((SurfaceId::Bar(id), x, y)) => {
                     st.bar_axis(id, x, y, value, axis == wl_pointer::Axis::HorizontalScroll)
+                }
+                Some((SurfaceId::Popup(id), _, _)) if axis == wl_pointer::Axis::VerticalScroll => {
+                    if let Some(p) = st.popup.as_mut().filter(|p| p.id == id) {
+                        p.scroll = (p.scroll + value as f32).max(0.);
+                        p.dirty = true;
+                    }
                 }
                 Some((SurfaceId::Menu(g), _, _)) if axis == wl_pointer::Axis::VerticalScroll => {
                     if let Some(m) = st
@@ -1743,6 +2438,9 @@ pub(crate) fn run(endpoint: Endpoint) -> Result<()> {
         fractions,
         presentation,
         presentation_clock: None,
+        wm: registry.bind(&qh, 1..=1, ()).ok(),
+        popup: None,
+        pending_popup: None,
         outputs: BTreeMap::new(),
         menu: None,
         generation: 0,
@@ -1798,14 +2496,31 @@ pub(crate) fn run(endpoint: Endpoint) -> Result<()> {
             }
         }
         if st.quitting {
+            st.close_popup();
             return Ok(());
         }
         if st.data.drain() {
+            if st
+                .popup
+                .as_ref()
+                .is_some_and(|p| matches!(p.view, PopupView::Tasks(_)))
+            {
+                st.close_popup();
+            }
             st.changed = true;
         }
         let tray = st.tray.drain()?;
         if tray.changed {
             st.changed = true;
+        }
+        if tray
+            .invalidated_open
+            .is_some_and(|r| st.popup.as_ref().and_then(|p| p.view.request()) == Some(&r))
+        {
+            st.close_popup();
+        }
+        if let Some(reply) = tray.menu {
+            st.popup_reply(reply, &qh);
         }
         if let Some(worker) = &mut st.icons
             && worker.drain(&mut st.painter, &mut st.catalog)

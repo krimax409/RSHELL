@@ -20,6 +20,7 @@ mod hypr;
 #[path = "../start-menu/src/ipc.rs"]
 mod ipc;
 mod classic_bar_data;
+mod classic_bar_popup_scene;
 mod classic_bar_scene;
 mod classic_endpoint;
 mod classic_geometry;
@@ -27,7 +28,10 @@ mod classic_icons;
 mod classic_menu_model;
 mod classic_menu_scene;
 mod classic_painter;
+mod classic_popup_model;
+mod classic_popup_transport;
 mod classic_power;
+mod classic_task_popup;
 mod classic_text;
 mod classic_tray;
 mod classic_wayland;
