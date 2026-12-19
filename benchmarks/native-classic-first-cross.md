@@ -122,3 +122,22 @@ native PSS p50 is **8.84 MiB** and the p95 actual enter-to-presentation is
 **82.02 ms** (n=20). This is a different EPYC 9V74 runner from the previous
 checkpoint; only the GPUI/native pairs within each run are official
 performance comparisons.
+
+The [complete aligned artifact](https://github.com/krimax409/RSHELL/actions/runs/50502276950/artifacts/17316356480)
+confirmed warmed PSS **159.22 → 8.84 MiB** at 100%, **157.30 → 9.78 MiB**
+at 125%, and **164.70 → 9.83 MiB** on the second 125% output. Its paired
+native actual frame p95s were **82.02, 82.77 and 82.65 ms** (n=20,20,2;
+0/42 samples used a readback fallback). The first 125% visible-bar pair
+improved to 91.68% stable RGB agreement. Native input, brief edge visits and
+all native SNI leaf clicks passed; the control missed one SNI first-leaf
+click in its primary popup lane. Neither that miss nor the still-red strict
+pixel gate has been removed from the report.
+
+The remaining text-density error has a renderer explanation: the pinned
+GPUI monochrome sprite shader adjusts grayscale coverages before blending.
+Applying its default curve **offline** to corresponding real PNG pixels at
+100% reduced absolute red-channel error by 97.3% in the placeholder crop,
+98.3% in the `telegram` crop, and 98.2% in the Notes label crop. These are
+not screenshots of the new renderer. The native palette implementation
+must earn its own captured RGB and latency results. Other residuals, e.g.
+small positions in the bar clock, cannot be fixed by a coverage curve.

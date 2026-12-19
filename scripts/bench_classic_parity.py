@@ -21,6 +21,7 @@ from ui_lab import is_socket, open_lab, pointer_command
 W, H = bench.SIZE
 PAPER = (236, 235, 230)
 GREEN = (8, 245, 130)
+LAUNCH_KEY = "Return"  # XKB keysym for the ordinary Enter key.
 # Same anchored logical regions in both arms. Never align to candidate content.
 BASE_REGIONS = {"bar": (0, 754, 1152, 46), "menu": (220, 8, 716, 700),
                 "menu-badge": (315, 37, 45, 28), "field": (310, 95, 190, 28),
@@ -594,6 +595,12 @@ def trial(args, arm, n, cfg):
             result["sni_menu"] = tray_menu_action(lab, pointer, move, x, y, args.scale, region["bar"])
             hidden()
             bench.write_json(destination / "partial.json", result)
+        # Do not let a cold hidden sample stand in for residency after fonts,
+        # launcher, application icons and real SNI state were touched.
+        result["warm_hidden"] = settled_hidden()
+        if arm == "native":
+            correlate_presentation(result, (lab.directory / "daemon.log").read_text(errors="replace"))
+        bench.write_json(destination / "partial.json", result)
         # One untimed real launcher action after timing and initial screenshots.
         # The approved fixture's only command is the literal harmless /bin/true.
         lab.run(*expand(cfg["toggle"], lab))
@@ -601,7 +608,7 @@ def trial(args, arm, n, cfg):
         bench_input.key(lab, text="telegram")
         observed(lab, region["field"], full_query)
         observed(lab, region["result"], green)
-        bench_input.key(lab, keys=["Enter"])
+        bench_input.key(lab, keys=[LAUNCH_KEY])
         observed(lab, region["menu-badge"], lambda px: not paper(px))
         if arm == "native":
             proof = lambda: "classic-launch app=sample-telegram " in (lab.directory / "daemon.log").read_text(errors="replace")
@@ -610,11 +617,6 @@ def trial(args, arm, n, cfg):
             proof = lambda: "sample-telegram" in json.loads(record.read_text()).get("recent", [])
         lab.wait("selected harmless launcher action", proof, timeout=2)
         result["launcher_action"] = {"app": "sample-telegram", "menu_closed": True}
-        # Do not let a cold hidden sample stand in for residency after fonts,
-        # launcher, application icons and real SNI state were touched.
-        result["warm_hidden"] = settled_hidden()
-        if arm == "native":
-            correlate_presentation(result, (lab.directory / "daemon.log").read_text(errors="replace"))
         bench.write_json(destination / "partial.json", result)
     return result
 

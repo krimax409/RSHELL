@@ -1,4 +1,5 @@
 """Pure parity observer fixtures; no compositor or socket binds."""
+import ctypes
 import importlib.util
 import inspect
 from pathlib import Path
@@ -8,7 +9,7 @@ import unittest
 import bench_github
 import ui_lab
 
-from bench_classic_parity import anchored, block_order, correlate_presentation, first_menu_leaf, masks, native_budget, native_output_view, summary, visual_score
+from bench_classic_parity import LAUNCH_KEY, anchored, block_order, correlate_presentation, first_menu_leaf, masks, native_budget, native_output_view, summary, visual_score
 
 
 class Parity(unittest.TestCase):
@@ -39,6 +40,16 @@ class Parity(unittest.TestCase):
             client.sendall(b"j/monitors")
             peer.answer_request(listener)
             self.assertEqual(client.recv(1024), b'[{"id": 0}]')
+
+    def test_launcher_uses_the_xkb_return_keysym(self):
+        try:
+            xkb = ctypes.CDLL("libxkbcommon.so.0")
+        except OSError:
+            self.skipTest("XKB runtime not installed")
+        lookup = xkb.xkb_keysym_from_name
+        lookup.argtypes = [ctypes.c_char_p, ctypes.c_uint]
+        lookup.restype = ctypes.c_uint
+        self.assertEqual(lookup(LAUNCH_KEY.encode("ascii"), 0), 0xff0d)
 
     def test_schedule(self):
         order = [a for n in (1, 2, 3, 4) for a in block_order(n)]
