@@ -166,6 +166,7 @@ pub struct Feed {
 /// A running capture stream. Dropping it asks the worker to stop.
 pub struct Live {
     stop: Arc<AtomicBool>,
+    worker: Option<std::thread::Thread>,
     latest: Arc<Latest>,
     wake: Option<mpsc::Receiver<()>>,
 }
@@ -178,6 +179,10 @@ impl Live {
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            // A token also covers cancellation just before the worker parks.
+            worker.unpark();
+        }
     }
 }
 
@@ -226,11 +231,10 @@ impl Capture {
         let stable_id = stable_id.to_string();
         let spawned = std::thread::Builder::new()
             .name("rshell-live-capture".into())
-            .spawn(move || live_worker(stable_id, max, fps, poll, worker_latest, wake, worker_stop));
-        if spawned.is_err() {
-            return None;
-        }
-        Some(Live { stop, latest, wake: Some(wake_rx) })
+            .spawn(move || live_worker(stable_id, max, fps, poll, worker_latest, wake, worker_stop))
+            .ok()?;
+        let worker = Some(spawned.thread().clone());
+        Some(Live { stop, worker, latest, wake: Some(wake_rx) })
     }
 }
 
@@ -798,11 +802,14 @@ fn publish_frame(
 
 fn pace(started: Instant, interval: Duration, stop: &AtomicBool) {
     let next = started + interval;
-    while Instant::now() < next {
-        if stop.load(Ordering::Acquire) {
+    while !stop.load(Ordering::Acquire) {
+        let remaining = next.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             break;
         }
-        std::thread::sleep(Duration::from_millis(2));
+        // Park until the frame is due instead of polling the stop flag every 2 ms.
+        // On cancellation Live::stop unparks this worker immediately.
+        std::thread::park_timeout(remaining);
     }
 }
 /// Scales a captured frame into `max` and returns straight-alpha BGRA. `format` is the
@@ -853,6 +860,26 @@ fn thumbnail_with_filter(
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn live_pacing_can_cancel_without_waiting_for_frame_deadline() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let state = stop.clone();
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (exited, exited_rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            entered.send(()).unwrap();
+            pace(Instant::now(), Duration::from_secs(30), &state);
+            exited.send(()).unwrap();
+        });
+        let mut live = Live {
+            stop, worker: Some(thread.thread().clone()), latest: Arc::new(Latest::default()), wake: None,
+        };
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        live.stop();
+        exited_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        thread.join().unwrap();
+    }
 
     #[test]
     fn checked_buffer_size_accepts_4k_and_boundary() {
