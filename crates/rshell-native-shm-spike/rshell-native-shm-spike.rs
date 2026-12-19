@@ -19,6 +19,7 @@ mod hypr;
 #[allow(dead_code)]
 #[path = "../start-menu/src/ipc.rs"]
 mod ipc;
+mod classic_alpha;
 mod classic_bar_data;
 mod classic_bar_popup_scene;
 mod classic_bar_scene;

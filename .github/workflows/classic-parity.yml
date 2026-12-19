@@ -162,10 +162,27 @@ jobs:
           printf 'target\tseconds\tcache_hit\n' > .classic-parity/release-build.tsv
           (
             cd "$gpui_src"
-            cargo clean --locked --release --target-dir "$target" -p start-menu
+            # The cache contains release dependencies only, and Cargo's
+            # target-root CACHEDIR.TAG is not in that subtree. Validate pruned
+            # products instead of asking Cargo to clean an unmarked cache.
+            shopt -s nullglob
+            stale=("$target/release/.fingerprint/"start-menu-*
+                   "$target/release/deps/"start_menu-*
+                   "$target/release/examples/"vpointer-*
+                   "$target/release/examples/"vkeyboard-*
+                   "$target/release/examples/"gridlines_tray-*)
             for app in start-menu examples/vpointer examples/vkeyboard examples/gridlines_tray; do
-              test ! -e "$target/release/$app"
+              if [[ -e "$target/release/$app" || -L "$target/release/$app" ]]; then
+                stale+=("$target/release/$app")
+              fi
             done
+            if (( ${#stale[@]} )); then
+              [[ -d "$target" && ! -L "$target" ]]
+              quarantine="$(mktemp -d "$RUNNER_TEMP/classic-unusable-gpui.XXXXXX")"
+              mv -- "$target" "$quarantine/target"
+              echo "Restored cache held app/fixture output; building with an empty target."
+              CACHE_HIT=false
+            fi
             /usr/bin/time -ao "$GITHUB_WORKSPACE/.classic-parity/release-build.tsv" \
               -f "gpui+helpers\t%e\t${CACHE_HIT:-false}" \
               cargo build --locked --release --target-dir "$target" -p start-menu --bin start-menu \
@@ -187,9 +204,19 @@ jobs:
           manifest="$src/crates/rshell-native-shm-spike/Cargo.toml"
           (
             cd "$src"
-            cargo clean --locked --release --target-dir "$target" --manifest-path "$manifest" \
-              -p rshell-native-shm-spike
-            test ! -e "$target/release/rshell-native-shm-spike"
+            shopt -s nullglob
+            stale=("$target/release/.fingerprint/"rshell-native-shm-spike-*
+                   "$target/release/deps/"rshell_native_shm_spike-*)
+            if [[ -e "$target/release/rshell-native-shm-spike" || -L "$target/release/rshell-native-shm-spike" ]]; then
+              stale+=("$target/release/rshell-native-shm-spike")
+            fi
+            if (( ${#stale[@]} )); then
+              [[ -d "$target" && ! -L "$target" ]]
+              quarantine="$(mktemp -d "$RUNNER_TEMP/classic-unusable-native.XXXXXX")"
+              mv -- "$target" "$quarantine/target"
+              echo "Restored cache held app output; building with an empty target."
+              CACHE_HIT=false
+            fi
             /usr/bin/time -ao "$GITHUB_WORKSPACE/.classic-parity/release-build.tsv" \
               -f "native\t%e\t${CACHE_HIT:-false}" \
               cargo build --locked --release --target-dir "$target" --manifest-path "$manifest" \

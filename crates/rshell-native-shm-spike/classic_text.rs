@@ -1,4 +1,5 @@
 //! CPU text for Classic; all public coordinates and sizes are device pixels.
+use crate::classic_alpha::Palette;
 use cosmic_text::{
     Attrs, AttrsList, CacheKey, Ellipsize, Family, FontSystem, Hinting, LayoutLine, ShapeBuffer,
     ShapeLine, Shaping, SwashCache, SwashContent, SwashImage, Wrap, fontdb,
@@ -104,6 +105,7 @@ pub struct ClassicText {
     fifo: VecDeque<CacheKey>,
     fallback_paths: Vec<PathBuf>,
     stats: CacheStats,
+    opacity: Palette,
 }
 
 impl Default for ClassicText {
@@ -127,6 +129,7 @@ impl ClassicText {
             fifo: VecDeque::new(),
             fallback_paths: Vec::new(),
             stats: CacheStats::default(),
+            opacity: Palette::default(),
         }
     }
 
@@ -193,6 +196,8 @@ impl ClassicText {
             return metrics;
         }
         if let Some(line) = layout {
+            let [r, g, b, _] = style.rgba;
+            let opacity = self.opacity.for_rgb([r, g, b]);
             for glyph in line.glyphs {
                 let physical = glyph.physical((x_px, baseline_px), 1.0);
                 let key = physical.cache_key;
@@ -204,7 +209,7 @@ impl ClassicText {
                     let bytes = image.as_ref().map_or(0, |img| img.data.capacity());
                     if bytes > LIMIT_BYTES {
                         if let Some(image) = image.as_ref() {
-                            canvas.paint(clip, physical.x, physical.y, style.rgba, image);
+                            canvas.paint(clip, physical.x, physical.y, style.rgba, opacity, image);
                         }
                         continue;
                     }
@@ -222,7 +227,7 @@ impl ClassicText {
                     self.stats.entries = self.images.len();
                 }
                 if let Some(Some(image)) = self.images.get(&key) {
-                    canvas.paint(clip, physical.x, physical.y, style.rgba, image);
+                    canvas.paint(clip, physical.x, physical.y, style.rgba, opacity, image);
                 }
             }
         }
@@ -297,7 +302,15 @@ impl Canvas<'_> {
                 .is_some_and(|n| n <= self.bytes.len())
     }
 
-    fn paint(&mut self, clip: Clip, x: i32, baseline: i32, rgba: [u8; 4], image: &SwashImage) {
+    fn paint(
+        &mut self,
+        clip: Clip,
+        x: i32,
+        baseline: i32,
+        rgba: [u8; 4],
+        opacity: &[u8; 256],
+        image: &SwashImage,
+    ) {
         let w = image.placement.width as usize;
         let h = image.placement.height as usize;
         let left = i64::from(x) + i64::from(image.placement.left);
@@ -321,7 +334,12 @@ impl Canvas<'_> {
                         let Some(coverage) = image.data.get(index) else {
                             continue;
                         };
-                        [rgba[0], rgba[1], rgba[2], mul(*coverage, rgba[3])]
+                        [
+                            rgba[0],
+                            rgba[1],
+                            rgba[2],
+                            mul(opacity[usize::from(*coverage)], rgba[3]),
+                        ]
                     }
                     SwashContent::Color => {
                         let Some(color) = image.data.get(index * 4..index * 4 + 4) else {
