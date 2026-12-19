@@ -84,6 +84,7 @@ jobs:
           helpers="$release/examples"
           options=(--resident-qa-only --stock-app "$release/start-menu" --improved-app "$release/start-menu"
                    --improved-env RSHELL_HIDDEN_BAR_MODE=hybrid --improved-env RSHELL_HIDDEN_BAR_TRACE=1
+                   --improved-env RSHELL_EXPERIMENT_PREPARED_LAUNCHER=1
                    --require-prepared --fail-improved-miss --pointer "$helpers/vpointer"
                    --keyboard "$helpers/vkeyboard" --tray "$helpers/gridlines_tray")
           failed=0

@@ -199,13 +199,14 @@ impl VisibilityState {
 
 const PREPARED_MENU_TTL: Duration = Duration::from_millis(360);
 
-/// Explicit research opt-in. The normal launcher and non-autohide bars never
-/// create a speculative window.
-pub(crate) fn hybrid_hidden_bar() -> bool {
+/// Research-only second opt-in. The resident hybrid keeps the standard
+/// launcher timing; enabling speculative preparation is a separate choice.
+pub(crate) fn experimental_prepared_launcher() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         cfg!(target_os = "linux")
             && std::env::var("RSHELL_HIDDEN_BAR_MODE").as_deref() == Ok("hybrid")
+            && std::env::var("RSHELL_EXPERIMENT_PREPARED_LAUNCHER").as_deref() == Ok("1")
             && std::env::var_os("WAYLAND_DISPLAY").is_some()
     })
 }
@@ -410,7 +411,7 @@ pub(crate) fn cancel_prepared_menu(shell: &Entity<Shell>, display: DisplayId, cx
 }
 
 pub(crate) fn prepare_menu(shell: &Entity<Shell>, display: DisplayId, cx: &mut App) {
-    if !hybrid_hidden_bar() || !cx.displays().iter().any(|d| d.id() == display) {
+    if !experimental_prepared_launcher() || !cx.displays().iter().any(|d| d.id() == display) {
         return;
     }
     let Some((ticket, old)) = shell.update(cx, |s, _| {

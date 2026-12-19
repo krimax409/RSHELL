@@ -1453,7 +1453,7 @@ impl BarView {
         self.hovered = hovered;
         self.hover_gen += 1;
         let generation = self.hover_gen;
-        if ui::hybrid_hidden_bar() && self.model.read(cx).config.autohide {
+        if ui::experimental_prepared_launcher() && self.model.read(cx).config.autohide {
             if hovered {
                 if !self.shown {
                     self.prepare_menu_on_edge(generation, cx);
@@ -1627,7 +1627,7 @@ impl BarView {
     fn start_button(&self, menu_open: bool, cx: &mut Context<Self>) -> AnyElement {
         let model = self.model.read(cx);
         let shell = model.shell.clone();
-        let display = (ui::hybrid_hidden_bar() && model.config.autohide).then_some(self.display_id);
+        let display = (ui::experimental_prepared_launcher() && model.config.autohide).then_some(self.display_id);
         div()
             .id("start")
             .relative()

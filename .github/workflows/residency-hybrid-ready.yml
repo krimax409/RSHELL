@@ -90,6 +90,7 @@ jobs:
                    --v1-worker "$RUNNER_TEMP/rshell-target-v1/release/start-menu"
                    --improved-app "$RUNNER_TEMP/rshell-target-new/release/start-menu"
                    --improved-env RSHELL_HIDDEN_BAR_MODE=hybrid --improved-env RSHELL_HIDDEN_BAR_TRACE=1
+                   --improved-env RSHELL_EXPERIMENT_PREPARED_LAUNCHER=1
                    --require-prepared --fail-improved-miss
                    --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --tray "$helpers/gridlines_tray")
           failed=0
@@ -123,6 +124,7 @@ jobs:
                  --v1-worker "$RUNNER_TEMP/rshell-target-v1/release/start-menu"
                  --improved-app "$RUNNER_TEMP/rshell-target-new/release/start-menu"
                  --improved-env RSHELL_HIDDEN_BAR_MODE=hybrid --improved-env RSHELL_HIDDEN_BAR_TRACE=1
+                   --improved-env RSHELL_EXPERIMENT_PREPARED_LAUNCHER=1
                  --require-prepared --fail-improved-miss --pointer "$helpers/vpointer"
                  --keyboard "$helpers/vkeyboard" --tray "$helpers/gridlines_tray")
           failed=0
@@ -151,6 +153,7 @@ jobs:
                    --v1-worker "$RUNNER_TEMP/rshell-target-v1/release/start-menu"
                    --improved-app "$RUNNER_TEMP/rshell-target-new/release/start-menu"
                    --improved-env RSHELL_HIDDEN_BAR_MODE=hybrid --improved-env RSHELL_HIDDEN_BAR_TRACE=1
+                   --improved-env RSHELL_EXPERIMENT_PREPARED_LAUNCHER=1
                    --require-prepared --fail-improved-miss
                    --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --tray "$helpers/gridlines_tray")
           profiles=(1:1:0 1:1.25:0 2:1:0 2:1:1 2:1.25:0 2:1.25:1)
@@ -176,6 +179,7 @@ jobs:
                    --v1-worker "$RUNNER_TEMP/rshell-target-v1/release/start-menu"
                    --improved-app "$RUNNER_TEMP/rshell-target-new/release/start-menu"
                    --improved-env RSHELL_HIDDEN_BAR_MODE=hybrid --improved-env RSHELL_HIDDEN_BAR_TRACE=1
+                   --improved-env RSHELL_EXPERIMENT_PREPARED_LAUNCHER=1
                    --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --tray "$helpers/gridlines_tray")
           failed=0
           for cell in 1:1:0 2:1.25:0 2:1.25:1; do
