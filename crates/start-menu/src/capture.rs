@@ -148,6 +148,20 @@ impl Latest {
         self.version.fetch_add(1, Ordering::Release);
     }
 
+    fn publish_if_changed(&self, frame: Thumbnail) -> bool {
+        let mut current = self.frame.lock().unwrap();
+        if current.as_ref().is_some_and(|prior| {
+            prior.width == frame.width && prior.height == frame.height && prior.bgra == frame.bgra
+        }) {
+            return false;
+        }
+        *current = Some(frame);
+        drop(current);
+        *self.error.lock().unwrap() = None;
+        self.version.fetch_add(1, Ordering::Release);
+        true
+    }
+
     pub fn error(&self) -> Option<String> {
         self.error.lock().unwrap().clone()
     }
@@ -582,6 +596,7 @@ impl Ctx {
         buffer: &FrameBuffer,
         stop: Option<&AtomicBool>,
         timeout: Option<Duration>,
+        refresh_all: bool,
     ) -> Result<(), String> {
         if self.state.stopped {
             return Err("capture session stopped".into());
@@ -596,7 +611,9 @@ impl Ctx {
         let qh = self.queue.handle();
         let frame = session.session.create_frame(&qh, ());
         frame.attach_buffer(&buffer.buffer);
-        frame.damage_buffer(0, 0, width_i32, height_i32);
+        if refresh_all {
+            frame.damage_buffer(0, 0, width_i32, height_i32);
+        }
         frame.capture();
         if let Err(err) = self.conn.flush() {
             frame.destroy();
@@ -650,7 +667,7 @@ impl Ctx {
                 return Err(err);
             }
         };
-        if let Err(err) = self.capture_frame(&session, &buffer, None, Some(FRAME_TIMEOUT)) {
+        if let Err(err) = self.capture_frame(&session, &buffer, None, Some(FRAME_TIMEOUT), true) {
             drop(buffer);
             session.destroy();
             return Err(err);
@@ -774,7 +791,10 @@ fn stream_frames(
         let mut timeout = Some(FRAME_TIMEOUT);
         while !stop.load(Ordering::Acquire) {
             let started = Instant::now();
-            ctx.capture_frame(&session, &buffer, Some(stop), timeout)?;
+            // The one native buffer is never written by the client. After
+            // its first full capture, the compositor's own damage suffices.
+            let refresh_all = !wait_for_damage || timeout.is_some();
+            ctx.capture_frame(&session, &buffer, Some(stop), timeout, refresh_all)?;
             let captured = if wait_for_damage { Instant::now() } else { started };
             let thumbnail = thumbnail_from_bgra(
                 session.width,
@@ -785,8 +805,14 @@ fn stream_frames(
             )
             .ok_or("cannot scale captured frame")?;
             if !stop.load(Ordering::Acquire) {
-                latest.publish(thumbnail);
-                wake();
+                if wait_for_damage {
+                    if latest.publish_if_changed(thumbnail) {
+                        wake();
+                    }
+                } else {
+                    latest.publish(thumbnail);
+                    wake();
+                }
             }
             if fps == 0 {
                 break;
@@ -838,7 +864,7 @@ fn poll_frames(
         while !stop.load(Ordering::Acquire) {
             let started = Instant::now();
             let session = ctx.open(&handle)?;
-            let frame = ctx.capture_frame(&session, &buffer, Some(stop), Some(FRAME_TIMEOUT));
+            let frame = ctx.capture_frame(&session, &buffer, Some(stop), Some(FRAME_TIMEOUT), true);
             let scaled = frame.and_then(|()| {
                 publish_frame(session.width, session.height, &buffer, max, latest, wake)
             });
@@ -953,6 +979,18 @@ mod tests {
 
     use super::*;
 
+
+    #[test]
+    fn native_identical_thumbnail_does_not_schedule_a_frame() {
+        let latest = Latest::default();
+        let frame = |value| Thumbnail { width: 1, height: 1, bgra: Arc::new(vec![value, 4, 8, 255]) };
+        assert!(latest.publish_if_changed(frame(2)));
+        assert!(!latest.publish_if_changed(frame(2)));
+        assert_eq!(latest.version(), 1);
+        assert!(latest.publish_if_changed(frame(3)));
+        assert_eq!(latest.version(), 2);
+        assert_eq!(latest.snapshot().unwrap().bgra[0], 3);
+    }
 
     #[test]
     fn checked_buffer_size_accepts_4k_and_boundary() {

@@ -97,6 +97,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .nth(1)
             .ok_or("usage: live-preview-target CONTROL_FILE")?,
     );
+    let change_only = match env::args_os().nth(2) {
+        None => false,
+        Some(flag) if flag == "--damage-on-change" => true,
+        Some(_) => return Err("expected --damage-on-change or no mode argument".into()),
+    };
+    if change_only {
+        eprintln!("live-preview-target: damage-on-change");
+    }
     let runtime = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("missing XDG_RUNTIME_DIR")?);
     let shm_path = runtime.join(format!("rshell-preview-target-{}.shm", std::process::id()));
     let mut file = OpenOptions::new()
@@ -163,9 +171,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
             };
-            // Sway waits for source damage between captures. Keep a little
-            // corner animating so the capture timeout cannot race a static
-            // fixture while the runner waits to observe the hover dwell.
+            // Preserve the animated fixture for older GPUI captures. Native
+            // tests also need a genuinely unchanged Wayland surface, with no
+            // buffer attach, damage, or commit until the next test color.
+            if change_only && last == Some(color) {
+                thread::sleep(Duration::from_millis(30));
+                continue;
+            }
             pulse ^= 1;
             surface.attach(Some(&buffers[color * 2 + pulse]), 0, 0);
             let (w, h) = if last != Some(color) {

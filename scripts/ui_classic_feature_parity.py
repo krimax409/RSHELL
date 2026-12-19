@@ -168,12 +168,16 @@ def preview(lab, group, daemon, source, move, *, one_shot=False):
     commit_png(lab, "preview-color-a", first)
     ident, control = source["window"]
     static_live = None
+    if "damage-on-change" not in (lab.directory / "preview-target.log").read_text():
+        raise RuntimeError("preview test source must support a genuinely still Wayland surface")
     if not one_shot:
-        # The compositor may intentionally withhold further frames while a
-        # source is unchanged. Go beyond the old 260 ms deadline before B.
+        # No client-side corner animation: wait beyond the former deadline.
+        receipts = log.read_text().count("classic-preview-frame")
         static_live = pulse_sample(group, daemon, seconds=.85)
         if not colors(bench.frame_at(lab, region)[2], A):
             raise RuntimeError("live preview disappeared while the source was unchanged")
+        if log.read_text().count("classic-preview-frame") != receipts:
+            raise RuntimeError("live preview repainted an unchanged thumbnail")
     control.write_text("B\n")
     if one_shot:
         read = log.read_text()
@@ -191,10 +195,26 @@ def preview(lab, group, daemon, source, move, *, one_shot=False):
                 "first_color_ms": (first[0]["capture_end_ns"]-started)/1e6}
     second = observed(lab, region, lambda rows: colors(rows, B))
     commit_png(lab, "preview-color-b", second)
+    placement = re.compile(r"classic-preview-placement x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)")
+    px, py, pw, ph = map(int, placement.findall(log.read_text())[-1])
+    # The compositor's configured popup gives a precise crop well inside the
+    # image, not the title, letterbox, original source, or surrounding desktop.
+    spot = rectangle((px + pw//2 - 16, H-40 + py + 26 + (ph-26)//2 - 16, 32, 32))
+    def solid(rows, color):
+        return rgb_count(rows, color) >= .9 * sum(map(len, rows))
+    paced = []
+    for tag, color in (("A", A), ("B", B), ("A", A), ("B", B)):
+        t = bench.monotonic()
+        control.write_text(tag + "\n")
+        frame = observed(lab, spot, lambda pixels: solid(pixels, color))
+        paced.append({"color": tag, "source_request_ns": t, **frame[0]})
     done = threading.Event()
     changes = []
     def animate():
-        while not done.wait(.05):
+        # Avoid locking an alternating source to observer readback or a 60 Hz
+        # compositor cadence: intervals retain ~20 updates/s but vary phase.
+        jitter = (.041, .058, .047, .067, .038, .054, .049)
+        while not done.wait(jitter[len(changes) % len(jitter)]):
             color = "A" if len(changes) % 2 == 0 else "B"
             tmp = control.with_suffix(".tmp")
             tmp.write_text(color + "\n")
@@ -209,18 +229,22 @@ def preview(lab, group, daemon, source, move, *, one_shot=False):
     try:
         until = time.monotonic() + 3
         while time.monotonic() < until:
-            _, timestamp, pixels = bench.frame_at(lab, region)
+            _, timestamp, pixels = bench.frame_at(lab, spot)
             for color in (A, B):
-                if colors(pixels, color) and (not frame_colors or frame_colors[-1][1] != color):
+                if solid(pixels, color) and (not frame_colors or frame_colors[-1][1] != color):
                     frame_colors.append((timestamp, color))
     finally:
         done.set()
         driver.join()
         b = sampler.sample()
         sampler.close()
-    if len(frame_colors) < 3:
-        raise RuntimeError("not enough observed changes while the captured source animated")
     active = bench.phase_metrics(a, b, sampler.raw)
+    bench.write_json(lab.directory / "preview-stress.log", {
+        "region": spot, "phase": active, "source_update_ns": changes,
+        "rendered_color_observations": frame_colors, "paced_proof": paced,
+    })
+    if len(changes) < 15 or len(frame_colors) < 4:
+        raise RuntimeError(f"not enough observed changes during stress: source={len(changes)}, pixels={len(frame_colors)}")
     if not (node := target_node(lab)) or not node.get("focused"):
         raise RuntimeError("hover preview stole Wayland keyboard focus from the source")
     move(W-4, H-20)
@@ -274,6 +298,7 @@ def preview(lab, group, daemon, source, move, *, one_shot=False):
     return {"identifier": ident, "source_rect": source["rect"], "target_loss": True,
             "card_focus_and_close_request": True, "short_hover_no_capture": True, "first_color_ms": (first[0]["capture_end_ns"]-started)/1e6,
             "source_update_ns": changes, "rendered_color_observations": frame_colors,
+            "paced_proof": paced, "readback_region": spot,
             "before": before, "static_live": static_live, "active": active, "after": after, "hidden_after": hidden_after}
 
 
@@ -282,7 +307,7 @@ def run(args, cfg, case, scale):
     source = {}
     def prepare(lab, mock):
         if case in ("preview", "preview-static"):
-            source["window"] = prepare_source(lab, mock, args.preview_target)
+            source["window"] = prepare_source(lab, mock, args.preview_target, "--damage-on-change")
             source["rect"] = json.loads(mock.read_text())["clients"][0]["size"]
         if case == "tray":
             lab.env["GRIDLINES_DBUS_MENU_PID"] = str(lab.services["dbus"].pid)

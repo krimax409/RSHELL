@@ -32,7 +32,7 @@ def target_node(lab):
     return None
 
 
-def prepare_source(lab, mock, fixture):
+def prepare_source(lab, mock, fixture, *fixture_args):
     registry = lab.run("wayland-info", capture_output=True, text=True).stdout
     (lab.directory / "wayland-registry.log").write_text(registry)
     missing = [name for name in PROTOCOLS if name not in registry]
@@ -40,7 +40,7 @@ def prepare_source(lab, mock, fixture):
         raise RuntimeError(f"compositor lacks per-window capture: {missing}")
     control = lab.directory / "target-color"
     control.write_text("A\n")
-    lab.spawn("preview-target", fixture, control)
+    lab.spawn("preview-target", fixture, control, *fixture_args)
     lab.wait("xdg-toplevel with a foreign-toplevel identifier", lambda: target_node(lab))
     lab.run("swaymsg", f'[app_id="{TARGET}"] floating enable, border none, move position 40 px 40 px',
             capture_output=True, text=True)
