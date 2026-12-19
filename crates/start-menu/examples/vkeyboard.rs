@@ -174,6 +174,12 @@ fn read_request(stream: &UnixStream) -> Result<Vec<xkb::Keysym>, Box<dyn Error>>
 
 fn main() -> Result<(), Box<dyn Error>> {
     let target = PathBuf::from(env::args_os().nth(1).ok_or("usage: vkeyboard SOCKET")?);
+    let mut args = env::args_os().skip(2);
+    let preloaded = match (args.next(), args.next()) {
+        (None, None) => false,
+        (Some(flag), None) if flag == "--preload-ascii" => true,
+        _ => return Err("usage: vkeyboard SOCKET [--preload-ascii]".into()),
+    };
     let display = private_display()?;
     if target.parent() != display.parent().and_then(Path::parent)
         || target.file_name() != Some(OsStr::new("keyboard.sock"))
@@ -187,7 +193,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     let manager: zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1 =
         globals.bind(&qh, 1..=1, ())?;
     let keyboard = manager.create_virtual_keyboard(&seat, &qh, ());
-    upload(&keyboard, &[xkb::utf32_to_keysym(' '.into())])?;
+    // A fixed map avoids keymap announcements/server roundtrips in timed input.
+    // F8 is needed by the independent focus fixture; Escape resets the menu.
+    let fixed = preloaded.then(|| {
+        (' '..='~')
+            .map(|c| xkb::utf32_to_keysym(c.into()))
+            .chain(["Escape", "F8", "F10"].map(|name| xkb::keysym_from_name(name, 0)))
+            .collect::<Vec<_>>()
+    });
+    let initial = [xkb::utf32_to_keysym(' '.into())];
+    upload(&keyboard, fixed.as_deref().unwrap_or(&initial))?;
     queue.roundtrip(&mut State)?;
 
     let requests = UnixListener::bind(target)?;
@@ -204,14 +219,31 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         };
         if !keys.is_empty() {
-            upload(&keyboard, &keys)?;
-            queue.roundtrip(&mut State)?;
-            for i in 0..keys.len() as u32 {
+            let indices = if let Some(map) = &fixed {
+                let Some(indices) = keys
+                    .iter()
+                    .map(|key| map.iter().position(|k| k == key))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    writeln!(stream, "key is not in the preloaded ASCII map")?;
+                    continue;
+                };
+                indices
+            } else {
+                upload(&keyboard, &keys)?;
+                queue.roundtrip(&mut State)?;
+                (0..keys.len()).collect()
+            };
+            for i in indices.into_iter().map(|i| i as u32) {
                 let elapsed = start.elapsed().as_millis() as u32;
                 keyboard.key(elapsed, i, wl_keyboard::KeyState::Pressed as u32);
                 keyboard.key(elapsed, i, wl_keyboard::KeyState::Released as u32);
             }
-            queue.roundtrip(&mut State)?;
+            if fixed.is_some() {
+                conn.flush()?;
+            } else {
+                queue.roundtrip(&mut State)?;
+            }
         }
         let _ = writeln!(stream, "ok");
     }

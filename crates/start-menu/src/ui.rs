@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, DragMoveEvent, Entity,
+    AnyElement, App, Bounds, ClickEvent, Context, DisplayId, DragMoveEvent, Entity,
     FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
     ScrollHandle, SharedString, Size, Window, WindowBackgroundAppearance,
     WindowBounds, WindowHandle, WindowKind, WindowOptions, anchored, deferred, div,
@@ -197,6 +197,27 @@ impl VisibilityState {
     }
 }
 
+const PREPARED_MENU_TTL: Duration = Duration::from_millis(360);
+
+/// Research-only second opt-in. The resident hybrid keeps the standard
+/// launcher timing; enabling speculative preparation is a separate choice.
+pub(crate) fn experimental_prepared_launcher() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        cfg!(target_os = "linux")
+            && std::env::var("RSHELL_HIDDEN_BAR_MODE").as_deref() == Ok("hybrid")
+            && std::env::var("RSHELL_EXPERIMENT_PREPARED_LAUNCHER").as_deref() == Ok("1")
+            && std::env::var_os("WAYLAND_DISPLAY").is_some()
+    })
+}
+
+#[derive(Clone, Copy)]
+struct PreparedMenu {
+    ticket: u64,
+    display: DisplayId,
+    window: Option<WindowHandle<Menu>>,
+}
+
 pub struct Shell {
     catalog: Arc<Catalog>,
     state: State,
@@ -205,6 +226,8 @@ pub struct Shell {
     opacity: f32,
     menu: Option<WindowHandle<Menu>>,
     visibility: VisibilityState,
+    prepared_menu: Option<PreparedMenu>,
+    next_prepare_ticket: u64,
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     heap_trim: Option<gpui::Task<()>>,
 }
@@ -258,6 +281,8 @@ impl Shell {
             opacity: DEFAULT_OPACITY,
             menu: None,
             visibility: VisibilityState::default(),
+            prepared_menu: None,
+            next_prepare_ticket: 0,
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             heap_trim: None,
         }
@@ -349,19 +374,115 @@ fn current(shell: &Entity<Shell>, cx: &mut App) -> Option<WindowHandle<Menu>> {
 }
 
 pub fn toggle(shell: &Entity<Shell>, cx: &mut App) {
+    toggle_for_display(shell, None, cx);
+}
+
+pub(crate) fn toggle_for_display(shell: &Entity<Shell>, display: Option<DisplayId>, cx: &mut App) {
     let show_now = shell.update(cx, |s, _| s.visibility.toggle());
     if show_now {
-        show(shell, cx);
+        show_for_display(shell, display, cx);
     } else {
         hide(shell, cx);
     }
 }
 
-pub fn hide(shell: &Entity<Shell>, cx: &mut App) {
-    let pending_open = shell.update(cx, |s, _| {
-        s.visibility.set_desired(false);
-        s.visibility.opening.is_some()
+fn trace_prepared(event: &str, display: DisplayId, ticket: u64) {
+    if std::env::var_os("RSHELL_HIDDEN_BAR_TRACE").is_some() {
+        eprintln!("rshell-hidden: prepared {event} display={display:?} ticket={ticket}");
+    }
+}
+
+fn remove_prepared(window: Option<WindowHandle<Menu>>, cx: &mut App) {
+    if let Some(window) = window {
+        // Not the live menu. Do not mutate its independent visibility state.
+        let _ = window.update(cx, |_, window, _| window.remove_window());
+    }
+}
+
+pub(crate) fn cancel_prepared_menu(shell: &Entity<Shell>, display: DisplayId, cx: &mut App) {
+    let remove = shell.update(cx, |s, _| {
+        if s.prepared_menu.is_some_and(|p| p.display == display) {
+            s.prepared_menu.take().and_then(|p| p.window)
+        } else {
+            None
+        }
     });
+    remove_prepared(remove, cx);
+}
+
+pub(crate) fn prepare_menu(shell: &Entity<Shell>, display: DisplayId, cx: &mut App) {
+    if !experimental_prepared_launcher() || !cx.displays().iter().any(|d| d.id() == display) {
+        return;
+    }
+    let Some((ticket, old)) = shell.update(cx, |s, _| {
+        if s.visibility.desired || s.visibility.opening.is_some() || s.menu.is_some()
+            || s.prepared_menu.is_some_and(|p| p.display == display)
+        {
+            return None;
+        }
+        let old = s.prepared_menu.take().and_then(|p| p.window);
+        s.next_prepare_ticket = s.next_prepare_ticket.wrapping_add(1);
+        let ticket = s.next_prepare_ticket;
+        s.prepared_menu = Some(PreparedMenu { ticket, display, window: None });
+        Some((ticket, old))
+    }) else {
+        return;
+    };
+    remove_prepared(old, cx);
+    trace_prepared("request", display, ticket);
+    let this = shell.clone();
+    let task = cx.open_window(launcher_options(Some(display), true), move |window, cx| {
+        cx.new(|cx| Menu::new(this, window, cx, true))
+    });
+    let shell_expiry = shell.clone();
+    let expiry = cx.background_executor().timer(PREPARED_MENU_TTL);
+    cx.spawn(async move |cx| {
+        expiry.await;
+        cx.update(|cx| {
+            let removed = shell_expiry.update(cx, |s, _| {
+                if s.prepared_menu.is_some_and(|p| p.ticket == ticket) {
+                    s.prepared_menu.take().and_then(|p| p.window)
+                } else {
+                    None
+                }
+            });
+            remove_prepared(removed, cx);
+        });
+    })
+    .detach();
+    let shell = shell.clone();
+    cx.spawn(async move |cx| {
+        let result = task.await;
+        cx.update(|cx| {
+            let mut handle = result.ok();
+            let valid_output = cx.displays().iter().any(|d| d.id() == display);
+            shell.update(cx, |s, _| {
+                if valid_output && !s.visibility.desired && s.menu.is_none()
+                    && let Some(slot) = s.prepared_menu.as_mut().filter(|p| p.ticket == ticket)
+                {
+                    slot.window = handle.take();
+                    if slot.window.is_some() {
+                        trace_prepared("parked", display, ticket);
+                    }
+                    if slot.window.is_none() {
+                        s.prepared_menu.take();
+                    }
+                }
+            });
+            // A brush, an output loss, an intervening show, or expiry
+            // invalidated this completion. It must remain invisible and inert.
+            remove_prepared(handle, cx);
+        });
+    })
+    .detach();
+}
+
+pub fn hide(shell: &Entity<Shell>, cx: &mut App) {
+    let (pending_open, prepared) = shell.update(cx, |s, _| {
+        s.visibility.set_desired(false);
+        (s.visibility.opening.is_some(), s.prepared_menu.take().and_then(|p| p.window))
+    });
+    remove_prepared(prepared, cx);
     if let Some(handle) = current(shell, cx) {
         let _ = handle.update(cx, |menu, window, cx| menu.close(window, cx));
     }
@@ -372,12 +493,71 @@ pub fn hide(shell: &Entity<Shell>, cx: &mut App) {
     }
 }
 
+fn launcher_options(display: Option<DisplayId>, prepared: bool) -> WindowOptions {
+    // A full-screen transparent overlay (minus the bar's exclusive zone) with exclusive
+    // keyboard focus: a click outside the panel closes the menu, and with Hyprland's
+    // follow_mouse the pointer passing over a window cannot steal focus and close it.
+    // Size 0x0 with all four anchors lets the compositor size the surface.
+    WindowOptions {
+        titlebar: None,
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(0.), px(0.)),
+            size: Size::new(px(0.), px(0.)),
+        })),
+        app_id: Some("rshell-start-menu".into()),
+        window_background: WindowBackgroundAppearance::Transparent,
+        kind: WindowKind::LayerShell(LayerShellOptions {
+            namespace: (if prepared { "rshell-start-menu-prepared" } else { "rshell-start-menu" }).into(),
+            layer: Layer::Overlay,
+            anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+            keyboard_interactivity: if prepared { KeyboardInteractivity::None } else { KeyboardInteractivity::Exclusive },
+            ..Default::default()
+        }),
+        display_id: display,
+        focus: !prepared,
+        show: true,
+        is_resizable: false,
+        ..Default::default()
+    }
+}
+
 pub fn show(shell: &Entity<Shell>, cx: &mut App) {
+    show_for_display(shell, None, cx);
+}
+
+fn show_for_display(shell: &Entity<Shell>, display: Option<DisplayId>, cx: &mut App) {
     if current(shell, cx).is_some() {
         shell.update(cx, |s, _| {
             s.visibility.set_desired(true);
         });
         return;
+    }
+    let prepared = shell.update(cx, |s, _| s.prepared_menu.take());
+    if let Some(prepared) = prepared {
+        let chosen = display == Some(prepared.display)
+            && cx.displays().iter().any(|d| d.id() == prepared.display)
+            && shell.read(cx).visibility.opening.is_none();
+        if chosen && let Some(window) = prepared.window {
+            shell.update(cx, |s, _| {
+                s.visibility.set_desired(true);
+                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                drop(s.heap_trim.take());
+                s.reload_config();
+                s.menu = Some(window);
+            });
+            crate::bar::menu_state_changed(true, cx);
+            if window
+                .update(cx, |menu, window, cx| menu.activate_prepared(window, cx))
+                .is_ok_and(|activated| activated)
+            {
+                trace_prepared("activate", prepared.display, prepared.ticket);
+                reload_catalog(shell, false, cx);
+                return;
+            }
+            // A destroyed prepared window must not consume the real click.
+            shell.update(cx, |s, _| s.menu = None);
+        }
+        remove_prepared(prepared.window, cx);
     }
     let was_desired = shell.read(cx).visibility.desired;
     let started = shell.update(cx, |s, _| {
@@ -398,33 +578,10 @@ pub fn show(shell: &Entity<Shell>, cx: &mut App) {
         return;
     };
     crate::bar::menu_state_changed(true, cx);
-    // A full-screen transparent overlay (minus the bar's exclusive zone) with exclusive
-    // keyboard focus: a click outside the panel closes the menu, and with Hyprland's
-    // follow_mouse the pointer passing over a window cannot steal focus and close it.
-    // Size 0x0 with all four anchors lets the compositor size the surface.
-    let options = WindowOptions {
-        titlebar: None,
-        window_bounds: Some(WindowBounds::Windowed(Bounds {
-            origin: point(px(0.), px(0.)),
-            size: Size::new(px(0.), px(0.)),
-        })),
-        app_id: Some("rshell-start-menu".into()),
-        window_background: WindowBackgroundAppearance::Transparent,
-        kind: WindowKind::LayerShell(LayerShellOptions {
-            namespace: "rshell-start-menu".into(),
-            layer: Layer::Overlay,
-            anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
-            keyboard_interactivity: KeyboardInteractivity::Exclusive,
-            ..Default::default()
-        }),
-        focus: true,
-        show: true,
-        is_resizable: false,
-        ..Default::default()
-    };
+    let options = launcher_options(display, false);
     let shell_for_view = shell.clone();
     let task = cx.open_window(options, move |window, cx| {
-        cx.new(|cx| Menu::new(shell_for_view, window, cx))
+        cx.new(|cx| Menu::new(shell_for_view, window, cx, false))
     });
     let shell = shell.clone();
     cx.spawn(async move |cx| {
@@ -484,7 +641,7 @@ pub fn show(shell: &Entity<Shell>, cx: &mut App) {
                     s.visibility.desired && s.menu.is_none() && s.visibility.opening.is_none()
                 };
                 if retry {
-                    show(&shell, cx);
+                    show_for_display(&shell, display, cx);
                 }
             }
         });
@@ -500,7 +657,14 @@ struct Caret {
 }
 
 impl Caret {
-    fn new(cx: &mut Context<Self>) -> Self {
+    fn new(animate: bool, cx: &mut Context<Self>) -> Self {
+        if animate {
+            Self::start_blink(cx);
+        }
+        Self { on: true }
+    }
+
+    fn start_blink(cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(530)).await;
@@ -514,7 +678,6 @@ impl Caret {
             }
         })
         .detach();
-        Self { on: true }
     }
 }
 
@@ -555,6 +718,94 @@ impl HomeRow {
         match self {
             HomeRow::Pins(items) | HomeRow::Tiles(items) => Some((items, GRID_COLS)),
             _ => None,
+        }
+    }
+}
+
+// Keep each logical row in the same ScrollHandle slot, but only build its tiles
+// after scrolling, resizing, and keyboard reveal have resolved the actual clip.
+struct AllRow {
+    menu: Entity<Menu>,
+    catalog: Arc<Catalog>,
+    row: usize,
+    apps: std::ops::Range<usize>,
+}
+
+fn all_row_visible(row: Bounds<Pixels>, clip: Bounds<Pixels>) -> bool {
+    clip.size.width > px(0.) && clip.size.height > px(0.)
+        && row.origin.y < clip.bottom() && row.bottom() > clip.origin.y
+        && row.origin.x < clip.right() && row.right() > clip.origin.x
+}
+
+impl gpui::Element for AllRow {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<AnyElement>;
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, ()) {
+        let row = div().mx(sp(32.)).h(sp(TILE_H)).flex_none();
+        (row.into_any_element().request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        if !all_row_visible(bounds, window.content_mask().bounds) {
+            return None;
+        }
+        let mut row = self.menu.update(cx, |menu, cx| {
+            div()
+                .w(bounds.size.width)
+                .h(bounds.size.height)
+                .flex()
+                .children(self.apps.clone().enumerate().map(|(c, i)| {
+                    menu.tile(self.row, c, i, &self.catalog, cx)
+                }))
+                .into_any_element()
+        });
+        row.prepaint_as_root(
+            bounds.origin,
+            gpui::size(
+                gpui::AvailableSpace::Definite(bounds.size.width),
+                gpui::AvailableSpace::Definite(bounds.size.height),
+            ),
+            window,
+            cx,
+        );
+        Some(row)
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        row: &mut Option<AnyElement>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(row) = row {
+            row.paint(window, cx);
         }
     }
 }
@@ -789,6 +1040,7 @@ enum PowerView {
 pub struct Menu {
     shell: Entity<Shell>,
     focus: FocusHandle,
+    prepared: bool,
     caret: Entity<Caret>,
     query: String,
     /// Search results as stable app ids in ranked order.
@@ -821,10 +1073,15 @@ pub struct Menu {
 }
 
 impl Menu {
-    fn new(shell: Entity<Shell>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(shell: Entity<Shell>, window: &mut Window, cx: &mut Context<Self>, prepared: bool) -> Self {
         let focus = cx.focus_handle();
-        window.focus(&focus, cx);
+        if !prepared {
+            window.focus(&focus, cx);
+        }
         cx.observe_window_activation(window, |menu, window, cx| {
+            if menu.prepared {
+                return;
+            }
             if std::env::var_os("START_MENU_DEBUG").is_some() {
                 eprintln!("activation: {}", window.is_window_active());
             }
@@ -836,8 +1093,10 @@ impl Menu {
         })
         .detach();
         cx.observe(&shell, |menu, _, cx| {
-            menu.refresh_results(cx);
-            cx.notify();
+            if !menu.prepared {
+                menu.refresh_results(cx);
+                cx.notify();
+            }
         })
         .detach();
         // Development aid for screenshots: START_MENU_PREVIEW=power|context|folder|search.
@@ -881,7 +1140,8 @@ impl Menu {
             context_menu: preview_context,
             shell,
             focus,
-            caret: cx.new(Caret::new),
+            prepared,
+            caret: cx.new(|cx| Caret::new(!prepared, cx)),
             query: preview_query,
             results: preview_results,
             sel: 0,
@@ -900,6 +1160,21 @@ impl Menu {
             autoscroll: 0.,
             autoscroll_running: false,
         }
+    }
+
+    fn activate_prepared(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.prepared {
+            return false;
+        }
+        self.prepared = false;
+        self.caret.update(cx, |_, cx| Caret::start_blink(cx));
+        window.focus(&self.focus, cx);
+        window.refresh();
+        // The Wayland parked layer applies input and keyboard focus only on
+        // first content submission. The parked layer has no committed buffer.
+        window.activate_window();
+        cx.notify();
+        true
     }
 
     fn catalog(&self, cx: &App) -> Arc<Catalog> {
@@ -1999,12 +2274,12 @@ impl Menu {
                         )
                         .into_any_element()
                 }
-                HomeRow::Tiles(apps) => div()
-                    .mx(sp(32.))
-                    .flex()
-                    .flex_none()
-                    .children(apps.iter().enumerate().map(|(c, &i)| self.tile(r, c, i, &catalog, cx)))
-                    .into_any_element(),
+                HomeRow::Tiles(apps) => AllRow {
+                    menu: cx.entity(),
+                    catalog: catalog.clone(),
+                    row: r,
+                    apps: apps[0]..apps[0] + apps.len(),
+                }.into_any_element(),
             };
             children.push(el);
         }
@@ -2597,6 +2872,9 @@ impl Menu {
 
 impl Render for Menu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.prepared {
+            return div().id("prepared-menu").size_full();
+        }
         let viewport = window.viewport_size();
         let bar_margin = px(crate::bar::menu_margin());
         let requested = f32::from_bits(CONFIGURED_SCALE.load(Ordering::Relaxed));
@@ -2803,6 +3081,38 @@ mod tests {
         assert_eq!(normalize_selection(2, Some("x"), &["c", "a"]), 1);
         assert_eq!(normalize_selection(5, None, &[]), 0);
         assert_eq!(normalize_selection(0, Some("a"), &["a", "b"]), 0);
+    }
+
+    #[test]
+    fn all_rows_are_built_only_for_the_current_scroll_clip() {
+        let bounds = |y, h| Bounds {
+            origin: point(px(32.), px(y)),
+            size: gpui::size(px(576.), px(h)),
+        };
+        let row = bounds(100., TILE_H);
+        assert!(all_row_visible(row, bounds(101., 20.)));
+        assert!(all_row_visible(row, bounds(187.75, 20.)));
+        assert!(!all_row_visible(row, bounds(188., 20.)));
+        assert!(!all_row_visible(row, bounds(80., 20.)));
+        assert!(!all_row_visible(row, bounds(102., 0.)));
+        assert!(!all_row_visible(row, bounds(88_000., 200.)));
+        assert!(all_row_visible(bounds(88_000., TILE_H), bounds(87_999., 200.)));
+    }
+
+    #[test]
+    fn all_rows_keep_scroll_indices_for_empty_single_and_partial_last_rows() {
+        for n in [0_usize, 1, 6, 7, 240, 1_003] {
+            let ids: Vec<_> = (0..n).map(|i| format!("test-{i}")).collect();
+            let refs: Vec<_> = ids.iter().map(String::as_str).collect();
+            let catalog = catalog(&refs);
+            let rows = home_rows_for(&catalog, &state(Vec::new()), false);
+            let first = Menu::all_header_row(&rows).unwrap() + 1;
+            let grid = &rows[first..rows.len() - 1];
+            assert_eq!(grid.len(), n.div_ceil(GRID_COLS));
+            assert_eq!(next_item_row(&rows, first as isize, 1), (n != 0).then_some(first));
+            assert_eq!(grid.iter().flat_map(|row| row.items().unwrap().0.iter().copied())
+                .collect::<Vec<_>>(), (0..n).collect::<Vec<_>>());
+        }
     }
 
     fn has_end_zone(rows: &[HomeRow]) -> bool {

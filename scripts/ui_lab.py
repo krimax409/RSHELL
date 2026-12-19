@@ -98,7 +98,8 @@ def lab_env(directory, runtime):
     return env
 
 
-def make_fixtures(directory, width, height, fixture, bar, menu, *, extra_apps=None, events=None):
+def make_fixtures(directory, width, height, fixture, bar, menu, *, extra_apps=None, events=None, output_scale=1,
+                  second_output=False):
     apps = directory / "data/applications"
     apps.mkdir(parents=True)
     colors = {"telegram": "#08f582", "notes": "#a8a0ed", "terminal": "#68b9e8"}
@@ -126,7 +127,14 @@ def make_fixtures(directory, width, height, fixture, bar, menu, *, extra_apps=No
     (config / "bar.json").write_text(json.dumps({"live_preview": "never", **bar}))
     (config / "start-menu.json").write_text(json.dumps({"user_name": "RSHELL LAB", **menu}))
     contents = json.loads((ROOT / "scripts/fixtures" / f"{fixture}.json").read_text())
-    contents["monitors"][0].update(width=width, height=height)
+    contents["monitors"][0].update(width=round(width * output_scale),
+                                    height=round(height * output_scale), scale=output_scale)
+    if second_output:
+        other = dict(contents["monitors"][0], id=1, name="HEADLESS-2",
+                     x=width, focused=False, activeWorkspace={"id": 100, "name": "100"})
+        contents["monitors"].append(other)
+        contents["workspaces"].append(
+            {"id": 100, "name": "100", "monitor": "HEADLESS-2", "windows": 0})
     if events is not None:
         contents["events"] = events
     mock = directory / "hypr.json"
@@ -196,7 +204,8 @@ class Lab:
 @contextmanager
 def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=None,
              pointer, keyboard, tray=None, tray_count=4, artifacts=None,
-             defer_daemon=False, extra_apps=None, events=None):
+             defer_daemon=False, extra_apps=None, events=None, output_scale=1,
+             second_output=False, prepare_fixture=None, keyboard_preload=False):
     if os.getuid() == 0:
         raise RuntimeError("run as a regular user; sway will not run as root")
     for tool in (binary, "sway", "grim", "dbus-daemon", pointer, keyboard, tray):
@@ -218,7 +227,8 @@ def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=N
             env = lab_env(directory, runtime)
             width, height = size
             mock = make_fixtures(directory, width, height, fixture, bar or {}, menu or {},
-                                 extra_apps=extra_apps, events=events)
+                                 extra_apps=extra_apps, events=events, output_scale=output_scale,
+                                 second_output=second_output)
             bus = directory / "dbus.conf"
             bus.write_text(f"""<busconfig>
   <type>session</type>
@@ -229,7 +239,14 @@ def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=N
   </policy>
 </busconfig>""")
             sway = directory / "sway.conf"
-            sway.write_text(f"xwayland disable\noutput HEADLESS-1 mode {width}x{height}\n")
+            mode = f"{round(width * output_scale)}x{round(height * output_scale)}"
+            config = f"xwayland disable\noutput HEADLESS-1 mode {mode}\n"
+            if output_scale != 1 or second_output:
+                config += f"output HEADLESS-1 scale {output_scale} pos 0 0\n"
+            if second_output:
+                env["WLR_HEADLESS_OUTPUTS"] = "2"
+                config += f"output HEADLESS-2 mode {mode} scale {output_scale} pos {width} 0\n"
+            sway.write_text(config)
             with ExitStack() as stack:
                 lab = Lab(directory, env, stack, binary, size)
                 lab.spawn("dbus", "dbus-daemon", "--nofork", f"--config-file={bus}")
@@ -242,6 +259,28 @@ def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=N
                 sway_ipc = lab.wait("private Sway IPC", lambda: next(
                     (str(path) for path in runtime.glob("sway-ipc.*.sock") if is_socket(path)), None))
                 env["SWAYSOCK"] = sway_ipc
+
+                def configured_outputs():
+                    # The IPC socket can exist before Sway has committed its
+                    # headless output configuration. Don't launch the app
+                    # with an empty registry or measure this bootstrap.
+                    try:
+                        result = lab.run("swaymsg", "-t", "get_outputs", "-r",
+                                         capture_output=True, text=True)
+                        outputs = [o for o in json.loads(result.stdout) if o["active"]]
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        return None
+                    if len(outputs) != 1 + second_output:
+                        return None
+                    return outputs if all(
+                        o["rect"]["width"] == width and o["rect"]["height"] == height
+                        and abs(o["scale"] - output_scale) < 0.01 for o in outputs
+                    ) else None
+
+                active_outputs = lab.wait("configured private Sway outputs", configured_outputs)
+                (directory / "configured-outputs.log").write_text(json.dumps(active_outputs) + "\n")
+                if prepare_fixture is not None:
+                    prepare_fixture(lab, mock)
                 lab.spawn("hypr", "python3", "-B", ROOT / "scripts/fake-hyprland.py", mock)
                 fake = runtime / "hypr" / SIGNATURE / ".socket.sock"
                 lab.wait("mock Hyprland", lambda: is_socket(fake))
@@ -249,11 +288,12 @@ def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=N
                 if pointer is not None:
                     fifo = directory / "pointer.pipe"
                     os.mkfifo(fifo, 0o600)
-                    lab.spawn("pointer", pointer, fifo, str(width), str(height))
+                    lab.spawn("pointer", pointer, fifo, str(width * (2 if second_output else 1)), str(height))
                     lab.wait("virtual pointer", lambda: "vpointer: ready" in
                              (directory / "pointer.log").read_text())
                 keyboard_socket = directory / "keyboard.sock"
-                lab.spawn("keyboard", keyboard, keyboard_socket)
+                lab.spawn("keyboard", keyboard, keyboard_socket,
+                          *(("--preload-ascii",) if keyboard_preload else ()))
                 lab.wait("persistent virtual keyboard", lambda: is_socket(keyboard_socket))
                 if tray is not None:
                     # Do not wrap the daemon: it must be stopped/tested independently.

@@ -55,13 +55,7 @@ pub enum TrayIcon {
     /// A resolved PNG/SVG file.
     Path(PathBuf),
     /// Best pixmap from IconPixmap: the smallest with width >= 32, else the largest.
-    /// SNI pixmaps are ARGB32 in network byte order ([A,R,G,B] per pixel); the pixels are
-    /// converted to straight (non-premultiplied) BGRA, row-major, width*height*4 bytes.
-    Pixmap {
-        width: u32,
-        height: u32,
-        bgra: Arc<Vec<u8>>,
-    },
+    Pixmap(Arc<crate::raster::TrayPixels>),
 }
 
 #[derive(Clone, Debug)]
@@ -654,9 +648,18 @@ impl Backend {
         }
         self.in_flight.remove(&outcome.key);
         match outcome.kind {
-            ReadKind::Found(entry) => {
+            ReadKind::Found(mut entry) => {
                 self.retry_reads.remove(&outcome.key);
                 if self.order.iter().any(|key| key == &outcome.key) {
+                    if let Some(old) = self.entries.get(&outcome.key)
+                        && let (TrayIcon::Pixmap(old), TrayIcon::Pixmap(new)) =
+                            (&old.item.icon, &mut entry.item.icon)
+                        && old == new
+                    {
+                        // The GPUI bar keeps its existing cache on equal updates. Keep
+                        // the same allocation here too, not a byte-equal duplicate.
+                        *new = Arc::clone(old);
+                    }
                     self.entries.insert(outcome.key.clone(), *entry);
                     self.emit();
                 }
@@ -733,7 +736,12 @@ impl Backend {
                 if is_icon_signal(member) {
                     forget_cached_icons();
                 }
-                self.request_owner_reads(sender.as_str());
+                let path = header.path();
+                // NewIcon refers to the object emitting it, not to every item sharing
+                // the same D-Bus service. Other signals keep their old owner-wide
+                // semantics; malformed/legacy paths fall back to the same behavior.
+                let changed_path = if member == "NewIcon" { path.as_ref().map(|p| p.as_str()) } else { None };
+                self.request_owner_reads(sender.as_str(), changed_path);
             }
             _ => {}
         }
@@ -774,13 +782,18 @@ impl Backend {
         }
     }
 
-    fn request_owner_reads(&mut self, owner: &str) {
-        let keys: Vec<String> = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| entry.owner == owner || entry.bus == owner)
-            .map(|(key, _)| key.clone())
-            .collect();
+    fn request_owner_reads(&mut self, owner: &str, path: Option<&str>) {
+        let matches_owner = |entry: &Entry| entry.owner == owner || entry.bus == owner;
+        let mut keys: Vec<String> = path.map_or_else(Vec::new, |path| {
+            self.entries.iter()
+                .filter(|(_, entry)| matches_owner(entry) && entry.path == path)
+                .map(|(key, _)| key.clone())
+                .collect()
+        });
+        if keys.is_empty() {
+            keys.extend(self.entries.iter().filter(|(_, entry)| matches_owner(entry))
+                .map(|(key, _)| key.clone()));
+        }
         for key in keys {
             self.request_read(&key);
         }
@@ -1433,27 +1446,22 @@ fn tooltip_text(title: &str, description: &str) -> String {
 }
 
 /// ARGB32 (network byte order) premultiplied -> straight BGRA, as expected by image loaders.
-fn argb_to_bgra(argb: &[u8]) -> Vec<u8> {
-    let mut bgra = Vec::with_capacity(argb.len());
-    for pixel in argb.as_chunks::<4>().0 {
-        let alpha = pixel[0];
-        if alpha == 0 {
-            bgra.extend_from_slice(&[0, 0, 0, 0]);
-            continue;
+fn argb_to_bgra(mut bytes: Vec<u8>) -> Vec<u8> {
+    for pixel in bytes.as_chunks_mut::<4>().0 {
+        let [a, r, g, b] = *pixel;
+        if a == 0 {
+            *pixel = [0; 4];
+        } else if a == 255 {
+            *pixel = [b, g, r, a];
+        } else {
+            let alpha = u32::from(a);
+            let straight = |channel: u8| -> u8 {
+                ((u32::from(channel) * 255 + alpha / 2) / alpha).min(255) as u8
+            };
+            *pixel = [straight(b), straight(g), straight(r), a];
         }
-        let alpha = u32::from(alpha);
-        let straight = |channel: u8| -> u8 {
-            // Un-premultiply: c * 255 / a, rounded and clamped.
-            ((u32::from(channel) * 255 + alpha / 2) / alpha).min(255) as u8
-        };
-        bgra.extend_from_slice(&[
-            straight(pixel[3]),
-            straight(pixel[2]),
-            straight(pixel[1]),
-            alpha as u8,
-        ]);
     }
-    bgra
+    bytes
 }
 
 type PixmapData = (i32, i32, Vec<u8>);
@@ -1473,23 +1481,15 @@ fn valid_pixmap((width, height, data): &PixmapData) -> bool {
 }
 
 /// The smallest pixmap at least 32 px wide, or the largest one if none is that big.
-fn choose_pixmap(pixmaps: &[PixmapData]) -> Option<(u32, u32, Vec<u8>)> {
-    let best = pixmaps
-        .iter()
-        .filter(|pixmap| valid_pixmap(pixmap))
-        .filter(|pixmap| pixmap.0 >= 32)
-        .min_by_key(|pixmap| pixmap.0)
-        .or_else(|| {
-            pixmaps
-                .iter()
-                .filter(|pixmap| valid_pixmap(pixmap))
-                .max_by_key(|pixmap| pixmap.0)
-        })?;
-    Some((
-        best.0 as u32,
-        best.1 as u32,
-        argb_to_bgra(&best.2),
-    ))
+fn choose_pixmap(mut pixmaps: Vec<PixmapData>) -> Option<(u32, u32, Vec<u8>)> {
+    let valid = || pixmaps.iter().enumerate().filter(|(_, pixmap)| valid_pixmap(pixmap));
+    let (index, _) = valid()
+        .filter(|(_, pixmap)| pixmap.0 >= 32)
+        .min_by_key(|(_, pixmap)| pixmap.0)
+        .or_else(|| valid().max_by_key(|(_, pixmap)| pixmap.0))?;
+    let (width, height, argb) = pixmaps.swap_remove(index);
+    drop(pixmaps);
+    Some((width as u32, height as u32, argb_to_bgra(argb)))
 }
 
 /// Searches an item's `IconThemePath` (usually a directory of PNGs shipped with the app).
@@ -1600,17 +1600,13 @@ fn resolve_icon_name_uncached(name: &str, theme_path: Option<&str>) -> Option<Pa
 fn build_icon(
     name: Option<&str>,
     theme_path: Option<&str>,
-    pixmaps: &[PixmapData],
+    pixmaps: impl FnOnce() -> Vec<PixmapData>,
 ) -> TrayIcon {
     if let Some(path) = name.and_then(|name| resolve_icon_name(name, theme_path)) {
         return TrayIcon::Path(path);
     }
-    if let Some((width, height, bgra)) = choose_pixmap(pixmaps) {
-        return TrayIcon::Pixmap {
-            width,
-            height,
-            bgra: Arc::new(bgra),
-        };
+    if let Some((width, height, bgra)) = choose_pixmap(pixmaps()) {
+        return TrayIcon::Pixmap(Arc::new(crate::raster::TrayPixels::new(width, height, bgra)));
     }
     TrayIcon::None
 }
@@ -1641,14 +1637,11 @@ fn entry_from_properties(
     let theme_path = properties.string("IconThemePath");
 
     let attention_name = properties.string("AttentionIconName");
-    let attention_pixmaps = properties.pixmaps("AttentionIconPixmap");
-    let use_attention = status == Status::NeedsAttention
-        && (attention_name.is_some() || !attention_pixmaps.is_empty());
-    let icon = if use_attention {
+    let icon = if status == Status::NeedsAttention {
         let icon = build_icon(
             attention_name.as_deref(),
             theme_path.as_deref(),
-            &attention_pixmaps,
+            || properties.pixmaps("AttentionIconPixmap"),
         );
         if matches!(icon, TrayIcon::None) {
             regular_icon(&mut properties, theme_path.as_deref())
@@ -1679,8 +1672,7 @@ fn entry_from_properties(
 
 fn regular_icon(properties: &mut Props, theme_path: Option<&str>) -> TrayIcon {
     let name = properties.string("IconName");
-    let pixmaps = properties.pixmaps("IconPixmap");
-    build_icon(name.as_deref(), theme_path, &pixmaps)
+    build_icon(name.as_deref(), theme_path, || properties.pixmaps("IconPixmap"))
 }
 
 /// `org.freedesktop.DBus.Properties.GetAll` result with typed accessors. Values are consumed
@@ -2003,11 +1995,11 @@ mod tests {
 
     #[test]
     fn converts_argb_to_straight_bgra() {
-        assert_eq!(argb_to_bgra(&[255, 10, 20, 30]), vec![30, 20, 10, 255]);
-        assert_eq!(argb_to_bgra(&[0, 10, 20, 30]), vec![0, 0, 0, 0]);
+        assert_eq!(argb_to_bgra(vec![255, 10, 20, 30]), vec![30, 20, 10, 255]);
+        assert_eq!(argb_to_bgra(vec![0, 10, 20, 30]), vec![0, 0, 0, 0]);
         // Premultiplied half-transparent red/green/blue.
         assert_eq!(
-            argb_to_bgra(&[128, 64, 32, 16]),
+            argb_to_bgra(vec![128, 64, 32, 16]),
             vec![32, 64, 128, 128]
         );
     }
@@ -2022,15 +2014,15 @@ mod tests {
             )
         };
         let (width, height, data) =
-            choose_pixmap(&[pixmap(16, 16), pixmap(24, 24), pixmap(22, 22)]).unwrap();
+            choose_pixmap(vec![pixmap(16, 16), pixmap(24, 24), pixmap(22, 22)]).unwrap();
         assert_eq!((width, height, data.len()), (24, 24, 24 * 24 * 4));
 
-        let (width, _, _) = choose_pixmap(&[pixmap(16, 16), pixmap(64, 64)]).unwrap();
+        let (width, _, _) = choose_pixmap(vec![pixmap(16, 16), pixmap(64, 64)]).unwrap();
         assert_eq!(width, 64);
 
         // Invalid lengths are ignored rather than producing a corrupt pixmap.
-        assert!(choose_pixmap(&[(32, 32, vec![0; 10])]).is_none());
-        assert!(choose_pixmap(&[]).is_none());
+        assert!(choose_pixmap(vec![(32, 32, vec![0; 10])]).is_none());
+        assert!(choose_pixmap(vec![]).is_none());
     }
 
     #[test]
@@ -2044,7 +2036,7 @@ mod tests {
         assert!(!valid_pixmap(&(2048, 1, vec![0; 4])));
         assert!(!valid_pixmap(&(-1, 1, vec![0; 4])));
         assert!(!valid_pixmap(&(0, 1, vec![])));
-        assert!(choose_pixmap(&[(2048, 1, vec![0; 2048 * 4])]).is_none());
+        assert!(choose_pixmap(vec![(2048, 1, vec![0; 2048 * 4])]).is_none());
     }
 
     #[test]
@@ -2091,6 +2083,43 @@ mod tests {
         assert_eq!(miss(&mut cache), None);
         assert_eq!(miss(&mut cache), None);
         assert_eq!(misses.get(), 1);
+    }
+
+    #[test]
+    fn new_icon_refreshes_the_sender_object_or_falls_back_to_its_owner() {
+        let (tx, _rx) = unbounded();
+        let mut backend = Backend::new(tx);
+        for (key, owner, path) in [("a", ":1.9", "/ItemA"), ("b", ":1.9", "/ItemB"),
+            ("other", ":1.12", "/ItemA")] {
+            let mut item = test_entry(key);
+            item.owner = owner.into();
+            item.bus = format!("org.test.Status.{key}");
+            item.path = path.into();
+            backend.entries.insert(key.into(), item);
+            // Without a live connection immediate reads are intentionally skipped.
+            // Mark reads in flight so the backend records the requested refreshes.
+            backend.in_flight.insert(key.into());
+        }
+        let signal = |path, member| Message::signal(path, SNI_IFACE, member).unwrap()
+            .sender(":1.9").unwrap().build(&()).unwrap();
+
+        backend.handle_signal(signal("/ItemA", "NewIcon"));
+        assert_eq!(backend.pending.keys().map(String::as_str).collect::<Vec<_>>(), ["a"]);
+        backend.pending.clear();
+
+        backend.handle_signal(signal("/Legacy", "NewIcon"));
+        assert_eq!(backend.pending.len(), 2);
+        assert!(backend.pending.contains_key("a"));
+        assert!(backend.pending.contains_key("b"));
+        assert!(!backend.pending.contains_key("other"));
+        backend.pending.clear();
+
+        for member in ["NewStatus", "NewAttentionIcon", "NewToolTip"] {
+            backend.handle_signal(signal("/ItemA", member));
+            assert_eq!(backend.pending.len(), 2, "{member}");
+            assert!(!backend.pending.contains_key("other"), "{member}");
+            backend.pending.clear();
+        }
     }
 
     #[test]
@@ -2274,6 +2303,29 @@ mod tests {
             items.iter().map(|item| item.key.as_str()).collect::<Vec<_>>(),
             ["b", "a"]
         );
+    }
+
+    #[test]
+    fn reuses_equal_tray_pixel_sources_across_reads_but_not_reshapes() {
+        let (tx, _rx) = unbounded();
+        let mut backend = Backend::new(tx);
+        backend.order = vec!["k".into()];
+        let icon = |w, h| Arc::new(crate::raster::TrayPixels::new(w, h, vec![255; 512 * 32 * 4]));
+        let first = icon(512, 32);
+        let same = icon(512, 32);
+        let reshaped = icon(32, 512);
+        assert!(!Arc::ptr_eq(&first, &same));
+        for (incoming, expected) in [(first.clone(), &first), (same, &first), (reshaped.clone(), &reshaped)] {
+            let mut entry = test_entry("k");
+            entry.item.icon = TrayIcon::Pixmap(incoming);
+            backend.handle_read(ReadOutcome {
+                key: "k".into(), generation: 0, kind: ReadKind::Found(Box::new(entry)),
+            });
+            let TrayIcon::Pixmap(ref stored) = backend.entries["k"].item.icon else {
+                panic!("expected tray pixmap")
+            };
+            assert!(Arc::ptr_eq(stored, expected));
+        }
     }
 
     #[test]

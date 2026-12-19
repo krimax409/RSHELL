@@ -647,10 +647,10 @@ def run_trial(args, binary, cache_mode, pair_number, role, position, evidence, *
             # Attribution is descriptive, not a latency or peak measurement.
             # Sample only after the timed series and give idle heap trim time to finish.
             time.sleep(0.6)
-            closed = bench_maps.sample(group, daemon.pid)
+            closed = bench_maps.sample(group, daemon.pid, raw=evidence / "proc/visible-ready")
             user_action(lab, "show")
             time.sleep(0.3)
-            opened = bench_maps.sample(group, daemon.pid)
+            opened = bench_maps.sample(group, daemon.pid, raw=evidence / "proc/menu-open")
             attribution = {"retained_closed": closed, "menu_open": opened}
         if attribution is not None:
             kinds = {stage: snap.get("by_kind", snap.get("reason"))

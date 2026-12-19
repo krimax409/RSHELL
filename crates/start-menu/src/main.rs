@@ -208,6 +208,13 @@ fn main() {
                             bar::reload_config(cx);
                             false
                         }
+                        #[cfg(feature = "residency-diagnostics")]
+                        Command::PreviewCacheSnapshot => {
+                            if std::env::var("RSHELL_BENCH_PREVIEW_SNAPSHOT").as_deref() == Ok("1") {
+                                bar::trace_preview_cache(cx);
+                            }
+                            false
+                        }
                         Command::Quit => true,
                     });
                     if quit {
@@ -331,7 +338,10 @@ fn describe_icon(icon: &tray::TrayIcon) -> String {
     match icon {
         tray::TrayIcon::None => "none".to_string(),
         tray::TrayIcon::Path(path) => format!("path {}", path.display()),
-        tray::TrayIcon::Pixmap { width, height, .. } => format!("pixmap {width}x{height}"),
+        tray::TrayIcon::Pixmap(pixels) => {
+            let (width, height) = pixels.dimensions();
+            format!("pixmap {width}x{height}")
+        }
     }
 }
 

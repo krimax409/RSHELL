@@ -1,0 +1,88 @@
+name: RSHELL release live Wayland preview A/B
+on:
+  push:
+    branches: ["bench/residency/budget-release"]
+    paths:
+      - ".github/workflows/residency-budget-preview.yml"
+      - "crates/**"
+      - "scripts/**"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "flake.lock"
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    if: ${{ contains(github.event.head_commit.message, '[full-residency]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      BASE_SHA: 8439b24db879cda7c422192b96815b939005518d
+      CANDIDATE_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+        with:
+          enable_kvm: false
+      - name: Fetch the pinned Sway and runtime from binary cache only
+        run: |
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          echo "SWAY_PKGS=github:NixOS/nixpkgs/$rev" >> "$GITHUB_ENV"
+          nix build --no-link --max-jobs 0 \
+            "github:NixOS/nixpkgs/$rev#sway" "github:NixOS/nixpkgs/$rev#grim" \
+            "github:NixOS/nixpkgs/$rev#wayland-utils"
+      - name: System build and software-rendering dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev libwayland-dev \
+            libxkbcommon-dev libxcb1-dev libegl1 libvulkan1 mesa-vulkan-drivers \
+            vulkan-tools dbus-daemon fonts-dejavu-core
+      - name: Build exact base and candidate plus isolated fixture and controls
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          test "$(git rev-parse "$BASE_SHA")" = "$BASE_SHA"
+          test "$(git rev-parse "$CANDIDATE_SHA")" = "$CANDIDATE_SHA"
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          git worktree add --detach "$RUNNER_TEMP/preview-base" "$BASE_SHA"
+          cargo build --locked --release --target-dir "$RUNNER_TEMP/preview-base-target" \
+            --manifest-path "$RUNNER_TEMP/preview-base/Cargo.toml" -p start-menu --bin start-menu
+          # Fixture feature resolution is independent of the two measured binaries.
+          cargo build --locked --release --target-dir "$RUNNER_TEMP/preview-candidate-target" \
+            -p start-menu --example live-preview-target --example vpointer --example vkeyboard
+          cargo build --locked --release --target-dir "$RUNNER_TEMP/preview-candidate-target" \
+            -p start-menu --bin start-menu
+          (
+            cd "$RUNNER_TEMP"
+            sha256sum preview-base-target/release/start-menu preview-candidate-target/release/start-menu
+          )
+          if cmp -s "$RUNNER_TEMP/preview-base-target/release/start-menu" \
+              "$RUNNER_TEMP/preview-candidate-target/release/start-menu"; then
+            echo "::error::This preview A/B requires two distinct application ELFs"
+            exit 1
+          fi
+      - name: Check both colors arrive without closing or refocusing the live card
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          export XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/rshell-preview-vulkan.XXXXXX")"
+          trap 'rmdir "$XDG_RUNTIME_DIR" 2>/dev/null || true' EXIT
+          helpers="$RUNNER_TEMP/preview-candidate-target/release/examples"
+          nix shell --max-jobs 0 "$SWAY_PKGS#sway" "$SWAY_PKGS#grim" "$SWAY_PKGS#wayland-utils" --command \
+            python3 -B scripts/ui_live_preview.py --base "$RUNNER_TEMP/preview-base-target/release/start-menu" \
+              --candidate "$RUNNER_TEMP/preview-candidate-target/release/start-menu" --base-sha "$BASE_SHA" \
+              --candidate-sha "$CANDIDATE_SHA" --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" \
+              --fixture "$helpers/live-preview-target" --out .rshell-live
+      - name: Save real captured preview frames and process accounting
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: live-preview-proof
+          path: .rshell-live/
+          include-hidden-files: true
+          retention-days: 30
+          if-no-files-found: ignore
