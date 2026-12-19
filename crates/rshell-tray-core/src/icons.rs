@@ -12,17 +12,17 @@ fn base_dirs() -> Vec<PathBuf> {
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
         dirs.push(home.join(".icons"));
     }
-    if let Some(data_home) = crate::apps::xdg_home("XDG_DATA_HOME", ".local/share") {
+    if let Some(data_home) = crate::xdg::xdg_home("XDG_DATA_HOME", ".local/share") {
         dirs.push(data_home.join("icons"));
     }
-    dirs.extend(crate::apps::system_data_dirs().into_iter().map(|d| d.join("icons")));
+    dirs.extend(crate::xdg::system_data_dirs().into_iter().map(|d| d.join("icons")));
     let mut seen = HashSet::new();
     dirs.retain(|d| d.is_dir() && seen.insert(d.clone()));
     dirs
 }
 
 fn pixmap_dirs() -> Vec<PathBuf> {
-    crate::apps::system_data_dirs()
+    crate::xdg::system_data_dirs()
         .into_iter()
         .map(|dir| dir.join("pixmaps"))
         .filter(|dir| dir.is_dir())
@@ -31,7 +31,7 @@ fn pixmap_dirs() -> Vec<PathBuf> {
 
 /// The GTK icon theme name from settings.ini, defaulting to Adwaita.
 fn gtk_theme() -> String {
-    let Some(config) = crate::apps::xdg_home("XDG_CONFIG_HOME", ".config") else {
+    let Some(config) = crate::xdg::xdg_home("XDG_CONFIG_HOME", ".config") else {
         return "Adwaita".into();
     };
     for file in ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"] {

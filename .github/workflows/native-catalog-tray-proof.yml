@@ -1,0 +1,132 @@
+name: RSHELL isolated catalog and real tray on one native surface
+on:
+  push:
+    branches: ["research/native-catalog-tray"]
+  pull_request:
+    paths:
+      - '.github/workflows/native-catalog-tray-proof.yml'
+      - 'crates/rshell-native-shm-spike/**'
+      - 'crates/rshell-tray-core/**'
+      - 'crates/start-menu/src/apps.rs'
+      - 'crates/start-menu/src/search.rs'
+      - 'crates/start-menu/src/state.rs'
+      - 'flake.nix'
+      - 'flake.lock'
+  workflow_dispatch:
+permissions:
+  contents: read
+
+concurrency:
+  group: rshell-native-catalog-tray-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: z
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_STRIP: "true"
+      CARGO_PROFILE_RELEASE_PANIC: abort
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Pinned inputs and isolated compositor tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            sway swaybg grim wtype fonts-dejavu-core python3-pil libwayland-dev libxkbcommon-dev \
+            dbus-daemon dbus-bin
+          mkdir -p .rshell-catalog-tray
+          {
+            git rev-parse HEAD
+            sway --version
+            lscpu | grep -E "Model name|^CPU\("
+            dpkg-query -W sway swaybg grim wtype dbus-daemon
+            rustc -vV
+          } > .rshell-catalog-tray/environment.txt
+      - name: Build one native ELF, exact tray fixture and input client
+        id: binaries
+        run: |
+          dir="$RUNNER_TEMP/rshell-catalog-tray"
+          m=crates/rshell-native-shm-spike/Cargo.toml
+          cargo tree --locked --manifest-path "$m" > .rshell-catalog-tray/deps.txt
+          if grep -Ei 'gpui|wgpu|vulkan' .rshell-catalog-tray/deps.txt; then exit 1; fi
+          cargo test --locked --manifest-path "$m" --target-dir "$dir"
+          cargo test --locked -p rshell-tray-core --target-dir "$dir"
+          cargo build --locked --manifest-path "$m" --target-dir "$dir" \
+            --release --bin rshell-native-shm-spike --example vpointer
+          cargo build --locked -p rshell-tray-core --target-dir "$dir" \
+            --release --example gridlines_tray
+          sha256sum "$dir/release/rshell-native-shm-spike" "$dir/release/examples/"{vpointer,gridlines_tray} \
+            > .rshell-catalog-tray/elf.txt
+      - name: Matched one-output 1x ABBA, actual START, F10 and D-Bus tray
+        run: |
+          set -o pipefail
+          failed=0
+          i=0
+          dir="$RUNNER_TEMP/rshell-catalog-tray/release"
+          for mode in control tray tray control; do
+            i=$((i + 1))
+            options=()
+            if [ "$mode" = control ]; then options+=(--without-tray); fi
+            /usr/bin/python3 -B crates/rshell-native-shm-spike/smoke-catalog.py \
+              --tools /usr/bin --binaries "$dir" --catalog-tray-fixture "$dir/examples/gridlines_tray" \
+              "${options[@]}" --repeat 8 --early-f10 --report "$PWD/.rshell-catalog-tray/$i-$mode.json" \
+              2>&1 | tee ".rshell-catalog-tray/$i-$mode.log" || failed=1
+          done
+          exit "$failed"
+      - name: Gate measured hidden budget and separate unpaced F10 outcome
+        run: |
+          /usr/bin/python3 -B - <<'PY'
+          import json, math, statistics
+          from pathlib import Path
+          directory = Path(".rshell-catalog-tray")
+          summary = {}
+          def quantiles(rows):
+              rows.sort()
+              return {"n": len(rows), "p50_ms": statistics.median(rows),
+                      "p95_nearest_rank_ms": rows[math.ceil(0.95 * len(rows)) - 1]}
+          for mode, indices in {"control": (1, 4), "tray": (2, 3)}.items():
+              records = [json.loads((directory / f"{i}-{mode}.json").read_text()) for i in indices]
+              samples = [sample for record in records for sample in record["latency_samples"]]
+              early = [sample for record in records for sample in record["early_f10"]]
+              idle = [record["hidden_kib_4s_after_launches"] for record in records]
+              assert len(early) == 6 and len(samples) == 20
+              summary[mode] = {
+                  "idle_memory": idle, "early_f10_attempts": len(early),
+                  "early_f10_misses": sum(sample["miss"] for sample in early),
+                  "edge_to_visible": quantiles([(sample["bar_seen_ns"] - sample["edge_enter_ns"]) / 1e6
+                      for sample in samples if sample["kind"] == "START"]),
+                  "edge_to_start_click": quantiles([(sample["click_ns"] - sample["edge_enter_ns"]) / 1e6
+                      for sample in samples if sample["kind"] == "START"]),
+                  "f10_to_visible": quantiles([(sample["bar_seen_ns"] - sample["request_ns"]) / 1e6
+                      for sample in samples if sample["kind"] == "F10"]),
+              }
+          (directory / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+          for mode, record in summary.items():
+              if any(m["Pss"] > 20 * 1024 for m in record["idle_memory"]):
+                  raise SystemExit(f"{mode}: hidden process exceeds 20 MiB PSS")
+              if record["early_f10_misses"]:
+                  raise SystemExit(f"{mode}: early F10 lost a real first-key observation")
+          PY
+      - name: Separately labelled 125 percent compositor compatibility
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' }}
+        run: |
+          /usr/bin/python3 -B crates/rshell-native-shm-spike/smoke-catalog.py \
+            --tools /usr/bin --binaries "$RUNNER_TEMP/rshell-catalog-tray/release" \
+            --catalog-tray-fixture "$RUNNER_TEMP/rshell-catalog-tray/release/examples/gridlines_tray" \
+            --output-percent 125 --repeat 2 --early-f10 --report "$PWD/.rshell-catalog-tray/tray-125.json"
+      - name: Save actual captured pixels, input, and process data
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: always()
+        with:
+          name: isolated-native-catalog-tray
+          path: .rshell-catalog-tray/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30

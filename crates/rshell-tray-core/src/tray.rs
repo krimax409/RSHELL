@@ -7,8 +7,7 @@
 //! hung application cannot delay the others.
 //!
 //! The module is UI-free. [`spawn`] starts the worker on its own thread and returns the
-//! command channel; snapshots and menu trees come back as [`TrayEvent`]s. See `main.rs`
-//! (`tray-dump`) for a read-only debugging client.
+//! command channel; snapshots and menu trees come back as [`TrayEvent`]s.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -55,7 +54,7 @@ pub enum TrayIcon {
     /// A resolved PNG/SVG file.
     Path(PathBuf),
     /// Best pixmap from IconPixmap: the smallest with width >= 32, else the largest.
-    Pixmap(Arc<crate::raster::TrayPixels>),
+    Pixmap(Arc<crate::TrayPixels>),
 }
 
 #[derive(Clone, Debug)]
@@ -81,9 +80,10 @@ pub enum TrayEvent {
     /// Full current list in registration order, Passive items included (the UI filters).
     /// Sent on every change.
     Items(Vec<TrayItem>),
-    /// Reply to [`TrayCmd::OpenMenu`] (or an Activate that fell back to its menu): the
-    /// root node (its children are the top-level entries), tagged with the request id.
-    Menu { request_id: u64, key: String, root: MenuNode },
+    /// Terminal reply for a menu request or activation. `None` means there is no
+    /// popup to open (e.g. Activate succeeded); a present but empty root still
+    /// allows the bar to offer its own Show/Hide action.
+    Menu { request_id: u64, key: String, root: Option<MenuNode> },
 }
 
 #[derive(Clone, Debug)]
@@ -202,6 +202,67 @@ impl MenuRequests {
 /// Returns the command sender. Must never panic or kill the process if the session bus or the
 /// watcher is missing: then send `Items(vec![])` and keep retrying the watcher every few seconds.
 pub fn spawn(events: UnboundedSender<TrayEvent>) -> UnboundedSender<TrayCmd> {
+    spawn_backend(events.into(), Bus::Session)
+}
+
+/// Start the same transport on an already authenticated private Unix connection.
+/// The connected fd is never replaced by a session-bus lookup. After each queued
+/// event the caller may notify its own event loop via a nonblocking wake fd.
+pub fn spawn_private(
+    events: UnboundedSender<TrayEvent>,
+    socket: std::os::unix::net::UnixStream,
+    wake: impl Fn() + Send + Sync + 'static,
+) -> UnboundedSender<TrayCmd> {
+    spawn_backend(
+        Events { tx: events, wake: Some(Arc::new(wake)) },
+        Bus::Private(Some(socket)),
+    )
+}
+
+/// The live lightweight bar can paint raw pixmaps, but cannot load theme
+/// images. Prefer actual supplied raster bytes, including when a name is also
+/// present, instead of evicting them in favor of a renderer-only Path.
+pub fn spawn_private_pixmaps(
+    events: UnboundedSender<TrayEvent>,
+    socket: std::os::unix::net::UnixStream,
+    wake: impl Fn() + Send + Sync + 'static,
+) -> UnboundedSender<TrayCmd> {
+    spawn_backend(
+        Events { tx: events, wake: Some(Arc::new(wake)) },
+        Bus::PrivatePixmaps(Some(socket)),
+    )
+}
+
+#[derive(Clone)]
+struct Events {
+    tx: UnboundedSender<TrayEvent>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl From<UnboundedSender<TrayEvent>> for Events {
+    fn from(tx: UnboundedSender<TrayEvent>) -> Self {
+        Self { tx, wake: None }
+    }
+}
+
+impl Events {
+    fn is_closed(&self) -> bool { self.tx.is_closed() }
+    fn publish(&self, event: TrayEvent) {
+        if self.tx.unbounded_send(event).is_ok()
+            && let Some(wake) = &self.wake
+        {
+            wake();
+        }
+    }
+}
+
+enum Bus {
+    Session,
+    Private(Option<std::os::unix::net::UnixStream>),
+    PrivatePixmaps(Option<std::os::unix::net::UnixStream>),
+}
+
+fn spawn_backend(events: Events, bus: Bus) -> UnboundedSender<TrayCmd> {
     let (tx, rx) = unbounded();
     // Keeps a panic in the worker from taking the daemon down in unwind builds (debug, tests).
     // Release builds use `panic = "abort"` (workspace profile), where nothing can catch it.
@@ -209,7 +270,7 @@ pub fn spawn(events: UnboundedSender<TrayEvent>) -> UnboundedSender<TrayCmd> {
         .name("tray".into())
         .spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                futures::executor::block_on(run(events, rx));
+                futures::executor::block_on(run(events, rx, bus));
             }));
             if outcome.is_err() {
                 eprintln!("start-menu: tray backend stopped after a panic");
@@ -278,7 +339,8 @@ type JobFuture = LocalBoxFuture<'static, ()>;
 type SignalStream = futures::stream::SelectAll<MessageStream>;
 
 struct Backend {
-    events: UnboundedSender<TrayEvent>,
+    events: Events,
+    bus: Bus,
     conn: Option<Connection>,
     signals: Option<SignalStream>,
     /// Unique bus name that currently owns `WATCHER_NAME`. Watcher signals from any other
@@ -342,9 +404,10 @@ enum Incoming {
 }
 
 impl Backend {
-    fn new(events: UnboundedSender<TrayEvent>) -> Self {
+    fn new(events: impl Into<Events>) -> Self {
         Self {
-            events,
+            events: events.into(),
+            bus: Bus::Session,
             conn: None,
             signals: None,
             watcher_owner: None,
@@ -373,14 +436,15 @@ impl Backend {
             .map(|entry| entry.item.clone())
             .collect();
         self.empty_announced = items.is_empty();
-        let _ = self.events.unbounded_send(TrayEvent::Items(items));
+        self.trace_private(format_args!("emit items={}", items.len()));
+        self.events.publish(TrayEvent::Items(items));
     }
 
     /// Send an empty snapshot once, without spamming while the bus/watcher stays missing.
     fn announce_empty(&mut self) {
         if !self.empty_announced {
             self.empty_announced = true;
-            let _ = self.events.unbounded_send(TrayEvent::Items(Vec::new()));
+            self.events.publish(TrayEvent::Items(Vec::new()));
         }
     }
 
@@ -405,7 +469,7 @@ impl Backend {
         self.last_read.clear();
         self.retry_reads.clear();
         self.menus.reset();
-        self.retry_at = Some(Instant::now());
+        self.retry_at = matches!(self.bus, Bus::Session).then(Instant::now);
         if self.order.is_empty() {
             self.announce_empty();
         } else {
@@ -439,29 +503,60 @@ impl Backend {
             .min()
     }
 
+    fn private(&self) -> bool {
+        !matches!(self.bus, Bus::Session)
+    }
+
+    fn trace_private(&self, message: std::fmt::Arguments<'_>) {
+        if matches!(self.bus, Bus::Private(_)) {
+            eprintln!("sni-private {message}");
+        }
+    }
+
     async fn connect(&mut self) {
-        match with_timeout(Duration::from_secs(5), Connection::session()).await {
-            Some(Ok(conn)) => {
-                match with_timeout(WATCHER_TIMEOUT, signal_stream(&conn)).await {
-                    Some(Ok(stream)) => {
-                        let watcher_owner = fetch_watcher_owner(&conn).await;
-                        self.generation += 1;
-                        self.watcher_owner = watcher_owner;
-                        self.conn = Some(conn);
-                        self.signals = Some(stream);
-                        self.host_registered = false;
-                        self.retry_at = Some(Instant::now());
-                    }
-                    _ => {
-                        self.retry_at = Some(Instant::now() + RETRY_DELAY);
-                        self.announce_empty();
-                    }
+        self.trace_private(format_args!("handshake-start"));
+        let source = async {
+            match &mut self.bus {
+                Bus::Session => Connection::session().await,
+                Bus::Private(socket) | Bus::PrivatePixmaps(socket) => {
+                    let stream = socket.take().ok_or_else(|| zbus::Error::Failure("private bus already closed".into()))?;
+                    zbus::connection::Builder::async_io_unix_stream(stream)
+                        .auth_mechanism(zbus::AuthMechanism::External).build().await
                 }
             }
-            _ => {
-                self.retry_at = Some(Instant::now() + RETRY_DELAY);
+        };
+        let conn = match with_timeout(Duration::from_secs(5), source).await {
+            Some(Ok(conn)) => conn,
+            failure => {
+                self.trace_private(format_args!("handshake-failed {}", transport_failure(failure)));
+                self.retry_at = (!self.private()).then(|| Instant::now() + RETRY_DELAY);
                 self.announce_empty();
+                return;
             }
+        };
+        self.trace_private(format_args!("handshake-ok unique={}", conn.unique_name().is_some()));
+        let stream = match with_timeout(WATCHER_TIMEOUT, signal_stream(&conn)).await {
+            Some(Ok(stream)) => stream,
+            failure => {
+                self.trace_private(format_args!("subscribe-failed {}", transport_failure(failure)));
+                self.retry_at = (!self.private()).then(|| Instant::now() + RETRY_DELAY);
+                self.announce_empty();
+                return;
+            }
+        };
+        self.trace_private(format_args!("subscribe-ok"));
+        self.generation += 1;
+        self.watcher_owner = fetch_watcher_owner(&conn).await;
+        self.trace_private(format_args!("watcher-owner-present={}", self.watcher_owner.is_some()));
+        self.conn = Some(conn);
+        self.signals = Some(stream);
+        self.host_registered = false;
+        if self.private() {
+            // The test fixture is already verified and ready. Do not rely on a
+            // second scheduler/timer turn to register the one-shot private bus.
+            self.register().await;
+        } else {
+            self.retry_at = Some(Instant::now());
         }
     }
 
@@ -477,21 +572,25 @@ impl Backend {
         if !self.host_registered {
             // The name is per process id, so a failure means something is wrong with the bus;
             // retry on the next reconnect rather than spamming every few seconds.
-            self.host_registered = with_timeout(
+            let reply = with_timeout(
                 WATCHER_TIMEOUT,
                 conn.request_name(self.host_name.as_str()),
-            )
-            .await
-            .is_some_and(|result| result.is_ok());
+            ).await;
+            self.host_registered = reply.as_ref().is_some_and(|result| result.is_ok());
+            if !self.host_registered {
+                self.trace_private(format_args!("host-name-failed {}", transport_failure(reply)));
+            }
         }
 
-        match with_timeout(WATCHER_TIMEOUT, register_host(&conn, &self.host_name)).await {
+        match with_timeout(WATCHER_TIMEOUT, register_host(&conn, &self.host_name, self.private())).await {
             Some(Ok(keys)) => {
+                self.trace_private(format_args!("watcher-register-ok keys={}", keys.len()));
                 self.retry_at = None;
                 self.sync_keys(keys);
             }
-            _ => {
-                self.retry_at = Some(Instant::now() + RETRY_DELAY);
+            failure => {
+                self.trace_private(format_args!("watcher-register-failed {}", transport_failure(failure)));
+                self.retry_at = (!self.private()).then(|| Instant::now() + RETRY_DELAY);
                 if self.order.is_empty() {
                     self.announce_empty();
                 } else {
@@ -606,7 +705,10 @@ impl Backend {
         let key = key.to_string();
         let generation = self.generation;
         self.reads
-            .push(Box::pin(async move { read_item(conn, key, generation).await }));
+            .push(Box::pin({
+                let pixmaps_only = matches!(self.bus, Bus::PrivatePixmaps(_));
+                async move { read_item(conn, key, generation, pixmaps_only).await }
+            }));
     }
 
     /// Spawn everything whose coalescing window has passed.
@@ -643,6 +745,9 @@ impl Backend {
     }
 
     fn handle_read(&mut self, outcome: ReadOutcome) {
+        if matches!(outcome.kind, ReadKind::Failed | ReadKind::Gone) {
+            self.trace_private(format_args!("item-read-unavailable key={}", outcome.key));
+        }
         if outcome.generation != self.generation {
             return;
         }
@@ -671,7 +776,7 @@ impl Backend {
                 }
             }
             ReadKind::Failed => {
-                if self.order.iter().any(|key| key == &outcome.key) {
+                if matches!(self.bus, Bus::Session) && self.order.iter().any(|key| key == &outcome.key) {
                     self.retry_reads
                         .insert(outcome.key.clone(), Instant::now() + READ_RETRY);
                 }
@@ -752,7 +857,7 @@ impl Backend {
             if new_owner.is_empty() {
                 self.watcher_owner = None;
                 // The watcher restarts from an empty registry.
-                self.retry_at = Some(Instant::now() + RETRY_DELAY);
+                self.retry_at = matches!(self.bus, Bus::Session).then(|| Instant::now() + RETRY_DELAY);
                 if self.order.is_empty() {
                     self.announce_empty();
                 } else {
@@ -834,14 +939,14 @@ impl Backend {
                 if !self.menus.begin(request_id, target.clone()) {
                     return;
                 }
-                self.spawn_activation(&key, x, y, false, Some((request_id, target)));
+                self.spawn_activation(key, x, y, false, request_id, target);
             }
             TrayCmd::SecondaryActivate { request_id, key, x, y } => {
                 let target = self.menu_target(&key);
                 if !self.menus.begin(request_id, target.clone()) {
                     return;
                 }
-                self.spawn_activation(&key, x, y, true, Some((request_id, target)));
+                self.spawn_activation(key, x, y, true, request_id, target);
             }
             TrayCmd::Scroll {
                 key,
@@ -871,20 +976,22 @@ impl Backend {
                     return;
                 }
                 let Some(target) = target else {
-                    let _ = self.events.unbounded_send(TrayEvent::Menu {
+                    self.events.publish(TrayEvent::Menu {
                         request_id,
                         key,
-                        root: empty_menu_root(),
+                        root: Some(empty_menu_root()),
                     });
                     return;
                 };
                 let Some(conn) = self.conn.clone() else {
+                    self.events.publish(TrayEvent::Menu { request_id, key, root: None });
                     return;
                 };
                 let latest = self.menus.latest_handle();
                 let events = self.events.clone();
                 self.jobs.push(Box::pin(async move {
-                    open_menu(&conn, &target.bus, &target.menu, &target.key, request_id, &latest, &events).await;
+                    let root = load_menu(&conn, &target, request_id, &latest).await;
+                    events.publish(TrayEvent::Menu { request_id, key, root });
                 }));
             }
             TrayCmd::MenuClicked { request_id, key, id } => {
@@ -919,57 +1026,45 @@ impl Backend {
 
     fn spawn_activation(
         &mut self,
-        key: &str,
+        key: String,
         x: i32,
         y: i32,
         secondary: bool,
-        menu_request: Option<(u64, Option<MenuTarget>)>,
+        request_id: u64,
+        fallback: Option<MenuTarget>,
     ) {
-        let Some(entry) = self.entries.get(key) else {
-            return;
-        };
-        let Some(conn) = self.conn.clone() else {
+        let (Some(entry), Some(conn)) = (self.entries.get(&key), self.conn.clone()) else {
+            // The service may have been removed since the icon was drawn. Do not
+            // leave the UI waiting for a popup that can no longer be delivered.
+            self.events.publish(TrayEvent::Menu { request_id, key, root: None });
             return;
         };
         let bus = entry.bus.clone();
         let path = entry.path.clone();
-        let fallback = menu_request.and_then(|(request_id, target)| target.map(|target| (request_id, target)));
         let latest = self.menus.latest_handle();
         let events = self.events.clone();
         self.jobs.push(Box::pin(async move {
-            let method = if secondary {
-                "SecondaryActivate"
-            } else {
-                "Activate"
-            };
+            let method = if secondary { "SecondaryActivate" } else { "Activate" };
             let result = with_timeout(
                 ACTION_TIMEOUT,
                 call_item(&conn, &bus, &path, method, &(x, y)),
             )
             .await;
-            // UnknownMethod is common (many items only implement ContextMenu); a tray menu is
-            // the best fallback for a non-activatable icon.
-            if !matches!(result, Some(Ok(_)))
-                && let Some((request_id, target)) = fallback
-                && MenuRequests::is_current(&latest, request_id)
-            {
-                open_menu(
-                    &conn,
-                    &target.bus,
-                    &target.menu,
-                    &target.key,
-                    request_id,
-                    &latest,
-                    &events,
-                )
-                .await;
-            }
+            // Many items only implement ContextMenu. Preserve their popup fallback
+            // when activation fails. Either way, retire this exact UI request.
+            let root = if !matches!(result, Some(Ok(_))) && let Some(target) = fallback {
+                load_menu(&conn, &target, request_id, &latest).await
+            } else {
+                None
+            };
+            events.publish(TrayEvent::Menu { request_id, key, root });
         }));
     }
 }
 
-async fn run(events: UnboundedSender<TrayEvent>, mut cmds: UnboundedReceiver<TrayCmd>) {
+async fn run(events: Events, mut cmds: UnboundedReceiver<TrayCmd>, bus: Bus) {
     let mut backend = Backend::new(events);
+    backend.bus = bus;
 
     loop {
         // The UI dropped its snapshot channel: shut the worker (and its bus connection) down.
@@ -1183,7 +1278,7 @@ fn is_known_item_sender(sender: &str, entries: &HashMap<String, Entry>) -> bool 
         .any(|entry| entry.owner == sender || entry.bus == sender)
 }
 
-async fn register_host(conn: &Connection, host: &str) -> zbus::Result<Vec<String>> {
+async fn register_host(conn: &Connection, host: &str, private: bool) -> zbus::Result<Vec<String>> {
     call(
         conn,
         WATCHER_NAME,
@@ -1207,9 +1302,11 @@ async fn register_host(conn: &Connection, host: &str) -> zbus::Result<Vec<String
     let keys = properties
         .get("RegisteredStatusNotifierItems")
         .and_then(|value| value.try_clone().ok())
-        .and_then(|value| Vec::<String>::try_from(value).ok())
-        .unwrap_or_default();
-    Ok(keys)
+        .and_then(|value| Vec::<String>::try_from(value).ok());
+    if private && keys.is_none() {
+        return Err(zbus::Error::Failure("watcher GetAll missing or malformed RegisteredStatusNotifierItems".into()));
+    }
+    Ok(keys.unwrap_or_default())
 }
 
 async fn name_owner(conn: &Connection, bus: &str) -> zbus::Result<String> {
@@ -1233,7 +1330,7 @@ async fn fetch_watcher_owner(conn: &Connection) -> Option<String> {
     }
 }
 
-async fn read_item(conn: Connection, key: String, generation: u64) -> ReadOutcome {
+async fn read_item(conn: Connection, key: String, generation: u64, pixmaps_only: bool) -> ReadOutcome {
     let read = async {
         let Some((bus, path)) = split_service(&key) else {
             return ReadKind::Gone;
@@ -1256,6 +1353,7 @@ async fn read_item(conn: Connection, key: String, generation: u64) -> ReadOutcom
             path,
             owner,
             properties,
+            pixmaps_only,
         )))
     };
 
@@ -1292,32 +1390,26 @@ async fn get_all(
     Ok(Props(properties))
 }
 
-async fn open_menu(
+async fn load_menu(
     conn: &Connection,
-    bus: &str,
-    menu: &str,
-    key: &str,
+    target: &MenuTarget,
     request_id: u64,
     latest: &Arc<AtomicU64>,
-    events: &UnboundedSender<TrayEvent>,
-) {
+) -> Option<MenuNode> {
     if !MenuRequests::is_current(latest, request_id) {
-        return;
+        return None;
     }
     let request = async {
-        if !MenuRequests::is_current(latest, request_id) {
-            return None;
-        }
         // Failures here are not fatal: GetLayout often works anyway.
-        let _ = call(conn, bus, menu, MENU_IFACE, "AboutToShow", &(0i32,)).await;
+        let _ = call(conn, &target.bus, &target.menu, MENU_IFACE, "AboutToShow", &(0i32,)).await;
         if !MenuRequests::is_current(latest, request_id) {
             return None;
         }
         let properties: Vec<&str> = Vec::new();
         let reply = call(
             conn,
-            bus,
-            menu,
+            &target.bus,
+            &target.menu,
             MENU_IFACE,
             "GetLayout",
             &(0i32, -1i32, properties),
@@ -1331,18 +1423,16 @@ async fn open_menu(
         Some(parse_layout_wire(layout))
     };
 
-    let root = match with_timeout(MENU_TIMEOUT, request).await {
-        Some(Some(root)) => root,
-        Some(None) | None => empty_menu_root(),
-    };
-    if !MenuRequests::is_current(latest, request_id) {
-        return;
+    let root = with_timeout(MENU_TIMEOUT, request).await.flatten();
+    MenuRequests::is_current(latest, request_id).then(|| root.unwrap_or_else(empty_menu_root))
+}
+
+fn transport_failure<T>(reply: Option<zbus::Result<T>>) -> String {
+    match reply {
+        Some(Ok(_)) => "none".into(),
+        Some(Err(err)) => err.to_string(),
+        None => "timeout".into(),
     }
-    let _ = events.unbounded_send(TrayEvent::Menu {
-        request_id,
-        key: key.to_string(),
-        root,
-    });
 }
 
 async fn with_timeout<F>(duration: Duration, future: F) -> Option<F::Output>
@@ -1600,13 +1690,14 @@ fn resolve_icon_name_uncached(name: &str, theme_path: Option<&str>) -> Option<Pa
 fn build_icon(
     name: Option<&str>,
     theme_path: Option<&str>,
+    pixmaps_only: bool,
     pixmaps: impl FnOnce() -> Vec<PixmapData>,
 ) -> TrayIcon {
-    if let Some(path) = name.and_then(|name| resolve_icon_name(name, theme_path)) {
+    if !pixmaps_only && let Some(path) = name.and_then(|name| resolve_icon_name(name, theme_path)) {
         return TrayIcon::Path(path);
     }
     if let Some((width, height, bgra)) = choose_pixmap(pixmaps()) {
-        return TrayIcon::Pixmap(Arc::new(crate::raster::TrayPixels::new(width, height, bgra)));
+        return TrayIcon::Pixmap(Arc::new(crate::TrayPixels::new(width, height, bgra)));
     }
     TrayIcon::None
 }
@@ -1625,6 +1716,7 @@ fn entry_from_properties(
     path: String,
     owner: String,
     mut properties: Props,
+    pixmaps_only: bool,
 ) -> Entry {
     let id = properties.string("Id").unwrap_or_default();
     let title = properties.string("Title").unwrap_or_default();
@@ -1641,15 +1733,16 @@ fn entry_from_properties(
         let icon = build_icon(
             attention_name.as_deref(),
             theme_path.as_deref(),
+            pixmaps_only,
             || properties.pixmaps("AttentionIconPixmap"),
         );
         if matches!(icon, TrayIcon::None) {
-            regular_icon(&mut properties, theme_path.as_deref())
+            regular_icon(&mut properties, theme_path.as_deref(), pixmaps_only)
         } else {
             icon
         }
     } else {
-        regular_icon(&mut properties, theme_path.as_deref())
+        regular_icon(&mut properties, theme_path.as_deref(), pixmaps_only)
     };
 
     Entry {
@@ -1670,9 +1763,9 @@ fn entry_from_properties(
     }
 }
 
-fn regular_icon(properties: &mut Props, theme_path: Option<&str>) -> TrayIcon {
+fn regular_icon(properties: &mut Props, theme_path: Option<&str>, pixmaps_only: bool) -> TrayIcon {
     let name = properties.string("IconName");
-    build_icon(name.as_deref(), theme_path, || properties.pixmaps("IconPixmap"))
+    build_icon(name.as_deref(), theme_path, pixmaps_only, || properties.pixmaps("IconPixmap"))
 }
 
 /// `org.freedesktop.DBus.Properties.GetAll` result with typed accessors. Values are consumed
@@ -2289,6 +2382,19 @@ mod tests {
     }
 
     #[test]
+    fn missing_activation_target_retires_the_exact_pending_request() {
+        let (tx, mut rx) = unbounded();
+        let mut backend = Backend::new(tx);
+        backend.handle_cmd(TrayCmd::Activate { request_id: 7, key: "missing".into(), x: 0, y: 0 });
+        assert!(matches!(rx.try_recv().unwrap(),
+            TrayEvent::Menu { request_id: 7, key, root: None } if key == "missing"));
+        backend.handle_cmd(TrayCmd::OpenMenu { request_id: 8, key: "missing".into() });
+        assert!(matches!(rx.try_recv().unwrap(),
+            TrayEvent::Menu { request_id: 8, key, root: Some(root) }
+                if key == "missing" && root.children.is_empty()));
+    }
+
+    #[test]
     fn resync_publishes_reordered_cached_items() {
         let (tx, mut rx) = unbounded();
         let mut backend = Backend::new(tx);
@@ -2310,7 +2416,7 @@ mod tests {
         let (tx, _rx) = unbounded();
         let mut backend = Backend::new(tx);
         backend.order = vec!["k".into()];
-        let icon = |w, h| Arc::new(crate::raster::TrayPixels::new(w, h, vec![255; 512 * 32 * 4]));
+        let icon = |w, h| Arc::new(crate::TrayPixels::new(w, h, vec![255; 512 * 32 * 4]));
         let first = icon(512, 32);
         let same = icon(512, 32);
         let reshaped = icon(32, 512);
@@ -2326,6 +2432,55 @@ mod tests {
             };
             assert!(Arc::ptr_eq(stored, expected));
         }
+    }
+
+    #[test]
+    fn disconnected_private_bus_has_no_reconnect_timer() {
+        let (tx, _rx) = unbounded();
+        let mut backend = Backend::new(tx);
+        backend.bus = Bus::Private(None);
+        backend.disconnect();
+        assert_eq!(backend.next_deadline(), None);
+    }
+
+    #[test]
+    fn lightweight_icons_use_supplied_pixels_and_never_treat_a_name_as_pixels() {
+        let named = Some("/proc/self/exe");
+        assert!(matches!(build_icon(named, None, false, Vec::new), TrayIcon::Path(_)));
+        assert!(matches!(build_icon(named, None, true, Vec::new), TrayIcon::None));
+        let icon = build_icon(named, None, true, || vec![(1, 1, vec![255, 7, 8, 9])]);
+        let TrayIcon::Pixmap(icon) = icon else { panic!("expected actual supplied pixmap"); };
+        assert_eq!(icon.bgra().unwrap().as_ref(), [9, 8, 7, 255]);
+    }
+
+    #[test]
+    fn private_reads_publish_known_items_without_scheduling_failed_retries() {
+        let (tx, mut rx) = unbounded();
+        let mut backend = Backend::new(tx);
+        backend.bus = Bus::Private(None);
+        backend.retry_at = None;
+        backend.order = vec!["k".into()];
+
+        backend.handle_read(ReadOutcome {
+            key: "k".into(),
+            generation: 0,
+            kind: ReadKind::Found(Box::new(test_entry("k"))),
+        });
+        let Ok(TrayEvent::Items(items)) = rx.try_recv() else {
+            panic!("successful private read must publish a snapshot");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].key, "k");
+
+        backend.handle_read(ReadOutcome {
+            key: "k".into(),
+            generation: 0,
+            kind: ReadKind::Failed,
+        });
+        assert!(backend.entries.contains_key("k"));
+        assert!(!backend.retry_reads.contains_key("k"));
+        assert_eq!(backend.next_deadline(), None);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

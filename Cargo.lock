@@ -4164,6 +4164,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rshell-tray-core"
+version = "0.1.0"
+dependencies = [
+ "async-io",
+ "futures",
+ "qoi",
+ "serde",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "rustc-demangle"
 version = "0.1.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4573,6 +4584,7 @@ dependencies = [
  "libc",
  "qoi",
  "resvg",
+ "rshell-tray-core",
  "serde",
  "serde_json",
  "wayland-client",

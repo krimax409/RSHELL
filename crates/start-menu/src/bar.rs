@@ -366,6 +366,12 @@ struct TrayMenuPending {
     anchor: Bounds<Pixels>,
 }
 
+impl TrayMenuPending {
+    fn matches(&self, request_id: u64, key: &str) -> bool {
+        self.request_id == request_id && self.key == key
+    }
+}
+
 /// The daemon-wide bar state.
 pub struct Bars {
     shell: Entity<Shell>,
@@ -742,10 +748,16 @@ fn follow_tray(bars: &Entity<Bars>, cx: &mut App) {
                     // Leave a newer request alone: replies can arrive out of order, and the
                     // stale one must not consume the pending request of the newer one.
                     let Some(pending) = b.tray_menu.as_ref() else { return };
-                    if pending.request_id != request_id || pending.key.as_str() != key.as_str() {
+                    if !pending.matches(request_id, &key) {
                         return;
                     }
-                    let Some(tx) = b.tray_tx.clone() else { return };
+                    let (Some(root), Some(tx)) = (root, b.tray_tx.clone()) else {
+                        // This resolves only the matching waiting slot, never a popup
+                        // already on screen or a newer request for the same item.
+                        b.tray_menu = None;
+                        cx.notify();
+                        return;
+                    };
                     let mut entries = tray_entries(&key, request_id, &root.children, &tx);
                     // Ours, after the app's own entries: hide the icon or bring it back.
                     if let Some(item) = b.tray.iter().find(|i| i.key == key) {
@@ -760,9 +772,8 @@ fn follow_tray(bars: &Entity<Bars>, cx: &mut App) {
                         );
                     }
                     if entries.is_empty() {
-                        if b.tray_menu.as_ref().is_some_and(|p| p.request_id == request_id && p.key.as_str() == key.as_str()) {
-                            b.tray_menu = None;
-                        }
+                        b.tray_menu = None;
+                        cx.notify();
                         return;
                     }
                     let title = b.tray.iter().find(|i| i.key == key).map(tray_name).unwrap_or_default();
@@ -780,7 +791,7 @@ fn follow_tray(bars: &Entity<Bars>, cx: &mut App) {
                                     return None;
                                 }
                                 let pending = b.tray_menu.as_ref()?;
-                                if pending.request_id != request_id || pending.key.as_str() != defer_key.as_str() {
+                                if !pending.matches(request_id, &defer_key) {
                                     return None;
                                 }
                                 let pending = b.tray_menu.take()?;
@@ -966,10 +977,8 @@ impl Bars {
         self.config.tray_hidden.contains(&tray_id(item))
     }
 
-    fn send_tray(&self, cmd: TrayCmd) {
-        if let Some(tx) = &self.tray_tx {
-            let _ = tx.unbounded_send(cmd);
-        }
+    fn send_tray(&self, cmd: TrayCmd) -> bool {
+        self.tray_tx.as_ref().is_some_and(|tx| tx.unbounded_send(cmd).is_ok())
     }
 
     /// Next request id for a tray menu request (or an Activate that may fall back to one).
@@ -981,8 +990,8 @@ impl Bars {
     /// Asks an item for its menu; it opens at `anchor` in `parent` when the reply comes.
     fn request_tray_menu(&mut self, key: &str, parent: gpui::AnyWindowHandle, anchor: Bounds<Pixels>) {
         let request_id = self.next_tray_request_id();
-        self.tray_menu = Some(TrayMenuPending { request_id, key: key.to_string(), parent, anchor });
-        self.send_tray(TrayCmd::OpenMenu { request_id, key: key.to_string() });
+        self.tray_menu = self.send_tray(TrayCmd::OpenMenu { request_id, key: key.to_string() })
+            .then(|| TrayMenuPending { request_id, key: key.to_string(), parent, anchor });
     }
 
     /// A left click: `Activate`, or the menu for an `ItemIsMenu` item. The backend answers
@@ -992,8 +1001,8 @@ impl Bars {
             self.request_tray_menu(key, parent, anchor);
         } else {
             let request_id = self.next_tray_request_id();
-            self.tray_menu = Some(TrayMenuPending { request_id, key: key.to_string(), parent, anchor });
-            self.send_tray(TrayCmd::Activate { request_id, key: key.to_string(), x: 0, y: 0 });
+            self.tray_menu = self.send_tray(TrayCmd::Activate { request_id, key: key.to_string(), x: 0, y: 0 })
+                .then(|| TrayMenuPending { request_id, key: key.to_string(), parent, anchor });
         }
     }
 

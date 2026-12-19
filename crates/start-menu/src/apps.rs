@@ -37,20 +37,7 @@ pub struct AppEntry {
     pub wm_class: Option<String>,
 }
 
-pub(crate) fn xdg_home(key: &str, fallback: &str) -> Option<PathBuf> {
-    std::env::var_os(key).map(PathBuf::from).filter(|p| p.is_absolute())
-        .or_else(|| {
-            std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute())
-                .map(|home| home.join(fallback))
-        })
-}
-
-pub(crate) fn system_data_dirs() -> Vec<PathBuf> {
-    let value = std::env::var_os("XDG_DATA_DIRS")
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    std::env::split_paths(&value).filter(|dir| dir.is_absolute()).collect()
-}
+pub(crate) use rshell_tray_core::xdg::{system_data_dirs, xdg_home};
 
 fn data_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<_> = xdg_home("XDG_DATA_HOME", ".local/share").into_iter().collect();
