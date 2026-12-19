@@ -59,13 +59,23 @@ class Parity(unittest.TestCase):
             return dict(role=role, motion={"quiescence": None if role.endswith("control") else True},
                         warm_hidden=dict(pss_kib_median_sampled=4000,rss_kib_median_sampled=5000,cpu_tree_cores=0.),
                         events=[dict(lane="START", edge_request_ns=10, bar=dict(
-                            wayland_enter_ns=20, present_ns=82_000_020, capture_end_ns=90_000_010))])
+                            wayland_enter_ns=20, present_ns=2_000_020, capture_end_ns=90_000_010)),
+                        dict(lane="F10"), dict(lane="toggle")])
         a,b = row("native_control"), row("native_candidate")
-        self.assertTrue(native_ab_metrics([a,b], 1, 1)["pass"])
+        a["events"][0]["bar"]["present_ns"] = 82_000_020
+        good = native_ab_metrics([a,b], 1, 1)
+        self.assertTrue(good["pass"])
+        self.assertEqual(good["arms"]["native_candidate"]["interactive_lane_passes"],
+                         {"START": 1, "F10": 1, "toggle": 1})
+        b["events"][1]["miss"] = "missing first glyph"
+        self.assertFalse(native_ab_metrics([a,b], 1, 1)["pass"])
+        del b["events"][1]["miss"]
         b["warm_hidden"]["pss_kib_median_sampled"] = 20 * 1024 + 1
         self.assertFalse(native_ab_metrics([a,b], 1, 1)["pass"])
         b["warm_hidden"]["pss_kib_median_sampled"] = 20 * 1024
         self.assertTrue(native_ab_metrics([a,b], 1, 1)["pass"])
+        b["events"][0]["bar"]["present_ns"] = 82_000_020
+        self.assertFalse(native_ab_metrics([a,b], 1, 1)["pass"])
         b["events"][0]["bar"].pop("present_ns")
         self.assertFalse(native_ab_metrics([a,b], 1, 1)["pass"])
 

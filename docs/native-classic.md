@@ -15,6 +15,13 @@ authenticated live Hyprland path and never replaces an existing owner.
 This draft is not an installation recommendation.
 
 The bar is a per-output top layer with an invisible 2-logical-pixel edge.
+With auto-hide enabled, entering that edge reveals the bar without an
+intent timer (0 ms default). A real, brief edge crossing can now reveal
+the bar; set `RSHELL_CLASSIC_EDGE_DWELL_MS=80` on the native process to
+restore the previous intent filter. Values 0–2000 ms are accepted;
+an unset or invalid value uses 0 ms. The 450 ms hide grace, menu/popup
+holds, and Classic motion are unchanged. Displaying a frame still takes
+a compositor refresh; 0 ms is not a claim about presentation latency.
 Opening Classic maps a separate full-output keyboard overlay and places
 only the panel's colored pixels in a synchronized subsurface. Wayland keeps
 ownership of focus, initial keyboard events and pointer coordinates. Widths
@@ -48,8 +55,10 @@ GPUI Classic and candidate at 100% and 125% on one runner, uses deterministic
 fixture assets and real Wayland input, and keeps raw crops/input/whole-tree
 PSS/RSS. An archived reference is not same-run comparison evidence. The
 target remains 20 MiB settled hidden tree PSS and p95 below 100 ms including
-the genuine 80 ms dwell; a missing or red visual/input/latency check is not
-a passing result.
+the configured dwell (0 ms by default); a missing or red
+visual/input/latency check is not a passing result. Compare the old fixed
+80 ms build and the new default separately from explicit positive-dwell
+negative cases, which should reject brief edge grazes.
 
 See the [final same-VM report](../benchmarks/native-classic-final.md) for
 exact source SHAs, original frames, input receipts and measured latency,

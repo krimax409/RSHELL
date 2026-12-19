@@ -49,7 +49,7 @@ jobs:
       FULL: ${{ inputs.full }}
       STRICT_VISUAL: "false"
       NATIVE_MOTION_AB: ${{ inputs.native_motion_ab || github.event.pull_request.number == 10 }}
-      OLD_NATIVE_SHA: e164dcd7bc55980bc658f93c60076da9804af95f
+      OLD_NATIVE_SHA: b7258cf7801e08d85dedb569ba2c779aae41f401
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -349,7 +349,8 @@ jobs:
               return dict(launch=[binary, "--classic-lab"], toggle=[cli, "toggle"],
                           quit=[cli, "quit"], env={"RSHELL_CLASSIC_LAB_TRACE": "1"})
           Path(".classic-parity/native-motion/arms.json").write_text(json.dumps({
-              "native_control": arm("classic-native-old"), "native_candidate": arm("classic-native"),
+              "native_control": dict(arm("classic-native-old"), short_edge_dwell_ms=80),
+              "native_candidate": dict(arm("classic-native"), expected_edge_dwell_ms=0),
           }, indent=2))
           PY
           cat > "$RUNNER_TEMP/rshell-classic-motion-lane" <<'LANE'
@@ -380,6 +381,7 @@ jobs:
             .classic-parity/native-motion/sources.txt
             .classic-parity/native-motion/elf.sha256
             .classic-parity/native-motion/scale-1.0/native-ab.json
+            .classic-parity/native-motion/scale-1.0/native-dwell-80.json
             .classic-parity/native-motion/scale-1.0/summary.json
             .classic-parity/native-motion/scale-1.0/block-001/*/motion-*.png
           include-hidden-files: true

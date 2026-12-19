@@ -55,7 +55,8 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 };
 use xkbcommon::xkb;
 
-const DWELL: Duration = Duration::from_millis(80);
+const DEFAULT_EDGE_DWELL: Duration = Duration::ZERO;
+const MAX_EDGE_DWELL_MS: u64 = 2_000;
 const HIDE: Duration = Duration::from_millis(450);
 const PEEK: Duration = Duration::from_millis(1600);
 const FOCUS_GRACE: Duration = Duration::from_millis(18);
@@ -239,6 +240,13 @@ impl Raster {
     }
 }
 
+fn edge_dwell(value: Option<&str>) -> Duration {
+    value
+        .and_then(|ms| ms.parse::<u64>().ok())
+        .filter(|&ms| ms <= MAX_EDGE_DWELL_MS)
+        .map_or(DEFAULT_EDGE_DWELL, Duration::from_millis)
+}
+
 #[derive(Default)]
 struct Visibility {
     inside: bool,
@@ -247,16 +255,20 @@ struct Visibility {
     deadline: Option<Instant>,
 }
 impl Visibility {
-    fn enter(&mut self, now: Instant) {
+    fn enter(&mut self, now: Instant, dwell: Duration) {
         self.inside = true;
-        self.deadline = (!self.armed).then_some(now + DWELL);
+        self.deadline = (!self.armed && !dwell.is_zero()).then(|| now + dwell);
     }
     fn leave(&mut self, now: Instant) {
         self.inside = false;
         self.deadline = self.armed.then_some(now + HIDE);
     }
     fn settle(&mut self, now: Instant, autohide: bool, fullscreen: bool, held: bool) -> bool {
-        if self.deadline.is_some_and(|deadline| deadline <= now) {
+        // Zero dwell has no reveal deadline: the poll loop settles it in
+        // this turn, after dispatching the current Wayland input batch. A
+        // leave in that batch wins before drawing; a shown bar still keeps
+        // the ordinary hide grace when the pointer leaves.
+        if self.deadline.is_none_or(|deadline| deadline <= now) {
             self.deadline = None;
             self.armed = self.inside;
         }
@@ -605,6 +617,7 @@ struct Classic {
     generation: u64,
     frame_sequence: u64,
     motion_enabled: bool,
+    edge_dwell: Duration,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     xkb: Option<xkb::State>,
@@ -2680,7 +2693,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
                             if st.lab && !o.visibility.shown && !o.visibility.armed {
                                 o.lab_edge_ns = Some(monotonic_ns());
                             }
-                            o.visibility.enter(now);
+                            o.visibility.enter(now, st.edge_dwell);
                         }
                     }
                     if let Some(p) = &mut st.popup {
@@ -3091,6 +3104,11 @@ pub(crate) fn run(endpoint: Endpoint) -> Result<()> {
         generation: 0,
         frame_sequence: 0,
         motion_enabled: std::env::var_os("RSHELL_CLASSIC_REDUCE_MOTION").is_none_or(|v| v != "1"),
+        edge_dwell: edge_dwell(
+            std::env::var("RSHELL_CLASSIC_EDGE_DWELL_MS")
+                .ok()
+                .as_deref(),
+        ),
         pointer: None,
         keyboard: None,
         xkb: None,
@@ -3115,6 +3133,9 @@ pub(crate) fn run(endpoint: Endpoint) -> Result<()> {
         failure: None,
         clock: None,
     };
+    if st.lab {
+        println!("classic-edge-policy dwell_ms={}", st.edge_dwell.as_millis());
+    }
     for g in globals.iter().filter(|g| g.interface == "wl_output") {
         st.add_output(registry.registry(), g.name, g.version, &qh);
     }
@@ -3218,17 +3239,77 @@ pub(crate) fn run(endpoint: Endpoint) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn short_edge_graze_never_arms_classic_bar() {
+    fn default_edge_enter_arms_same_turn_without_a_timer() {
         let t = Instant::now();
         let mut v = Visibility::default();
-        v.enter(t);
+        v.enter(t, edge_dwell(None));
+        assert!(v.deadline.is_none());
+        assert!(v.settle(t, true, false, false));
+        assert!(v.shown);
+        assert!(v.deadline.is_none());
+        v.leave(t);
+        assert!(!v.settle(t + HIDE - Duration::from_millis(1), true, false, false));
+        assert!(v.settle(t + HIDE, true, false, false));
+        assert!(!v.shown);
+        assert!(v.deadline.is_none());
+    }
+    #[test]
+    fn zero_dwell_coalesces_unpublished_enter_leave_across_outputs() {
+        let t = Instant::now();
+        let mut a = Visibility::default();
+        let mut b = Visibility::default();
+        a.enter(t, DEFAULT_EDGE_DWELL);
+        a.leave(t);
+        b.enter(t, DEFAULT_EDGE_DWELL);
+        assert!(!a.settle(t, true, false, false));
+        assert!(b.settle(t, true, false, false));
+        assert!(!a.shown && b.shown);
+        assert!(a.deadline.is_none() && b.deadline.is_none());
+    }
+    #[test]
+    fn zero_reentry_cancels_hide_and_menu_holds_still_work() {
+        let t = Instant::now();
+        let mut v = Visibility::default();
+        v.enter(t, DEFAULT_EDGE_DWELL);
+        assert!(v.settle(t, true, false, false));
+        v.leave(t);
+        v.enter(t + HIDE / 2, DEFAULT_EDGE_DWELL);
+        assert!(v.deadline.is_none());
+        assert!(!v.settle(t + HIDE, true, false, false));
+        v.leave(t + HIDE);
+        assert!(!v.settle(t + HIDE * 2, true, false, true));
+        assert!(v.shown && v.deadline.is_none());
+        assert!(v.settle(t + HIDE * 2, true, false, false));
+        assert!(!v.shown);
+    }
+    #[test]
+    fn explicit_nonzero_dwell_still_cancels_a_short_graze() {
+        let t = Instant::now();
+        let dwell = edge_dwell(Some("80"));
+        let mut v = Visibility::default();
+        v.enter(t, dwell);
+        assert_eq!(v.deadline, Some(t + dwell));
         assert!(!v.settle(t + Duration::from_millis(75), true, false, false));
         v.leave(t + Duration::from_millis(75));
-        assert!(!v.settle(t + DWELL, true, false, false));
-        assert!(!v.shown);
-        v.enter(t + DWELL);
-        assert!(v.settle(t + DWELL + DWELL, true, false, false));
+        assert!(!v.settle(t + dwell, true, false, false));
+        assert!(!v.shown && v.deadline.is_none());
+        v.enter(t + dwell, dwell);
+        assert!(v.settle(t + dwell * 2, true, false, false));
         assert!(v.shown);
+    }
+    #[test]
+    fn invalid_or_out_of_range_edge_dwell_falls_back_to_zero() {
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("slow"),
+            Some("-1"),
+            Some("2001"),
+        ] {
+            assert!(edge_dwell(value).is_zero());
+        }
+        assert_eq!(edge_dwell(Some("2000")), Duration::from_secs(2));
     }
     #[test]
     fn fullscreen_and_fixed_modes_preserve_stock_visibility() {

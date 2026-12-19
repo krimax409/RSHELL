@@ -336,6 +336,7 @@ def tray_menu_action(lab, pointer, move, x, y, scale, bar):
 
 
 ABORTED_EDGE = re.compile(r"^classic-dwell-abort enter_ns=(\d+) leave_ns=(\d+)$", re.M)
+EDGE_POLICY = re.compile(r"^classic-edge-policy dwell_ms=(\d+)$", re.M)
 
 
 CLASSIC_VIEW = re.compile(r"^classic-bar output=(\S+) visible=true t_ns=(\d+) workspace=(-?\d+) tasks=(\d+)$", re.M)
@@ -380,8 +381,8 @@ def native_output_view(trace, name, request, seen):
     return None
 
 
-def short_edge_check(lab, move, edge, away, bar, start_in, native):
-    """Real pointer visits below dwell, followed by observation inside the hide deadline."""
+def short_edge_check(lab, move, edge, away, bar, start_in, *, dwell_ms, rehide=None):
+    """Observe short visits before the normal hide deadline; gate only positive dwell."""
     attempts = []
     for pause_ms in (20, 35, 20):
         start = bench.monotonic()
@@ -389,26 +390,29 @@ def short_edge_check(lab, move, edge, away, bar, start_in, native):
         time.sleep(pause_ms / 1000)
         move(*away)
         end = bench.monotonic()
-        # If a brief visit accidentally revealed the bar, it stays revealed
-        # through this capture: even the proper hide timeout is 450 ms.
+        # If the bar appeared, the unchanged 450 ms hide grace should carry
+        # it through this capture even though the pointer has departed.
         time.sleep(.105)
         evidence = lab.run("grim", "-g", bar, "-", capture_output=True).stdout
         seen = bench.monotonic()
         attempts.append(dict(start_ns=start, submitted_leave_ns=end, capture_end_ns=seen,
-                             unexpected_bar=start_in(decode_png(evidence))))
+                             revealed=start_in(decode_png(evidence))))
         (lab.directory / f"short-edge-{len(attempts)}.png").write_bytes(evidence)
-    observed = [(int(a), int(b)) for a,b in ABORTED_EDGE.findall(
-        (lab.directory / "daemon.log").read_text(errors="replace"))] if native else []
+        if rehide is not None:
+            rehide()
+    observed = [(int(a), int(b)) for a, b in ABORTED_EDGE.findall(
+        (lab.directory / "daemon.log").read_text(errors="replace"))]
     for p in attempts:
         fits = [(a,b) for a,b in observed if p["start_ns"] <= a <= b <= p["capture_end_ns"]]
         if len(fits) == 1:
             p["wayland_dwell_ms"] = (fits[0][1] - fits[0][0]) / 1e6
         p["submitted_dwell_ms"] = (p["submitted_leave_ns"] - p["start_ns"]) / 1e6
         p["captured_before_hide"] = p["capture_end_ns"] - p["submitted_leave_ns"] < 450_000_000
-    return {"attempts": attempts, "pass": all(
-        not p["unexpected_bar"] and p["captured_before_hide"]
-        and 0 <= p.get("wayland_dwell_ms", 999 if native else p["submitted_dwell_ms"]) < 80
-        for p in attempts)}
+    return {"dwell_ms": dwell_ms, "attempts": attempts,
+            "reveals": sum(p["revealed"] for p in attempts),
+            "pass": (all(not p["revealed"] and p["captured_before_hide"]
+                         and 0 <= p.get("wayland_dwell_ms", math.inf) < dwell_ms
+                         for p in attempts) if dwell_ms > 0 else None)}
 
 
 PRESENTED_EDGE = re.compile(r"^classic-edge-presentation clock=monotonic enter_ns=(\d+) present_ns=(\d+)(?: |$)", re.M)
@@ -482,6 +486,15 @@ def trial(args, arm, n, cfg):
         else:
             lab.wait("ordinary CLI socket", lambda: is_socket(lab.ipc))
         lab.shutdown_argv = expand(cfg["quit"], lab)
+        expected_dwell = cfg.get("expected_edge_dwell_ms")
+        if expected_dwell is not None:
+            trace = lab.directory / "daemon.log"
+            lab.wait("native Classic declared its active edge policy",
+                     lambda: EDGE_POLICY.findall(trace.read_text(errors="replace")), timeout=2)
+            observed_dwell = [int(value) for value in EDGE_POLICY.findall(trace.read_text(errors="replace"))]
+            if observed_dwell != [expected_dwell]:
+                raise RuntimeError(f"edge dwell mismatch: expected {expected_dwell}, got {observed_dwell}")
+            result["edge_policy_ms"] = observed_dwell[0]
         outputs = sorted(json.loads(lab.run("swaymsg", "-t", "get_outputs", "-r", capture_output=True,
                                             text=True).stdout), key=lambda o: o["rect"]["x"])
         active = [o for o in outputs if o["active"]]
@@ -621,10 +634,15 @@ def trial(args, arm, n, cfg):
                     bench.write_json(destination / "partial.json", result)
                 bench_input.key(lab, keys=["Escape", "Escape"])
                 hidden()
-        result["short_edge"] = short_edge_check(lab, move, edge, away, region["bar"], start_in, is_native(arm))
-        bench.write_json(destination / "partial.json", result)
-        if not result["short_edge"]["pass"]:
-            raise RuntimeError("could not prove that a short genuine edge visit stays hidden")
+        # Rejection of short visits is a requirement only for a declared
+        # delayed policy, never for the default immediate reveal.
+        dwell_ms = cfg.get("short_edge_dwell_ms")
+        if dwell_ms is not None:
+            result["short_edge"] = short_edge_check(
+                lab, move, edge, away, region["bar"], start_in, dwell_ms=dwell_ms)
+            bench.write_json(destination / "partial.json", result)
+            if not result["short_edge"]["pass"]:
+                raise RuntimeError("could not prove that a short genuine edge visit stays hidden")
         if args.sni_action:
             move(*edge)
             observed(lab, region["bar"], start_in)
@@ -665,6 +683,12 @@ def trial(args, arm, n, cfg):
                                         edge=edge, away=away, click_at=click_at, pointer=pointer,
                                         region=region, hidden=hidden, observed=observed, start_in=start_in,
                                         paper=paper, first_glyph=first_glyph, scale=args.scale)
+            if n == 1 and expected_dwell == 0:
+                # The default may reveal on a graze; report it without turning
+                # that tradeoff into a failing gate or changing the idle sample.
+                hidden()
+                result["default_graze"] = short_edge_check(
+                    lab, move, edge, away, region["bar"], start_in, dwell_ms=0, rehide=hidden)
         bench.write_json(destination / "partial.json", result)
     return result
 
@@ -785,8 +809,12 @@ def native_ab_metrics(rows, blocks, repeats, *, key_at_ms=None):
         warm = {k: bench.numeric_summary(r.get("warm_hidden", {}).get(k) for r in cohort)
                 for k in ("pss_kib_median_sampled","rss_kib_median_sampled","cpu_tree_cores")}
         motion = [r.get("motion", {}).get("quiescence") for r in cohort]
+        lane_counts = {lane: sum(e["lane"] == lane and not e.get("miss")
+                                 for r in cohort for e in r.get("events", []))
+                       for lane in ("START", "F10", "toggle")}
         complete = (len(values) == blocks*repeats and len(cohort) == blocks
                     and all(warm[k]["n"] == blocks for k in warm)
+                    and all(v == blocks*repeats for v in lane_counts.values())
                     and all("error" not in r and all(not e.get("miss") for e in r.get("events", []))
                             for r in cohort))
         paced = [((e["key_ns"] - e["click_delivery_ns"]) / 1e6) for e in edges
@@ -800,11 +828,12 @@ def native_ab_metrics(rows, blocks, repeats, *, key_at_ms=None):
         worst = max(valid, default=None)
         within = len(valid) == blocks and worst is not None and worst <= limit
         if role == "native_candidate":
-            complete &= (latency["p95"] is not None and latency["p95"] < 100
+            complete &= (latency["p95"] is not None and latency["p95"] < 50
                          and all(v is True for v in motion) and within)
         arms[role] = {"wayland_enter_to_present_ms": latency, "warm_hidden": warm,
                      "hidden_pss": {"worst_kib": worst, "limit_kib": limit, "pass": within},
                      "actual_start_to_key_request_ms": bench.numeric_summary(paced),
+                     "interactive_lane_passes": lane_counts,
                      "quiescence": motion, "pass": complete}
     return {"expected_edges_per_arm": blocks*repeats,
             "latency": "actual Wayland enter and same-cycle monotonic presentation; no readback substitution",
@@ -900,7 +929,22 @@ def main():
         bench.write_json(args.out/"visual.json", verdict)
         metrics = native_ab_metrics(rows, args.blocks, args.repeats, key_at_ms=args.key_at_ms)
         bench.write_json(args.out/"native-ab.json", metrics)
-        budget_failure = not metrics["pass"]
+        # Exercise the actual candidate under the explicit opt-back without
+        # including its timing or memory samples in the default ABBA cohorts.
+        profile = spec["native_candidate"]
+        delayed = dict(profile, expected_edge_dwell_ms=80, short_edge_dwell_ms=80,
+                       env={**profile.get("env", {}), "RSHELL_CLASSIC_EDGE_DWELL_MS": "80"})
+        try:
+            row = trial(argparse.Namespace(**(vars(args) | {"repeats": 1, "idle_s": 1., "sni_action": False})),
+                        "native_candidate", args.blocks + 1, delayed)
+            delayed_pass = row["short_edge"]["pass"]
+        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as err:
+            row, delayed_pass = {"error": str(err)}, False
+        bench.write_json(args.out/"native-dwell-80.json", {
+            "explicit_edge_dwell_ms": 80, "pass": delayed_pass, "trial": row})
+        budget_failure = not (metrics["pass"] and delayed_pass)
+        if budget_failure:
+            print("Native immediate or explicit-dwell gate not proved; see native-ab.json and native-dwell-80.json", flush=True)
     elif not args.reference_only:
         verdict = visual_report(args.out, args.blocks, args.min_stable_match, args.min_stable_coverage)
         bench.write_json(args.out/"visual.json", verdict)
