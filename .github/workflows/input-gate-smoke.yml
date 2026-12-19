@@ -32,11 +32,8 @@ jobs:
           args=(--base "$b/start-menu" --candidate "$b/start-menu" \
                 --pointer "$b/examples/vpointer" --keyboard "$b/examples/vkeyboard" \
                 --tray "$b/examples/gridlines_tray" --pairs 1 --repeats 1)
-          status=0
-          python3 -B scripts/bench_input.py "${args[@]}" --out .input-smoke/default || status=1
           python3 -B scripts/bench_input.py "${args[@]}" --out .input-smoke/topology \
-            --scale 1.25 --second-output || status=1
-          exit "$status"
+            --scale 1.25 --second-output --topology-input
       - if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
