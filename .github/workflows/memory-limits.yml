@@ -1,0 +1,59 @@
+name: RSHELL memory limits research
+on:
+  push:
+    branches: ["research/memory-limits/**"]
+permissions:
+  contents: read
+
+concurrency:
+  group: rshell-memory-limits-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  decompose:
+    name: Shared-VM Vulkan/GLES comparison and failover
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      ORIGINAL_SHA: 0e35fd1aed27c971c3fc1c995447fdadfe9fc35c
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install standard headless prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev libwayland-dev \
+            libxkbcommon-dev libxcb1-dev libegl1 libvulkan1 mesa-vulkan-drivers \
+            vulkan-tools sway grim dbus-daemon fonts-dejavu-core
+      - name: Verify base and calibrate daemon tree accounting
+        run: |
+          git fetch --no-tags --depth=1 origin "$ORIGINAL_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$ORIGINAL_SHA"
+          git diff --exit-code "$ORIGINAL_SHA" HEAD -- crates/start-menu Cargo.lock Cargo.toml
+          python3 -B scripts/bench_github.py --preflight
+      - name: Build one observation-only binary for all randomized blocks
+        run: |
+          cargo build --locked --release -p start-menu --bin start-menu
+          cargo build --locked --release -p start-menu --example vpointer --example vkeyboard --example gridlines_tray
+      - name: Pair all five backend routes on one VM
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          export XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/rshell-vulkan.XXXXXX")"
+          trap 'rmdir "$XDG_RUNTIME_DIR" 2>/dev/null || true' EXIT
+          python3 -B scripts/bench_memory_limits.py --binary target/release/start-menu \
+            --pointer target/release/examples/vpointer --keyboard target/release/examples/vkeyboard \
+            --tray target/release/examples/gridlines_tray --out .rshell-limits \
+            --source-sha "$GITHUB_SHA" --blocks 6 --reopens 4
+      - name: Upload raw maps, samples, frames and paired summaries
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: memory-limits-${{ github.run_attempt }}
+          path: .rshell-limits/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 30

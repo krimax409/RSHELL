@@ -368,7 +368,7 @@ impl WgpuRenderer {
         let empty_slot = gpu_context.borrow().is_none();
         #[cfg(target_os = "linux")]
         if empty_slot
-            && let Some((surface, context)) = Self::try_vulkan_preferred(
+            && let Some((surface, context, route)) = Self::try_wayland_preference(
                 window, window_handle.as_raw(), &config, compositor_gpu, false,
             )
         {
@@ -385,10 +385,11 @@ impl WgpuRenderer {
                 Ok(renderer) => {
                     crate::fast::wgpu_context::note_gpu_context(&gpu_context);
                     *gpu_context.borrow_mut() = Some(context);
+                    eprintln!("RSHELL-RESEARCH-ROUTE: {route}");
                     return Ok(renderer);
                 }
                 Err(error) => {
-                    log::info!("RSHELL Vulkan renderer unavailable; trying the default GPU policy: {error:#}");
+                    log::info!("RSHELL preferred renderer unavailable; trying the default GPU policy: {error:#}");
                 }
             }
         }
@@ -435,7 +436,7 @@ impl WgpuRenderer {
 
         let atlas = Arc::new(WgpuAtlas::from_context(context));
 
-        Self::new_internal(
+        let result = Self::new_internal(
             Some(Rc::clone(&gpu_context)),
             context,
             surface,
@@ -443,41 +444,56 @@ impl WgpuRenderer {
             surface_configured,
             compositor_gpu,
             atlas,
-        )
+        );
+        #[cfg(target_os = "linux")]
+        if surface_configured && result.is_ok() {
+            eprintln!("RSHELL-RESEARCH-ROUTE: mixed");
+        }
+        result
     }
 
     #[cfg(target_os = "linux")]
-    fn try_vulkan_preferred<W>(
+    fn try_wayland_preference<W>(
         window: &W,
         handle: raw_window_handle::RawWindowHandle,
         config: &WgpuSurfaceConfig,
         compositor_gpu: Option<CompositorGpuHint>,
         reject_software: bool,
-    ) -> Option<(wgpu::Surface<'static>, WgpuContext)>
+    ) -> Option<(wgpu::Surface<'static>, WgpuContext, &'static str)>
     where
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
-        if !matches!(handle, raw_window_handle::RawWindowHandle::Wayland(_))
-            || std::env::var_os("RSHELL_GPU_POLICY").as_deref()
-                != Some(std::ffi::OsStr::new("vulkan-preferred"))
-        {
+        if !matches!(handle, raw_window_handle::RawWindowHandle::Wayland(_)) {
             return None;
         }
+        let policy = std::env::var_os("RSHELL_GPU_POLICY");
+        let (backends, route, compact) = match policy.as_deref().and_then(std::ffi::OsStr::to_str) {
+            Some("vulkan-preferred") => (wgpu::Backends::VULKAN, "vulkan-only", true),
+            Some("research-vulkan-preferred") => (wgpu::Backends::VULKAN, "vulkan-only", false),
+            Some("research-gles-preferred") => (wgpu::Backends::GL, "gles-only", false),
+            _ => return None,
+        };
         let attempt = || {
             let instance = WgpuContext::instance_with_backends(
                 Some(Box::new(window.clone())),
-                wgpu::Backends::VULKAN,
+                backends,
             );
             let surface = create_surface(&instance, handle)?;
-            let context = WgpuContext::new_compact_vulkan(
-                instance, &surface, config, compositor_gpu, reject_software,
-            )?;
-            anyhow::Ok((surface, context))
+            let context = if compact {
+                WgpuContext::new_compact_vulkan(
+                    instance, &surface, config, compositor_gpu, reject_software,
+                )?
+            } else if reject_software {
+                WgpuContext::new_rejecting_software(instance, &surface, config, compositor_gpu)?
+            } else {
+                WgpuContext::new(instance, &surface, config, compositor_gpu)?
+            };
+            anyhow::Ok((surface, context, route))
         };
         match attempt() {
             Ok(pair) => Some(pair),
             Err(error) => {
-                log::info!("RSHELL Vulkan preference unavailable; trying the default GPU policy: {error:#}");
+                log::info!("RSHELL {route} preference unavailable; trying the default GPU policy: {error:#}");
                 None
             }
         }
@@ -1301,6 +1317,17 @@ impl WgpuRenderer {
         }
 
         core.resources.queue.present(frame);
+        #[cfg(target_os = "linux")]
+        {
+            static FIRST_PRESENT: std::sync::Once = std::sync::Once::new();
+            FIRST_PRESENT.call_once(|| {
+                let info = &core.adapter_info;
+                eprintln!(
+                    "RSHELL-RESEARCH-PRESENT: backend={:?} type={:?} vendor={:04x} device={:04x} name={:?} driver={:?}",
+                    info.backend, info.device_type, info.vendor, info.device, info.name, info.driver,
+                );
+            });
+        }
         #[cfg(not(target_family = "wasm"))]
         if core.atlas.take_dropped_textures() {
             core.atlas.schedule_reclaim_poll();
@@ -2382,12 +2409,14 @@ impl WgpuRenderer {
                 anyhow::Ok((surface, context))
             };
             #[cfg(target_os = "linux")]
-            let preferred = Self::try_vulkan_preferred(
+            let preferred = Self::try_wayland_preference(
                 window, window_handle.as_raw(), &config, self.compositor_gpu, true,
             );
             #[cfg(not(target_os = "linux"))]
             let preferred = None;
-            let (surface, new_context) = preferred.map_or_else(fallback, Ok)?;
+            let (surface, new_context) = preferred
+                .map(|(surface, context, _)| (surface, context))
+                .map_or_else(fallback, Ok)?;
             *gpu_context.borrow_mut() = Some(new_context);
             surface
         } else {
