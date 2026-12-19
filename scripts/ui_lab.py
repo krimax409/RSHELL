@@ -98,7 +98,8 @@ def lab_env(directory, runtime):
     return env
 
 
-def make_fixtures(directory, width, height, fixture, bar, menu, *, extra_apps=None, events=None):
+def make_fixtures(directory, width, height, fixture, bar, menu, *, extra_apps=None, events=None, output_scale=1,
+                  second_output=False):
     apps = directory / "data/applications"
     apps.mkdir(parents=True)
     colors = {"telegram": "#08f582", "notes": "#a8a0ed", "terminal": "#68b9e8"}
@@ -126,7 +127,14 @@ def make_fixtures(directory, width, height, fixture, bar, menu, *, extra_apps=No
     (config / "bar.json").write_text(json.dumps({"live_preview": "never", **bar}))
     (config / "start-menu.json").write_text(json.dumps({"user_name": "RSHELL LAB", **menu}))
     contents = json.loads((ROOT / "scripts/fixtures" / f"{fixture}.json").read_text())
-    contents["monitors"][0].update(width=width, height=height)
+    contents["monitors"][0].update(width=round(width * output_scale),
+                                    height=round(height * output_scale), scale=output_scale)
+    if second_output:
+        other = dict(contents["monitors"][0], id=1, name="HEADLESS-2",
+                     x=width, focused=False, activeWorkspace={"id": 100, "name": "100"})
+        contents["monitors"].append(other)
+        contents["workspaces"].append(
+            {"id": 100, "name": "100", "monitor": "HEADLESS-2", "windows": 0})
     if events is not None:
         contents["events"] = events
     mock = directory / "hypr.json"
@@ -196,7 +204,8 @@ class Lab:
 @contextmanager
 def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=None,
              pointer, keyboard, tray=None, tray_count=4, artifacts=None,
-             defer_daemon=False, extra_apps=None, events=None):
+             defer_daemon=False, extra_apps=None, events=None, output_scale=1,
+             second_output=False, toggle_key=None):
     if os.getuid() == 0:
         raise RuntimeError("run as a regular user; sway will not run as root")
     for tool in (binary, "sway", "grim", "dbus-daemon", pointer, keyboard, tray):
@@ -218,7 +227,8 @@ def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=N
             env = lab_env(directory, runtime)
             width, height = size
             mock = make_fixtures(directory, width, height, fixture, bar or {}, menu or {},
-                                 extra_apps=extra_apps, events=events)
+                                 extra_apps=extra_apps, events=events, output_scale=output_scale,
+                                 second_output=second_output)
             bus = directory / "dbus.conf"
             bus.write_text(f"""<busconfig>
   <type>session</type>
@@ -229,7 +239,23 @@ def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=N
   </policy>
 </busconfig>""")
             sway = directory / "sway.conf"
-            sway.write_text(f"xwayland disable\noutput HEADLESS-1 mode {width}x{height}\n")
+            mode = f"{round(width * output_scale)}x{round(height * output_scale)}"
+            config = (f"xwayland disable\noutput HEADLESS-1 mode {mode} "
+                      f"scale {output_scale} pos 0 0\n")
+            if second_output:
+                env["WLR_HEADLESS_OUTPUTS"] = "2"
+                config += f"output HEADLESS-2 mode {mode} scale {output_scale} pos {width} 0\n"
+            if toggle_key:
+                # Bind to a lab executable at a known path, without interpolating
+                # a caller-provided binary pathname into Sway's config language.
+                from shlex import quote
+                target = directory / "toggle-menu"
+                target.write_text(f"#!/bin/sh\nexec {quote(str(Path(binary).resolve()))} toggle\n")
+                target.chmod(0o700)
+                if not re.fullmatch(r"F(?:[1-9]|1[0-2])", toggle_key):
+                    raise ValueError("the lab's toggle key must be F1 through F12")
+                config += f"bindsym {toggle_key} exec {target}\n"
+            sway.write_text(config)
             with ExitStack() as stack:
                 lab = Lab(directory, env, stack, binary, size)
                 lab.spawn("dbus", "dbus-daemon", "--nofork", f"--config-file={bus}")
@@ -249,7 +275,7 @@ def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=N
                 if pointer is not None:
                     fifo = directory / "pointer.pipe"
                     os.mkfifo(fifo, 0o600)
-                    lab.spawn("pointer", pointer, fifo, str(width), str(height))
+                    lab.spawn("pointer", pointer, fifo, str(width * (2 if second_output else 1)), str(height))
                     lab.wait("virtual pointer", lambda: "vpointer: ready" in
                              (directory / "pointer.log").read_text())
                 keyboard_socket = directory / "keyboard.sock"
