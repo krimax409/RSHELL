@@ -1,0 +1,49 @@
+name: RSHELL detail pipeline first use
+on:
+  push:
+    branches: ["research/residency-budget/detail-first-use"]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig1-dev libfreetype-dev libwayland-dev libxkbcommon-dev libxcb1-dev libegl1 libvulkan1 mesa-vulkan-drivers vulkan-tools
+      - name: Build exact lazy and eager renderer sources with shared fixture
+        env:
+          EAGER: 3ba11369fe004210b0ef52bd7ff7a4fe307b35aa
+        run: |
+          git fetch origin "$EAGER"
+          test "$(git rev-parse FETCH_HEAD)" = "$EAGER"
+          mkdir -p result/bin
+          for variant in lazy eager; do
+            if [[ "$variant" == eager ]]; then
+              git restore --source="$EAGER" -- crates/third-party/gpui-fast-wgpu/src
+            fi
+            cargo build --locked --release -p start-menu --example detail_first_use --features gpui_platform/test-support
+            cp target/release/examples/detail_first_use "result/bin/$variant"
+          done
+          sha256sum result/bin/* > result/binaries.sha256
+      - name: Alternate eager and lazy draws on one VM
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          export __EGL_VENDOR_LIBRARY_FILENAMES=/nonexistent/rshell-fixture-no-egl.json
+          export MESA_SHADER_CACHE_DISABLE=true
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          vulkaninfo --summary > result/vulkan.txt
+          lscpu > result/cpu.txt
+          python3 scripts/bench_detail_first_use.py
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: detail-first-use
+          path: |
+            result/
+            !result/bin/
