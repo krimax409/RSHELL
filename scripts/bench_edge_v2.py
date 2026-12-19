@@ -460,6 +460,7 @@ def scenario(args, role, block):
                 lab.wait("worker absent before brush replay", lambda: not lab.ipc.exists())
             sampler = bench.Samples(group, daemon.pid, "software-lavapipe")
             initial = sampler.sample("brush:before")
+            sampler.thread.start()
             try:
                 begin = bench.monotonic()
                 move(lab, *edge)
@@ -469,7 +470,6 @@ def scenario(args, role, block):
                 deadline = time.monotonic() + .35
                 while time.monotonic() < deadline:
                     _, _, frame = bench.frame_at(lab, tight)
-                    sampler.sample("brush:observation")
                     if plate(frame):
                         raise RuntimeError("brush replay exposed START")
                 final = sampler.sample("brush:after")
