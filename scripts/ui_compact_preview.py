@@ -9,7 +9,7 @@ import time
 
 import bench_github as bench
 from bench_residency import plan
-from gridlines import read_png
+from gridlines import read_png, write_png
 from ui_lab import SIGNATURE, is_socket, open_lab, pointer_command
 from ui_smoke import rgb_count
 
@@ -78,7 +78,13 @@ def trial(args, role, number, scale):
     found = {}
 
     def prepare(lab, mock):
-        found["identifier"], found["control"] = prepare_source(lab, mock, args.fixture)
+        lab.env.pop("RSHELL_BENCH_STATIC_PREVIEW_PIXELS", None)
+        if args.cached_last_seen:
+            lab.env["RSHELL_BENCH_STATIC_PREVIEW_PIXELS"] = "1"
+        try:
+            found["identifier"], found["control"] = prepare_source(lab, mock, args.fixture)
+        finally:
+            lab.env.pop("RSHELL_BENCH_STATIC_PREVIEW_PIXELS", None)
         if args.cached_last_seen:
             settings = json.loads(mock.read_text())
             settings["allow_preview_logical_offscreen"] = True
@@ -200,24 +206,28 @@ def cached_trial(lab, log, found, width, height, role, number, scale):
     _, _, rows = bench.frame_at(lab, roi)
     if max(rgb_count(rows, A), rgb_count(rows, B)) >= 60:
         raise RuntimeError("preview colors present before task hover")
-    rgb = {}
+    accepted = []
 
     def first_a(rows):
         if rgb_count(rows, A) <= 1000 or rgb_count(rows, B) >= 60:
             return False
-        rgb["sha256"] = hashlib.sha256(bytes(c for row in rows for pixel in row for c in pixel[:3])).hexdigest()
+        accepted.append(rows)
         return True
 
     start = time.monotonic_ns()
     pointer_command(fifo, ("abs", str(width // 2 + 23), str(height - 20)))
     timing = bench.first_frame(lab, "cached A at first colored frame", roi, first_a, start)
-    lab.capture(lab.directory / "cached-a.png", roi)
+    # Persist precisely the frame that satisfied the probe, after its recorded
+    # compositor observation. No second capture and no hash/PNG cost in timing.
+    first_rows, = accepted
+    write_png(lab.directory / "cached-a.png", first_rows)
+    digest = hashlib.sha256(bytes(c for row in first_rows for pixel in row for c in pixel)).hexdigest()
     tail = log.read_bytes()[before:].decode(errors="replace")
     stable_id = found["identifier"]
     if f"preview: live {stable_id} start" in tail or f"preview: {stable_id} ->" in tail:
         raise RuntimeError("logical-offscreen route started a live or fresh capture")
     return {"role": role, "pair": number, "scale": scale, "cache": cache,
-            "first_cached_preview": timing, "first_crop_rgb_sha256": rgb["sha256"]}
+            "first_cached_preview": timing, "first_crop_rgb_sha256": digest}
 
 
 def main():

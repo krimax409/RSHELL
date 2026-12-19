@@ -148,12 +148,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::remove_file(shm_path)?;
     // wl_shm XRGB8888 is little-endian B/G/R/X on the CI runner. Both frames
     // are immutable; attaching an already-used buffer never races a CPU write.
+    let static_pixels = env::var_os("RSHELL_BENCH_STATIC_PREVIEW_PIXELS").is_some();
     for [red, green, blue] in [[0xef, 0x24, 0xb5], [0x12, 0xda, 0xea]] {
         let mut pixels = [blue, green, red, 0xff].repeat((WIDTH * HEIGHT) as usize);
         for shade in [0x12, 0xf0] {
-            for row in pixels.as_chunks_mut::<{ STRIDE as usize }>().0.iter_mut().take(16) {
-                for pixel in row.as_chunks_mut::<4>().0.iter_mut().take(16) {
-                    *pixel = [shade, shade, shade, 0xff];
+            if !static_pixels {
+                for row in pixels.as_chunks_mut::<{ STRIDE as usize }>().0.iter_mut().take(16) {
+                    for pixel in row.as_chunks_mut::<4>().0.iter_mut().take(16) {
+                        *pixel = [shade, shade, shade, 0xff];
+                    }
                 }
             }
             file.write_all(&pixels)?;
@@ -216,8 +219,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             // Sway waits for source damage between captures. Keep a little
-            // corner animating so the capture timeout cannot race a static
-            // fixture while the runner waits to observe the hover dwell.
+            // corner damaged while the runner waits for the hover dwell. The
+            // cached-only case swaps identical pixels, not different pulse phases.
             pulse ^= 1;
             surface.attach(Some(&buffers[color * 2 + pulse]), 0, 0);
             let (w, h) = if last != Some(color) {
