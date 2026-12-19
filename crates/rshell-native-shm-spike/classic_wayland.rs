@@ -25,7 +25,10 @@ use crate::{
 #[path = "classic_ime.rs"]
 mod ime;
 use crate::{
-    classic_center_scene as center, classic_center_worker::SystemWorker, classic_system as system,
+    classic_center_pages::{Pages, Receipt},
+    classic_center_scene as center,
+    classic_center_worker::SystemWorker,
+    classic_system as system,
 };
 use ime::Ime;
 use rshell_tray_core::tray::{MenuNode, Status, TrayIcon};
@@ -382,7 +385,7 @@ impl Menu {
 
 #[derive(Clone)]
 enum BarPopupAction {
-    Center(center::Target),
+    Center(center::Target, Option<Receipt>),
     Task(TaskAction),
     Tray(PopupAction),
     Settings(SettingsAction),
@@ -464,6 +467,8 @@ struct CenterPopup {
     view: center::View,
     metrics: system::Model,
     worker: Option<SystemWorker>,
+    system_attempted: bool,
+    pages: Pages,
     max_scroll: f32,
 }
 
@@ -476,6 +481,8 @@ impl CenterPopup {
                 self.view.selected = None;
                 self.metrics.set_visible_tab(None, now);
                 self.worker = None;
+                self.system_attempted = false;
+                self.pages.leave();
                 self.max_scroll = 0.;
                 true
             }
@@ -1365,7 +1372,15 @@ impl Classic {
         match id {
             SurfaceId::Bar(i) => {
                 let hit = self.bar_hit(i, x, y);
+                let close_center = matches!(hit.as_ref(), Some((_, BarHit::Panel)))
+                    && self
+                        .popup
+                        .as_ref()
+                        .is_some_and(|p| p.output == i && matches!(p.view, PopupView::Center(_)));
                 self.close_popup();
+                if close_center {
+                    return;
+                }
                 let anchor = hit.as_ref().map(|(r, _)| *r);
                 match hit.map(|(_, hit)| hit) {
                     Some(BarHit::Start) => {
@@ -1437,7 +1452,7 @@ impl Classic {
                     _ => {}
                 }
             }
-            SurfaceId::Popup(id) => self.popup_click(id, x, y, false),
+            SurfaceId::Popup(id) => self.popup_click(id, x, y, false, qh),
             SurfaceId::Menu(g) => {
                 let Some(m) = self.menu.as_mut().filter(|m| m.generation == g) else {
                     return;
@@ -1516,7 +1531,12 @@ impl Classic {
                 let PopupView::Center(center) = &p.view else {
                     return None;
                 };
-                center.worker.as_ref().map(SystemWorker::wake_fd)
+                Some(
+                    center
+                        .worker
+                        .as_ref()
+                        .map_or_else(|| center.pages.wake_fd(), SystemWorker::wake_fd),
+                )
             })
             .unwrap_or(-1)
     }
@@ -1548,22 +1568,24 @@ impl Classic {
                 }
             }
         }
+        p.dirty |= center.pages.drain();
     }
 
-    fn center_after_submit(&mut self, now: Instant) {
-        let Some(p) = self.popup.as_mut().filter(|p| p.opened) else {
-            return;
+    fn center_after_submit(&mut self, now: Instant) -> bool {
+        let Some(p) = self.popup.as_mut().filter(|p| p.opened && !p.dirty) else {
+            return false;
         };
         let PopupView::Center(center) = &mut p.view else {
-            return;
+            return false;
         };
         let Some(tab) = center.view.tab.sampler() else {
-            return;
+            p.dirty = center.pages.after_submit(center.view.tab, self.lab);
+            return p.dirty;
         };
-        if center.worker.is_none() {
+        if !center.system_attempted {
+            center.system_attempted = true;
             let worker = if self.lab {
-                // The hosted private endpoint has already authenticated this
-                // runtime. Never consult the runner's /proc in UI fixtures.
+                // A verified lab never samples the runner's /proc.
                 let worker = std::env::var_os("RSHELL_LAB_DIR")
                     .map(std::path::PathBuf::from)
                     .map(|lab| {
@@ -1586,7 +1608,8 @@ impl Classic {
                 }
                 Err(_) => {
                     center.view.loading = false;
-                    return;
+                    p.dirty = true;
+                    return true;
                 }
             }
         }
@@ -1603,6 +1626,37 @@ impl Classic {
                 center.metrics.set_visible_tab(None, now);
             }
         }
+        false
+    }
+
+    fn center_activate(&mut self, id: PopupId, target: center::Target, receipt: Option<Receipt>) {
+        let Some(p) = self.popup.as_mut().filter(|p| p.id == id) else {
+            return;
+        };
+        let PopupView::Center(center) = &mut p.view else {
+            return;
+        };
+        if let Some(receipt) = receipt {
+            if center.pages.activate(center.view.tab, receipt, self.lab) {
+                center.view.focus = match target {
+                    // A second key press or click on the same spot cannot
+                    // endorse a new power prompt. Start on its Cancel choice.
+                    center::Target::PowerChoose(_) => Some(center::Target::PowerCancel),
+                    center::Target::PowerCancel | center::Target::PowerConfirm(_) => None,
+                    _ => Some(target),
+                };
+                p.dirty = true;
+            }
+        } else if matches!(
+            target,
+            center::Target::Tab(_) | center::Target::Sort(_) | center::Target::Task(_)
+        ) {
+            if center.set_target(target, Instant::now()) {
+                p.scroll = 0.;
+                p.hover = None;
+            }
+            p.dirty = true;
+        }
     }
 
     fn center_key(&mut self, key: &Key) -> bool {
@@ -1616,11 +1670,11 @@ impl Classic {
             self.close_popup();
             return true;
         }
+        let current_tab = center.view.tab;
+        let id = p.id;
         let target = match key {
             Key::Tab | Key::Left | Key::Right => {
-                let current = center::Tab::ALL
-                    .iter()
-                    .position(|tab| *tab == center.view.tab);
+                let current = center::Tab::ALL.iter().position(|tab| *tab == current_tab);
                 rotate(
                     center::Tab::ALL.len(),
                     current,
@@ -1628,12 +1682,12 @@ impl Classic {
                 )
                 .map(|i| center::Target::Tab(center::Tab::ALL[i]))
             }
-            Key::Up | Key::Down if center.view.tab == center::Tab::Tasks => {
+            Key::Up | Key::Down if current_tab == center::Tab::Tasks => {
                 let rows = p
                     .hits
                     .iter()
                     .filter_map(|row| match row.primary.as_ref()? {
-                        BarPopupAction::Center(center::Target::Task(id)) => Some(*id),
+                        BarPopupAction::Center(center::Target::Task(id), _) => Some(*id),
                         _ => None,
                     })
                     .collect::<Vec<_>>();
@@ -1656,18 +1710,55 @@ impl Classic {
                 if next.is_none() {
                     p.scroll = (p.scroll + if matches!(key, Key::Up) { -28. } else { 28. })
                         .clamp(0., center.max_scroll);
+                    p.dirty = true;
                 }
                 next.and_then(|i| rows.get(i))
                     .map(|&id| center::Target::Task(id))
             }
-            _ => return true,
+            Key::Up | Key::Down => {
+                let rows = p
+                    .hits
+                    .iter()
+                    .filter_map(|row| match row.primary.as_ref()? {
+                        BarPopupAction::Center(target, Some(_)) => Some(*target),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let current = rows
+                    .iter()
+                    .position(|target| Some(*target) == center.view.focus);
+                if let Some(i) = rotate(
+                    rows.len(),
+                    current,
+                    if matches!(key, Key::Up) { -1 } else { 1 },
+                ) {
+                    center.view.focus = rows.get(i).copied();
+                    p.dirty = true;
+                }
+                None
+            }
+            Key::Enter | Key::Text(_) => {
+                if matches!(key, Key::Enter) || matches!(key, Key::Text(t) if t == " ") {
+                    let chosen = p.hits.iter().find_map(|row| match row.primary.as_ref()? {
+                        BarPopupAction::Center(target, receipt)
+                            if Some(*target) == center.view.focus
+                                && !matches!(target, center::Target::Tab(_)) =>
+                        {
+                            Some((*target, receipt.clone()))
+                        }
+                        _ => None,
+                    });
+                    if let Some((target, receipt)) = chosen {
+                        self.center_activate(id, target, receipt);
+                    }
+                }
+                None
+            }
+            _ => None,
         };
-        if let Some(target) = target
-            && center.set_target(target, Instant::now())
-        {
-            p.scroll = 0.;
+        if let Some(target) = target {
+            self.center_activate(id, target, None);
         }
-        p.dirty = true;
         true
     }
 
@@ -1981,7 +2072,14 @@ impl Classic {
         true
     }
 
-    fn popup_click(&mut self, id: PopupId, x: f64, y: f64, secondary: bool) {
+    fn popup_click(
+        &mut self,
+        id: PopupId,
+        x: f64,
+        y: f64,
+        secondary: bool,
+        qh: &QueueHandle<Self>,
+    ) {
         let Some(p) = self.popup.as_ref().filter(|p| p.id == id) else {
             return;
         };
@@ -2005,15 +2103,8 @@ impl Classic {
             })
             .cloned();
         match action {
-            Some(BarPopupAction::Center(target)) => {
-                if let Some(p) = self.popup.as_mut().filter(|p| p.id == id)
-                    && let PopupView::Center(center) = &mut p.view
-                {
-                    if center.set_target(target, Instant::now()) {
-                        p.scroll = 0.;
-                    }
-                    p.dirty = true;
-                }
+            Some(BarPopupAction::Center(target, receipt)) => {
+                self.center_activate(id, target, receipt)
             }
             Some(BarPopupAction::Tray(action))
                 if action.is_current(&self.tray, p.view.request()) =>
@@ -2047,6 +2138,7 @@ impl Classic {
                 }
             }
             Some(BarPopupAction::Settings(action)) => {
+                let (output, anchor) = (p.output, p.anchor);
                 self.close_popup();
                 // Trial settings are session-local, not written to the GPUI config.
                 match action {
@@ -2060,6 +2152,9 @@ impl Classic {
                     }
                     SettingsAction::Layout => {
                         let _ = self.data.action(BarAction::NextLayout);
+                    }
+                    SettingsAction::Panel if self.center_enabled() => {
+                        self.show_popup(output, anchor, PopupView::Center(Box::default()), qh);
                     }
                     SettingsAction::Panel if !self.lab => external_panel("home"),
                     SettingsAction::Notifications => {
@@ -2098,7 +2193,7 @@ impl Classic {
 
     fn secondary_click(&mut self, at: SurfaceId, x: f64, y: f64, qh: &QueueHandle<Self>) {
         if let SurfaceId::Popup(id) = at {
-            self.popup_click(id, x, y, true);
+            self.popup_click(id, x, y, true, qh);
             return;
         }
         let SurfaceId::Bar(id) = at else { return };
@@ -2351,18 +2446,24 @@ impl Classic {
         }
         p.hits = match &mut p.view {
             PopupView::Center(panel) => {
-                panel.view.loading = panel.view.tab.sampler().is_some() && panel.worker.is_none();
+                panel.view.loading = panel.view.tab.sampler().is_some() && !panel.system_attempted;
                 let mut view = panel.view;
                 view.scroll = p.scroll;
                 view.hover = p
                     .hover
                     .and_then(|idx| p.hits.iter().find(|row| row.index == idx))
                     .and_then(|row| match row.primary.as_ref()? {
-                        BarPopupAction::Center(target) => Some(*target),
+                        BarPopupAction::Center(target, _) => Some(*target),
                         _ => None,
                     });
-                let layout =
-                    center::paint(&mut self.painter, &mut canvas, bounds, &panel.metrics, view);
+                let layout = center::paint_with_extras(
+                    &mut self.painter,
+                    &mut canvas,
+                    bounds,
+                    &panel.metrics,
+                    view,
+                    panel.pages.extras(view.tab),
+                );
                 panel.max_scroll = layout.max_scroll;
                 p.scroll = p.scroll.min(panel.max_scroll);
                 layout
@@ -2372,7 +2473,17 @@ impl Classic {
                     .map(|(index, (rect, target))| PopupRow {
                         index,
                         rect,
-                        primary: Some(BarPopupAction::Center(target)),
+                        primary: {
+                            let receipt = panel.pages.receipt(view.tab, target);
+                            (receipt.is_some()
+                                || matches!(
+                                    target,
+                                    center::Target::Tab(_)
+                                        | center::Target::Sort(_)
+                                        | center::Target::Task(_)
+                                ))
+                            .then_some(BarPopupAction::Center(target, receipt))
+                        },
                         secondary: None,
                     })
                     .collect()
@@ -2527,12 +2638,37 @@ impl Classic {
         if self.lab {
             trace_frame("popup", &out.name, seq, "settled", "state", (bw, bh), None);
             if let PopupView::Center(center) = &p.view {
+                let tab = center.view.tab;
+                if tab == center::Tab::Media {
+                    let page = center.pages.extras(tab);
+                    if !page.media_loading {
+                        let ready = page.media.map_or("Unavailable", |m| match m.status {
+                            rshell_tray_core::media::Status::Ready => "Ready",
+                            rshell_tray_core::media::Status::Unavailable => "Unavailable",
+                            rshell_tray_core::media::Status::Loading => "Loading",
+                        });
+                        println!(
+                            "classic-center-media-state id={} seq={seq} status={ready}",
+                            p.id.0
+                        );
+                    }
+                }
                 println!(
-                    "classic-center-frame id={} seq={seq} tab={:?} selected={}",
+                    "classic-center-frame id={} seq={seq} tab={tab:?} selected={}",
                     p.id.0,
-                    center.view.tab,
-                    center.view.selected.map_or(0, |task| task.pid),
+                    center.view.selected.map_or(0, |task| task.pid)
                 );
+                for row in &p.hits {
+                    if let Some(BarPopupAction::Center(target, _)) = row.primary.as_ref()
+                        && let Some(action) = target.lab_action()
+                    {
+                        let Rect { x, y, w, h } = row.rect;
+                        println!(
+                            "classic-center-hit id={} seq={seq} tab={tab:?} action={action} x={x} y={y} w={w} h={h}",
+                            p.id.0
+                        );
+                    }
+                }
             }
         }
         Ok(())
@@ -2934,7 +3070,7 @@ impl Classic {
                         };
                         println!(
                             "classic-center-button {kind} x={} y={} w={} h={}",
-                            rect.x, rect.y, rect.w, rect.h,
+                            rect.x, rect.y, rect.w, rect.h
                         );
                     }
                 }
@@ -3271,6 +3407,16 @@ impl Dispatch<xdg_surface::XdgSurface, PopupId> for Classic {
                         st.close_popup();
                     } else {
                         p.dirty = true;
+                        if st.lab && matches!(p.view, PopupView::Center(_)) {
+                            println!(
+                                "classic-center-placement id={} x={} y={} w={} h={}",
+                                id.0,
+                                placement.x,
+                                placement.y,
+                                placement.size.width,
+                                placement.size.height
+                            );
+                        }
                         if st.lab && matches!(p.view, PopupView::Preview(_)) {
                             println!(
                                 "classic-preview-placement x={} y={} w={} h={}",
@@ -4209,7 +4355,7 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
         // Do not start filesystem icon work ahead of the submitted first frame.
         match conn.flush() {
             Ok(()) => {
-                st.center_after_submit(Instant::now());
+                let center_followup = st.center_after_submit(Instant::now());
                 let needs = st.painter.take_requests();
                 let after_frame = st.outputs.values().any(|o| o.visibility.shown && !o.dirty)
                     || st
@@ -4227,6 +4373,11 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
                         }
                         worker.send(needs);
                     }
+                }
+                // A synchronous page status change may have no FD or timer to
+                // wake us. Paint it once, then return to event-driven waiting.
+                if center_followup {
+                    continue;
                 }
             }
             Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {}

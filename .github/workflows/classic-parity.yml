@@ -4,7 +4,7 @@ on:
   push:
     branches:
       - 'ci-lab/native-feature-*'
-      - 'ci-lab/native-center-system-*'
+      - 'ci-lab/native-center-all-*'
   pull_request:
     paths:
       - ".github/workflows/classic-parity.yml"
@@ -59,7 +59,7 @@ jobs:
       NATIVE_MOTION_AB: ${{ inputs.native_motion_ab }}
       DEFAULT_GATE: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
       FEATURE_ONLY: ${{ github.event_name == 'push' }}
-      CENTER_ONLY: ${{ startsWith(github.ref, 'refs/heads/ci-lab/native-center-system-') }}
+      CENTER_ONLY: ${{ startsWith(github.ref, 'refs/heads/ci-lab/native-center-all-') }}
       OLD_NATIVE_SHA: b7258cf7801e08d85dedb569ba2c779aae41f401
       CARGO_INCREMENTAL: "0"
     steps:
@@ -565,7 +565,47 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 30
+      - name: Build and verify the authenticated private MPRIS fixture
+        id: center-mpris
+        if: ${{ !cancelled() && env.CENTER_ONLY == 'true' && steps.gpui-build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="$RUNNER_TEMP/classic-center-fixtures"
+          cargo build --locked --release --example classic-center-mpris-peer -p rshell-tray-core --target-dir "$target"
+          test -x "$target/release/examples/classic-center-mpris-peer"
+          if "$target/release/examples/classic-center-mpris-peer"; then
+            echo "MPRIS fixture accepted an unverified session" >&2
+            exit 1
+          fi
+      - name: Capture the five real Center tabs on one 100 percent Sway viewport
+        if: ${{ !cancelled() && env.CENTER_ONLY == 'true' && steps.center-mpris.outcome == 'success' }}
+        id: center-gallery
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          pkgs="github:NixOS/nixpkgs/$rev"
+          helpers="$RUNNER_TEMP/classic-gpui/release/examples"
+          nix shell --max-jobs 0 "$pkgs#sway" "$pkgs#grim" "$pkgs#wayland-utils" --command \
+            python3 -B scripts/ui_classic_center_gallery.py \
+              --cli "$RUNNER_TEMP/classic-default/bin/start-menu" \
+              --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" \
+              --mpris-peer "$RUNNER_TEMP/classic-center-fixtures/release/examples/classic-center-mpris-peer" \
+              --out .classic-center-gallery
+      - name: Publish real Center PNGs before the longer functional tests
+        if: ${{ always() && env.CENTER_ONLY == 'true' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-center-gallery-100
+          path: .classic-center-gallery/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30
       - name: System and Tasks with real Wayland frames and private proc fixtures
+        id: center-system
+        continue-on-error: true
         if: ${{ !cancelled() && env.CENTER_ONLY == 'true' && steps.gpui-build.outcome == 'success' }}
         shell: bash
         run: |
@@ -577,18 +617,41 @@ jobs:
             python3 -B scripts/ui_classic_center_smoke.py \
               --cli "$RUNNER_TEMP/classic-default/bin/start-menu" \
               --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --out .classic-center-proof
-      - name: Publish Center System and Tasks frames and event receipts
+      - name: Audio, Media and Power with real Wayland and isolated service fixtures
+        id: center-extras
+        continue-on-error: true
+        if: ${{ !cancelled() && env.CENTER_ONLY == 'true' && steps.center-mpris.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          pkgs="github:NixOS/nixpkgs/$rev"
+          helpers="$RUNNER_TEMP/classic-gpui/release/examples"
+          nix shell --max-jobs 0 "$pkgs#sway" "$pkgs#grim" "$pkgs#wayland-utils" --command \
+            python3 -B scripts/ui_classic_center_extras_smoke.py \
+              --cli "$RUNNER_TEMP/classic-default/bin/start-menu" \
+              --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" \
+              --mpris-peer "$RUNNER_TEMP/classic-center-fixtures/release/examples/classic-center-mpris-peer" \
+              --out .classic-center-extras-proof
+      - name: Publish all native Center frames and event receipts
         if: ${{ always() && env.CENTER_ONLY == 'true' }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: native-classic-center-system-proof
+          name: native-classic-center-complete-proof
           path: |
             .classic-center-proof/
+            .classic-center-extras-proof/
             .classic-parity/sources.txt
             .classic-parity/default-nix-closure.txt
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 30
+      - name: Require each independent Center result
+        if: ${{ !cancelled() && env.CENTER_ONLY == 'true' }}
+        env:
+          SYSTEM: ${{ steps.center-system.outcome }}
+          EXTRAS: ${{ steps.center-extras.outcome }}
+        run: test "$SYSTEM" = success && test "$EXTRAS" = success
       - name: Keep the packaged smoke a required, independent gate
         if: ${{ !cancelled() && env.DEFAULT_GATE == 'true' && env.NATIVE_SHA != '' }}
         env:

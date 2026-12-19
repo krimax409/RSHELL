@@ -163,6 +163,19 @@ impl MediaPage {
         self.snapshot()
     }
 
+    /// Avoid taking locks and cloning rows on Wayland events unrelated to MPRIS.
+    pub fn drain_changed(&self) -> Option<Snapshot> {
+        let mut changed = false;
+        loop {
+            match self.wake.recv(&mut [0; 64]) {
+                Ok(_) => changed = true,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        changed.then(|| self.snapshot())
+    }
+
     pub fn select(&mut self, generation: u64, key: PlayerKey) -> bool {
         if !self.accepts(generation, &key) {
             return false;

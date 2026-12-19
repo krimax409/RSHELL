@@ -13,6 +13,15 @@ from bench_classic_parity import (BASE_REGIONS, H, W, commit_png, hotkey, native
 from ui_lab import is_socket, open_lab, pointer_command
 
 
+def installed_cli(path):
+    # The Nix package is a start-menu symlink into the native executable.
+    # Following it here changes argv[0] and selects the direct internal CLI.
+    path = path.absolute()
+    if path.name != "start-menu" or not path.is_file():
+        raise ValueError("use the installed bin/start-menu entry point")
+    return str(path)
+
+
 def fixtures(root):
     def put(rel, data):
         file = root / rel
@@ -46,7 +55,7 @@ def run(args, scale):
         lab.env.pop("RSHELL_NATIVE_CENTER", None)
         lab.env.pop("PULSE_SERVER", None)
         advance = fixtures(lab.directory)
-        cli = str(args.cli.resolve())
+        cli = installed_cli(args.cli)
         log = lab.directory / "daemon.log"
         hotkey(lab, (cli, "toggle", "--classic-lab"))
         lab.shutdown_argv = (cli, "quit", "--classic-lab")
@@ -101,6 +110,8 @@ def run(args, scale):
         mark = len(log.read_text())
         press("Right")
         center_mark("Media", mark)
+        media = receipt(rf"^classic-center-media-state id={popup} seq=(\d+) status=(?:Ready|Unavailable)$", mark)
+        receipt(rf"^classic-motion-present seq={media[1]} ", mark)
         lab.capture(lab.directory / "center-media-unsampled.png")
         # Media has no sampler; never enter audio or power in this stand.
         settled_without_background()

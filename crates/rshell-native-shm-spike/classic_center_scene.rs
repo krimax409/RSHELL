@@ -1,10 +1,13 @@
 //! Classic control-center painting and logical input geometry; no I/O or timers.
 use crate::{
+    classic_audio as audio,
     classic_geometry::{self as g, Canvas, Color, Rect},
     classic_painter::{Align, Painter},
     classic_system::{self as sys, Model, TaskId, TaskRow},
     classic_text::Weight,
 };
+
+use rshell_tray_core::{media, media_state::Command};
 
 const PAD: f32 = 18.;
 const ROW: f32 = 28.;
@@ -60,9 +63,102 @@ pub(crate) enum Sort {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Target {
+    AudioRefresh,
+    Audio {
+        kind: audio::Kind,
+        index: usize,
+        action: audio::Action,
+    },
+    MediaSelect(usize),
+    MediaControl {
+        index: usize,
+        command: Command,
+    },
+    PowerChoose(PowerIntent),
+    PowerConfirm(PowerIntent),
+    PowerCancel,
+
     Tab(Tab),
     Sort(Sort),
     Task(TaskId),
+}
+
+impl Target {
+    pub fn lab_action(self) -> Option<String> {
+        let power = |intent| match intent {
+            PowerIntent::Sleep => "sleep",
+            PowerIntent::Restart => "restart",
+            PowerIntent::Shutdown => "shutdown",
+        };
+        let command = |command| match command {
+            Command::PlayPause => "play-pause",
+            Command::Next => "next",
+            Command::Previous => "previous",
+        };
+        Some(match self {
+            Self::Tab(tab) => format!("tab-{}", tab.label().to_ascii_lowercase()),
+            Self::Task(_) | Self::Sort(_) => return None,
+            Self::AudioRefresh => "audio-refresh".into(),
+            Self::Audio {
+                kind,
+                index,
+                action,
+            } => {
+                let kind = match kind {
+                    audio::Kind::Output => "output",
+                    audio::Kind::Input => "input",
+                    audio::Kind::Playback => "playback",
+                };
+                let verb = match action {
+                    audio::Action::Default => "default".into(),
+                    audio::Action::SetMute(true) => "mute".into(),
+                    audio::Action::SetMute(false) => "unmute".into(),
+                    audio::Action::SetVolume(n) => format!("volume-{n}"),
+                };
+                format!("audio-{kind}-{index}-{verb}")
+            }
+            Self::MediaSelect(i) => format!("media-select-{i}"),
+            Self::MediaControl {
+                index,
+                command: request,
+            } => format!("media-{index}-{}", command(request)),
+            Self::PowerChoose(intent) => format!("power-choose-{}", power(intent)),
+            Self::PowerConfirm(intent) => format!("power-confirm-{}", power(intent)),
+            Self::PowerCancel => "power-cancel".into(),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PowerIntent {
+    Sleep,
+    Restart,
+    Shutdown,
+}
+
+impl PowerIntent {
+    const ALL: [Self; 3] = [Self::Sleep, Self::Restart, Self::Shutdown];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Sleep => "Sleep",
+            Self::Restart => "Restart",
+            Self::Shutdown => "Shut down",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Extras<'a> {
+    pub audio: Option<&'a audio::Snapshot>,
+    pub audio_loading: bool,
+    pub audio_refresh: bool,
+    pub audio_error: Option<audio::Error>,
+    pub media: Option<&'a media::Snapshot>,
+    pub media_loading: bool,
+    /// Only advertise actions the integration can currently request.
+    pub power_available: &'a [PowerIntent],
+    pub power_confirm: Option<PowerIntent>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -223,7 +319,10 @@ fn system(p: &mut Painter, c: &mut Canvas<'_>, body: Rect, m: &Model, v: View) {
     } else {
         format!("{} logical CPUs", m.per_core.len())
     };
-    let hw_detail = format!("{} readable temperature sensors", m.temperatures.len());
+    let hw_detail = m.cpu_model.as_deref().map_or_else(
+        || format!("{} readable temperature sensors", m.temperatures.len()),
+        str::to_owned,
+    );
     card(
         p,
         c,
@@ -430,12 +529,505 @@ fn table(p: &mut Painter, c: &mut Canvas<'_>, layout: &mut Layout, body: Rect, m
     label(p, c, foot, &note, 11., false, g::INK2);
 }
 
+// Paint and hit-test through the same clip. Disabled controls are deliberately
+// absent from Layout.hits; a controller can tab over the targets it receives.
+fn control(
+    p: &mut Painter,
+    c: &mut Canvas<'_>,
+    l: &mut Layout,
+    v: View,
+    clip: Rect,
+    r: Rect,
+    target: Option<Target>,
+    name: &str,
+) {
+    let hit = r.intersection(clip);
+    if hit.w <= 0. || hit.h <= 0. {
+        return;
+    }
+    if let Some(t) = target {
+        l.push(hit, clip, t);
+    }
+    let old = c.clip;
+    c.clip = c.clip.intersection(clip);
+    c.fill(
+        r,
+        if target.is_some() && (target == v.hover || target == v.focus) {
+            g::PRESS
+        } else {
+            CARD
+        },
+    );
+    c.frame(
+        r,
+        1.,
+        if target.is_some() && target == v.focus {
+            g::ACCENT
+        } else {
+            g::RULE
+        },
+    );
+    label(
+        p,
+        c,
+        Rect::new(r.x + 7., r.y, (r.w - 14.).max(0.), r.h),
+        name,
+        12.,
+        false,
+        if target.is_some() { g::INK } else { g::INK3 },
+    );
+    c.clip = old;
+}
+
+fn absence(
+    p: &mut Painter,
+    c: &mut Canvas<'_>,
+    body: Rect,
+    title: &str,
+    value: &str,
+    detail: &str,
+) {
+    card(
+        p,
+        c,
+        Rect::new(body.x, body.y, body.w, 78.).intersection(body),
+        title,
+        value,
+        detail,
+    );
+}
+
+fn scroll(l: &mut Layout, v: View, bounds: Rect, extent: f32) -> f32 {
+    l.viewport = bounds;
+    l.max_scroll = (extent - bounds.h).max(0.);
+    if v.scroll.is_finite() {
+        v.scroll.clamp(0., l.max_scroll)
+    } else {
+        0.
+    }
+}
+
+fn audio_page(
+    p: &mut Painter,
+    c: &mut Canvas<'_>,
+    l: &mut Layout,
+    body: Rect,
+    v: View,
+    e: Extras<'_>,
+) {
+    let refresh = Rect::new(body.right() - 112., body.y, 112., 25.);
+    control(
+        p,
+        c,
+        l,
+        v,
+        body,
+        refresh,
+        (e.audio_refresh && !e.audio_loading).then_some(Target::AudioRefresh),
+        "Refresh",
+    );
+    let body = Rect::new(body.x, body.y + 32., body.w, (body.h - 32.).max(0.));
+    let Some(s) = e.audio else {
+        let value = if e.audio_loading {
+            "Loading…"
+        } else {
+            "Unavailable"
+        };
+        let detail = match e.audio_error {
+            Some(audio::Error::Timeout) => "The audio server did not respond.",
+            Some(audio::Error::Stale) => "The audio devices changed. Refreshing…",
+            Some(_) => "Could not read the audio server.",
+            None if e.audio_loading => "Reading devices and playback applications.",
+            None => "No audio backend is connected.",
+        };
+        absence(p, c, body, "Audio", value, detail);
+        return;
+    };
+    let groups = [
+        (audio::Kind::Output, "Outputs", &s.outputs),
+        (audio::Kind::Input, "Inputs", &s.inputs),
+        (audio::Kind::Playback, "Playback applications", &s.playback),
+    ];
+    const HEADER: f32 = 22.;
+    const AUDIO_ROW: f32 = 48.;
+    let view = body;
+    let extent = groups
+        .iter()
+        .map(|(_, _, rows)| HEADER + AUDIO_ROW * rows.len().max(1) as f32 + 5.)
+        .sum();
+    let mut y = view.y - scroll(l, v, view, extent);
+    let writes = !e.audio_loading && e.audio_error.is_none();
+    for (kind, title, rows) in groups {
+        let head = Rect::new(view.x, y, view.w, HEADER).intersection(view);
+        label(p, c, head, title, 12., true, g::INK2);
+        y += HEADER;
+        if rows.is_empty() {
+            label(
+                p,
+                c,
+                Rect::new(view.x, y, view.w, AUDIO_ROW).intersection(view),
+                "None detected",
+                12.,
+                false,
+                g::INK2,
+            );
+            y += AUDIO_ROW;
+        }
+        let start = ((view.y - y) / AUDIO_ROW).floor().max(0.) as usize;
+        let end = ((view.bottom() - y) / AUDIO_ROW).ceil().max(0.) as usize;
+        for (index, row) in rows.iter().enumerate().take(end).skip(start) {
+            let r = Rect::new(view.x, y + index as f32 * AUDIO_ROW, view.w, AUDIO_ROW);
+            let clipped = r.intersection(view);
+            c.fill(clipped, CARD);
+            let target = |action| {
+                (writes && row.allows(action)).then_some(Target::Audio {
+                    kind,
+                    index,
+                    action,
+                })
+            };
+            label(
+                p,
+                c,
+                Rect::new(r.x + 7., r.y, (r.w - 14.).max(0.), 20.).intersection(view),
+                &row.label,
+                12.,
+                true,
+                g::INK,
+            );
+            let step = r.w / 5.;
+            let cell = |i: u8| {
+                Rect::new(
+                    r.x + f32::from(i) * step,
+                    r.y + 20.,
+                    (step - 2.).max(0.),
+                    25.,
+                )
+            };
+            let volume = row
+                .volume_percent
+                .map_or_else(|| "No volume".into(), |n| format!("{n}%"));
+            label(
+                p,
+                c,
+                cell(0).intersection(view),
+                &volume,
+                12.,
+                false,
+                g::INK2,
+            );
+            let lower = row
+                .volume_percent
+                .filter(|n| *n > 0)
+                .and_then(|n| target(audio::Action::SetVolume(n.saturating_sub(5).min(100) as u8)));
+            let raise = row
+                .volume_percent
+                .filter(|n| *n < 100)
+                .and_then(|n| target(audio::Action::SetVolume(n.saturating_add(5).min(100) as u8)));
+            let mute = row.muted.and_then(|m| target(audio::Action::SetMute(!m)));
+            let def = (!row.is_default)
+                .then(|| target(audio::Action::Default))
+                .flatten();
+            control(
+                p,
+                c,
+                l,
+                v,
+                view,
+                cell(1),
+                lower,
+                if row.volume_percent.is_some_and(|n| n > 105) {
+                    "Set to 100%"
+                } else {
+                    "− 5%"
+                },
+            );
+            control(p, c, l, v, view, cell(2), raise, "+ 5%");
+            control(
+                p,
+                c,
+                l,
+                v,
+                view,
+                cell(3),
+                mute,
+                match row.muted {
+                    Some(true) => "Unmute",
+                    Some(false) => "Mute",
+                    None => "Mute unknown",
+                },
+            );
+            if kind != audio::Kind::Playback {
+                control(
+                    p,
+                    c,
+                    l,
+                    v,
+                    view,
+                    cell(4),
+                    def,
+                    if row.is_default {
+                        "Default"
+                    } else {
+                        "Set default"
+                    },
+                );
+            }
+        }
+        y += AUDIO_ROW * rows.len() as f32 + 5.;
+    }
+}
+
+fn media_page(
+    p: &mut Painter,
+    c: &mut Canvas<'_>,
+    l: &mut Layout,
+    body: Rect,
+    v: View,
+    e: Extras<'_>,
+) {
+    let Some(s) = e.media.filter(|s| s.status == media::Status::Ready) else {
+        let loading =
+            e.media_loading || e.media.is_some_and(|s| s.status == media::Status::Loading);
+        absence(
+            p,
+            c,
+            body,
+            "Media",
+            if loading { "Loading…" } else { "Unavailable" },
+            if loading {
+                "Discovering MPRIS players."
+            } else {
+                "MPRIS data is not available."
+            },
+        );
+        return;
+    };
+    let Some((index, player)) = s
+        .players
+        .iter()
+        .enumerate()
+        .find(|(_, player)| Some(&player.key) == s.selected.as_ref())
+    else {
+        absence(
+            p,
+            c,
+            body,
+            "Media",
+            if s.players.is_empty() {
+                "No players"
+            } else {
+                "No player selected"
+            },
+            "MPRIS",
+        );
+        // Even when no player is selected, keep the list usable.
+        player_list(p, c, l, body, v, s, e.media_loading);
+        return;
+    };
+    let name = if player.state.title.is_empty() {
+        "Track title unavailable"
+    } else {
+        &player.state.title
+    };
+    let artist = if player.state.artist.is_empty() {
+        "Artist unavailable"
+    } else {
+        &player.state.artist
+    };
+    absence(
+        p,
+        c,
+        body,
+        if player.state.playing {
+            "Playing"
+        } else {
+            "Not playing"
+        },
+        name,
+        artist,
+    );
+    for (slot, (command, text)) in [
+        (Command::Previous, "Previous"),
+        (
+            Command::PlayPause,
+            if player.state.playing {
+                "Pause"
+            } else {
+                "Play"
+            },
+        ),
+        (Command::Next, "Next"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let w = body.w / 3.;
+        let target = (!e.media_loading && player.available(command))
+            .then_some(Target::MediaControl { index, command });
+        control(
+            p,
+            c,
+            l,
+            v,
+            body,
+            Rect::new(
+                body.x + slot as f32 * w,
+                body.y + 86.,
+                (w - 4.).max(0.),
+                29.,
+            ),
+            target,
+            text,
+        );
+    }
+    player_list(p, c, l, body, v, s, e.media_loading);
+}
+
+fn player_list(
+    p: &mut Painter,
+    c: &mut Canvas<'_>,
+    l: &mut Layout,
+    body: Rect,
+    v: View,
+    s: &media::Snapshot,
+    busy: bool,
+) {
+    if s.players.is_empty() {
+        return;
+    }
+    label(
+        p,
+        c,
+        Rect::new(body.x, body.y + 122., body.w, 22.).intersection(body),
+        "Players",
+        12.,
+        true,
+        g::INK2,
+    );
+    let view = Rect::new(body.x, body.y + 148., body.w, (body.h - 148.).max(0.)).intersection(body);
+    let off = scroll(l, v, view, s.players.len() as f32 * ROW);
+    let first = (off / ROW).floor() as usize;
+    let end = ((off + view.h) / ROW).ceil() as usize;
+    for (index, player) in s.players.iter().enumerate().take(end).skip(first) {
+        let r = Rect::new(view.x, view.y + index as f32 * ROW - off, view.w, ROW - 2.);
+        let name = player
+            .key
+            .bus_name
+            .strip_prefix("org.mpris.MediaPlayer2.")
+            .unwrap_or(&player.key.bus_name);
+        let selected = Some(&player.key) == s.selected.as_ref();
+        let name = if selected {
+            format!("Active · {name}")
+        } else {
+            name.into()
+        };
+        control(
+            p,
+            c,
+            l,
+            v,
+            view,
+            r,
+            (!busy && !selected).then_some(Target::MediaSelect(index)),
+            &name,
+        );
+    }
+}
+
+fn power_page(
+    p: &mut Painter,
+    c: &mut Canvas<'_>,
+    l: &mut Layout,
+    body: Rect,
+    v: View,
+    e: Extras<'_>,
+) {
+    if let Some(intent) = e.power_confirm {
+        let allowed = e.power_available.contains(&intent);
+        absence(
+            p,
+            c,
+            body,
+            "Power",
+            intent.label(),
+            if allowed {
+                "Confirm to proceed. Save your open work first."
+            } else {
+                "This action is no longer available."
+            },
+        );
+        let w = body.w / 2.;
+        control(
+            p,
+            c,
+            l,
+            v,
+            body,
+            Rect::new(body.x, body.y + 101., (w - 4.).max(0.), 31.),
+            Some(Target::PowerCancel),
+            "Cancel",
+        );
+        control(
+            p,
+            c,
+            l,
+            v,
+            body,
+            Rect::new(body.x + w, body.y + 101., w, 31.),
+            allowed.then_some(Target::PowerConfirm(intent)),
+            intent.label(),
+        );
+    } else {
+        absence(
+            p,
+            c,
+            body,
+            "Power",
+            "Session actions",
+            "Each action requires confirmation.",
+        );
+        for (i, intent) in PowerIntent::ALL.into_iter().enumerate() {
+            control(
+                p,
+                c,
+                l,
+                v,
+                body,
+                // Every first-stage hit stays in the left half. A
+                // repeated click at the same coordinate can never confirm.
+                Rect::new(
+                    body.x,
+                    body.y + 88. + i as f32 * 36.,
+                    (body.w / 2. - 4.).max(0.),
+                    31.,
+                ),
+                e.power_available
+                    .contains(&intent)
+                    .then_some(Target::PowerChoose(intent)),
+                intent.label(),
+            );
+        }
+    }
+}
+
 pub(crate) fn paint(
     p: &mut Painter,
     c: &mut Canvas<'_>,
     bounds: Rect,
     m: &Model,
     v: View,
+) -> Layout {
+    paint_with_extras(p, c, bounds, m, v, Extras::default())
+}
+
+pub(crate) fn paint_with_extras(
+    p: &mut Painter,
+    c: &mut Canvas<'_>,
+    bounds: Rect,
+    m: &Model,
+    v: View,
+    extras: Extras<'_>,
 ) -> Layout {
     c.fill(bounds, g::ground(1.));
     c.frame(bounds, 1., g::RULE);
@@ -472,22 +1064,9 @@ pub(crate) fn paint(
     match v.tab {
         Tab::System => system(p, c, body, m, v),
         Tab::Tasks => table(p, c, &mut layout, body, m, v),
-        tab => {
-            let note = match tab {
-                Tab::Media => "Media information is not connected.",
-                Tab::Audio => "No audio backend is connected.",
-                Tab::Power => "Power controls are not connected.",
-                _ => unreachable!(),
-            };
-            card(
-                p,
-                c,
-                Rect::new(body.x, body.y, body.w, 78.).intersection(body),
-                tab.label(),
-                "Unavailable",
-                note,
-            );
-        }
+        Tab::Media => media_page(p, c, &mut layout, body, v, extras),
+        Tab::Audio => audio_page(p, c, &mut layout, body, v, extras),
+        Tab::Power => power_page(p, c, &mut layout, body, v, extras),
     }
     layout
 }
@@ -610,5 +1189,175 @@ mod tests {
         for tab in [Tab::Audio, Tab::Media, Tab::Power] {
             assert!(tab.sampler().is_none());
         }
+    }
+
+    fn extra_layout(tab: Tab, extras: Extras<'_>) -> Layout {
+        let bounds = dimensions();
+        let mut px = vec![0; 560 * 470 * 4];
+        let mut c = Canvas::new(&mut px, 560, 470, 560., 470.).unwrap();
+        paint_with_extras(
+            &mut Painter::new(),
+            &mut c,
+            bounds,
+            &Model::default(),
+            View {
+                tab,
+                ..View::default()
+            },
+            extras,
+        )
+    }
+
+    fn extra_hits(tab: Tab, extras: Extras<'_>) -> Vec<Target> {
+        extra_layout(tab, extras)
+            .hits
+            .into_iter()
+            .map(|(_, target)| target)
+            .collect()
+    }
+
+    #[test]
+    fn power_requires_confirm_and_revoked_permission_leaves_cancel_only() {
+        let mut extras = Extras {
+            power_available: &[PowerIntent::Sleep, PowerIntent::Restart],
+            ..Extras::default()
+        };
+        let initial = extra_hits(Tab::Power, extras);
+        assert!(initial.contains(&Target::PowerChoose(PowerIntent::Sleep)));
+        assert!(!initial.contains(&Target::PowerChoose(PowerIntent::Shutdown)));
+        assert!(
+            !initial
+                .iter()
+                .any(|t| matches!(t, Target::PowerConfirm(_) | Target::PowerCancel))
+        );
+        let initial_layout = extra_layout(Tab::Power, extras);
+        extras.power_confirm = Some(PowerIntent::Sleep);
+        let confirm_rect = extra_layout(Tab::Power, extras)
+            .hits
+            .into_iter()
+            .find_map(|(r, t)| matches!(t, Target::PowerConfirm(_)).then_some(r))
+            .unwrap();
+        assert!(
+            initial_layout
+                .hits
+                .iter()
+                .all(|(r, t)| !matches!(t, Target::PowerChoose(_)) || !r.intersects(confirm_rect))
+        );
+        let confirm = extra_hits(Tab::Power, extras);
+        assert!(confirm.contains(&Target::PowerConfirm(PowerIntent::Sleep)));
+        assert!(confirm.contains(&Target::PowerCancel));
+        assert!(!confirm.iter().any(|t| matches!(t, Target::PowerChoose(_))));
+        extras.power_available = &[];
+        let revoked = extra_hits(Tab::Power, extras);
+        assert!(!revoked.contains(&Target::PowerConfirm(PowerIntent::Sleep)));
+        assert!(revoked.contains(&Target::PowerCancel));
+    }
+
+    #[test]
+    fn mpris_targets_follow_selection_capabilities_and_loading() {
+        let first = media::PlayerKey {
+            bus_name: "org.mpris.MediaPlayer2.first".into(),
+            owner: ":1.77".into(),
+        };
+        let second = media::PlayerKey {
+            bus_name: "org.mpris.MediaPlayer2.second".into(),
+            owner: ":1.78".into(),
+        };
+        let mut s = media::Snapshot {
+            generation: 2,
+            status: media::Status::Ready,
+            selected: Some(first.clone()),
+            players: vec![
+                media::Player {
+                    key: first,
+                    state: rshell_tray_core::media_state::State {
+                        title: "Real title".into(),
+                        artist: "Real artist".into(),
+                        playing: true,
+                        can_play: true,
+                        can_next: true,
+                        ..Default::default()
+                    },
+                    can_control: true,
+                },
+                media::Player {
+                    key: second,
+                    state: Default::default(),
+                    can_control: false,
+                },
+            ],
+        };
+        let hits = extra_hits(
+            Tab::Media,
+            Extras {
+                media: Some(&s),
+                ..Extras::default()
+            },
+        );
+        assert!(hits.contains(&Target::MediaSelect(1)));
+        assert!(hits.contains(&Target::MediaControl {
+            index: 0,
+            command: Command::Next
+        }));
+        assert!(!hits.contains(&Target::MediaControl {
+            index: 0,
+            command: Command::PlayPause
+        }));
+        assert!(!hits.contains(&Target::MediaControl {
+            index: 0,
+            command: Command::Previous
+        }));
+        s.players[0].state.can_pause = true;
+        let hits = extra_hits(
+            Tab::Media,
+            Extras {
+                media: Some(&s),
+                ..Extras::default()
+            },
+        );
+        assert!(hits.contains(&Target::MediaControl {
+            index: 0,
+            command: Command::PlayPause
+        }));
+        let loading = extra_hits(
+            Tab::Media,
+            Extras {
+                media: Some(&s),
+                media_loading: true,
+                ..Extras::default()
+            },
+        );
+        assert!(loading.iter().all(|t| matches!(t, Target::Tab(_))));
+    }
+
+    #[test]
+    fn audio_targets_only_in_ready_snapshot_and_never_default_playback() {
+        let snapshot = audio::scene_fixture();
+        let target = |kind, action| Target::Audio {
+            kind,
+            index: 0,
+            action,
+        };
+        let hits = extra_hits(
+            Tab::Audio,
+            Extras {
+                audio: Some(&snapshot),
+                ..Extras::default()
+            },
+        );
+        assert!(hits.contains(&target(audio::Kind::Output, audio::Action::Default)));
+        assert!(hits.contains(&target(audio::Kind::Output, audio::Action::SetVolume(25))));
+        assert!(hits.contains(&target(audio::Kind::Output, audio::Action::SetMute(true))));
+        assert!(!hits.contains(&target(audio::Kind::Playback, audio::Action::Default)));
+        assert!(hits.contains(&target(audio::Kind::Playback, audio::Action::SetVolume(25))));
+        let loading = extra_hits(
+            Tab::Audio,
+            Extras {
+                audio: Some(&snapshot),
+                audio_loading: true,
+                ..Extras::default()
+            },
+        );
+        assert!(loading.iter().all(|t| matches!(t, Target::Tab(_))));
     }
 }

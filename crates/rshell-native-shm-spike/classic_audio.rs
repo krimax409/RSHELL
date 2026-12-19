@@ -63,6 +63,22 @@ pub(crate) struct Row {
     pub routed_output: Option<u32>,
 }
 
+impl Row {
+    /// Share the write eligibility check with the scene. The controller still
+    /// validates the exact target identity and revision at click time.
+    pub fn allows(&self, action: Action) -> bool {
+        let target = &self.target;
+        let stable = target.kind != Kind::Playback
+            || [0, 2, 3].into_iter().any(|i| target.identity[i].is_some());
+        stable
+            && match action {
+                Action::SetVolume(_) => self.volume_percent.is_some(),
+                Action::SetMute(_) => self.muted.is_some(),
+                Action::Default => target.kind != Kind::Playback,
+            }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Snapshot {
     cookie: String,
@@ -72,7 +88,7 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    fn rows(&self, k: Kind) -> &[Row] {
+    pub fn rows(&self, k: Kind) -> &[Row] {
         match k {
             Kind::Output => &self.outputs,
             Kind::Input => &self.inputs,
@@ -542,14 +558,7 @@ impl Model {
             .rows(target.kind)
             .iter()
             .find(|r| r.target == *target)?;
-        if (target.kind == Kind::Playback
-            && ![0, 2, 3].into_iter().any(|i| target.identity[i].is_some()))
-            || match action {
-                Action::SetVolume(_) => row.volume_percent.is_none(),
-                Action::SetMute(_) => row.muted.is_none(),
-                Action::Default => target.kind == Kind::Playback,
-            }
-        {
+        if !row.allows(action) {
             return None;
         }
         self.issue(Work::Apply(target.clone(), action, snapshot.cookie.clone()))
@@ -789,5 +798,28 @@ mod tests {
         let request = model.request_refresh().unwrap();
         assert!(model.accept(request.run(&mut ex)));
         assert_eq!(model.error, Some(Error::InvalidResponse));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn scene_fixture() -> Snapshot {
+    let row = |kind| Row {
+        target: Target {
+            kind,
+            index: 8,
+            name: (kind != Kind::Playback).then(|| "real-device".into()),
+            identity: [Some("app".into()), None, None, None, None],
+        },
+        label: "Fixture audio".into(),
+        volume_percent: Some(20),
+        muted: Some(false),
+        is_default: false,
+        routed_output: None,
+    };
+    Snapshot {
+        cookie: "real.test.cookie".into(),
+        outputs: vec![row(Kind::Output)],
+        inputs: Vec::new(),
+        playback: vec![row(Kind::Playback)],
     }
 }

@@ -27,8 +27,9 @@ mod capture;
 mod preview_power;
 mod classic_preview;
 mod classic_alpha;
-#[allow(dead_code)] // Not connected to the default UI path.
 mod classic_audio;
+mod classic_audio_page;
+mod classic_center_pages;
 mod classic_bar_data;
 mod classic_bar_popup_scene;
 mod classic_bar_scene;
