@@ -2,6 +2,13 @@ name: RSHELL release live Wayland preview A/B
 on:
   push:
     branches: ["bench/residency/budget-release"]
+    paths:
+      - ".github/workflows/residency-budget-preview.yml"
+      - "crates/**"
+      - "scripts/**"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "flake.lock"
 permissions:
   contents: read
 

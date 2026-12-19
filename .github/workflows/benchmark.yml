@@ -211,12 +211,18 @@ jobs:
           export XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/rshell-residency-vulkan.XXXXXX")"
           trap 'rmdir "$XDG_RUNTIME_DIR" 2>/dev/null || true' EXIT
           helpers="$RUNNER_TEMP/rshell-candidate-target/release/examples"
+          options=(--base "$RUNNER_TEMP/rshell-base-target/release/start-menu" --base-sha "$BASE_SHA"
+                   --candidate "$RUNNER_TEMP/rshell-candidate-target/release/start-menu" --candidate-sha "$CANDIDATE_SHA"
+                   --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --tray "$helpers/gridlines_tray")
           for cell in 1:8 10:8 60:4 300:2; do
-            options=(--scenario visible-bar --pause "${cell%:*}" --pairs "${cell##*:}"
-                     --base "$RUNNER_TEMP/rshell-base-target/release/start-menu" --base-sha "$BASE_SHA"
-                     --candidate "$RUNNER_TEMP/rshell-candidate-target/release/start-menu" --candidate-sha "$CANDIDATE_SHA"
-                     --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --tray "$helpers/gridlines_tray")
-            python3 -B scripts/bench_residency.py "${options[@]}" --out ".rshell-ci/residency/${cell%:*}s"
+            state=(--scenario visible-bar --pause "${cell%:*}" --pairs "${cell##*:}")
+            python3 -B scripts/bench_residency.py "${options[@]}" "${state[@]}" \
+              --out ".rshell-ci/residency/visible-bar/${cell%:*}s"
+          done
+          # Never mix these different readiness states into the visible budget.
+          for scenario in hidden-autohide fresh-no-bar closed-no-bar; do
+            python3 -B scripts/bench_residency.py "${options[@]}" --scenario "$scenario" \
+              --pause 1 --pairs 2 --out ".rshell-ci/residency/$scenario/1s"
           done
       - name: Save raw data, paired results and sample frames
         if: always()
