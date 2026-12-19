@@ -35,10 +35,18 @@ jobs:
           export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
           (cd "$RUNNER_TEMP/sni-build/base" && cargo build --locked --release -p start-menu --bin start-menu)
           cp target/release/start-menu "$RUNNER_TEMP/sni-build/base-rshell"
+          # The baseline worktree is newer than this checkout; Cargo may otherwise
+          # satisfy the app target from the shared fingerprint even across SHAs.
+          cargo clean --release -p start-menu
           cargo build --locked --release -p start-menu --bin start-menu
-          cargo build --locked --release -p start-menu --example vkeyboard --example gridlines_tray
           cp target/release/start-menu "$RUNNER_TEMP/sni-build/candidate-rshell"
           chmod a-w "$RUNNER_TEMP/sni-build/"*-rshell
+          sha256sum "$RUNNER_TEMP/sni-build/"*-rshell
+          if cmp -s "$RUNNER_TEMP/sni-build/base-rshell" "$RUNNER_TEMP/sni-build/candidate-rshell"; then
+            echo "baseline and candidate app ELF are identical; refusing invalid A/B" >&2
+            exit 1
+          fi
+          cargo build --locked --release -p start-menu --example vkeyboard --example gridlines_tray
           python3 -B scripts/bench_github.py --preflight
       - name: Compare unchanged source fixtures and first changed frame
         run: |
