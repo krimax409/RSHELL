@@ -1,0 +1,1833 @@
+{
+  "intent_cold": {
+    "ci": "https://github.com/krimax409/RSHELL/actions/runs/50456137585",
+    "artifact": "https://github.com/krimax409/RSHELL/actions/runs/50456137585/artifacts/17297133009",
+    "source_shas": {
+      "stock": "a2171af667d4df24920c6ef3185ae9408da16b3b",
+      "v1": "43666fd844ca675812b3d036c87b236e6d2d022c",
+      "candidate": "2d7a206cb0436a533c7219880e14d42585628032"
+    },
+    "measured_elf_sha256": {
+      "rshell-target-stock/release/start-menu": "44cf7abb7b3a1e2d480673fa76e82693e337a32310b907ee34d9afe772cd75d8",
+      "rshell-target-v1/release/start-menu": "b6591d2b3040dc11e9475125b9cae68c9c068fc4bdc93c520ddd61db38db23ee",
+      "rshell-target-new/release/start-menu": "2c05668eeb9f253a5f897f352912b8e514c745bdad64c7cb53f528c6e9182f00",
+      "rshell-target-v1/release/examples/residency-edge": "8a61644d878b20af982bf807c6a8b70f3856c2b04e3ecdd1566c3eaeb79a12b0",
+      "rshell-target-new/release/examples/residency-edge": "5829568fc9fe2b32137b0352910dad79208547c8598283fe93c102991ad4b680"
+    },
+    "profiles": [
+      {
+        "outputs": 1,
+        "scale": 1.0,
+        "tested_output_index": 0,
+        "observation_method": "grim",
+        "wakes": [
+          {
+            "role": "stock",
+            "order_block": 1,
+            "wake": 0,
+            "edge_and_click_coordinates": {
+              "edge": [
+                576,
+                799
+              ],
+              "click": [
+                490,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 98.824197,
+            "first_menu_pixels_since_edge_ms": 151.485245,
+            "first_confirmed_search_pixels_since_edge_ms": 218.695536,
+            "hidden_idle": {
+              "cpu_tree_ms": 1.715,
+              "cpu_tree_cores": 0.0004281959681558004,
+              "pss_kib_median_sampled": 165853.0,
+              "rss_kib_median_sampled": 171984.0,
+              "pss_kib_peak_sampled": 169577,
+              "rss_kib_peak_sampled": 175708
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 3.953,
+              "cpu_tree_cores": 0.003932242161565911,
+              "pss_kib_median_sampled": 164251.0,
+              "rss_kib_median_sampled": 170382.0,
+              "pss_kib_peak_sampled": 166233,
+              "rss_kib_peak_sampled": 172364
+            },
+            "active": {
+              "cpu_tree_ms": 106.194,
+              "cpu_tree_cores": 0.42763103756975485,
+              "pss_kib_median_sampled": 170352,
+              "rss_kib_median_sampled": 178288,
+              "pss_kib_peak_sampled": 173185,
+              "rss_kib_peak_sampled": 186516
+            },
+            "hidden_maps_by_kind_pss_kib": {
+              "executable": 24192,
+              "brk_heap": 42740,
+              "anonymous": 8480,
+              "shared_buffer_mappings": 7772,
+              "graphics_driver": 18070,
+              "other_libraries": 1843,
+              "llvm_library": 58796,
+              "other": 64,
+              "main_stack": 148
+            }
+          },
+          {
+            "role": "stock",
+            "order_block": 1,
+            "wake": 1,
+            "edge_and_click_coordinates": {
+              "edge": [
+                576,
+                799
+              ],
+              "click": [
+                490,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 98.726844,
+            "first_menu_pixels_since_edge_ms": 150.189981,
+            "first_confirmed_search_pixels_since_edge_ms": 216.563387,
+            "hidden_idle": {
+              "cpu_tree_ms": 0.0,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 162269.0,
+              "rss_kib_median_sampled": 168400.0,
+              "pss_kib_peak_sampled": 162269,
+              "rss_kib_peak_sampled": 168400
+            },
+            "active": {
+              "cpu_tree_ms": 101.407,
+              "cpu_tree_cores": 0.41224902942381664,
+              "pss_kib_median_sampled": 170562,
+              "rss_kib_median_sampled": 178500,
+              "pss_kib_peak_sampled": 173201,
+              "rss_kib_peak_sampled": 186532
+            }
+          },
+          {
+            "role": "v1",
+            "order_block": 1,
+            "wake": 0,
+            "edge_and_click_coordinates": {
+              "edge": [
+                576,
+                799
+              ],
+              "click": [
+                490,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 275.565308,
+            "first_menu_pixels_since_edge_ms": 342.623713,
+            "first_confirmed_search_pixels_since_edge_ms": 442.104826,
+            "hidden_idle": {
+              "cpu_tree_ms": 0.0,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 968.0,
+              "rss_kib_median_sampled": 2900.0,
+              "pss_kib_peak_sampled": 968,
+              "rss_kib_peak_sampled": 2900
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 8.554,
+              "cpu_tree_cores": 0.00851059739159383,
+              "pss_kib_median_sampled": 158915.0,
+              "rss_kib_median_sampled": 167086.0,
+              "pss_kib_peak_sampled": 161733,
+              "rss_kib_peak_sampled": 169904
+            },
+            "active": {
+              "cpu_tree_ms": 282.879,
+              "cpu_tree_cores": 0.6040575978643071,
+              "pss_kib_median_sampled": 147576,
+              "rss_kib_median_sampled": 155480,
+              "pss_kib_peak_sampled": 171277,
+              "rss_kib_peak_sampled": 186648
+            },
+            "hidden_maps_by_kind_pss_kib": {
+              "executable": 700,
+              "brk_heap": 64,
+              "other_libraries": 139,
+              "anonymous": 36,
+              "other": 0,
+              "main_stack": 24
+            }
+          },
+          {
+            "role": "v1",
+            "order_block": 1,
+            "wake": 1,
+            "edge_and_click_coordinates": {
+              "edge": [
+                576,
+                799
+              ],
+              "click": [
+                490,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 98.633815,
+            "first_menu_pixels_since_edge_ms": 165.659601,
+            "first_confirmed_search_pixels_since_edge_ms": 233.051509,
+            "hidden_idle": {
+              "cpu_tree_ms": 0.01,
+              "cpu_tree_cores": 0.001973377168618172,
+              "pss_kib_median_sampled": 156121.0,
+              "rss_kib_median_sampled": 164292.0,
+              "pss_kib_peak_sampled": 156121,
+              "rss_kib_peak_sampled": 164292
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 9.3,
+              "cpu_tree_cores": 0.009241307733760881,
+              "pss_kib_median_sampled": 164055.0,
+              "rss_kib_median_sampled": 175826.0,
+              "pss_kib_peak_sampled": 171553,
+              "rss_kib_peak_sampled": 186924
+            },
+            "active": {
+              "cpu_tree_ms": 111.325,
+              "cpu_tree_cores": 0.4229803039093251,
+              "pss_kib_median_sampled": 166701,
+              "rss_kib_median_sampled": 178476,
+              "pss_kib_peak_sampled": 171273,
+              "rss_kib_peak_sampled": 186644
+            }
+          },
+          {
+            "role": "improved",
+            "order_block": 1,
+            "wake": 0,
+            "edge_and_click_coordinates": {
+              "edge": [
+                576,
+                799
+              ],
+              "click": [
+                490,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 243.318344,
+            "first_menu_pixels_since_edge_ms": 310.087167,
+            "first_confirmed_search_pixels_since_edge_ms": 376.646614,
+            "hidden_idle": {
+              "cpu_tree_ms": 0.0,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 984.0,
+              "rss_kib_median_sampled": 2916.0,
+              "pss_kib_peak_sampled": 984,
+              "rss_kib_peak_sampled": 2916
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 9.911,
+              "cpu_tree_cores": 0.009860949253201091,
+              "pss_kib_median_sampled": 155425.0,
+              "rss_kib_median_sampled": 163554.0,
+              "pss_kib_peak_sampled": 156827,
+              "rss_kib_peak_sampled": 164956
+            },
+            "active": {
+              "cpu_tree_ms": 251.864,
+              "cpu_tree_cores": 0.6258596036811103,
+              "pss_kib_median_sampled": 144650.0,
+              "rss_kib_median_sampled": 152432.0,
+              "pss_kib_peak_sampled": 164611,
+              "rss_kib_peak_sampled": 179940
+            },
+            "hidden_maps_by_kind_pss_kib": {
+              "executable": 716,
+              "brk_heap": 64,
+              "other_libraries": 139,
+              "anonymous": 36,
+              "other": 0,
+              "main_stack": 24
+            }
+          },
+          {
+            "role": "improved",
+            "order_block": 1,
+            "wake": 1,
+            "edge_and_click_coordinates": {
+              "edge": [
+                576,
+                799
+              ],
+              "click": [
+                490,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 98.557871,
+            "first_menu_pixels_since_edge_ms": 166.495878,
+            "first_confirmed_search_pixels_since_edge_ms": 235.713454,
+            "hidden_idle": {
+              "cpu_tree_ms": 0.0,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 154047.0,
+              "rss_kib_median_sampled": 162176.0,
+              "pss_kib_peak_sampled": 154047,
+              "rss_kib_peak_sampled": 162176
+            },
+            "active": {
+              "cpu_tree_ms": 139.566,
+              "cpu_tree_cores": 0.5234808932624612,
+              "pss_kib_median_sampled": 160221,
+              "rss_kib_median_sampled": 171800,
+              "pss_kib_peak_sampled": 164627,
+              "rss_kib_peak_sampled": 179956
+            }
+          }
+        ]
+      },
+      {
+        "outputs": 2,
+        "scale": 1.25,
+        "tested_output_index": 0,
+        "observation_method": "grim",
+        "wakes": [
+          {
+            "role": "stock",
+            "order_block": 1,
+            "wake": 0,
+            "edge_and_click_coordinates": {
+              "edge": [
+                576,
+                799
+              ],
+              "click": [
+                490,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 99.765584,
+            "first_menu_pixels_since_edge_ms": 169.502922,
+            "first_confirmed_search_pixels_since_edge_ms": 271.840495,
+            "hidden_idle": {
+              "cpu_tree_ms": 1.588,
+              "cpu_tree_cores": 0.0003964734335228657,
+              "pss_kib_median_sampled": 172962.0,
+              "rss_kib_median_sampled": 179968.0,
+              "pss_kib_peak_sampled": 176870,
+              "rss_kib_peak_sampled": 183876
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 4.421,
+              "cpu_tree_cores": 0.004396114370266053,
+              "pss_kib_median_sampled": 176101.0,
+              "rss_kib_median_sampled": 183108.0,
+              "pss_kib_peak_sampled": 177833,
+              "rss_kib_peak_sampled": 184840
+            },
+            "active": {
+              "cpu_tree_ms": 167.023,
+              "cpu_tree_cores": 0.5263223738168555,
+              "pss_kib_median_sampled": 185535.0,
+              "rss_kib_median_sampled": 200986.0,
+              "pss_kib_peak_sampled": 188814,
+              "rss_kib_peak_sampled": 207076
+            },
+            "hidden_maps_by_kind_pss_kib": {
+              "executable": 24232,
+              "brk_heap": 44012,
+              "shared_buffer_mappings": 13164,
+              "anonymous": 8236,
+              "other": 64,
+              "graphics_driver": 18274,
+              "llvm_library": 59064,
+              "other_libraries": 1832,
+              "main_stack": 152
+            }
+          },
+          {
+            "role": "stock",
+            "order_block": 1,
+            "wake": 1,
+            "edge_and_click_coordinates": {
+              "edge": [
+                576,
+                799
+              ],
+              "click": [
+                490,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 99.672293,
+            "first_menu_pixels_since_edge_ms": 169.194145,
+            "first_confirmed_search_pixels_since_edge_ms": 269.128513,
+            "hidden_idle": {
+              "cpu_tree_ms": 0.0,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 174369.0,
+              "rss_kib_median_sampled": 181376.0,
+              "pss_kib_peak_sampled": 174369,
+              "rss_kib_peak_sampled": 181376
+            },
+            "active": {
+              "cpu_tree_ms": 152.031,
+              "cpu_tree_cores": 0.4831343723991836,
+              "pss_kib_median_sampled": 185588.0,
+              "rss_kib_median_sampled": 201040.0,
+              "pss_kib_peak_sampled": 188897,
+              "rss_kib_peak_sampled": 207160
+            }
+          },
+          {
+            "role": "v1",
+            "order_block": 1,
+            "wake": 0,
+            "edge_and_click_coordinates": {
+              "edge": [
+                576,
+                799
+              ],
+              "click": [
+                490,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 308.460181,
+            "first_menu_pixels_since_edge_ms": 394.995519,
+            "first_confirmed_search_pixels_since_edge_ms": 494.178257,
+            "hidden_idle": {
+              "cpu_tree_ms": 0.008,
+              "cpu_tree_cores": 1.9995508358968554e-06,
+              "pss_kib_median_sampled": 972.0,
+              "rss_kib_median_sampled": 2904.0,
+              "pss_kib_peak_sampled": 972,
+              "rss_kib_peak_sampled": 2904
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 15.315,
+              "cpu_tree_cores": 0.015231972740459773,
+              "pss_kib_median_sampled": 165065.0,
+              "rss_kib_median_sampled": 173998.0,
+              "pss_kib_peak_sampled": 167923,
+              "rss_kib_peak_sampled": 176856
+            },
+            "active": {
+              "cpu_tree_ms": 354.159,
+              "cpu_tree_cores": 0.6593388315985096,
+              "pss_kib_median_sampled": 153780.5,
+              "rss_kib_median_sampled": 164982.0,
+              "pss_kib_peak_sampled": 181419,
+              "rss_kib_peak_sampled": 201608
+            },
+            "hidden_maps_by_kind_pss_kib": {
+              "executable": 696,
+              "brk_heap": 72,
+              "other_libraries": 139,
+              "anonymous": 36,
+              "other": 0,
+              "main_stack": 24
+            }
+          },
+          {
+            "role": "v1",
+            "order_block": 1,
+            "wake": 1,
+            "edge_and_click_coordinates": {
+              "edge": [
+                576,
+                799
+              ],
+              "click": [
+                490,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 99.900527,
+            "first_menu_pixels_since_edge_ms": 175.857186,
+            "first_confirmed_search_pixels_since_edge_ms": 275.960329,
+            "hidden_idle": {
+              "cpu_tree_ms": 0.0,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 162231.0,
+              "rss_kib_median_sampled": 171164.0,
+              "pss_kib_peak_sampled": 162231,
+              "rss_kib_peak_sampled": 171164
+            },
+            "active": {
+              "cpu_tree_ms": 173.761,
+              "cpu_tree_cores": 0.5371523292206475,
+              "pss_kib_median_sampled": 183141.0,
+              "rss_kib_median_sampled": 200518.0,
+              "pss_kib_peak_sampled": 186419,
+              "rss_kib_peak_sampled": 206608
+            }
+          },
+          {
+            "role": "improved",
+            "order_block": 1,
+            "wake": 0,
+            "edge_and_click_coordinates": {
+              "edge": [
+                576,
+                799
+              ],
+              "click": [
+                490,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 261.171731,
+            "first_menu_pixels_since_edge_ms": 329.028218,
+            "first_confirmed_search_pixels_since_edge_ms": 429.671257,
+            "hidden_idle": {
+              "cpu_tree_ms": 0.009,
+              "cpu_tree_cores": 2.249307805888393e-06,
+              "pss_kib_median_sampled": 976.0,
+              "rss_kib_median_sampled": 2908.0,
+              "pss_kib_peak_sampled": 976,
+              "rss_kib_peak_sampled": 2908
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 8.146,
+              "cpu_tree_cores": 0.00810357207098295,
+              "pss_kib_median_sampled": 161304.0,
+              "rss_kib_median_sampled": 170292.0,
+              "pss_kib_peak_sampled": 162548,
+              "rss_kib_peak_sampled": 171536
+            },
+            "active": {
+              "cpu_tree_ms": 341.307,
+              "cpu_tree_cores": 0.7190384092285947,
+              "pss_kib_median_sampled": 151053,
+              "rss_kib_median_sampled": 159756,
+              "pss_kib_peak_sampled": 177637,
+              "rss_kib_peak_sampled": 195252
+            },
+            "hidden_maps_by_kind_pss_kib": {
+              "executable": 700,
+              "brk_heap": 72,
+              "other_libraries": 139,
+              "anonymous": 36,
+              "other": 0,
+              "main_stack": 24
+            }
+          },
+          {
+            "role": "improved",
+            "order_block": 1,
+            "wake": 1,
+            "edge_and_click_coordinates": {
+              "edge": [
+                576,
+                799
+              ],
+              "click": [
+                490,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 100.020149,
+            "first_menu_pixels_since_edge_ms": 169.897756,
+            "first_confirmed_search_pixels_since_edge_ms": 270.255014,
+            "hidden_idle": {
+              "cpu_tree_ms": 0.0,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 160084.0,
+              "rss_kib_median_sampled": 169072.0,
+              "pss_kib_peak_sampled": 160084,
+              "rss_kib_peak_sampled": 169072
+            },
+            "active": {
+              "cpu_tree_ms": 166.2,
+              "cpu_tree_cores": 0.518217435043331,
+              "pss_kib_median_sampled": 177623.0,
+              "rss_kib_median_sampled": 193646.0,
+              "pss_kib_peak_sampled": 179444,
+              "rss_kib_peak_sampled": 199688
+            }
+          }
+        ]
+      },
+      {
+        "outputs": 2,
+        "scale": 1.25,
+        "tested_output_index": 1,
+        "observation_method": "grim",
+        "wakes": [
+          {
+            "role": "stock",
+            "order_block": 1,
+            "wake": 0,
+            "edge_and_click_coordinates": {
+              "edge": [
+                1728,
+                799
+              ],
+              "click": [
+                1730,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 99.895026,
+            "first_menu_pixels_since_edge_ms": 184.838086,
+            "first_confirmed_search_pixels_since_edge_ms": 285.813062,
+            "hidden_idle": {
+              "cpu_tree_ms": 1.859,
+              "cpu_tree_cores": 0.0004641220081138713,
+              "pss_kib_median_sampled": 172317.0,
+              "rss_kib_median_sampled": 179380.0,
+              "pss_kib_peak_sampled": 176553,
+              "rss_kib_peak_sampled": 183616
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 4.162,
+              "cpu_tree_cores": 0.004139697318600579,
+              "pss_kib_median_sampled": 174862.0,
+              "rss_kib_median_sampled": 181926.0,
+              "pss_kib_peak_sampled": 176900,
+              "rss_kib_peak_sampled": 183964
+            },
+            "active": {
+              "cpu_tree_ms": 159.241,
+              "cpu_tree_cores": 0.47861977791238,
+              "pss_kib_median_sampled": 186098.0,
+              "rss_kib_median_sampled": 200196.0,
+              "pss_kib_peak_sampled": 188025,
+              "rss_kib_peak_sampled": 206344
+            },
+            "hidden_maps_by_kind_pss_kib": {
+              "executable": 24020,
+              "brk_heap": 43356,
+              "shared_buffer_mappings": 12564,
+              "anonymous": 8708,
+              "other": 64,
+              "graphics_driver": 18292,
+              "llvm_library": 59064,
+              "other_libraries": 1836,
+              "main_stack": 152
+            }
+          },
+          {
+            "role": "stock",
+            "order_block": 1,
+            "wake": 1,
+            "edge_and_click_coordinates": {
+              "edge": [
+                1728,
+                799
+              ],
+              "click": [
+                1730,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 99.994633,
+            "first_menu_pixels_since_edge_ms": 170.446117,
+            "first_confirmed_search_pixels_since_edge_ms": 272.749342,
+            "hidden_idle": {
+              "cpu_tree_ms": 0.0,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 172824.0,
+              "rss_kib_median_sampled": 179888.0,
+              "pss_kib_peak_sampled": 172824,
+              "rss_kib_peak_sampled": 179888
+            },
+            "active": {
+              "cpu_tree_ms": 166.079,
+              "cpu_tree_cores": 0.5131285207604883,
+              "pss_kib_median_sampled": 184736.5,
+              "rss_kib_median_sampled": 200246.0,
+              "pss_kib_peak_sampled": 187992,
+              "rss_kib_peak_sampled": 206312
+            }
+          },
+          {
+            "role": "v1",
+            "order_block": 1,
+            "wake": 0,
+            "edge_and_click_coordinates": {
+              "edge": [
+                1728,
+                799
+              ],
+              "click": [
+                1730,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 340.653216,
+            "first_menu_pixels_since_edge_ms": 425.392588,
+            "first_confirmed_search_pixels_since_edge_ms": 524.352944,
+            "hidden_idle": {
+              "cpu_tree_ms": 0.015,
+              "cpu_tree_cores": 3.749144623281337e-06,
+              "pss_kib_median_sampled": 956.0,
+              "rss_kib_median_sampled": 2888.0,
+              "pss_kib_peak_sampled": 956,
+              "rss_kib_peak_sampled": 2888
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 8.845,
+              "cpu_tree_cores": 0.008794528403764946,
+              "pss_kib_median_sampled": 165197.0,
+              "rss_kib_median_sampled": 174110.0,
+              "pss_kib_peak_sampled": 168187,
+              "rss_kib_peak_sampled": 177100
+            },
+            "active": {
+              "cpu_tree_ms": 354.795,
+              "cpu_tree_cores": 0.6252685692358206,
+              "pss_kib_median_sampled": 153770.0,
+              "rss_kib_median_sampled": 164932.0,
+              "pss_kib_peak_sampled": 181627,
+              "rss_kib_peak_sampled": 201796
+            },
+            "hidden_maps_by_kind_pss_kib": {
+              "executable": 680,
+              "brk_heap": 72,
+              "other_libraries": 139,
+              "anonymous": 36,
+              "other": 0,
+              "main_stack": 24
+            }
+          },
+          {
+            "role": "v1",
+            "order_block": 1,
+            "wake": 1,
+            "edge_and_click_coordinates": {
+              "edge": [
+                1728,
+                799
+              ],
+              "click": [
+                1730,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 99.77145,
+            "first_menu_pixels_since_edge_ms": 184.720007,
+            "first_confirmed_search_pixels_since_edge_ms": 285.04343,
+            "hidden_idle": {
+              "cpu_tree_ms": 0.0,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 162231.0,
+              "rss_kib_median_sampled": 171144.0,
+              "pss_kib_peak_sampled": 162231,
+              "rss_kib_peak_sampled": 171144
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 5.423,
+              "cpu_tree_cores": 0.0053827568198293145,
+              "pss_kib_median_sampled": 171221.0,
+              "rss_kib_median_sampled": 180134.0,
+              "pss_kib_peak_sampled": 175263,
+              "rss_kib_peak_sampled": 184176
+            },
+            "active": {
+              "cpu_tree_ms": 171.127,
+              "cpu_tree_cores": 0.5155647005831195,
+              "pss_kib_median_sampled": 183129.0,
+              "rss_kib_median_sampled": 200486.0,
+              "pss_kib_peak_sampled": 186499,
+              "rss_kib_peak_sampled": 206668
+            }
+          },
+          {
+            "role": "improved",
+            "order_block": 1,
+            "wake": 0,
+            "edge_and_click_coordinates": {
+              "edge": [
+                1728,
+                799
+              ],
+              "click": [
+                1730,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 244.179423,
+            "first_menu_pixels_since_edge_ms": 312.769365,
+            "first_confirmed_search_pixels_since_edge_ms": 413.296206,
+            "hidden_idle": {
+              "cpu_tree_ms": 0.011,
+              "cpu_tree_cores": 2.7494328902869595e-06,
+              "pss_kib_median_sampled": 1020.0,
+              "rss_kib_median_sampled": 2952.0,
+              "pss_kib_peak_sampled": 1020,
+              "rss_kib_peak_sampled": 2952
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 8.083,
+              "cpu_tree_cores": 0.00804031551670272,
+              "pss_kib_median_sampled": 161416.0,
+              "rss_kib_median_sampled": 170354.0,
+              "pss_kib_peak_sampled": 162706,
+              "rss_kib_peak_sampled": 171644
+            },
+            "active": {
+              "cpu_tree_ms": 322.337,
+              "cpu_tree_cores": 0.7048512599336813,
+              "pss_kib_median_sampled": 160209,
+              "rss_kib_median_sampled": 169008,
+              "pss_kib_peak_sampled": 176488,
+              "rss_kib_peak_sampled": 194500
+            },
+            "hidden_maps_by_kind_pss_kib": {
+              "executable": 740,
+              "brk_heap": 72,
+              "other_libraries": 139,
+              "anonymous": 36,
+              "other": 0,
+              "main_stack": 28
+            }
+          },
+          {
+            "role": "improved",
+            "order_block": 1,
+            "wake": 1,
+            "edge_and_click_coordinates": {
+              "edge": [
+                1728,
+                799
+              ],
+              "click": [
+                1730,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 99.803868,
+            "first_menu_pixels_since_edge_ms": 185.197807,
+            "first_confirmed_search_pixels_since_edge_ms": 285.247696,
+            "hidden_idle": {
+              "cpu_tree_ms": 0.0,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 160150.0,
+              "rss_kib_median_sampled": 169088.0,
+              "pss_kib_peak_sampled": 160150,
+              "rss_kib_peak_sampled": 169088
+            },
+            "active": {
+              "cpu_tree_ms": 163.413,
+              "cpu_tree_cores": 0.4889578112288744,
+              "pss_kib_median_sampled": 177469.0,
+              "rss_kib_median_sampled": 193442.0,
+              "pss_kib_peak_sampled": 179258,
+              "rss_kib_peak_sampled": 199452
+            }
+          }
+        ]
+      }
+    ],
+    "machine": {
+      "cpu": {
+        "model name": "AMD EPYC 9V45 96-Core Processor",
+        "vendor_id": "AuthenticAMD",
+        "cpu family": "26",
+        "model": "2",
+        "stepping": "1",
+        "microcode": "0xffffffff"
+      },
+      "cpu_affinity": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "kernel": "7.0.0-1020-azure",
+      "image_os": "ubuntu24",
+      "image_version": "20261129.29.1",
+      "renderer": "software-lavapipe",
+      "compositor_renderer": "pixman",
+      "apt": "fonts-dejavu-core 2.37-8\ngrim 1.4.0+ds-2build2\nlibvulkan1 1.3.275.0-1build1\nmesa-vulkan-drivers 25.2.8-0ubuntu0.24.04.5\nsway 1.9-1build2"
+    }
+  },
+  "mapped_hybrid": {
+    "ci": "https://github.com/krimax409/RSHELL/actions/runs/50456908702",
+    "artifact": "https://github.com/krimax409/RSHELL/actions/runs/50456908702/artifacts/17297511883",
+    "source_shas": {
+      "stock": "a2171af667d4df24920c6ef3185ae9408da16b3b",
+      "v1": "43666fd844ca675812b3d036c87b236e6d2d022c",
+      "candidate": "599d8327198d9bcb83fabab3343e8aa08f0902c9"
+    },
+    "measured_elf_sha256": {
+      "rshell-target-stock/release/start-menu": "44cf7abb7b3a1e2d480673fa76e82693e337a32310b907ee34d9afe772cd75d8",
+      "rshell-target-v1/release/start-menu": "b6591d2b3040dc11e9475125b9cae68c9c068fc4bdc93c520ddd61db38db23ee",
+      "rshell-target-new/release/start-menu": "6d2194131b27325989f6dbed2621d437704734840428abee8c8218db6c8e823e",
+      "rshell-target-v1/release/examples/residency-edge": "8a61644d878b20af982bf807c6a8b70f3856c2b04e3ecdd1566c3eaeb79a12b0",
+      "rshell-target-new/release/examples/vpointer": "5a6a9170dad55b2ad3f72c7fb42ea1d3f2d19c684e60d4eb9445c6b723ff818b",
+      "rshell-target-new/release/examples/vkeyboard": "1491a2eca34e8381ab81f9a3a5a93d601343e1c5be50a447c224afe3a93c2464",
+      "rshell-target-new/release/examples/gridlines_tray": "0a9236a280a1386d6f697fbc5033f57e3057931ed2264867cf9c5e317e75c9e5",
+      "rshell-target-new/release/examples/live-preview-target": "844de7b9b263fa38c91ff8463e2205d4100ac09ad3e4cd683a77dabbaf22af7b",
+      "rshell-target-new/release/examples/residency-capture": "d2ddc1dac4abb63fb487e6ae124e6161066592208c206b88f30ed14a1c6c68df"
+    },
+    "profiles": [
+      {
+        "outputs": 1,
+        "scale": 1.0,
+        "tested_output_index": 0,
+        "observation_method": "grim",
+        "wakes": [
+          {
+            "role": "stock",
+            "order_block": 1,
+            "wake": 0,
+            "edge_and_click_coordinates": {
+              "edge": [
+                576,
+                799
+              ],
+              "click": [
+                490,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 98.083093,
+            "first_menu_pixels_since_edge_ms": 116.550965,
+            "first_confirmed_search_pixels_since_edge_ms": 183.308896,
+            "hidden_idle": {
+              "cpu_tree_ms": 1.297,
+              "cpu_tree_cores": 0.0003239778950966265,
+              "pss_kib_median_sampled": 166150.0,
+              "rss_kib_median_sampled": 172326.0,
+              "pss_kib_peak_sampled": 170020,
+              "rss_kib_peak_sampled": 176196
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 15.45,
+              "cpu_tree_cores": 0.015397787580502125,
+              "pss_kib_median_sampled": 162990.0,
+              "rss_kib_median_sampled": 169356.0,
+              "pss_kib_peak_sampled": 166380,
+              "rss_kib_peak_sampled": 172556
+            },
+            "active": {
+              "cpu_tree_ms": 100.6,
+              "cpu_tree_cores": 0.458233113059856,
+              "pss_kib_median_sampled": 168768,
+              "rss_kib_median_sampled": 178552,
+              "pss_kib_peak_sampled": 173360,
+              "rss_kib_peak_sampled": 186736
+            },
+            "hidden_maps_by_kind_pss_kib": {
+              "executable": 24572,
+              "brk_heap": 42136,
+              "anonymous": 8716,
+              "shared_buffer_mappings": 7772,
+              "graphics_driver": 18090,
+              "other_libraries": 1879,
+              "llvm_library": 58876,
+              "other": 64,
+              "main_stack": 152
+            }
+          },
+          {
+            "role": "stock",
+            "order_block": 1,
+            "wake": 1,
+            "edge_and_click_coordinates": {
+              "edge": [
+                576,
+                799
+              ],
+              "click": [
+                490,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 98.096644,
+            "first_menu_pixels_since_edge_ms": 117.838022,
+            "first_confirmed_search_pixels_since_edge_ms": 202.89466,
+            "hidden_idle": {
+              "cpu_tree_ms": 0.0,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 159196.0,
+              "rss_kib_median_sampled": 165372.0,
+              "pss_kib_peak_sampled": 159196,
+              "rss_kib_peak_sampled": 165372
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 13.121,
+              "cpu_tree_cores": 0.013075971766687839,
+              "pss_kib_median_sampled": 163074.0,
+              "rss_kib_median_sampled": 169440.0,
+              "pss_kib_peak_sampled": 166476,
+              "rss_kib_peak_sampled": 172652
+            },
+            "active": {
+              "cpu_tree_ms": 105.208,
+              "cpu_tree_cores": 0.45455021886873004,
+              "pss_kib_median_sampled": 168948,
+              "rss_kib_median_sampled": 178732,
+              "pss_kib_peak_sampled": 173632,
+              "rss_kib_peak_sampled": 187008
+            }
+          },
+          {
+            "role": "v1",
+            "order_block": 1,
+            "wake": 0,
+            "edge_and_click_coordinates": {
+              "edge": [
+                576,
+                799
+              ],
+              "click": [
+                490,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 290.41256,
+            "first_menu_pixels_since_edge_ms": 358.124587,
+            "first_confirmed_search_pixels_since_edge_ms": 442.76313,
+            "hidden_idle": {
+              "cpu_tree_ms": 0.0,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 943.0,
+              "rss_kib_median_sampled": 2876.0,
+              "pss_kib_peak_sampled": 943,
+              "rss_kib_peak_sampled": 2876
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 19.929,
+              "cpu_tree_cores": 0.01985978186814412,
+              "pss_kib_median_sampled": 158176.0,
+              "rss_kib_median_sampled": 166568.0,
+              "pss_kib_peak_sampled": 162482,
+              "rss_kib_peak_sampled": 170684
+            },
+            "active": {
+              "cpu_tree_ms": 289.962,
+              "cpu_tree_cores": 0.6172947763746305,
+              "pss_kib_median_sampled": 131938,
+              "rss_kib_median_sampled": 139768,
+              "pss_kib_peak_sampled": 171674,
+              "rss_kib_peak_sampled": 187076
+            },
+            "hidden_maps_by_kind_pss_kib": {
+              "executable": 676,
+              "brk_heap": 64,
+              "other_libraries": 138,
+              "anonymous": 36,
+              "other": 0,
+              "main_stack": 24
+            }
+          },
+          {
+            "role": "v1",
+            "order_block": 1,
+            "wake": 1,
+            "edge_and_click_coordinates": {
+              "edge": [
+                576,
+                799
+              ],
+              "click": [
+                490,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 97.735346,
+            "first_menu_pixels_since_edge_ms": 149.075157,
+            "first_confirmed_search_pixels_since_edge_ms": 218.571674,
+            "hidden_idle": {
+              "cpu_tree_ms": 0.019,
+              "cpu_tree_cores": 0.0061476536994315035,
+              "pss_kib_median_sampled": 153466.0,
+              "rss_kib_median_sampled": 161668.0,
+              "pss_kib_peak_sampled": 153466,
+              "rss_kib_peak_sampled": 161668
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 16.827,
+              "cpu_tree_cores": 0.01676440314363593,
+              "pss_kib_median_sampled": 159330.0,
+              "rss_kib_median_sampled": 167722.0,
+              "pss_kib_peak_sampled": 164778,
+              "rss_kib_peak_sampled": 172980
+            },
+            "active": {
+              "cpu_tree_ms": 116.729,
+              "cpu_tree_cores": 0.47285179367938013,
+              "pss_kib_median_sampled": 169133,
+              "rss_kib_median_sampled": 179140,
+              "pss_kib_peak_sampled": 171902,
+              "rss_kib_peak_sampled": 187304
+            }
+          },
+          {
+            "role": "improved",
+            "order_block": 1,
+            "wake": 0,
+            "edge_and_click_coordinates": {
+              "edge": [
+                576,
+                799
+              ],
+              "click": [
+                490,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": true,
+            "first_start_pixels_since_edge_ms": 115.283944,
+            "first_menu_pixels_since_edge_ms": 134.789387,
+            "first_confirmed_search_pixels_since_edge_ms": 185.013551,
+            "hidden_idle": {
+              "cpu_tree_ms": 1.487,
+              "cpu_tree_cores": 0.00037143090482395845,
+              "pss_kib_median_sampled": 166252.0,
+              "rss_kib_median_sampled": 172424.0,
+              "pss_kib_peak_sampled": 170116,
+              "rss_kib_peak_sampled": 176288
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 14.707,
+              "cpu_tree_cores": 0.014658512192249161,
+              "pss_kib_median_sampled": 164996.0,
+              "rss_kib_median_sampled": 171358.0,
+              "pss_kib_peak_sampled": 166448,
+              "rss_kib_peak_sampled": 172620
+            },
+            "active": {
+              "cpu_tree_ms": 97.139,
+              "cpu_tree_cores": 0.4572152839954148,
+              "pss_kib_median_sampled": 172614,
+              "rss_kib_median_sampled": 182392,
+              "pss_kib_peak_sampled": 173420,
+              "rss_kib_peak_sampled": 186792
+            },
+            "hidden_maps_by_kind_pss_kib": {
+              "executable": 23944,
+              "anonymous": 8104,
+              "brk_heap": 43128,
+              "shared_buffer_mappings": 7692,
+              "other": 64,
+              "graphics_driver": 18282,
+              "other_libraries": 1855,
+              "llvm_library": 59144,
+              "main_stack": 152
+            }
+          },
+          {
+            "role": "improved",
+            "order_block": 1,
+            "wake": 1,
+            "edge_and_click_coordinates": {
+              "edge": [
+                576,
+                799
+              ],
+              "click": [
+                490,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": true,
+            "first_start_pixels_since_edge_ms": 115.973104,
+            "first_menu_pixels_since_edge_ms": 134.755679,
+            "first_confirmed_search_pixels_since_edge_ms": 184.152759,
+            "hidden_idle": {
+              "cpu_tree_ms": 0.0,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 163140.0,
+              "rss_kib_median_sampled": 169312.0,
+              "pss_kib_peak_sampled": 163140,
+              "rss_kib_peak_sampled": 169312
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 15.377,
+              "cpu_tree_cores": 0.015325999182089786,
+              "pss_kib_median_sampled": 164944.0,
+              "rss_kib_median_sampled": 171306.0,
+              "pss_kib_peak_sampled": 166384,
+              "rss_kib_peak_sampled": 172556
+            },
+            "active": {
+              "cpu_tree_ms": 94.335,
+              "cpu_tree_cores": 0.4454847762643558,
+              "pss_kib_median_sampled": 172626,
+              "rss_kib_median_sampled": 182404,
+              "pss_kib_peak_sampled": 173536,
+              "rss_kib_peak_sampled": 186908
+            }
+          }
+        ]
+      },
+      {
+        "outputs": 2,
+        "scale": 1.25,
+        "tested_output_index": 0,
+        "observation_method": "grim",
+        "wakes": [
+          {
+            "role": "stock",
+            "order_block": 1,
+            "wake": 0,
+            "edge_and_click_coordinates": {
+              "edge": [
+                576,
+                799
+              ],
+              "click": [
+                490,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 99.40293,
+            "first_menu_pixels_since_edge_ms": 169.428753,
+            "first_confirmed_search_pixels_since_edge_ms": 272.521549,
+            "hidden_idle": {
+              "cpu_tree_ms": 1.037,
+              "cpu_tree_cores": 0.0002590360666456885,
+              "pss_kib_median_sampled": 171013.0,
+              "rss_kib_median_sampled": 178098.0,
+              "pss_kib_peak_sampled": 172443,
+              "rss_kib_peak_sampled": 179528
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 15.44,
+              "cpu_tree_cores": 0.015385137660676526,
+              "pss_kib_median_sampled": 173717.0,
+              "rss_kib_median_sampled": 180952.0,
+              "pss_kib_peak_sampled": 178166,
+              "rss_kib_peak_sampled": 185252
+            },
+            "active": {
+              "cpu_tree_ms": 163.047,
+              "cpu_tree_cores": 0.5081461201941863,
+              "pss_kib_median_sampled": 186038.5,
+              "rss_kib_median_sampled": 201570.0,
+              "pss_kib_peak_sampled": 189295,
+              "rss_kib_peak_sampled": 207636
+            },
+            "hidden_maps_by_kind_pss_kib": {
+              "executable": 23988,
+              "brk_heap": 44208,
+              "anonymous": 8480,
+              "shared_buffer_mappings": 13368,
+              "graphics_driver": 18298,
+              "llvm_library": 59144,
+              "other": 64,
+              "other_libraries": 1861,
+              "main_stack": 148
+            }
+          },
+          {
+            "role": "stock",
+            "order_block": 1,
+            "wake": 1,
+            "edge_and_click_coordinates": {
+              "edge": [
+                576,
+                799
+              ],
+              "click": [
+                490,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 98.959427,
+            "first_menu_pixels_since_edge_ms": 167.549311,
+            "first_confirmed_search_pixels_since_edge_ms": 269.387483,
+            "hidden_idle": {
+              "cpu_tree_ms": 0.0,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 168942.0,
+              "rss_kib_median_sampled": 176028.0,
+              "pss_kib_peak_sampled": 168942,
+              "rss_kib_peak_sampled": 176028
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 16.419,
+              "cpu_tree_cores": 0.016360409153834556,
+              "pss_kib_median_sampled": 173813.0,
+              "rss_kib_median_sampled": 181048.0,
+              "pss_kib_peak_sampled": 178238,
+              "rss_kib_peak_sampled": 185324
+            },
+            "active": {
+              "cpu_tree_ms": 156.073,
+              "cpu_tree_cores": 0.4918061183204543,
+              "pss_kib_median_sampled": 187641.0,
+              "rss_kib_median_sampled": 201762.0,
+              "pss_kib_peak_sampled": 189522,
+              "rss_kib_peak_sampled": 207864
+            }
+          },
+          {
+            "role": "v1",
+            "order_block": 1,
+            "wake": 0,
+            "edge_and_click_coordinates": {
+              "edge": [
+                576,
+                799
+              ],
+              "click": [
+                490,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 355.477168,
+            "first_menu_pixels_since_edge_ms": 431.543956,
+            "first_confirmed_search_pixels_since_edge_ms": 534.82772,
+            "hidden_idle": {
+              "cpu_tree_ms": 0.0,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 976.0,
+              "rss_kib_median_sampled": 2908.0,
+              "pss_kib_peak_sampled": 976,
+              "rss_kib_peak_sampled": 2908
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 30.62,
+              "cpu_tree_cores": 0.03045891622447083,
+              "pss_kib_median_sampled": 171763.0,
+              "rss_kib_median_sampled": 186530.0,
+              "pss_kib_peak_sampled": 181634,
+              "rss_kib_peak_sampled": 201880
+            },
+            "active": {
+              "cpu_tree_ms": 366.049,
+              "cpu_tree_cores": 0.6284242390406325,
+              "pss_kib_median_sampled": 153828.5,
+              "rss_kib_median_sampled": 165056.0,
+              "pss_kib_peak_sampled": 181502,
+              "rss_kib_peak_sampled": 201748
+            },
+            "hidden_maps_by_kind_pss_kib": {
+              "executable": 700,
+              "brk_heap": 72,
+              "other_libraries": 138,
+              "anonymous": 36,
+              "other": 0,
+              "main_stack": 24
+            }
+          },
+          {
+            "role": "v1",
+            "order_block": 1,
+            "wake": 1,
+            "edge_and_click_coordinates": {
+              "edge": [
+                576,
+                799
+              ],
+              "click": [
+                490,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 98.399451,
+            "first_menu_pixels_since_edge_ms": 170.523625,
+            "first_confirmed_search_pixels_since_edge_ms": 273.337007,
+            "hidden_idle": {
+              "cpu_tree_ms": 0.0,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 161566.0,
+              "rss_kib_median_sampled": 170556.0,
+              "pss_kib_peak_sampled": 161566,
+              "rss_kib_peak_sampled": 170556
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 24.227,
+              "cpu_tree_cores": 0.024134280751269808,
+              "pss_kib_median_sampled": 171451.5,
+              "rss_kib_median_sampled": 183406.0,
+              "pss_kib_peak_sampled": 180774,
+              "rss_kib_peak_sampled": 195392
+            },
+            "active": {
+              "cpu_tree_ms": 177.256,
+              "cpu_tree_cores": 0.554254887312789,
+              "pss_kib_median_sampled": 182890.0,
+              "rss_kib_median_sampled": 200324.0,
+              "pss_kib_peak_sampled": 186222,
+              "rss_kib_peak_sampled": 206468
+            }
+          },
+          {
+            "role": "improved",
+            "order_block": 1,
+            "wake": 0,
+            "edge_and_click_coordinates": {
+              "edge": [
+                576,
+                799
+              ],
+              "click": [
+                490,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": true,
+            "first_start_pixels_since_edge_ms": 118.19005,
+            "first_menu_pixels_since_edge_ms": 187.004151,
+            "first_confirmed_search_pixels_since_edge_ms": 290.262986,
+            "hidden_idle": {
+              "cpu_tree_ms": 1.133,
+              "cpu_tree_cores": 0.00028299356707715443,
+              "pss_kib_median_sampled": 174839.0,
+              "rss_kib_median_sampled": 181928.0,
+              "pss_kib_peak_sampled": 176323,
+              "rss_kib_peak_sampled": 183412
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 18.465,
+              "cpu_tree_cores": 0.0184001419285207,
+              "pss_kib_median_sampled": 172600.0,
+              "rss_kib_median_sampled": 179838.0,
+              "pss_kib_peak_sampled": 177659,
+              "rss_kib_peak_sampled": 184748
+            },
+            "active": {
+              "cpu_tree_ms": 181.168,
+              "cpu_tree_cores": 0.5391598323353628,
+              "pss_kib_median_sampled": 188190.5,
+              "rss_kib_median_sampled": 203724.0,
+              "pss_kib_peak_sampled": 188779,
+              "rss_kib_peak_sampled": 207124
+            },
+            "hidden_maps_by_kind_pss_kib": {
+              "executable": 24432,
+              "anonymous": 8096,
+              "brk_heap": 43736,
+              "shared_buffer_mappings": 17532,
+              "graphics_driver": 18298,
+              "llvm_library": 59144,
+              "other": 64,
+              "other_libraries": 1878,
+              "main_stack": 152
+            }
+          },
+          {
+            "role": "improved",
+            "order_block": 1,
+            "wake": 1,
+            "edge_and_click_coordinates": {
+              "edge": [
+                576,
+                799
+              ],
+              "click": [
+                490,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": true,
+            "first_start_pixels_since_edge_ms": 117.650845,
+            "first_menu_pixels_since_edge_ms": 187.548045,
+            "first_confirmed_search_pixels_since_edge_ms": 291.272198,
+            "hidden_idle": {
+              "cpu_tree_ms": 0.0,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 167215.0,
+              "rss_kib_median_sampled": 174304.0,
+              "pss_kib_peak_sampled": 167215,
+              "rss_kib_peak_sampled": 174304
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 18.717,
+              "cpu_tree_cores": 0.01865063263763996,
+              "pss_kib_median_sampled": 172690.0,
+              "rss_kib_median_sampled": 179928.0,
+              "pss_kib_peak_sampled": 177691,
+              "rss_kib_peak_sampled": 184780
+            },
+            "active": {
+              "cpu_tree_ms": 183.756,
+              "cpu_tree_cores": 0.5441458421251968,
+              "pss_kib_median_sampled": 188398.0,
+              "rss_kib_median_sampled": 203934.0,
+              "pss_kib_peak_sampled": 188903,
+              "rss_kib_peak_sampled": 207248
+            }
+          }
+        ]
+      },
+      {
+        "outputs": 2,
+        "scale": 1.25,
+        "tested_output_index": 1,
+        "observation_method": "grim",
+        "wakes": [
+          {
+            "role": "stock",
+            "order_block": 1,
+            "wake": 0,
+            "edge_and_click_coordinates": {
+              "edge": [
+                1728,
+                799
+              ],
+              "click": [
+                1730,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 99.376209,
+            "first_menu_pixels_since_edge_ms": 168.615034,
+            "first_confirmed_search_pixels_since_edge_ms": 273.42035,
+            "hidden_idle": {
+              "cpu_tree_ms": 3.13,
+              "cpu_tree_cores": 0.0007818087212105664,
+              "pss_kib_median_sampled": 172368.0,
+              "rss_kib_median_sampled": 179432.0,
+              "pss_kib_peak_sampled": 176300,
+              "rss_kib_peak_sampled": 183364
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 1.069,
+              "cpu_tree_cores": 0.001065209021223115,
+              "pss_kib_median_sampled": 175278.0,
+              "rss_kib_median_sampled": 182342.0,
+              "pss_kib_peak_sampled": 177204,
+              "rss_kib_peak_sampled": 184268
+            },
+            "active": {
+              "cpu_tree_ms": 162.779,
+              "cpu_tree_cores": 0.5071404224346157,
+              "pss_kib_median_sampled": 185027.5,
+              "rss_kib_median_sampled": 200536.0,
+              "pss_kib_peak_sampled": 188340,
+              "rss_kib_peak_sampled": 206660
+            },
+            "hidden_maps_by_kind_pss_kib": {
+              "executable": 24576,
+              "brk_heap": 43736,
+              "anonymous": 8012,
+              "shared_buffer_mappings": 12564,
+              "graphics_driver": 18280,
+              "other": 64,
+              "other_libraries": 1885,
+              "llvm_library": 59144,
+              "main_stack": 152
+            }
+          },
+          {
+            "role": "stock",
+            "order_block": 1,
+            "wake": 1,
+            "edge_and_click_coordinates": {
+              "edge": [
+                1728,
+                799
+              ],
+              "click": [
+                1730,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 98.721205,
+            "first_menu_pixels_since_edge_ms": 168.593872,
+            "first_confirmed_search_pixels_since_edge_ms": 269.332425,
+            "hidden_idle": {
+              "cpu_tree_ms": 0.0,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 173352.0,
+              "rss_kib_median_sampled": 180416.0,
+              "pss_kib_peak_sampled": 173352,
+              "rss_kib_peak_sampled": 180416
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 1.293,
+              "cpu_tree_cores": 0.0012884034262280143,
+              "pss_kib_median_sampled": 175438.0,
+              "rss_kib_median_sampled": 182502.0,
+              "pss_kib_peak_sampled": 177436,
+              "rss_kib_peak_sampled": 184500
+            },
+            "active": {
+              "cpu_tree_ms": 160.704,
+              "cpu_tree_cores": 0.5046316876369042,
+              "pss_kib_median_sampled": 185323.0,
+              "rss_kib_median_sampled": 200832.0,
+              "pss_kib_peak_sampled": 188688,
+              "rss_kib_peak_sampled": 207008
+            }
+          },
+          {
+            "role": "v1",
+            "order_block": 1,
+            "wake": 0,
+            "edge_and_click_coordinates": {
+              "edge": [
+                1728,
+                799
+              ],
+              "click": [
+                1730,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 339.845849,
+            "first_menu_pixels_since_edge_ms": 428.285282,
+            "first_confirmed_search_pixels_since_edge_ms": 531.574898,
+            "hidden_idle": {
+              "cpu_tree_ms": 0.008,
+              "cpu_tree_cores": 1.9996914471097883e-06,
+              "pss_kib_median_sampled": 955.0,
+              "rss_kib_median_sampled": 2888.0,
+              "pss_kib_peak_sampled": 955,
+              "rss_kib_peak_sampled": 2888
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 13.328,
+              "cpu_tree_cores": 0.013268328769610949,
+              "pss_kib_median_sampled": 164909.0,
+              "rss_kib_median_sampled": 173906.0,
+              "pss_kib_peak_sampled": 167759,
+              "rss_kib_peak_sampled": 176756
+            },
+            "active": {
+              "cpu_tree_ms": 358.684,
+              "cpu_tree_cores": 0.622113154328762,
+              "pss_kib_median_sampled": 153629.0,
+              "rss_kib_median_sampled": 164894.0,
+              "pss_kib_peak_sampled": 181271,
+              "rss_kib_peak_sampled": 201524
+            },
+            "hidden_maps_by_kind_pss_kib": {
+              "executable": 680,
+              "brk_heap": 72,
+              "other_libraries": 138,
+              "anonymous": 36,
+              "other": 0,
+              "main_stack": 24
+            }
+          },
+          {
+            "role": "v1",
+            "order_block": 1,
+            "wake": 1,
+            "edge_and_click_coordinates": {
+              "edge": [
+                1728,
+                799
+              ],
+              "click": [
+                1730,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": null,
+            "first_start_pixels_since_edge_ms": 98.939794,
+            "first_menu_pixels_since_edge_ms": 171.327795,
+            "first_confirmed_search_pixels_since_edge_ms": 272.340296,
+            "hidden_idle": {
+              "cpu_tree_ms": 0.0,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 162083.0,
+              "rss_kib_median_sampled": 171080.0,
+              "pss_kib_peak_sampled": 162083,
+              "rss_kib_peak_sampled": 171080
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 5.255,
+              "cpu_tree_cores": 0.005235163536078389,
+              "pss_kib_median_sampled": 171253.0,
+              "rss_kib_median_sampled": 180250.0,
+              "pss_kib_peak_sampled": 175063,
+              "rss_kib_peak_sampled": 184060
+            },
+            "active": {
+              "cpu_tree_ms": 171.446,
+              "cpu_tree_cores": 0.5390344497864474,
+              "pss_kib_median_sampled": 184372.0,
+              "rss_kib_median_sampled": 200404.0,
+              "pss_kib_peak_sampled": 186251,
+              "rss_kib_peak_sampled": 206504
+            }
+          },
+          {
+            "role": "improved",
+            "order_block": 1,
+            "wake": 0,
+            "edge_and_click_coordinates": {
+              "edge": [
+                1728,
+                799
+              ],
+              "click": [
+                1730,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": true,
+            "first_start_pixels_since_edge_ms": 117.48266,
+            "first_menu_pixels_since_edge_ms": 187.14685,
+            "first_confirmed_search_pixels_since_edge_ms": 289.046537,
+            "hidden_idle": {
+              "cpu_tree_ms": 1.185,
+              "cpu_tree_cores": 0.00029599398784405497,
+              "pss_kib_median_sampled": 174003.0,
+              "rss_kib_median_sampled": 181106.0,
+              "pss_kib_peak_sampled": 175453,
+              "rss_kib_peak_sampled": 182556
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 5.56,
+              "cpu_tree_cores": 0.005540450597632562,
+              "pss_kib_median_sampled": 174919.0,
+              "rss_kib_median_sampled": 182022.0,
+              "pss_kib_peak_sampled": 176897,
+              "rss_kib_peak_sampled": 184000
+            },
+            "active": {
+              "cpu_tree_ms": 173.645,
+              "cpu_tree_cores": 0.5170968039849994,
+              "pss_kib_median_sampled": 187182.0,
+              "rss_kib_median_sampled": 202732.0,
+              "pss_kib_peak_sampled": 188097,
+              "rss_kib_peak_sampled": 206456
+            },
+            "hidden_maps_by_kind_pss_kib": {
+              "executable": 23796,
+              "anonymous": 8612,
+              "brk_heap": 43532,
+              "shared_buffer_mappings": 17066,
+              "graphics_driver": 18282,
+              "llvm_library": 59144,
+              "other": 64,
+              "other_libraries": 1881,
+              "main_stack": 152
+            }
+          },
+          {
+            "role": "improved",
+            "order_block": 1,
+            "wake": 1,
+            "edge_and_click_coordinates": {
+              "edge": [
+                1728,
+                799
+              ],
+              "click": [
+                1730,
+                780
+              ]
+            },
+            "miss": null,
+            "prepared_activated": true,
+            "first_start_pixels_since_edge_ms": 116.622202,
+            "first_menu_pixels_since_edge_ms": 137.45153,
+            "first_confirmed_search_pixels_since_edge_ms": 240.997841,
+            "hidden_idle": {
+              "cpu_tree_ms": 0.0,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 172965.0,
+              "rss_kib_median_sampled": 180068.0,
+              "pss_kib_peak_sampled": 172965,
+              "rss_kib_peak_sampled": 180068
+            },
+            "visible_idle": {
+              "cpu_tree_ms": 5.648,
+              "cpu_tree_cores": 0.005627779433517607,
+              "pss_kib_median_sampled": 175081.0,
+              "rss_kib_median_sampled": 182184.0,
+              "pss_kib_peak_sampled": 177093,
+              "rss_kib_peak_sampled": 184196
+            },
+            "active": {
+              "cpu_tree_ms": 173.856,
+              "cpu_tree_cores": 0.605783986871614,
+              "pss_kib_median_sampled": 187642.5,
+              "rss_kib_median_sampled": 203190.0,
+              "pss_kib_peak_sampled": 188149,
+              "rss_kib_peak_sampled": 206508
+            }
+          }
+        ]
+      }
+    ],
+    "machine": {
+      "cpu": {
+        "model name": "Intel(R) Xeon(R) 6975P-C",
+        "vendor_id": "GenuineIntel",
+        "cpu family": "6",
+        "model": "173",
+        "stepping": "1",
+        "microcode": "0x1000434"
+      },
+      "cpu_affinity": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "kernel": "7.0.0-1018-aws",
+      "image_os": "ubuntu24",
+      "image_version": "20261129.29.1",
+      "renderer": "software-lavapipe",
+      "compositor_renderer": "pixman",
+      "apt": "fonts-dejavu-core 2.37-8\ngrim 1.4.0+ds-2build2\nlibvulkan1 1.3.275.0-1build1\nmesa-vulkan-drivers 25.2.8-0ubuntu0.24.04.5\nsway 1.9-1build2"
+    }
+  }
+}

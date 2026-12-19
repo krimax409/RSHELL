@@ -91,6 +91,15 @@ Numbers below are cold samples, **not percentiles**.
 | 2 screens, primary 125% | 99.4 / 355.5 / 118.2 | 272.5 / 534.8 / 290.3 | 167.00 / 0.95 / 170.74 |
 | 2 screens, secondary 125% | 99.4 / 339.8 / 117.5 | 273.4 / 531.6 / 289.0 | 168.33 / 0.93 / 169.92 |
 
+Raw smaps attribute the 125% dual-screen mapped-hybrid increase primarily to
+shared buffers: 13.05 → 17.12 MiB on the primary and 12.27 → 16.67 MiB on the
+secondary. LLVM was about 57.76 MiB on both resident arms. Heap/anonymous
+pages are not attributed to a single subsystem. These are one measurement
+per profile, not estimates of RTX costs or proof that the unmapped variant
+has already removed those pages. The [durable evidence
+summary](hidden-bar-readiness-evidence.json) keeps these data even after the
+raw GitHub artifact expires.
+
 The additional Wayland test failed identically on all three arms because it
 targeted a tray icon collapsed into the overflow drawer. The corrected probe
 tracks the original pixels of a visible item through NewIcon and restoration.
