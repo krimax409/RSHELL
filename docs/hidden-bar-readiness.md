@@ -142,6 +142,16 @@ The follow-up holds those test pixels static while retaining Wayland damage,
 archives exactly the accepted first colored frame, and still compares every
 RGB pixel. No pixel was masked to make this comparison pass.
 
+[Static-source replay, first accepted PNGs](https://github.com/krimax409/RSHELL/actions/runs/50459832299/artifacts/17297814767):
+seven of eight pairs were exact and all 16 displayed the cached A. The one
+125% mismatch was a distinct **RAW control** first popup raster, including
+the header and frame (8,328 pixels in x=61..509, y=44..339). All four QOI
+frames at that scale exactly matched the other three RAW frames. The source
+and retained image dimensions did agree. A first-frame fractional-scale
+ordering difference is consistent with this observation, but no surface
+event log proves it. The exact full-crop acceptance remains failed, not
+masked or silently replaced by a settled image.
+
 ## Current unmapped hybrid, early checkpoint
 
 [Same-VM raw first block](https://github.com/krimax409/RSHELL/actions/runs/50458587502/artifacts/17297594314).
@@ -155,3 +165,11 @@ the earlier extra mapped buffer is not present in this comparison. The
 first confirmed full search metric includes the observer and is distinct
 from the pending one-letter measurement. Do not mix the cold-worker,
 mapped-hybrid and current hybrid runs when computing deltas.
+
+The 18 timed first START/menu/search crops compare exactly against stock:
+837,968 RGB pixels, zero differences. The settled visible bar comparison
+on the secondary has one expected dynamic clock digit (07:24 versus 07:25);
+other sampled settled comparisons are exact. These are capture samples, not
+a physical no-flicker guarantee. [Separate, same-ELF resident functional
+replay](https://github.com/krimax409/RSHELL/actions/runs/50460290857) diagnoses
+the additional controls without rebuilding or rerunning the whole crossover.
