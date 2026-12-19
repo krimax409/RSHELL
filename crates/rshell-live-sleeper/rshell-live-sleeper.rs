@@ -168,9 +168,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Edges {
                 state.hovering.insert(pointer.id());
             }
             wl_pointer::Event::Leave { .. } => {
-                state.hovering.remove(&pointer.id());
+                let left_edge = state.hovering.remove(&pointer.id());
                 if state.hovering.is_empty() {
                     state.entered = None;
+                    if left_edge {
+                        state.trace.event("edge_leave");
+                    }
                 }
             }
             _ => {}

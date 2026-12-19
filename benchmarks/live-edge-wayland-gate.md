@@ -75,3 +75,59 @@ fail; exact glyph calibration is 1× only.
   Short brushes distinguish visible flashes, sampled child processes and
   recorded worker spawn. Lack of a trace or short sampling can miss a
   transient event, so do not equate no evidence with no false wake.
+
+## Interpretation and manual repro
+
+The workflow pins the unmodified stock control to `ab01678548e328849db9110ec582e042ff2cca4e`.
+The same guarded ELF is used for control80, direct80, early80, short and hot
+profiles, changing only the authenticated listener's policy. The stock
+profile uses its separately hashed main ELF. Inside a block all profiles
+share one runner, software Vulkan ICD and fixtures; paired blocks reverse
+then rotate the order. The first activation starts before calibration;
+the repeated lanes run after verified quiescence. This is not a reboot or
+purged driver/disk cache, and the headless compositor is not a physical display.
+
+- `control80`: old 80-ms edge hold, spawn, hidden GPUI readiness, then peek.
+- `direct80/60/40`: an already committed intent is passed into worker
+  bootstrap. The layout can produce its initial visible bar without the
+  second IPC peek. The listener still owns its 2-px edge until the worker
+  is ready; the real layer owns click serials. Shorter dwell intentionally
+  trades off rejection of edge brushes. It is not a new default.
+- `early80`: begin after 30 ms, no input region, desktop reservation or
+  visible frame in the uncommitted worker. Leaving cancels that generation.
+  Only a true committed edge hold or accepted public shortcut permits
+  the worker to become interactive. This can spend both transient RAM
+  and CPU on contacts that never reveal anything; report graze cost.
+- `hot80`: the genuine GPUI worker, kept resident after its first wake.
+  The listener cannot see its subsequent Wayland pointer enters; report
+  pointer-request upper bounds separately. Never treat this arm as asleep.
+- Native SHM: lab-only same-owner, same-surface implementation. An actual
+  CPU frame, START click and keyboard path exercise fixtures. It does not
+  implement RSHELL tray, launcher, settings, app tasks, previews or DPI
+  parity. It cannot replace the installed bar. Its standalone PSS is not
+  the memory figure for a full native RSHELL. Native timings now use
+  the client-side monotonic enter and commit markers and separate readback.
+
+The only A/B below is private. It starts and stops its own Sway, D-Bus,
+fixtures and owned applications; it does not switch a running Hyprland
+bar or edit any config outside the fixture runtime. Run inside a
+GitHub-hosted job after preparing the two absolute release binary paths,
+an arm config, Lavapipe and the virtual pointer/keyboard/tray helpers:
+
+```sh
+python3 -B scripts/bench_live_edge_gate.py --config arms.json \
+  --compositor-wrapper "$PWD/scripts/rshell-live-lab-compositor.py" \
+  --pointer "$HELPERS/vpointer" --keyboard "$HELPERS/vkeyboard" \
+  --tray "$HELPERS/gridlines_tray" --pairs 4 --repeats 5 \
+  --brush-ms 15 --brush-ms 35 --brush-ms 55 --brush-ms 75 --out measured-wake
+```
+
+A compositor capture provides a bounded observation interval, not physical
+presentation feedback. The first stable START pixels and a successful
+real click immediately afterwards aren't a timestamp for when every
+control became clickable. The last absent capture's start is a conservative
+lower bound when it is after the actual enter. A first search glyph has
+its own sample count; detected input misses stay misses. Only the exact
+matched software environment, not RTX or VRAM, is reported. The
+authenticated GPUI worker currently supports only one output; do not
+interpret a rejection on two outputs as a feature or timing result.

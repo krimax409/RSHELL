@@ -33,6 +33,28 @@ const START_END: f64 = 108.0;
 const SEARCH_END: f64 = 320.0;
 const ITEMS: [(&str, &str); 3] = [("SHOW", "show"), ("HIDE", "hide"), ("RELOAD", "reload")];
 
+fn dwell_policy(value: Option<&str>) -> Result<Duration> {
+    match value {
+        None | Some("80") => Ok(DWELL),
+        Some("60") => Ok(Duration::from_millis(60)),
+        Some("40") => Ok(Duration::from_millis(40)),
+        _ => Err("native spike dwell must be 40, 60 or 80 ms".into()),
+    }
+}
+
+fn monotonic_ns() -> i128 {
+    let mut stamp = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: Linux writes to the valid writable timespec; no other arguments are required.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut stamp) } == 0 {
+        i128::from(stamp.tv_sec) * 1_000_000_000 + i128::from(stamp.tv_nsec)
+    } else {
+        -1
+    }
+}
+
 #[derive(Default)]
 struct Ui {
     visible: bool,
@@ -45,9 +67,9 @@ struct Ui {
     query: String,
 }
 impl Ui {
-    fn enter(&mut self, now: Instant) {
+    fn enter(&mut self, now: Instant, dwell: Duration) {
         self.inside = true;
-        self.deadline = (!self.visible).then_some(now + DWELL);
+        self.deadline = (!self.visible).then_some(now + dwell);
     }
     fn leave(&mut self, now: Instant) {
         self.inside = false;
@@ -107,6 +129,7 @@ struct Bar {
     ui: Ui,
     dirty: bool,
     trace: bool,
+    dwell: Duration,
     failure: Option<String>,
     buffer_index: u64,
     pending_buffers: u32,
@@ -238,10 +261,20 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Bar {
             } if st.owns(&surface) => {
                 st.ui.x = surface_x;
                 st.ui.y = surface_y;
-                st.ui.enter(now);
-                st.report(format_args!("pointer-enter serial={serial}"));
+                st.ui.enter(now, st.dwell);
+                if st.trace {
+                    st.report(format_args!(
+                        "pointer-enter serial={serial} t_ns={}",
+                        monotonic_ns()
+                    ));
+                }
             }
-            wl_pointer::Event::Leave { surface, .. } if st.owns(&surface) => st.ui.leave(now),
+            wl_pointer::Event::Leave { surface, .. } if st.owns(&surface) => {
+                st.ui.leave(now);
+                if st.trace {
+                    st.report(format_args!("pointer-leave t_ns={}", monotonic_ns()));
+                }
+            }
             wl_pointer::Event::Motion {
                 surface_x,
                 surface_y,
@@ -413,12 +446,15 @@ impl Bar {
         surf.commit();
         self.pending_buffers += 1;
         self.dirty = false;
-        self.report(format_args!(
-            "commit visible={} scale={} surface={}",
-            self.ui.visible,
-            self.scale,
-            surf.id()
-        ));
+        if self.trace {
+            self.report(format_args!(
+                "commit visible={} scale={} t_ns={} surface={}",
+                self.ui.visible,
+                self.scale,
+                monotonic_ns(),
+                surf.id()
+            ));
+        }
         Ok(())
     }
 }
@@ -649,6 +685,7 @@ fn run() -> Result<()> {
         ui: Ui::default(),
         dirty: false,
         trace: env::var_os("RSHELL_SHM_SPIKE_TRACE").is_some(),
+        dwell: dwell_policy(env::var("RSHELL_SHM_SPIKE_DWELL_MS").ok().as_deref())?,
         failure: None,
         buffer_index: 0,
         pending_buffers: 0,
@@ -680,7 +717,7 @@ mod tests {
             y: 38.0,
             ..Ui::default()
         };
-        ui.enter(now);
+        ui.enter(now, DWELL);
         assert_eq!(ui.click(), Hit::None);
         assert!(!ui.tick(now + DWELL - Duration::from_millis(1)));
         assert!(ui.tick(now + DWELL));
@@ -690,10 +727,22 @@ mod tests {
         assert!(ui.tick(now + DWELL + HIDE));
     }
     #[test]
+    fn selectable_dwell_preserves_strict_gate() {
+        let start = Instant::now();
+        let short = dwell_policy(Some("60")).unwrap();
+        let mut ui = Ui::default();
+        ui.enter(start, short);
+        assert!(!ui.tick(start + Duration::from_millis(59)));
+        assert!(ui.tick(start + Duration::from_millis(60)));
+        assert_eq!(dwell_policy(None).unwrap(), DWELL);
+        assert!(dwell_policy(Some("0")).is_err());
+    }
+
+    #[test]
     fn brief_edge_contact_never_reveals() {
         let now = Instant::now();
         let mut ui = Ui::default();
-        ui.enter(now);
+        ui.enter(now, DWELL);
         ui.leave(now + Duration::from_millis(10));
         assert!(!ui.tick(now + DWELL));
     }

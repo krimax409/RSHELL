@@ -12,7 +12,7 @@ def wait(fn, timeout=4):
         time.sleep(.005)
     raise RuntimeError(f"timeout: {fn!r}")
 
-def probe(bin_dir, binaries, runtime, stack, count):
+def probe(bin_dir, binaries, runtime, stack, count, dwell):
     env = {k:v for k,v in os.environ.items() if not k.startswith(("WAYLAND_", "WLR_", "SWAY", "XDG_", "DISPLAY", "DBUS_", "I3SOCK"))}
     env.update(XDG_RUNTIME_DIR=str(runtime), WLR_BACKENDS="headless", WLR_RENDERER="pixman", WLR_HEADLESS_OUTPUTS="1", WLR_LIBINPUT_NO_DEVICES="1")
     def tool(name):
@@ -34,7 +34,7 @@ def probe(bin_dir, binaries, runtime, stack, count):
             sway_log.seek(0)
             raise RuntimeError(sway_log.read())
         return next((p.name for p in runtime.glob("wayland-*") if re.fullmatch(r"wayland-\d+",p.name) and p.is_socket()), None)
-    env.update(WAYLAND_DISPLAY=wait(display), RSHELL_SHM_SPIKE_COMPOSITOR_PID=str(sway.pid), RSHELL_SHM_SPIKE_TRACE="1")
+    env.update(WAYLAND_DISPLAY=wait(display), RSHELL_SHM_SPIKE_COMPOSITOR_PID=str(sway.pid), RSHELL_SHM_SPIKE_TRACE="1", RSHELL_SHM_SPIKE_DWELL_MS=str(dwell))
     pipe = runtime / "pointer.pipe"
     os.mkfifo(pipe)
     pointer, log = spawn("pointer", [str(binaries / "examples/vpointer"), str(pipe), "640", "480"])
@@ -67,6 +67,11 @@ def probe(bin_dir, binaries, runtime, stack, count):
         if bar.poll() is not None:
             raise RuntimeError((runtime / "bar.log").read_text())
         return next(((ts, line) for ts,line in trace[since:] if line.startswith(prefix)), None)
+    def timestamp(line):
+        match = re.search(r" t_ns=(\d+)(?: |$)", line)
+        if not match:
+            raise RuntimeError(f"missing CLOCK_MONOTONIC timestamp: {line}")
+        return int(match.group(1))
     def cmd_received():
         with action.accept()[0] as peer:
             return peer.makefile("r").readline().strip()
@@ -80,7 +85,9 @@ def probe(bin_dir, binaries, runtime, stack, count):
     def metrics():
         proc = pathlib.Path("/proc") / str(bar.pid)
         stats = (proc / "stat").read_text().rsplit(")", 1)[1].split()
-        maps = {}
+        if (proc / "task" / str(bar.pid) / "children").read_text().strip():
+            raise RuntimeError("native spike unexpectedly has a child")
+        maps = {"tree_processes": 1}
         for line in (proc / "smaps_rollup").read_text().splitlines():
             if line.startswith(("Pss:", "Rss:")):
                 k, n, _ = line.split()
@@ -99,7 +106,7 @@ def probe(bin_dir, binaries, runtime, stack, count):
     input_("abs 18 380")
     time.sleep(.11)
     assert snap() == bg and next_line("commit visible=true") is None
-    commit_ms, pixel_ms, click_ms, shown_metrics = [], [], [], []
+    commit_ms, pixel_ms, request_pixel_ms, click_ms, shown_metrics = [], [], [], [], []
     for _ in range(count):
         pump()
         since = len(trace)
@@ -112,7 +119,10 @@ def probe(bin_dir, binaries, runtime, stack, count):
             pump()
             return now if matches else None
         pixel = wait(frame)
-        ts, commit = wait(lambda: next_line("commit visible=true", since))
+        _, commit = wait(lambda: next_line("commit visible=true", since))
+        _, enter = wait(lambda: next_line("pointer-enter", since))
+        enter_ns, commit_ns = timestamp(enter), timestamp(commit)
+        assert edge <= enter_ns <= commit_ns <= pixel
         assert commit.split("surface=")[1] == expected_surface
         stamp = time.monotonic_ns()
         input_("click left")
@@ -120,8 +130,9 @@ def probe(bin_dir, binaries, runtime, stack, count):
         click_ms.append((time.monotonic_ns()-stamp)/1e6)
         _, event = wait(lambda: next_line("pointer-start serial=", since))
         assert int(event.rsplit("=",1)[1]) > 0
-        commit_ms.append((ts-edge)/1e6)
-        pixel_ms.append((pixel-edge)/1e6)
+        commit_ms.append((commit_ns-enter_ns)/1e6)
+        pixel_ms.append((pixel-enter_ns)/1e6)
+        request_pixel_ms.append((pixel-edge)/1e6)
         shown_metrics.append(metrics())
         input_("abs 18 380")
         wait(lambda: next_line("commit visible=false", since))
@@ -139,19 +150,29 @@ def probe(bin_dir, binaries, runtime, stack, count):
     wait(lambda: next_line("key serial=", since))
     def stats(x):
         return {"n": len(x), "median": round(statistics.median(x),3), "p95_nearest_rank": round(sorted(x)[(95*len(x)+99)//100 - 1],3), "samples": [round(v,3) for v in x]}
-    return {"edge_to_commit_trace_upper_bound_ms":stats(commit_ms), "edge_to_grim_readback_upper_bound_ms":stats(pixel_ms), "click_to_fixture_ipc_ms":stats(click_ms), "same_surface":expected_surface, "first_click_verified":count, "short_contact_cancelled":True, "search_pointer_keyboard_focus_single_shot":"reload", "idle_start_1s":idle_before, "idle_end_1s":idle_after, "proc_clk_tck":os.sysconf("SC_CLK_TCK"), "shown_process_metrics":shown_metrics, "trace":trace}
+    return {"dwell_ms": dwell,
+            "actual_enter_to_commit_ms": stats(commit_ms),
+            "actual_enter_to_grim_readback_upper_bound_ms": stats(pixel_ms),
+            "pointer_request_to_grim_readback_upper_bound_ms": stats(request_pixel_ms),
+            "click_to_fixture_ipc_ms": stats(click_ms), "same_surface": expected_surface,
+            "first_click_verified": count, "short_contact_cancelled": True,
+            "search_pointer_keyboard_focus_single_shot": "reload",
+            "idle_start_1s": idle_before, "idle_end_1s": idle_after,
+            "proc_clk_tck": os.sysconf("SC_CLK_TCK"), "shown_process_metrics": shown_metrics,
+            "trace": trace}
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--tools", type=pathlib.Path, required=True)
     p.add_argument("--binaries", type=pathlib.Path, required=True)
     p.add_argument("--count", type=int, default=20)
+    p.add_argument("--dwell", type=int, choices=(40, 60, 80), default=80)
     p.add_argument("--report", type=pathlib.Path, required=True)
     args = p.parse_args()
     with tempfile.TemporaryDirectory(prefix="rshell-shm-lab-") as directory, ExitStack() as stack:
         root = pathlib.Path(directory)
         try:
-            result = probe(args.tools.resolve(), args.binaries.resolve(), root, stack,args.count)
+            result = probe(args.tools.resolve(), args.binaries.resolve(), root, stack, args.count, args.dwell)
         except Exception:
             for log in root.glob("*.log"):
                 print(log.name, log.read_text())

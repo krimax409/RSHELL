@@ -66,10 +66,28 @@ jobs:
           side="$RUNNER_TEMP/rshell-sidecars"
           cargo build --locked --release --manifest-path crates/rshell-native-shm-spike/Cargo.toml \
             --target-dir "$side" --bin rshell-native-shm-spike --example vpointer
-          count=8; if [ "$FULL" = true ]; then count=24; fi
-          /usr/bin/python3 -B crates/rshell-native-shm-spike/smoke-native.py \
-            --tools /usr/bin --binaries "$side/release" --count "$count" \
-            --report "$PWD/.rshell-wake/native-only.json" 2>&1 | tee .rshell-wake/native.log
+          native() {
+            /usr/bin/python3 -B crates/rshell-native-shm-spike/smoke-native.py \
+              --tools /usr/bin --binaries "$side/release" --count "$1" --dwell "$2" \
+              --report "$PWD/.rshell-wake/native-$2-$3.json" 2>&1 | tee ".rshell-wake/native-$2-$3.log"
+          }
+          if [ "$FULL" = true ]; then
+            failed=0
+            for dwell in 80 60 40; do native 12 "$dwell" 1 || failed=1; done
+            for dwell in 40 60 80; do native 12 "$dwell" 2 || failed=1; done
+            exit "$failed"
+          else
+            native 8 80 1
+          fi
+      - name: Save native evidence before the GPUI build
+        if: ${{ !cancelled() && steps.native.outcome != 'skipped' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: isolated-native-shm
+          path: .rshell-wake/native-*
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30
       - name: Build exact release control, candidate, and shared probes
         run: |
           set -o pipefail
@@ -120,7 +138,7 @@ jobs:
                 --tray "$RUNNER_TEMP/rshell-gpui/release/examples/gridlines_tray")
           if [ "$FULL" = true ]; then
             python3 -B scripts/bench_live_edge_gate.py "${opts[@]}" --config .rshell-wake/arms.json \
-              --pairs 4 --repeats 5 --brush-ms 15 --brush-ms 35 --brush-ms 55 --brush-ms 75 \
+              --pairs 4 --repeats 5 --visual --brush-ms 15 --brush-ms 35 --brush-ms 55 --brush-ms 75 \
               --out .rshell-wake/crossover
           else
             python3 -B scripts/bench_live_edge_gate.py "${opts[@]}" --config .rshell-wake/arms.json \

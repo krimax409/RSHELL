@@ -101,7 +101,8 @@ def trial(args, arm, n, config):
     with bench.daemon_group() as (group, membership), open_lab(
         argv[0], size=(w, h), fixture="bar-worst", pointer=args.pointer, keyboard=args.keyboard,
         tray=args.tray, tray_count=8, extra_apps=237, defer_daemon=True,
-        bar={"autohide": True}, output_scale=args.scale, second_output=args.outputs > 1,
+        bar={"autohide": True, "live_preview": "auto"},
+        output_scale=args.scale, second_output=args.outputs > 1,
         artifacts=run_dir, keyboard_preload=True, prepare_fixture=prepare,
         compositor_wrapper=compositor if args.compositor_wrapper is not None else None,
     ) as lab:
@@ -180,9 +181,21 @@ def trial(args, arm, n, config):
         click_at = x + sx, y + sy
         start = f"{click_at[0]-12},{click_at[1]-13} 24x7"
         edge.wait_frame(lab, start, bench.color_plate)
+
+        def visual_checkpoint(label, region):
+            if args.visual:
+                for frame in range(3):
+                    lab.capture(lab.directory / f"visual-{label}-{frame}.png", region)
+                    if frame < 2:
+                        time.sleep(.15)
+
+        # Fixed region excludes the wall clock on the far right; tray behavior
+        # and search focus are gated independently, not inferred from RGB.
+        visual_checkpoint("bar", f"{x},{y+754} 958x46")
         edge.move(lab, *click_at)
         pointer_command(pointer, ("click", "left"))
         edge.wait_frame(lab, menu, bench.color_plate)
+        visual_checkpoint("menu", f"{x+240},{y+120} 640x580")
         glyph, full = edge.calibrate_text(lab, field) if args.scale == 1 else (None, None)
         bench_input.key(lab, keys=["Escape", "Escape"])
         hidden()
@@ -257,7 +270,7 @@ def trial(args, arm, n, config):
 
         result["brush"] = []
         for ms in args.brush_ms:
-            seen, workers = [], []
+            seen, workers, mem = [], [], []
             stop = threading.Event()
             base_pids = set(bench_proc._members(group))
 
@@ -265,6 +278,7 @@ def trial(args, arm, n, config):
                 while not stop.is_set():
                     try:
                         workers.append((bench.monotonic(), sorted(bench_proc._members(group) - base_pids)))
+                        mem.append(bench_proc.sample(group, daemon.pid))
                         a, b, pixels = bench.frame_at(lab, start)
                         seen.append({"begin_ns": a, "end_ns": b, "content": bench.color_plate(pixels)})
                     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as err:
@@ -273,6 +287,7 @@ def trial(args, arm, n, config):
 
             before = len((lab.directory / "daemon.log").read_bytes())
             observer = threading.Thread(target=poll, daemon=True)
+            brush_start = bench_proc.sample(group, daemon.pid)
             observer.start()
             try:
                 enter = bench.monotonic()
@@ -282,17 +297,19 @@ def trial(args, arm, n, config):
                 leave = bench.monotonic()
                 edge.move(lab, *away)
                 time.sleep(.45)
+                hidden()
             finally:
                 stop.set()
                 observer.join()
+            brush_end = bench_proc.sample(group, daemon.pid)
             result["brush"].append(dict(
                 planned_ms=ms, enter_request_ns=enter, leave_request_ns=leave,
                 observed_request_ms=(leave - enter) / 1e6,
                 sampled_visible=any(f.get("content") for f in seen),
                 sampled_extra_pids=any(p for _, p in workers),
                 observations=seen, worker_samples=workers,
+                accounting=bench.phase_metrics(brush_start, brush_end, [brush_start, *mem, brush_end]),
                 trace=read_trace(lab.directory / "daemon.log", offset=before)))
-            hidden()
             bench.write_json(run_dir / "gate-partial.json", result)
 
         if args.tray:
@@ -310,15 +327,35 @@ def trial(args, arm, n, config):
                         "BenchSetIcon", "b", str(on).lower(), capture_output=True, text=True)
             def same_spots(rows, rgb):
                 return sum(rows[py][px][:3] == rgb for px, py in mask)
+            def activations():
+                row = lab.run(
+                    "busctl", f"--address={lab.env['DBUS_SESSION_BUS_ADDRESS']}", "--timeout=2s",
+                    "call", "org.kde.StatusNotifierWatcher", "/Item0", "org.kde.StatusNotifierItem",
+                    "BenchActivations", capture_output=True, text=True).stdout.split()
+                if len(row) != 2 or row[0] != "u":
+                    raise RuntimeError(f"unrecognized fixture counter: {row}")
+                return int(row[1])
+
             try:
                 change(True)
                 changed = edge.wait_frame(lab, bar, lambda rows: same_spots(rows, updated) >= 16)
-                edge.capture(lab, "gate-tray-updated", bar)
+                new = edge.capture(lab, "gate-tray-updated", bar)
+                points = [(px, py) for px, py in mask if new[py][px][:3] == updated]
+                if len(points) < 16:
+                    raise RuntimeError("tray input location has no updated SNI pixels")
+                count = activations()
+                local_x = sum(px for px, _ in points) / len(points)
+                local_y = sum(py for _, py in points) / len(points)
+                edge.move(lab, x + round(local_x / args.scale),
+                          y + 754 + round(local_y / args.scale))
+                pointer_command(pointer, ("click", "left"))
+                lab.wait("exactly one real SNI activation", lambda: activations() == count + 1, timeout=2)
             finally:
                 change(False)
             restored = edge.wait_frame(lab, bar, lambda rows: same_spots(rows, initial) >= 9 * len(mask) // 10)
             edge.capture(lab, "gate-tray-restored", bar)
-            result["tray"] = {"visible_update": changed, "restored": restored}
+            result["tray"] = {"visible_update": changed, "restored": restored,
+                              "activate_count_delta": activations() - count}
             hidden()
 
         # The public START click above is a functional action. For the primary
@@ -384,7 +421,9 @@ def summaries(rows):
         row["brush"] = {
             str(ms): {"attempts": len(sub), "sampled_visible": sum(b["sampled_visible"] for b in sub),
                       "sampled_extra_pids": sum(b["sampled_extra_pids"] for b in sub),
-                      "trace_spawn": sum(any(e["event"] == "spawn" for e in b["trace"]) for b in sub)}
+                      "trace_spawn": sum(any(e["event"] == "spawn" for e in b["trace"]) for b in sub),
+                      **{k: bench.numeric_summary(b.get("accounting", {}).get(k) for b in sub)
+                         for k in ("cpu_tree_ms","pss_kib_peak_sampled","rss_kib_peak_sampled")}}
             for ms in sorted({b["planned_ms"] for b in brushes})
             if (sub := [b for b in brushes if b["planned_ms"] == ms])
         }
@@ -409,11 +448,38 @@ def summaries(rows):
                 stats[k + "_ms"] = bench.numeric_summary(
                     (e[end]["capture_end_ns"] - e[start]) / 1e6 for e in all_events
                     if end in e and e.get(start) is not None)
+            stats["last_absent_capture_since_actual_enter_ms"] = bench.numeric_summary(
+                (e["content"]["last_absent_capture"][0] - e["wayland_enter_ns"]) / 1e6
+                for e in all_events if e.get("wayland_enter_ns") is not None
+                and e.get("content", {}).get("last_absent_capture")
+                and e["content"]["last_absent_capture"][0] >= e["wayland_enter_ns"])
             for k in ("cpu_tree_cores", "pss_kib_peak_sampled", "rss_kib_peak_sampled"):
                 stats["active." + k] = bench.numeric_summary(e.get("active", {}).get(k) for e in all_events)
             row[lane] = stats
         results[arm] = row
     return results
+
+
+def compare_visuals(out, control, arms, blocks):
+    def frames(block, label, scope):
+        paths = [out / f"block-{block:03}" / label / f"visual-{scope}-{i}.png"
+                 for i in range(3)]
+        return [bench.decode_png(p.read_bytes()) for p in paths] if all(p.is_file() for p in paths) else None
+
+    result = []
+    for block in range(1, blocks + 1):
+        for scope in ("bar", "menu"):
+            reference = frames(block, control, scope)
+            if reference is None:
+                continue
+            for arm in arms:
+                if arm == control:
+                    continue
+                actual = frames(block, arm, scope)
+                if actual is not None:
+                    result.append(dict(block=block, scope=scope, base=control, arm=arm,
+                                       **bench.pixel_difference(reference, actual)))
+    return result
 
 
 def block_order(arms, block):
@@ -437,6 +503,7 @@ def main():
     parser.add_argument("--block-pauses", type=float, default=0.)
     parser.add_argument("--first-key-delay-ms", type=int, choices=(0, 8, 16, 33, 50, 67))
     parser.add_argument("--brush-ms", type=int, action="append", default=[])
+    parser.add_argument("--visual", action="store_true")
     args = parser.parse_args()
     if args.target_output >= args.outputs or not 1 <= args.idle_s <= 120 or not 1 <= args.off_timeout <= 120:
         parser.error("require an existing output and 1–120s idle/off time")
@@ -500,6 +567,10 @@ def main():
             with (args.out / "trials.jsonl").open("a") as out:
                 out.write(json.dumps(row, allow_nan=False) + "\n")
     bench.write_json(args.out / "summary.json", summaries(rows))
+    if args.visual:
+        control = "stock" if "stock" in spec else next(iter(spec))
+        bench.write_json(args.out / "visual-pairs.json",
+                         compare_visuals(args.out, control, tuple(spec), args.pairs))
     return int(any("error" in r or any(e.get("miss") for e in r["events"]) for r in rows))
 
 
