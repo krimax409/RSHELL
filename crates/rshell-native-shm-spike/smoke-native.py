@@ -1,5 +1,5 @@
 """Private one-output Wayland smoke, never connects to an inherited session."""
-import argparse, errno, io, json, os, pathlib, re, socket, statistics, subprocess, tempfile, time
+import argparse, errno, io, json, os, pathlib, re, select, socket, statistics, subprocess, tempfile, time
 from contextlib import ExitStack
 from PIL import Image
 
@@ -244,11 +244,42 @@ def probe(bin_dir, binaries, runtime, stack, count, dwell, diagnostics):
     assert cmd_received() == "reload"
     search_action_ns = time.monotonic_ns()
     _, key = wait(lambda: next_line("key serial=", since), label="real first search key")
-    assert "evdev=19 " in key and timestamp(key) >= timestamp(focus)
+    assert "decoded=Letter('R')" in key and timestamp(key) >= timestamp(focus), key
+    assert not select.select([action], [], [], 0.05)[0], "search delivered an extra IPC action"
     wait(lambda: next_line("keyboard-leave", since), label="release exclusive focus after selection")
     stage = "search-after-selection-hide"
     input_("abs 130 380")
     wait(lambda: seen(BACKGROUND), label=stage)
+    # This is the warmed budget: after real Search, selection, focus release,
+    # pointer departure, and a compositor readback of hidden pixels.
+    stage = "post-search-warmed-hidden-idle"
+    time.sleep(.15)
+    pump()
+    warmed_since = len(trace)
+    warmed_before = metrics()
+    time.sleep(1)
+    warmed_after = metrics()
+    warmed_extra_commits = require_zero_commits(warmed_since, stage)
+    require_focus_idle(warmed_since)
+    assert seen(BACKGROUND), "post-Search hidden idle lost calibrated background"
+    diagnostics["warmed_hidden_idle_after_search"] = {
+        "start": warmed_before, "end": warmed_after, "extra_commits": warmed_extra_commits,
+        "duration_s":1, "proc_clk_tck":os.sysconf("SC_CLK_TCK")}
+    stage = "search-escape-keysym"
+    pump()
+    escape_since = len(trace)
+    input_("abs 130 479")
+    wait(lambda: seen(START), label="Escape check: reveal")
+    input_("click left")
+    wait(lambda: next_line("pointer-search serial=", escape_since), label="Escape check: actual Search click")
+    wait(lambda: next_line("keyboard-enter serial=", escape_since), label="Escape check: real keyboard focus")
+    subprocess.run([tool("wtype"), "-k", "Escape"], env=env, check=True, timeout=2)
+    _, escape = wait(lambda: next_line("key serial=", escape_since), label="Escape check: actual key")
+    assert "decoded=Escape " in escape, escape
+    wait(lambda: next_line("keyboard-leave", escape_since), label="Escape check: focus released")
+    assert not select.select([action], [], [], 0.05)[0], "Escape dispatched an IPC action"
+    input_("abs 130 380")
+    wait(lambda: seen(BACKGROUND), label="Escape check: layer hides")
     def stats(values):
         x = list(values)
         return {"n": len(x), "median": round(statistics.median(x),3), "p95_nearest_rank": round(sorted(x)[(95*len(x)+99)//100 - 1],3), "samples": [round(v,3) for v in x]}
@@ -260,6 +291,8 @@ def probe(bin_dir, binaries, runtime, stack, count, dwell, diagnostics):
             "first_click_verified": count, "short_contact_cancelled": True, "brush_ms":brush_ms,
             "known_background_rgb": BACKGROUND, "probe_geometry":PROBE, "samples": observed,
             "search_pointer_keyboard_focus_single_shot": "reload",
+            "search_first_key_decoded":"R", "search_escape_releases_focus":True,
+            "warmed_hidden_idle_after_search":diagnostics["warmed_hidden_idle_after_search"],
             "search_click_to_focus_ms":(timestamp(focus)-search_click_ns)/1e6,
             "first_search_key_to_fixture_receipt_upper_bound_ms":(search_action_ns-timestamp(key))/1e6,
             "hidden_idle_extra_commits":hidden_idle_extra_commits,

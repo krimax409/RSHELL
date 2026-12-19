@@ -23,7 +23,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            sway swaybg grim wtype python3-pil libwayland-dev
+            sway swaybg grim wtype python3-pil libwayland-dev libxkbcommon-dev
           mkdir -p .rshell-native-proof
           {
             git rev-parse HEAD

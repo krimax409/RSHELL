@@ -25,8 +25,9 @@ protocol words are RSHELL-compatible, but the spike intentionally cannot
 control the real RSHELL socket. Smoke verifies reception, not a GPUI menu
 opening. This does **not** implement GPUI UI parity, SNI/DBusMenu activation,
 settings, tasks, previews, launch, icons, app catalog, fractional DPI, multiple
-outputs or desktop input methods. Keyboard letters are US evdev only;
-no release, shortcut, repeat, keymap handling, or IME parity is claimed.
+outputs or desktop input methods. It honors the compositor’s XKB keymap and
+modifiers, then accepts ASCII letters for its small command vocabulary;
+no shortcut, repeat, compose, or IME parity is claimed.
 Same layer/client is necessary but not sufficient for pixel continuity,
 correct rapid clicks, or coexistence with actual menu/tray popup grabs.
 
@@ -36,7 +37,7 @@ cargo test --locked
 cargo build --locked --bin rshell-native-shm-spike --example vpointer
 python3 smoke-native.py --tools /usr/bin --binaries target/debug --report evidence.json
 ```
-Headless Sway/Pixman, grim, wtype and Python Pillow required. vpointer is
+Headless Sway/Pixman, grim, wtype, libxkbcommon development files, and Python Pillow required. vpointer is
 reused from the existing RSHELL UI lab. All tools get a separately created
 private runtime, input goes through a genuine compositor, and no existing
 display or application socket is used. Retain the report for individual

@@ -1,12 +1,12 @@
 //! One native layer, fixed geometry: 2 px input when hidden, CPU UI when visible.
 use std::{
     env,
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Write},
     os::{
-        fd::{AsFd, AsRawFd},
+        fd::{AsFd, AsRawFd, OwnedFd},
         unix::{
-            fs::{MetadataExt, OpenOptionsExt},
+            fs::{FileExt, MetadataExt, OpenOptionsExt},
             net::UnixStream,
         },
     },
@@ -24,6 +24,8 @@ use wayland_client::{
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1 as shell, zwlr_layer_surface_v1 as layer,
 };
+use xkbcommon::xkb;
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HEIGHT: u32 = 40;
 const EDGE: u32 = 2;
@@ -128,6 +130,7 @@ struct Bar {
     role: Option<layer::ZwlrLayerSurfaceV1>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    keyboard_xkb: Option<xkb::State>,
 
     width: u32,
     scale: u32,
@@ -332,6 +335,63 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Bar {
         }
     }
 }
+const MAX_KEYMAP_BYTES: u32 = 1024 * 1024;
+const EVDEV_XKB_OFFSET: u32 = 8;
+
+fn compile_keymap(text: String) -> Option<xkb::State> {
+    // xkbcommon::new_from_string constructs CString internally.
+    if text.as_bytes().contains(&0) {
+        return None;
+    }
+    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let keymap = xkb::Keymap::new_from_string(
+        &ctx,
+        text,
+        xkb::KEYMAP_FORMAT_TEXT_V1,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )?;
+    Some(xkb::State::new(&keymap))
+}
+fn read_keymap(fd: OwnedFd, size: u32) -> Option<xkb::State> {
+    if !(2..=MAX_KEYMAP_BYTES).contains(&size) {
+        return None;
+    }
+    let mut bytes = vec![0; size as usize];
+    File::from(fd).read_exact_at(&mut bytes, 0).ok()?;
+    // wl_keyboard requires the size to include the final NUL byte.
+    if bytes.pop()? != 0 {
+        return None;
+    }
+    compile_keymap(String::from_utf8(bytes).ok()?)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SearchKey {
+    Escape,
+    Backspace,
+    Submit,
+    Letter(char),
+}
+fn search_key(map: &xkb::State, evdev: u32) -> Option<SearchKey> {
+    let code = xkb::Keycode::new(evdev.checked_add(EVDEV_XKB_OFFSET)?);
+    let sym = map.key_get_one_sym(code);
+    let decoded = match sym.raw() {
+        xkb::keysyms::KEY_Escape => SearchKey::Escape,
+        xkb::keysyms::KEY_BackSpace => SearchKey::Backspace,
+        xkb::keysyms::KEY_Return | xkb::keysyms::KEY_KP_Enter => SearchKey::Submit,
+        _ => {
+            let utf8 = map.key_get_utf8(code);
+            let mut chars = utf8.chars();
+            let ch = chars.next()?;
+            if !ch.is_ascii_alphabetic() || chars.next().is_some() {
+                return None;
+            }
+            SearchKey::Letter(ch.to_ascii_uppercase())
+        }
+    };
+    Some(decoded)
+}
+
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for Bar {
     fn event(
         st: &mut Self,
@@ -342,6 +402,32 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Bar {
         _: &QueueHandle<Self>,
     ) {
         match ev {
+            wl_keyboard::Event::Keymap { format, fd, size } => {
+                // A virtual input device may replace the active keymap while
+                // this surface is already focused; never retain an old one.
+                st.keyboard_xkb = match format {
+                    WEnum::Value(wl_keyboard::KeymapFormat::XkbV1) => read_keymap(fd, size),
+                    _ => None,
+                };
+                if st.trace {
+                    st.report(format_args!(
+                        "keymap loaded={} size={size} t_ns={}",
+                        st.keyboard_xkb.is_some(),
+                        monotonic_ns()
+                    ));
+                }
+            }
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => {
+                if let Some(map) = &mut st.keyboard_xkb {
+                    map.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
+                }
+            }
             wl_keyboard::Event::Enter {
                 surface, serial, ..
             } if st.owns(&surface) => {
@@ -370,30 +456,34 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Bar {
                 state: WEnum::Value(wl_keyboard::KeyState::Pressed),
                 ..
             } if st.ui.visible && st.ui.editing && st.ui.focused => {
+                let Some(decoded) = st
+                    .keyboard_xkb
+                    .as_ref()
+                    .and_then(|map| search_key(map, key))
+                else {
+                    return;
+                };
                 st.report(format_args!(
-                    "key serial={serial} evdev={key} t_ns={}",
+                    "key serial={serial} evdev={key} decoded={decoded:?} t_ns={}",
                     monotonic_ns()
                 ));
-                match key {
-                    1 => st.end_edit(),
-                    14 => {
-                        st.ui.query.pop();
+                match decoded {
+                    SearchKey::Escape => st.end_edit(),
+                    SearchKey::Backspace => {
+                        st.dirty |= st.ui.query.pop().is_some();
                     }
-                    28 => {
+                    SearchKey::Submit => {
                         if let Some((_, cmd)) = st.ui.selected() {
                             st.send(cmd);
                             st.end_edit();
                         }
                     }
-                    _ => {
-                        if st.ui.query.len() < 12
-                            && let Some(ch) = us_letter(key)
-                        {
-                            st.ui.query.push(ch);
-                        }
+                    SearchKey::Letter(ch) if st.ui.query.len() < 12 => {
+                        st.ui.query.push(ch);
+                        st.dirty = true;
                     }
+                    SearchKey::Letter(_) => {}
                 }
-                st.dirty = true;
             }
             _ => {}
         }
@@ -406,15 +496,6 @@ fn update_if_changed<T: PartialEq>(current: &mut T, new: T) -> bool {
         *current = new;
         true
     }
-}
-fn us_letter(key: u32) -> Option<char> {
-    let (keys, offset) = match key {
-        16..=25 => (b"QWERTYUIOP".as_slice(), 16),
-        30..=38 => (b"ASDFGHJKL".as_slice(), 30),
-        44..=50 => (b"ZXCVBNM".as_slice(), 44),
-        _ => return None,
-    };
-    Some(char::from(keys[(key - offset) as usize]))
 }
 impl Bar {
     fn owns(&self, surface: &wl_surface::WlSurface) -> bool {
@@ -729,6 +810,7 @@ fn run() -> Result<()> {
         role: Some(role),
         pointer: None,
         keyboard: None,
+        keyboard_xkb: None,
         width: 0,
         scale: 1,
         keyboard_mode: layer::KeyboardInteractivity::None,
@@ -814,6 +896,25 @@ mod tests {
         assert!(!ui.tick(now + DWELL));
     }
     #[test]
+    fn virtual_device_map_can_assign_raw_one_to_letter_r() {
+        let map = compile_keymap(r#"xkb_keymap {
+            xkb_keycodes { minimum = 8; maximum = 255; <RKEY> = 9; <ESCP> = 10; <KENT> = 11; <BKSP> = 12; };
+            xkb_types { type "ONE_LEVEL" { modifiers = None; level_name[Level1] = "Any"; }; };
+            xkb_compatibility {};
+            xkb_symbols {
+                key <RKEY> { type = "ONE_LEVEL", [ r ] };
+                key <ESCP> { type = "ONE_LEVEL", [ Escape ] };
+                key <KENT> { type = "ONE_LEVEL", [ KP_Enter ] };
+                key <BKSP> { type = "ONE_LEVEL", [ BackSpace ] };
+            };
+        };"#.to_string()).unwrap();
+        assert_eq!(search_key(&map, 1), Some(SearchKey::Letter('R')));
+        assert_eq!(search_key(&map, 2), Some(SearchKey::Escape));
+        assert_eq!(search_key(&map, 3), Some(SearchKey::Submit));
+        assert_eq!(search_key(&map, 4), Some(SearchKey::Backspace));
+        assert_eq!(search_key(&map, u32::MAX), None);
+    }
+    #[test]
     fn rendered_cpu_pixels_and_query_results_change() {
         let mut ui = Ui::default();
         assert_eq!(ui.selected(), Some(("SHOW", "show")));
@@ -821,7 +922,7 @@ mod tests {
         assert_eq!(original.len(), 640 * 40 * 4);
         ui.editing = true;
         ui.focused = true;
-        ui.query.push(us_letter(19).unwrap());
+        ui.query.push('R');
         assert_eq!(ui.selected(), Some(("RELOAD", "reload")));
         assert_ne!(original, pixels(&ui, 640, 1));
     }
