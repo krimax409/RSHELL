@@ -79,15 +79,23 @@
         buildInputs = [ pkgs.wayland pkgs.libxkbcommon ];
         meta.mainProgram = "rshell-native-shm-spike";
       };
+      nativeDefault = native-test.overrideAttrs (old: {
+        pname = "start-menu";
+        postInstall = (old.postInstall or "") + ''
+          ln -s rshell-native-shm-spike "$out/bin/start-menu"
+        '';
+        meta = old.meta // { mainProgram = "start-menu"; };
+      });
     in
     {
       packages.${system} = {
-        default = native-test.overrideAttrs (old: {
-          pname = "start-menu";
-          postInstall = (old.postInstall or "") + ''
-            ln -s rshell-native-shm-spike "$out/bin/start-menu"
-          '';
-          meta = old.meta // { mainProgram = "start-menu"; };
+        default = nativeDefault;
+        # Evidence only. The pinned Nix glibc supports DT_RELR. Nothing in
+        # default, Arch, generic Cargo builds, or the GPUI rollback uses this.
+        native-relr-proof = nativeDefault.overrideAttrs (old: {
+          env = (old.env or { }) // {
+            RUSTFLAGS = ((old.env or { }).RUSTFLAGS or "") + " -C link-arg=-Wl,-z,pack-relative-relocs";
+          };
         });
         inherit native-test gpui;
       };
