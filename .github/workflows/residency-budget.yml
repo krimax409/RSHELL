@@ -28,6 +28,8 @@ jobs:
       baseline_sha: 8439b24db879cda7c422192b96815b939005518d
       mode: ${{ (inputs.mode == 'full' || github.ref_name == 'bench/residency/budget-release') && 'full' || 'quick' }}
       input_path_gate: ${{ inputs.mode == 'full' || github.ref_name == 'bench/residency/budget-release' }}
+      residency_delays: ${{ inputs.mode == 'full' || github.ref_name == 'bench/residency/budget-release' }}
+      artifact_suffix: '-reviewed'
 
   against-main:
     if: ${{ inputs.mode == 'full' || github.ref_name == 'bench/residency/budget-release' }}
@@ -35,3 +37,4 @@ jobs:
     with:
       baseline_sha: 24e1d038dc1a4550cb562c7b134675c6fc17ada7
       mode: full
+      artifact_suffix: '-main'
