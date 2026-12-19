@@ -35,19 +35,21 @@
         rustc = toolchain;
       };
 
+      # Both packages need the workspace definitions; docs stay outside their store inputs.
+      src = pkgs.lib.fileset.toSource {
+        root = ./.;
+        fileset = pkgs.lib.fileset.unions [
+          ./Cargo.toml
+          ./Cargo.lock
+          ./rust-toolchain.toml
+          ./crates
+        ];
+      };
+
       start-menu = rustPlatform.buildRustPackage {
         pname = "start-menu";
         version = "0.1.0";
-        # Only what the build reads, so documentation edits keep the same store path.
-        src = pkgs.lib.fileset.toSource {
-          root = ./.;
-          fileset = pkgs.lib.fileset.unions [
-            ./Cargo.toml
-            ./Cargo.lock
-            ./rust-toolchain.toml
-            ./crates
-          ];
-        };
+        inherit src;
         cargoLock.lockFile = ./Cargo.lock;
         cargoBuildFlags = [ "-p" "start-menu" ];
         doCheck = false;
@@ -63,9 +65,26 @@
         '';
         meta.mainProgram = "start-menu";
       };
+      # Explicit test package, never selected by a default profile or service.
+      native-test = rustPlatform.buildRustPackage {
+        pname = "rshell-native-test";
+        version = "0.1.0";
+        inherit src;
+        cargoRoot = "crates/rshell-native-shm-spike";
+        buildAndTestSubdir = "crates/rshell-native-shm-spike";
+        cargoLock.lockFile = ./crates/rshell-native-shm-spike/Cargo.lock;
+        cargoBuildFlags = [ "--bin" "rshell-native-shm-spike" ];
+        cargoTestFlags = [ "--bin" "rshell-native-shm-spike" ];
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [ pkgs.wayland pkgs.libxkbcommon ];
+        meta.mainProgram = "rshell-native-shm-spike";
+      };
     in
     {
-      packages.${system}.default = start-menu;
+      packages.${system} = {
+        default = start-menu;
+        inherit native-test;
+      };
 
       devShells.${system} =
         let

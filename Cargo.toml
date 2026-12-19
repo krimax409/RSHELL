@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/start-menu"]
+members = ["crates/start-menu", "crates/rshell-tray-core"]
 exclude = ["crates/third-party/gpui-fast-wgpu"]
 
 [workspace.package]
