@@ -1,0 +1,97 @@
+name: Native Classic Nix install closure and reproducible rebuild
+on:
+  push:
+    branches:
+      - 'ci-lab/native-build-minimal-closure-*'
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 26
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Materialize both exact app packages and quantify runtime-only closures
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=.classic-minimal-closure
+          mkdir -p "$out"
+          test "$(git rev-parse HEAD:crates)" = 97a52d3fafc684559fa53b065f832f6788214f49
+          {
+            git rev-parse HEAD HEAD:crates
+            sha256sum rust-toolchain.toml flake.lock
+            nix --version
+            lscpu | grep -E '^Model name|^CPU\('
+          } > "$out/inputs.txt"
+          for role in full minimal; do
+            if [[ "$role" == full ]]; then attr=default; else attr=native-minimal-build-proof; fi
+            nix build --no-write-lock-file --out-link "$RUNNER_TEMP/rshell-$role" ".#$attr" \
+              >"$out/$role-build.log" 2>&1 || { tail -100 "$out/$role-build.log"; exit 1; }
+            p="$(readlink -f "$RUNNER_TEMP/rshell-$role")"
+            exe="$(readlink -f "$p/bin/start-menu")"
+            test -x "$exe"
+            "$p/bin/start-menu" --help > "$out/$role-help.txt"
+            sha256sum "$exe" > "$out/$role-bin.sha256"
+            nix-store -q --references "$p" | sort > "$out/$role-references.txt"
+            nix-store -qR "$p" | sort > "$out/$role-runtime-closure.txt"
+            nix path-info -rS --json "$p" > "$out/$role-runtime-closure.json"
+            nix path-info -Sh "$p" > "$out/$role-size.txt"
+            readelf -Wd "$exe" > "$out/$role-dynamic.txt"
+            grep -E '\((NEEDED|RPATH|RUNPATH)\)' "$out/$role-dynamic.txt" | sed -E 's/^[[:space:]]*0x[[:xdigit:]]+ //' > "$out/$role-dynamic-deps.txt"
+            grep -q '(BIND_NOW)' "$out/$role-dynamic.txt" || grep -q 'BIND_NOW' "$out/$role-dynamic.txt"
+            readelf -Wl "$exe" | grep -q GNU_RELRO
+          done
+          test "$(cut -d' ' -f1 "$out/full-bin.sha256")" = 856bf63db83bbc72edc562f8a2382c4c3076f9ec4e2c332d564807e5ab66a0e7
+          test "$(cut -d' ' -f1 "$out/minimal-bin.sha256")" = 81ca93cebcca391273ca699b5b8216512dcd36f82ff1733cf3f665d7d11555b4
+          cmp "$out/full-dynamic-deps.txt" "$out/minimal-dynamic-deps.txt"
+          cmp "$out/full-help.txt" "$out/minimal-help.txt"
+          comm -23 "$out/full-runtime-closure.txt" "$out/minimal-runtime-closure.txt" > "$out/full-only-paths.txt"
+          if grep -E '/[^/]+-(rustc|rust-std|rust-(minimal|src|analyzer)|cargo|clippy|rustfmt)(-|$)' "$out/minimal-runtime-closure.txt"; then
+            echo "Native package still references compiler or development tools" >&2
+            exit 1
+          fi
+      - name: Locate the exact full-toolchain reference in the package
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=.classic-minimal-closure
+          p="$(readlink -f "$RUNNER_TEMP/rshell-full")"
+          t="$(nix build --no-write-lock-file --no-link --print-out-paths .#native-full-toolchain-proof)"
+          grep -Fx "$t" "$out/full-runtime-closure.txt"
+          nix why-depends --precise "$p" "$t" > "$out/full-toolchain-dependency.txt"
+          nix path-info -Sh "$t" > "$out/full-toolchain-size.txt"
+          t="$(nix build --no-write-lock-file --no-link --print-out-paths .#native-minimal-toolchain-proof)"
+          nix path-info -Sh "$t" > "$out/minimal-toolchain-size.txt"
+      - name: Force actual rebuilds with store dependencies already ready, ABBA
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=.classic-minimal-closure
+          printf 'trial\tarm\twall_seconds\n' > "$out/rebuild.tsv"
+          i=0
+          for role in full minimal minimal full; do
+            i=$((i + 1))
+            if [[ "$role" == full ]]; then attr=default; else attr=native-minimal-build-proof; fi
+            # This repeats the derivation and checks it against its existing NAR.
+            # Unlike a second ordinary nix build, it is not a cache hit.
+            /usr/bin/time -o "$out/rebuild-$i.time" -f '%e' \
+              nix build --no-write-lock-file --no-link --rebuild ".#$attr" \
+              > "$out/rebuild-$i.log" 2>&1 || { tail -100 "$out/rebuild-$i.log"; exit 1; }
+            printf '%d\t%s\t%s\n' "$i" "$role" "$(cat "$out/rebuild-$i.time")" >> "$out/rebuild.tsv"
+          done
+          cat "$out/"*-size.txt "$out/rebuild.tsv" >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish store closure receipts and exact rebuild logs
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-classic-nix-install-closure-and-rebuild
+          path: .classic-minimal-closure/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30
