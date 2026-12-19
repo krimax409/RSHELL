@@ -1,0 +1,13 @@
+name: RSHELL code residency research
+on:
+  push:
+    branches: ["research/residency-budget/code-size"]
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    uses: ./.github/workflows/benchmark.yml
+    with:
+      baseline_sha: 8439b24db879cda7c422192b96815b939005518d
+      pairs: 4

@@ -18,11 +18,35 @@ gpui_platform = { package = "gpui-fast-platform", version = "=0.1.22", default-f
 gpui-fast-wgpu = { path = "crates/third-party/gpui-fast-wgpu" }
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = "thin"
 codegen-units = 16
 strip = true
 panic = "abort"
+
+# Test smaller cold dependency code without size-optimizing the core UI,
+# rendering, text shaping, layout, and raster paths. This branch is an A/B
+# input, not a proposed change to the default release profile.
+[profile.release.package.start-menu]
+opt-level = 3
+
+[profile.release.package.gpui-fast]
+opt-level = 3
+
+[profile.release.package.gpui-fast-wgpu]
+opt-level = 3
+
+[profile.release.package.wgpu-hal]
+opt-level = 3
+
+[profile.release.package.cosmic-text]
+opt-level = 3
+
+[profile.release.package.taffy]
+opt-level = 3
+
+[profile.release.package.image]
+opt-level = 3
 
 [profile.dev]
 debug = "line-tables-only"
