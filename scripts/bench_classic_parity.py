@@ -429,6 +429,29 @@ def summary(rows):
     return by_role
 
 
+def native_budget(rows, blocks, repeats):
+    '''Missing measurements fail the budget instead of being treated as zero.'''
+    native = [r for r in rows if r["role"] == "native"]
+    idle = [r.get("hidden", {}).get("pss_kib_median_sampled") for r in native]
+    measured_idle = [v for v in idle if isinstance(v, (int, float)) and math.isfinite(v) and v >= 0]
+    starts = [e for row in native for e in row.get("events", []) if e["lane"] == "START"]
+    latency = [(e["bar"]["capture_end_ns"] - e["edge_request_ns"]) / 1e6 for e in starts
+               if not e.get("miss") and "edge_request_ns" in e and "capture_end_ns" in e.get("bar", {})]
+    latency = [ms for ms in latency if math.isfinite(ms) and ms >= 0]
+    ranks = bench.numeric_summary(latency)
+    expected_edges = blocks * repeats
+    return {
+        "source": "native whole-tree sampled smaps PSS and edge submission to first Classic frame readback (upper bound, includes dwell)",
+        "hidden_pss_kib": {"samples": len(measured_idle), "expected": blocks,
+                           "worst": max(measured_idle, default=None), "limit": 20 * 1024,
+                           "pass": len(native) == len(measured_idle) == blocks
+                               and all(v <= 20 * 1024 for v in measured_idle)},
+        "edge_p95_ms": {**ranks, "expected": expected_edges, "limit_exclusive": 100,
+                        "pass": len(starts) == len(latency) == expected_edges
+                            and ranks["p95"] is not None and ranks["p95"] < 100},
+    }
+
+
 def visual_report(out, blocks, min_match, min_coverage):
     ret = []
     for n in range(1, blocks + 1):
@@ -519,10 +542,17 @@ def main():
                 out.write(json.dumps(row, allow_nan=False) + "\n")
     bench.write_json(args.out/"summary.json", summary(rows))
     verdict = []
+    budget_failure = False
     if not args.reference_only:
         verdict = visual_report(args.out, args.blocks, args.min_stable_match, args.min_stable_coverage)
         bench.write_json(args.out/"visual.json", verdict)
+        budget = native_budget(rows, args.blocks, args.repeats)
+        bench.write_json(args.out/"budget.json", budget)
+        budget_failure = not all(budget[key]["pass"] for key in ("hidden_pss_kib", "edge_p95_ms"))
+        if budget_failure:
+            print("Native hidden PSS or edge p95 budget not proved; see budget.json", flush=True)
     return int(any("error" in r or any("miss" in e for e in r.get("events", [])) for r in rows)
+               or budget_failure
                or (args.enforce_visual and any(not r.get("passes_budget") for r in verdict)))
 
 

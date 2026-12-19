@@ -163,9 +163,9 @@ impl Catalog {
     pub fn from_classic_session() -> Result<Self> {
         let path = apps::xdg_home("XDG_STATE_HOME", ".local/state")
             .ok_or("Classic requires XDG_STATE_HOME or HOME")?.join("rshell/start-menu.json");
-        let mut apps = apps::load_apps();
-        apps::resolve_icons(&mut apps);
-        let mut catalog = Self::session_catalog(apps)?;
+        // The text catalogue is needed for search. Theme traversal and decode
+        // are separate and only start once the first interactive frame is sent.
+        let mut catalog = Self::session_catalog(apps::load_apps())?;
         catalog.state = classic_state(&path)?;
         catalog.update("");
         Ok(catalog)
@@ -173,6 +173,21 @@ impl Catalog {
 
     #[allow(dead_code)]
     pub fn entries(&self) -> &[apps::AppEntry] { &self.apps }
+    pub fn icon_seeds(&self) -> Vec<(String, Option<String>)> {
+        self.apps.iter().map(|app| (app.id.clone(), app.icon.clone())).collect()
+    }
+
+    pub fn receive_icon_paths(&mut self, paths: Vec<(String, Option<PathBuf>)>) -> bool {
+        let mut changed = false;
+        for (app, (id, path)) in self.apps.iter_mut().zip(paths) {
+            if app.id == id && app.icon_path != path {
+                app.icon_path = path;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// In this opt-in experiment the input state stays read-only on disk.
     pub fn toggle_classic_pin(&mut self, index: usize) -> bool {
         let Some(app) = self.apps.get(index) else { return false; };

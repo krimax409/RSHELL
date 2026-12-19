@@ -39,6 +39,7 @@ use wayland_client::{
 };
 use wayland_protocols::wp::{
     fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1},
+    presentation_time::client::{wp_presentation, wp_presentation_feedback},
     viewporter::client::{wp_viewport, wp_viewporter},
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{
@@ -89,7 +90,7 @@ impl Visibility {
             self.deadline = None;
             self.armed = self.inside;
         }
-        let visible = held || self.armed || (!autohide && !fullscreen);
+        let visible = fullscreen || !autohide || self.armed || held;
         if self.shown != visible {
             self.shown = visible;
             true
@@ -165,10 +166,18 @@ impl Menu {
     }
 }
 
+enum IconWork {
+    Decode(IconRequest),
+    Resolve(Vec<(String, Option<String>)>),
+}
+enum IconOutcome {
+    Decoded(IconRequest, Option<Icon>),
+    Resolved(Vec<(String, Option<std::path::PathBuf>)>),
+}
 struct Icons {
     wake: UnixDatagram,
-    work: SyncSender<IconRequest>,
-    results: Receiver<(IconRequest, Option<Icon>)>,
+    work: SyncSender<IconWork>,
+    results: Receiver<IconOutcome>,
     pending: HashSet<IconRequest>,
 }
 impl Icons {
@@ -176,14 +185,41 @@ impl Icons {
         let (wake, send) = UnixDatagram::pair()?;
         wake.set_nonblocking(true)?;
         send.set_nonblocking(true)?;
-        let (tx, rx) = mpsc::sync_channel::<IconRequest>(MAX_ICON_REQUESTS);
+        let (tx, rx) = mpsc::sync_channel::<IconWork>(MAX_ICON_REQUESTS);
         let (out, results) = mpsc::sync_channel(MAX_ICON_REQUESTS);
         std::thread::Builder::new()
             .name("classic-icons".into())
             .spawn(move || {
-                while let Ok(request) = rx.recv() {
-                    let icon = classic_icons::decode_file(&request.path, request.side);
-                    if out.send((request, icon)).is_err() {
+                while let Ok(work) = rx.recv() {
+                    let result = match work {
+                        IconWork::Decode(request) => {
+                            let icon = classic_icons::decode_file(&request.path, request.side);
+                            IconOutcome::Decoded(request, icon)
+                        }
+                        IconWork::Resolve(items) => {
+                            let names: Vec<_> = items
+                                .iter()
+                                .flat_map(|(id, icon)| {
+                                    icon.as_deref().into_iter().chain([id.as_str()])
+                                })
+                                .collect();
+                            let found = crate::icons::resolve(&names);
+                            IconOutcome::Resolved(
+                                items
+                                    .into_iter()
+                                    .map(|(id, icon)| {
+                                        let path = icon
+                                            .as_ref()
+                                            .and_then(|name| found.get(name))
+                                            .or_else(|| found.get(&id))
+                                            .cloned();
+                                        (id, path)
+                                    })
+                                    .collect(),
+                            )
+                        }
+                    };
+                    if out.send(result).is_err() {
                         break;
                     }
                     let _ = send.send(&[1]);
@@ -202,19 +238,38 @@ impl Icons {
             if self.pending.len() >= MAX_ICON_REQUESTS {
                 break;
             }
-            if !self.pending.contains(&request) && self.work.try_send(request.clone()).is_ok() {
+            if !self.pending.contains(&request)
+                && self
+                    .work
+                    .try_send(IconWork::Decode(request.clone()))
+                    .is_ok()
+            {
                 self.pending.insert(request);
             }
         }
     }
 
-    fn drain(&mut self, painter: &mut Painter) -> bool {
+    fn resolve(&self, catalogue: &crate::native_catalog::Catalog) -> bool {
+        self.work
+            .try_send(IconWork::Resolve(catalogue.icon_seeds()))
+            .is_ok()
+    }
+    fn drain(
+        &mut self,
+        painter: &mut Painter,
+        catalog: &mut crate::native_catalog::Catalog,
+    ) -> bool {
         let mut b = [0; 64];
         while self.wake.recv(&mut b).is_ok() {}
         let mut changed = false;
-        while let Ok((request, icon)) = self.results.try_recv() {
-            self.pending.remove(&request);
-            changed |= painter.remember(request, icon);
+        while let Ok(outcome) = self.results.try_recv() {
+            match outcome {
+                IconOutcome::Decoded(request, icon) => {
+                    self.pending.remove(&request);
+                    changed |= painter.remember(request, icon);
+                }
+                IconOutcome::Resolved(paths) => changed |= catalog.receive_icon_paths(paths),
+            }
         }
         changed
     }
@@ -227,6 +282,8 @@ struct Classic {
     shell: shell::ZwlrLayerShellV1,
     viewporter: Option<wp_viewporter::WpViewporter>,
     fractions: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+    presentation: Option<wp_presentation::WpPresentation>,
+    presentation_clock: Option<u32>,
     outputs: BTreeMap<u32, Output>,
     menu: Option<Menu>,
     generation: u64,
@@ -242,6 +299,7 @@ struct Classic {
     blank: wl_buffer::WlBuffer,
     painter: Painter,
     icons: Option<Icons>,
+    icons_resolve_started: bool,
     tray: ClassicTray,
     data: crate::classic_bar_data::ClassicBarData,
     catalog: crate::native_catalog::Catalog,
@@ -437,6 +495,19 @@ impl Classic {
         }
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
+        // A START click already identifies the output. For hotkeys match the
+        // authenticated Hyprland focus snapshot rather than painting at 1×.
+        let output = output.or_else(|| {
+            let snapshot = self.data.snapshot();
+            let focused = snapshot
+                .hypr
+                .monitors
+                .iter()
+                .find(|monitor| monitor.focused)?;
+            self.outputs
+                .iter()
+                .find_map(|(&id, out)| (out.name == focused.name).then_some(id))
+        });
         let output_proxy = output
             .and_then(|id| self.outputs.get(&id))
             .map(|o| &o.proxy);
@@ -660,6 +731,63 @@ impl Classic {
         }
     }
 
+    fn bar_axis(&mut self, id: u32, x: f64, y: f64, value: f64, horizontal: bool) {
+        if !value.is_finite() || value.abs() < 0.5 {
+            return;
+        }
+        let Some(out) = self.outputs.get(&id).filter(|o| o.visibility.shown) else {
+            return;
+        };
+        let hit = out
+            .hits
+            .iter()
+            .rev()
+            .find(|(rect, _)| rect.contains(x, y))
+            .map(|(_, hit)| hit);
+        if let Some(BarHit::Tray(index)) = hit {
+            if let Some(target) = out.tray_targets.get(*index).and_then(Option::as_ref) {
+                let _ = self.tray.scroll(
+                    target,
+                    value.round().clamp(-1000., 1000.) as i32,
+                    horizontal,
+                );
+            }
+            return;
+        }
+        if horizontal {
+            return;
+        }
+        let snapshot = self.data.snapshot();
+        let Some(output) = snapshot.output_info(&out.name) else {
+            return;
+        };
+        let direction = if value > 0. { 1 } else { -1 };
+        if matches!(hit, Some(BarHit::Workspace(_))) {
+            let ids = output.workspaces(&snapshot);
+            if let Some(i) = rotate(
+                ids.len(),
+                ids.iter()
+                    .position(|id| *id == output.monitor.active_workspace.id),
+                direction,
+            ) {
+                let _ = self.data.action(BarAction::Workspace(ids[i]));
+            }
+        } else {
+            let tasks = output.tasks(&snapshot).collect::<Vec<_>>();
+            if tasks.len() > 1
+                && let Some(i) = rotate(
+                    tasks.len(),
+                    tasks
+                        .iter()
+                        .position(|c| c.address == snapshot.hypr.active_window),
+                    direction,
+                )
+            {
+                let _ = self.data.action(BarAction::Focus(tasks[i].address.clone()));
+            }
+        }
+    }
+
     fn output_point(&self, id: u32, x: f64, y: f64) -> (i32, i32) {
         let state = self.data.snapshot();
         if let Some(output) = self
@@ -844,6 +972,11 @@ impl Classic {
             region.add(0, input_top as i32, w as i32, (h - input_top) as i32);
             o.layer.surface.set_input_region(Some(&region));
             region.destroy();
+            if o.visibility.shown
+                && let Some(presentation) = &self.presentation
+            {
+                presentation.feedback(&o.layer.surface, qh, SurfaceId::Bar(id));
+            }
             attach(
                 &o.layer.surface,
                 o.layer.viewport.as_ref(),
@@ -912,6 +1045,9 @@ impl Classic {
                 Some(&frame),
                 DrawBuffer::Panel(m.generation),
             )?;
+            if let Some(presentation) = &self.presentation {
+                presentation.feedback(&m.panel, qh, SurfaceId::Menu(m.generation));
+            }
             attach(
                 &m.panel,
                 m.panel_viewport.as_ref(),
@@ -955,10 +1091,79 @@ delegate_noop!(Classic: ignore wl_subsurface::WlSubsurface);
 delegate_noop!(Classic: ignore wl_shm::WlShm);
 delegate_noop!(Classic: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(Classic: ignore wl_region::WlRegion);
-delegate_noop!(Classic: ignore wl_surface::WlSurface);
+impl Dispatch<wl_surface::WlSurface, ()> for Classic {
+    fn event(
+        st: &mut Self,
+        surface: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_surface::Event::Enter { output } = event
+            && let Some(m) = st.menu.as_mut().filter(|m| &m.layer.surface == surface)
+            && let Some((&id, _)) = st.outputs.iter().find(|(_, o)| o.proxy == output)
+            && m.output != Some(id)
+        {
+            // The compositor is authoritative after mapping, including output changes.
+            m.output = Some(id);
+            m.dirty = true;
+        }
+    }
+}
 delegate_noop!(Classic: ignore shell::ZwlrLayerShellV1);
 delegate_noop!(Classic: ignore wp_viewport::WpViewport);
 delegate_noop!(Classic: ignore wp_viewporter::WpViewporter);
+
+fn presentation_ns(hi: u32, lo: u32, nanos: u32) -> Option<u128> {
+    (nanos < 1_000_000_000).then(|| {
+        let seconds = (u64::from(hi) << 32) | u64::from(lo);
+        u128::from(seconds) * 1_000_000_000 + u128::from(nanos)
+    })
+}
+impl Dispatch<wp_presentation::WpPresentation, ()> for Classic {
+    fn event(
+        st: &mut Self,
+        _: &wp_presentation::WpPresentation,
+        event: wp_presentation::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_presentation::Event::ClockId { clk_id } = event {
+            st.presentation_clock = Some(clk_id);
+        }
+    }
+}
+impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, SurfaceId> for Classic {
+    fn event(
+        st: &mut Self,
+        _: &wp_presentation_feedback::WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        surface: &SurfaceId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // This is additional compositor evidence, not a replacement for the
+        // paired screenshot/input gate or a physical display measurement.
+        if st.presentation_clock != Some(libc::CLOCK_MONOTONIC as u32) {
+            return;
+        }
+        if let wp_presentation_feedback::Event::Presented {
+            tv_sec_hi,
+            tv_sec_lo,
+            tv_nsec,
+            flags,
+            ..
+        } = event
+            && let Some(ns) = presentation_ns(tv_sec_hi, tv_sec_lo, tv_nsec)
+        {
+            println!(
+                "classic-presentation surface={surface:?} clock=monotonic ns={ns} flags={flags:?}"
+            );
+        }
+    }
+}
 delegate_noop!(Classic: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Classic {
@@ -1289,20 +1494,38 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
                 }
             }
             wl_pointer::Event::Axis {
-                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                axis: WEnum::Value(axis),
                 value,
                 ..
-            } => {
-                if let Some((SurfaceId::Menu(g), _, _)) = st.pointer_at
-                    && let Some(m) = st.menu.as_mut().filter(|m| m.generation == g)
-                {
-                    m.scroll.wheel(&m.state, value as f32);
-                    m.dirty = true;
+            } => match st.pointer_at {
+                Some((SurfaceId::Bar(id), x, y)) => {
+                    st.bar_axis(id, x, y, value, axis == wl_pointer::Axis::HorizontalScroll)
                 }
-            }
+                Some((SurfaceId::Menu(g), _, _)) if axis == wl_pointer::Axis::VerticalScroll => {
+                    if let Some(m) = st
+                        .menu
+                        .as_mut()
+                        .filter(|m| m.generation == g && m.power.is_none())
+                    {
+                        m.scroll.wheel(&m.state, value as f32);
+                        m.dirty = true;
+                    }
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
+}
+
+fn rotate(len: usize, current: Option<usize>, direction: i32) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(current.map_or_else(
+        || if direction < 0 { len - 1 } else { 0 },
+        |i| (i as i64 + i64::from(direction)).rem_euclid(len as i64) as usize,
+    ))
 }
 
 fn classic_key(map: &xkb::State, key: u32) -> Option<Key> {
@@ -1500,6 +1723,11 @@ pub(crate) fn run(endpoint: Endpoint) -> Result<()> {
     let shell = registry.bind(&qh, 4..=4, ())?;
     let viewporter = registry.bind(&qh, 1..=1, ()).map(Some)?;
     let fractions = registry.bind(&qh, 1..=1, ()).ok();
+    let presentation = if lab {
+        registry.bind(&qh, 1..=1, ()).ok()
+    } else {
+        None
+    };
     let globals = registry.contents().clone_list();
     if globals.iter().filter(|g| g.interface == "wl_seat").count() != 1 {
         return Err("Classic requires one active Wayland seat".into());
@@ -1513,6 +1741,8 @@ pub(crate) fn run(endpoint: Endpoint) -> Result<()> {
         shell,
         viewporter,
         fractions,
+        presentation,
+        presentation_clock: None,
         outputs: BTreeMap::new(),
         menu: None,
         generation: 0,
@@ -1528,6 +1758,7 @@ pub(crate) fn run(endpoint: Endpoint) -> Result<()> {
         blank,
         painter: Painter::new(),
         icons: None,
+        icons_resolve_started: lab,
         tray: ClassicTray::new(bus)?,
         data: bar,
         catalog,
@@ -1577,7 +1808,7 @@ pub(crate) fn run(endpoint: Endpoint) -> Result<()> {
             st.changed = true;
         }
         if let Some(worker) = &mut st.icons
-            && worker.drain(&mut st.painter)
+            && worker.drain(&mut st.painter, &mut st.catalog)
         {
             st.changed = true;
         }
@@ -1587,11 +1818,20 @@ pub(crate) fn run(endpoint: Endpoint) -> Result<()> {
         match conn.flush() {
             Ok(()) => {
                 let needs = st.painter.take_requests();
-                if !needs.is_empty() {
+                let after_frame = st.outputs.values().any(|o| o.visibility.shown && !o.dirty)
+                    || st
+                        .menu
+                        .as_ref()
+                        .is_some_and(|m| m.placement.is_some() && !m.dirty);
+                let resolve = after_frame && !st.icons_resolve_started;
+                if !needs.is_empty() || resolve {
                     if st.icons.is_none() {
                         st.icons = Some(Icons::new()?);
                     }
                     if let Some(worker) = &mut st.icons {
+                        if resolve {
+                            st.icons_resolve_started = worker.resolve(&st.catalog);
+                        }
                         worker.send(needs);
                     }
                 }
@@ -1627,6 +1867,35 @@ mod tests {
         v.enter(t + DWELL);
         assert!(v.settle(t + DWELL + DWELL, true, false, false));
         assert!(v.shown);
+    }
+    #[test]
+    fn fullscreen_and_fixed_modes_preserve_stock_visibility() {
+        let t = Instant::now();
+        for (auto, fullscreen, expected) in [
+            (true, false, false),
+            (false, false, true),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            let mut view = Visibility::default();
+            view.settle(t, auto, fullscreen, false);
+            assert_eq!(view.shown, expected);
+        }
+    }
+    #[test]
+    fn wheel_wraps_without_selecting_missing_items() {
+        assert_eq!(rotate(0, None, 1), None);
+        assert_eq!(rotate(3, Some(0), -1), Some(2));
+        assert_eq!(rotate(3, Some(2), 1), Some(0));
+        assert_eq!(rotate(3, None, 1), Some(0));
+    }
+    #[test]
+    fn presentation_feedback_keeps_the_high_seconds_and_rejects_bad_nanos() {
+        assert_eq!(
+            presentation_ns(1, 2, 3),
+            Some(((1u128 << 32) + 2) * 1_000_000_000 + 3)
+        );
+        assert_eq!(presentation_ns(0, 0, 1_000_000_000), None);
     }
     #[test]
     fn real_fractional_buffers_do_not_round_output_scale_up() {

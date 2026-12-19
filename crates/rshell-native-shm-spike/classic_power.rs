@@ -135,7 +135,7 @@ impl PowerView {
                         PowerChoice::Run(a)
                     }
                 }),
-            Self::Confirm(a) if self.row(0).contains(x, y) => PowerChoice::Back,
+            Self::Confirm(_) if self.row(0).contains(x, y) => PowerChoice::Back,
             Self::Confirm(a) if self.row(1).contains(x, y) => PowerChoice::Run(a),
             Self::Confirm(_) => PowerChoice::Dismiss,
         }

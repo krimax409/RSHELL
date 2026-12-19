@@ -7,6 +7,7 @@ on:
       - "scripts/bench_classic_parity.py"
       - "scripts/test_classic_parity.py"
       - "scripts/ui_lab.py"
+      - "scripts/fake-hyprland.py"
       - "scripts/fixtures/**"
       - "crates/start-menu/**"
       - "crates/rshell-native-shm-spike/**"

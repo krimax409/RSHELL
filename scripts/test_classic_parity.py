@@ -1,11 +1,14 @@
 """Pure parity observer fixtures; no compositor or socket binds."""
+import importlib.util
 import inspect
+from pathlib import Path
+import socket
 import unittest
 
 import bench_github
 import ui_lab
 
-from bench_classic_parity import anchored, block_order, masks, summary, visual_score
+from bench_classic_parity import anchored, block_order, masks, native_budget, summary, visual_score
 
 
 class Parity(unittest.TestCase):
@@ -16,6 +19,26 @@ class Parity(unittest.TestCase):
             defer_daemon=True, output_scale=1.25, artifacts="/out")
         inspect.signature(bench_github.gated_launch).bind(
             None, None, None, command=["/abs/native", "--classic-lab"])
+
+    def test_fake_ipc_survives_peer_probe_and_disconnected_request(self):
+        path = Path(__file__).with_name("fake-hyprland.py")
+        spec = importlib.util.spec_from_file_location("fake_hyprland", path)
+        peer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(peer)
+        peer.state = {"monitors": [{"id": 0}]}
+        for command in (b"", b"j/monitors", b"\xff"):
+            listener, client = socket.socketpair()
+            with listener, client:
+                if command:
+                    client.sendall(command)
+                client.close()
+                peer.answer_request(listener)
+        listener, client = socket.socketpair()
+        with listener, client:
+            client.settimeout(1)
+            client.sendall(b"j/monitors")
+            peer.answer_request(listener)
+            self.assertEqual(client.recv(1024), b'[{"id": 0}]')
 
     def test_schedule(self):
         order = [a for n in (1, 2, 3, 4) for a in block_order(n)]
@@ -40,6 +63,21 @@ class Parity(unittest.TestCase):
     def test_fractional_edges_map_to_same_pixels(self):
         f = [[(i, j, 0, 255) for i in range(10)] for j in range(10)]
         self.assertEqual(anchored(f, (576, 400, 576, 400))[0][0], (5, 5, 0))
+
+    def test_native_budgets_are_strict_and_do_not_hide_missing_samples(self):
+        def row(pss, ms):
+            return {"role": "native", "hidden": {"pss_kib_median_sampled": pss},
+                    "events": [{"lane": "START", "edge_request_ns": 10_000_000,
+                                "bar": {"capture_end_ns": 10_000_000 + ms * 1_000_000}}]}
+        passing = native_budget([row(20 * 1024, 99)], 1, 1)
+        self.assertTrue(passing["hidden_pss_kib"]["pass"])
+        self.assertTrue(passing["edge_p95_ms"]["pass"])
+        failing = native_budget([row(20 * 1024 + 1, 100)], 1, 1)
+        self.assertFalse(failing["hidden_pss_kib"]["pass"])
+        self.assertFalse(failing["edge_p95_ms"]["pass"])
+        missing = native_budget([row(None, 80)], 1, 2)
+        self.assertFalse(missing["hidden_pss_kib"]["pass"])
+        self.assertFalse(missing["edge_p95_ms"]["pass"])
 
     def test_summary_distinguishes_miss_and_upper_bound(self):
         res = summary([{"role": "gpui", "events": [
