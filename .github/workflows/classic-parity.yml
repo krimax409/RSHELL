@@ -1,0 +1,136 @@
+name: Classic GPUI / native paired lab
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/classic-parity.yml"
+      - "scripts/bench_classic_parity.py"
+      - "scripts/test_classic_parity.py"
+      - "scripts/ui_lab.py"
+      - "scripts/fixtures/**"
+      - "crates/start-menu/**"
+      - "crates/rshell-native-shm-spike/**"
+      - "crates/rshell-tray-core/**"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+  workflow_dispatch:
+    inputs:
+      gpui_sha:
+        description: Exact production GPUI control commit (40 hex)
+        required: true
+        default: ab01678548e328849db9110ec582e042ff2cca4e
+        type: string
+      native_sha:
+        description: Exact guarded native Classic commit (40 hex), or empty for reference-only
+        required: false
+        type: string
+      full:
+        description: More samples, first-symbol no-wait, and a second output lane
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GPUI_SHA: ${{ github.event.pull_request.base.sha || inputs.gpui_sha }}
+      REQUESTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+      NATIVE_SHA: ${{ inputs.native_sha }}
+      FULL: ${{ inputs.full }}
+      STRICT_VISUAL: "false"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Pin PR base, head and checkpoint mode
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$REQUESTED_HEAD"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            [[ "$GPUI_SHA" =~ ^[0-9a-f]{40}$ ]]
+            if git cat-file -e "HEAD:crates/rshell-native-shm-spike/classic_wayland.rs"; then
+              printf 'NATIVE_SHA=%s\nFULL=true\nSTRICT_VISUAL=true\n' "$REQUESTED_HEAD" >> "$GITHUB_ENV"
+            else
+              printf 'NATIVE_SHA=\nFULL=false\nSTRICT_VISUAL=false\n' >> "$GITHUB_ENV"
+            fi
+          fi
+      - name: Wayland, render and font dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends             pkg-config libfontconfig1-dev libfreetype-dev libwayland-dev             libxkbcommon-dev libxcb1-dev libegl1 libvulkan1 mesa-vulkan-drivers             vulkan-tools sway grim dbus-daemon fonts-dejavu-core
+          mkdir -p .classic-parity
+          fc-list | LC_ALL=C sort > .classic-parity/fonts.txt
+          sway --version > .classic-parity/sway.txt
+      - name: Build exact GPUI, optional native and a single set of shared helpers
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GPUI_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git fetch --no-tags --depth=1 origin "$GPUI_SHA"
+          git worktree add --detach "$RUNNER_TEMP/classic-gpui-src" "$GPUI_SHA"
+          test "$(git -C "$RUNNER_TEMP/classic-gpui-src" rev-parse HEAD)" = "$GPUI_SHA"
+          cargo build --locked --release --target-dir "$RUNNER_TEMP/classic-gpui"             --manifest-path "$RUNNER_TEMP/classic-gpui-src/Cargo.toml" -p start-menu --bin start-menu
+          cargo build --locked --release --target-dir "$RUNNER_TEMP/classic-helpers"             -p start-menu --example vpointer --example vkeyboard --example gridlines_tray
+          if [[ -n "$NATIVE_SHA" ]]; then
+            [[ "$NATIVE_SHA" =~ ^[0-9a-f]{40}$ ]]
+            if ! git cat-file -e "$NATIVE_SHA^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$NATIVE_SHA"
+            fi
+            git worktree add --detach "$RUNNER_TEMP/classic-native-src" "$NATIVE_SHA"
+            test "$(git -C "$RUNNER_TEMP/classic-native-src" rev-parse HEAD)" = "$NATIVE_SHA"
+            cargo build --locked --release --target-dir "$RUNNER_TEMP/classic-native"               --manifest-path "$RUNNER_TEMP/classic-native-src/crates/rshell-native-shm-spike/Cargo.toml"               --bin rshell-native-shm-spike
+            test -x "$RUNNER_TEMP/classic-native/release/rshell-native-shm-spike"
+            ! cmp -s "$RUNNER_TEMP/classic-gpui/release/start-menu"               "$RUNNER_TEMP/classic-native/release/rshell-native-shm-spike"
+          fi
+          printf 'gpui=%s\nnative=%s\nrunner=%s\n' "$GPUI_SHA" "$NATIVE_SHA" "$REQUESTED_HEAD"             > .classic-parity/sources.txt
+          python3 -B scripts/test_classic_parity.py
+      - name: Compare both arms and both scales on the same VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          python3 -B - <<'PY'
+          import json, os
+          from pathlib import Path
+          t = Path(os.environ["RUNNER_TEMP"])
+          cli = str(t / "classic-gpui/release/start-menu")
+          cfg = dict(gpui=dict(launch=[cli,"daemon"],toggle=[cli,"toggle"],quit=[cli,"quit"]))
+          if os.environ["NATIVE_SHA"]:
+              native = str(t / "classic-native/release/rshell-native-shm-spike")
+              cfg["native"] = dict(launch=[native,"--classic-lab"],toggle=[cli,"toggle"],quit=[cli,"quit"])
+          Path(".classic-parity/arms.json").write_text(json.dumps(cfg, indent=2))
+          PY
+          opts=(--config .classic-parity/arms.json
+                --pointer "$RUNNER_TEMP/classic-helpers/release/examples/vpointer"
+                --keyboard "$RUNNER_TEMP/classic-helpers/release/examples/vkeyboard"
+                --tray "$RUNNER_TEMP/classic-helpers/release/examples/gridlines_tray"
+                --sni-action)
+          blocks=2; repeats=1
+          if [[ "$FULL" == true ]]; then blocks=4; repeats=5; fi
+          if [[ -z "$NATIVE_SHA" ]]; then opts+=(--reference-only); blocks=1; fi
+          if [[ "$STRICT_VISUAL" == true ]]; then opts+=(--enforce-visual); fi
+          fail=0
+          for scale in 1.0 1.25; do
+            python3 -B scripts/bench_classic_parity.py "${opts[@]}" --scale "$scale"               --blocks "$blocks" --repeats "$repeats" --out ".classic-parity/scale-$scale" || fail=1
+          done
+          if [[ "$FULL" == true && -n "$NATIVE_SHA" ]]; then
+            python3 -B scripts/bench_classic_parity.py "${opts[@]}" --scale 1.0 --key-at-ms 33               --blocks 2 --repeats 4 --out .classic-parity/one-shot-input || fail=1
+            python3 -B scripts/bench_classic_parity.py "${opts[@]}" --scale 1.25 --outputs 2               --target-output 1 --blocks 2 --repeats 1 --out .classic-parity/two-outputs-secondary || fail=1
+          fi
+          exit "$fail"
+      - name: Publish raw screenshots, timing records and visual scores
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: classic-pair-evidence
+          path: .classic-parity/
+          include-hidden-files: true
+          retention-days: 30
