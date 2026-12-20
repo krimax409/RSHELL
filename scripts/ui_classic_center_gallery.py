@@ -22,7 +22,7 @@ def capture(args):
         lab.env.update(RSHELL_CLASSIC_LAB_CENTER="1",RSHELL_CLASSIC_LAB_TRACE="1")
         lab.env.pop("RSHELL_NATIVE_CENTER",None)
         lab.env.pop("PULSE_SERVER",None)
-        system,tasks = design_kernel_fixture(lab.directory)
+        system,tasks = design_kernel_fixture(lab.directory, tasks_proof=args.tasks_proof)
         lab.spawn("mpris-peer",args.mpris_peer.resolve())
         peer=lab.directory/"mpris-peer.log"
         lab.wait("authenticated private media fixture",lambda: "classic-center-mpris ready" in peer.read_text())
@@ -88,12 +88,25 @@ def capture(args):
         snapshot("01-system")
 
         mark=tab("System","Tasks")
-        receipt(r"^classic-center-sample tab=Tasks .*rows=6 pid=\d+$",mark)
+        first_task=receipt(r"^classic-center-sample tab=Tasks cpu=none .*rows=6 pid=\d+$",mark)
+        presented_frame("Tasks",mark+first_task.end())
+        if args.tasks_proof:
+            snapshot("02-tasks-before-cpu")
         mark=len(view())
         tasks(1)
-        sample=receipt(r"^classic-center-sample tab=Tasks .*rows=6 pid=\d+$",mark)
+        if args.tasks_proof:
+            # Since the same window and process IDs are shown, only the running
+            # counter data changes. Per-task percentages normalize to one core.
+            system(43, 8199600, ticks=1600)
+        elif not args.fast:
+            system(43, 8199600, ticks=1600)
+        ready = r"cpu=43 .*rows=6 pid=4255$" if args.tasks_proof or not args.fast else r".*rows=6 pid=\d+$"
+        sample=receipt(rf"^classic-center-sample tab=Tasks {ready}",mark)
         presented_frame("Tasks",mark+sample.end())
         snapshot("02-tasks")
+        if args.tasks_proof:
+            assert (lab.directory/"02-tasks.png").read_bytes() != (lab.directory/"02-tasks-before-cpu.png").read_bytes()
+            return
 
         mark=tab("Tasks","Audio")
         presented_hit("Audio",r"audio-playback-\d+-volume-29",mark)
@@ -120,6 +133,8 @@ def main():
         parser.add_argument("--"+name,type=Path,required=True)
     parser.add_argument("--scale", type=float, choices=(1.,1.25), default=1.)
     parser.add_argument("--fast", action="store_true", help="six real graph samples for the visual capture")
+    parser.add_argument("--tasks-proof", action="store_true",
+                        help="also drive aggregate CPU delta and show a long Cyrillic name, then stop after Tasks")
     args=parser.parse_args()
     bench.hosted_only()
     args.out.mkdir(parents=True,exist_ok=True)

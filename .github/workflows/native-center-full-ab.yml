@@ -1,0 +1,172 @@
+name: Native full Center and bar latency / long idle A/B
+on:
+  push:
+    branches:
+      - ci-lab/center-pult-ab-v1
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 38
+    env:
+      BASELINE: 94e62feada03d270a510aa464c896999b9aab48d
+      PAIRS: "6"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 94e62feada03d270a510aa464c896999b9aab48d
+          path: .center-old-src
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          [[ "$BASELINE" =~ ^[0-9a-f]{40}$ && "$BASELINE" != "$GITHUB_SHA" ]]
+          [[ "$PAIRS" =~ ^([2-9]|1[0-9]|20)$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C .center-old-src rev-parse HEAD)" = "$BASELINE"
+          test "$(git -C .center-old-src rev-parse HEAD:crates)" = 835ed470f4025c68226c1239d9fac42bc7b2b40a
+          test "$(git rev-parse HEAD:crates)" = d55fa79c8cd8606be0290c59c843e394177abe11
+          cmp .center-old-src/flake.lock flake.lock
+          cmp .center-old-src/rust-toolchain.toml rust-toolchain.toml
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev pkg-config dbus-daemon fonts-dejavu-core
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build exact native aliases and standalone clients
+        run: |
+          set -euo pipefail
+          mkdir -p .center-redesign/png
+          printf 'baseline=%s\ncandidate=%s\n' "$BASELINE" "$GITHUB_SHA" > .center-redesign/png/source.txt
+          target="$RUNNER_TEMP/center-redesign-helpers"
+          (
+            cargo build --jobs 2 --locked --release --example vpointer --example vkeyboard \
+              --manifest-path scripts/fixtures/classic-rust/Cargo.toml --target-dir "$target"
+            cargo build --jobs 2 --locked --release --example classic-center-mpris-peer \
+              -p rshell-tray-core --target-dir "$target"
+          ) &
+          helpers=$!
+          nix build --max-jobs 2 --cores 2 --no-write-lock-file .#default \
+            --out-link "$RUNNER_TEMP/center-candidate" &
+          candidate=$!
+          nix build --max-jobs 2 --cores 2 --no-write-lock-file "path:$GITHUB_WORKSPACE/.center-old-src#default" \
+            --out-link "$RUNNER_TEMP/center-baseline" &
+          baseline=$!
+          ok=0
+          for p in "$helpers" "$candidate" "$baseline"; do wait "$p" || ok=1; done
+          test "$ok" = 0
+          for arm in baseline candidate; do
+            cli="$RUNNER_TEMP/center-$arm/bin/start-menu"
+            test -x "$cli"
+            if timeout 4 "$cli" daemon --classic-lab; then exit 1; else test "$?" -ne 124; fi
+            sha256sum "$(readlink -f "$cli")"
+          done > .center-redesign/png/aliases.sha256
+          read -r expected_base _ < .center-redesign/png/aliases.sha256
+          expected_candidate="$(awk 'NR == 2 { print $1 }' .center-redesign/png/aliases.sha256)"
+          test "$expected_base" = 5b37141ec8ac15b7e99abdc04c051e9cddda61ed524e84e521c4d9986f8ff9c6
+          test "$expected_candidate" = 90e043ce5175359a2566516fe5a0416838e17459e1cb05ffe344609c78dcef73
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          cat >"$RUNNER_TEMP/center-redesign-run" <<'DRIVER'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          arm="$1"; shift
+          h="$RUNNER_TEMP/center-redesign-helpers/release/examples"
+          exec python3 -B scripts/ui_classic_center_redesign.py --cli "$RUNNER_TEMP/center-$arm/bin/start-menu" \
+            --pointer "$h/vpointer" --keyboard "$h/vkeyboard" --mpris-peer "$h/classic-center-mpris-peer" "$@"
+          DRIVER
+          printf 'CENTER_SWAY=github:NixOS/nixpkgs/%s\n' "$rev" >> "$GITHUB_ENV"
+      - name: Alternate every arm on the same VM; sample each 12-second closed period
+        run: |
+          set -euo pipefail
+          root=.center-redesign/proof
+          mkdir -p "$root"
+          cp .center-redesign/png/{source.txt,aliases.sha256} "$root/"
+          lscpu > "$root/lscpu.txt"
+          nix shell --max-jobs 0 "$CENTER_SWAY#sway" --command sway --version > "$root/compositor.txt"
+          (
+            cd "$root"
+            uname -a > uname.txt
+          )
+          run() {
+            nix shell --max-jobs 0 "$CENTER_SWAY#sway" "$CENTER_SWAY#grim" "$CENTER_SWAY#wayland-utils" --command \
+              bash "$RUNNER_TEMP/center-redesign-run" "$@"
+          }
+          for scale in 1 1.25; do
+            for ((pair=0; pair<PAIRS; pair++)); do
+              order=(baseline candidate)
+              ((pair % 2 == 0)) || order=(candidate baseline)
+              for arm in "${order[@]}"; do
+                run "$arm" --metrics --long-metrics --scale "$scale" --out "$root/paired/$scale/$pair/$arm"
+              done
+            done
+          done
+          python3 - "$root" <<'PY'
+          import json, math, os, statistics, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          data = {}
+          gates = []
+          def tail(v):
+              elapsed = sorted(v)
+              return {"n": len(elapsed), "p50_ms": statistics.median(elapsed),
+                      "p95_nearest_rank_ms": elapsed[math.ceil(.95*len(elapsed))-1]}
+          for scale in ("1","1.25"):
+              data[scale] = {}
+              for arm in ("baseline","candidate"):
+                  rows = [json.loads(p.read_text())["measured"]
+                          for p in (root/"paired"/scale).glob(f"*/{arm}/capture.json")]
+                  assert len(rows) == int(os.environ["PAIRS"])
+                  data[scale][arm] = {
+                      "center_first_interactive":tail(x["request_to_present_ms"] for x in rows),
+                      "bar_actual_wayland_enter":tail(x["edge"]["actual_enter_to_present_ms"] for x in rows),
+                      "before_open_pss_median_kib": statistics.median(x["closed_before"]["pss_kib"] for x in rows),
+                      "warm_closed_pss_median_kib": statistics.median(x["closed_after"]["pss_kib"] for x in rows),
+                      "warm_closed_rss_median_kib": statistics.median(x["closed_after"]["rss_kib"] for x in rows),
+                      "after_visiting_all_pss_median_kib": statistics.median(
+                          x["open_after_visiting_all"]["pss_kib"] for x in rows),
+                      "closed_cpu_mean_percent_one_core": 100 * statistics.mean(
+                          x["closed_settled"]["cpu_tree_cores"] for x in rows),
+                      "min_closed_window_seconds": min(x["closed_settled"]["elapsed_ms"] for x in rows) / 1000,
+                      "no_center_requests_samples_or_frames_while_closed":True,
+                  }
+              a, b = [data[scale][arm] for arm in ("baseline","candidate")]
+              for phase in ("center_first_interactive","bar_actual_wayland_enter"):
+                  if b[phase]["p95_nearest_rank_ms"] > a[phase]["p95_nearest_rank_ms"] + 16.7:
+                      gates.append(f"{scale} {phase} lost over one 60Hz frame")
+              if b["bar_actual_wayland_enter"]["p95_nearest_rank_ms"] >= 100:
+                  gates.append(f"{scale} bar exceeds 100 ms p95")
+          (root/"summary.json").write_text(json.dumps({"scales":data,"regressions":gates},indent=2))
+          if gates:
+              raise SystemExit("; ".join(gates))
+          PY
+      - name: Publish raw AB/BA metrics and trace receipts
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-center-full-long-idle-ab
+          path: .center-redesign/proof/
+          include-hidden-files: true
+          retention-days: 30
+
+      - name: Confirm a measured Tasks CPU column from advancing system and process counters
+        run: |
+          set -euo pipefail
+          h="$RUNNER_TEMP/center-redesign-helpers/release/examples"
+          for scale in 1.0 1.25; do
+            nix shell --max-jobs 0 "$CENTER_SWAY#sway" "$CENTER_SWAY#grim" "$CENTER_SWAY#wayland-utils" --command \
+              python3 -B scripts/ui_classic_center_gallery.py --fast --scale "$scale" --tasks-proof \
+                --cli "$RUNNER_TEMP/center-candidate/bin/start-menu" --pointer "$h/vpointer" \
+                --keyboard "$h/vkeyboard" --mpris-peer "$h/classic-center-mpris-peer" \
+                --out ".center-redesign/tasks/scale-$scale"
+          done
+      - name: Publish real Tasks frames with measured CPU and long Cyrillic names
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-center-tasks-measured-fixture
+          path: .center-redesign/tasks/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30

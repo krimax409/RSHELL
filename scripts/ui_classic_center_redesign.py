@@ -35,7 +35,7 @@ def writer(root):
     return put
 
 
-def kernel_fixture(root):
+def kernel_fixture(root, *, tasks_proof=False):
     put = writer(root)
     put("center-proc/cpuinfo", "processor : 0\nmodel name : RSHELL demo CPU (fixture)\n")
     put("center-hwmon/hwmon0/name", "fixture-cpu\n")
@@ -58,16 +58,19 @@ def kernel_fixture(root):
     }.items():
         put("center-drm/" + rel, value + "\n")
     busy = idle = 100
-    def system(value, memory):
+    def system(value, memory, *, ticks=100):
         nonlocal busy, idle
-        busy += value
-        idle += 100-value
+        used = ticks * value // 100
+        busy += used
+        idle += ticks - used
         processors = "".join(f"cpu{i} {busy+i*3} 0 0 {idle+i*4}\n" for i in range(8))
         put("center-proc/stat", f"cpu {busy} 0 0 {idle}\n"+processors)
         put("center-proc/meminfo", f"MemTotal: 16384000 kB\nMemAvailable: {memory} kB\n")
 
     def tasks(followup):
         for pid,label,rss,work in PROCESSES:
+            if tasks_proof and pid == 4246:
+                label = "Длинное имя процесса: редактор научных документов и графиков"
             fields = ["0"]*22
             fields[0],fields[11],fields[19],fields[21] = "S",str(50+work*followup),str(pid+101),str(rss//4)
             put(f"center-proc/{pid}/stat", f"{pid} ({label}) {' '.join(fields)}\n")
@@ -118,7 +121,15 @@ def capture(args):
 
         receipt(r"^classic-bar output=HEADLESS-1 visible=false ")
         before = mem()
+        edge_mark = len(view())
+        edge_request_ns = time.monotonic_ns()
         move(W//2,H-1)
+        edge = None
+        if args.long_metrics:
+            edge = receipt(r"^classic-edge-presentation clock=monotonic enter_ns=(\d+) present_ns=(\d+) ", edge_mark)
+            enter_ns, edge_present_ns = map(int, edge.groups())
+            if not edge_request_ns <= enter_ns <= edge_present_ns:
+                raise RuntimeError("unmatched real edge-entry and presentation timestamps")
         hit=receipt(rf"^classic-center-button panel x={COORD} y={COORD} w={COORD} h={COORD}$")
         x,y,w,h=map(float,hit.groups())
         requested = click(x+w/2,H-40+y+h/2)
@@ -165,6 +176,10 @@ def capture(args):
                   "request_to_present_ms": (min(stamps)-requested)/1e6,
                   "geometry": [x,y,w,h], "scale": args.scale}
 
+        if edge:
+            result["edge"] = dict(enter_ns=enter_ns,present_ns=edge_present_ns,
+                                  actual_enter_to_present_ms=(edge_present_ns-enter_ns)/1e6)
+
         def close_and_sample():
             offset = len(view())
             bench_input.key(lab, keys=["Escape"])
@@ -174,7 +189,8 @@ def capture(args):
             first = mem()
             if args.actions or args.metrics:
                 quiet_mark = len(view())
-                time.sleep(2.2 if args.actions else 1.1)
+                seconds = 12.0 if args.long_metrics else 2.2 if args.actions else 1.1
+                time.sleep(seconds)
                 last = mem()
                 if re.search(r"^classic-center-(?:request|sample|frame|gpu) ", view()[quiet_mark:], re.M):
                     raise RuntimeError("Center produced work after settling closed")
@@ -186,6 +202,11 @@ def capture(args):
             return result
 
         if args.metrics:
+            if args.long_metrics:
+                for old,new in (("System","Tasks"),("Tasks","Media"),("Media","Audio"),("Audio","Power")):
+                    mark = tab(old,new)
+                    assert presented_frame(new, mark)
+                result["open_after_visiting_all"] = mem()
             return close_and_sample()
 
         if args.quick:
@@ -294,7 +315,11 @@ def main():
     parser.add_argument("--quick", action="store_true")
     parser.add_argument("--actions", action="store_true")
     parser.add_argument("--metrics", action="store_true")
+    parser.add_argument("--long-metrics", action="store_true",
+                        help="also match the actual Wayland edge, visit every page and sample a 12s closed window")
     args=parser.parse_args()
+    if args.long_metrics and not args.metrics:
+        parser.error("--long-metrics requires --metrics")
     bench.hosted_only()
     args.out.mkdir(parents=True,exist_ok=True)
     result=capture(args)
