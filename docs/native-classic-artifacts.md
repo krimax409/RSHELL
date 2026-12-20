@@ -38,6 +38,23 @@ A/B — сценарии и фактические окна простоя.
 фактические метки показа Wayland от декодера не зависят.
 [Парная проверка PNG][observer] · [Компактные квитанции](../benchmarks/native-classic-ci-observer-receipts.json).
 
+Полный [повтор на ускоренном стенде][fast-ab] реализовал те же два ELF,
+сохранил все окна, порядок пар и проверки. Время по границам шагов лога:
+
+| Этап | Раньше | После |
+|---|---:|---:|
+| Весь job | 38:20 | 33:11 |
+| Сборка обоих пакетов и клиентов | 6:42 | 5:34 |
+| Фактический парный UI | 23:25 | 20:40 |
+| Отдельная строгая проверка RGB/START | 0:22 | 0:12 |
+| Активное и статическое превью | 5:41 | 4:42 |
+
+Обе записи с одним типом runner, AMD EPYC 9V74, 4 vCPU, но с **разных
+GitHub Actions VM**. Это наблюдаемая разница состава стенда, не строгая
+оценка того, какая часть времени сэкономлена каждым изменением. Отдельные
+контрольные A/B планировщика и PNG выше измеряют причинные изменения на
+одной VM. В новом полном job группа Nix-реализаций заняла 313,79 с.
+
 Точные SHA-256 файлов из пакетов:
 
 ```text
@@ -55,11 +72,36 @@ native → GPUI → native][rollback] на одном приватном Wayland
 корневые файлы уведомлений о лицензии; сами технические прогоны не меняли
 лицензию проекта и ничего не публиковали в AUR или в GitHub Releases.
 
+### Техническая инвентаризация лицензий
+
+Для точного Linux-пакета сохранены [декларации Cargo](native-classic-cargo-license-inventory.json)
+с версиями, выражениями лицензий и контрольными суммами из lock-файла.
+Cargo разрешил 162 пакета для x86_64-unknown-linux-gnu, включая два пакета
+RSHELL. У всех 160 внешних crate есть поле license; у отдельного
+rshell-native-shm-spike его пока нет. Корневой Cargo workspace декларирует
+Apache-2.0, но у проверенной ревизии нет корневых LICENSE/NOTICE.
+Лицензионное уведомление встроенных шрифтов Geist проверено отдельно
+в упаковочных артефактах.
+
+Повторить источник инвентаризации, после подготовки Cargo-кэша:
+
+~~~sh
+cargo metadata --offline --locked --format-version 1 \
+  --filter-platform x86_64-unknown-linux-gnu \
+  --manifest-path crates/rshell-native-shm-spike/Cargo.toml
+~~~
+
+Это граф заявленных зависимостей, а не перечень реально слинкованных
+байтов, полный реестр сторонних уведомлений или разрешение публиковать.
+Один crate может присутствовать в нормальном и сборочном путях;
+системные/Nix-библиотеки учитываются отдельно.
+
 [nix]: https://github.com/krimax409/RSHELL/actions/runs/50563489416/artifacts/17341104571
 [arch]: https://github.com/krimax409/RSHELL/actions/runs/50568446409/artifacts/17341728757
 [deb]: https://github.com/krimax409/RSHELL/actions/runs/50568446388/artifacts/17341973914
 [ubuntu]: https://github.com/krimax409/RSHELL/actions/runs/50569197304/artifacts/17342193510
 [schedule]: https://github.com/krimax409/RSHELL/actions/runs/50568068684/artifacts/17343200798
 [integration]: https://github.com/krimax409/RSHELL/actions/runs/50570533317/artifacts/17342544593
+[fast-ab]: https://github.com/krimax409/RSHELL/actions/runs/50571616515/artifacts/17344721813
 [observer]: https://github.com/krimax409/RSHELL/actions/runs/50571264151/artifacts/17343222482
 [rollback]: https://github.com/krimax409/RSHELL/actions/runs/50569876279/artifacts/17342814310

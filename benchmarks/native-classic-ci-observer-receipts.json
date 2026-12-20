@@ -707,5 +707,231 @@
         }
       ]
     }
+  },
+  "full_ci": {
+    "run_id": 50571616515,
+    "artifact_id": 17344721813,
+    "artifact_sha256": "0193fbb2dfe827a04c4488fb9eb8acdb813651833a79aac3a0ac31e1188e3089",
+    "control_run_id": 50563489416,
+    "source": "6fdb38bccf12bf10d2d16e213da3fa91748b3f23",
+    "source_tree": "51772bb770c94fd21659d8c29e203367dbe0503e",
+    "app_tree": "95b0bf4ed07ef54398871796d154f75c35795397",
+    "identical_previously_attested_packages": {
+      "native_control:launch": "856bf63db83bbc72edc562f8a2382c4c3076f9ec4e2c332d564807e5ab66a0e7",
+      "native_candidate:launch": "b87afc0515c2352989ca8adaf930ab22f59d418a2e9adde05d689bbe85776be8"
+    },
+    "measurement": {
+      "cpu": "AMD EPYC 9V74 80-Core Processor",
+      "vcpus": 4,
+      "compositor": "Sway 1.12 / Pixman",
+      "catalog_entries": 243,
+      "scope": "same VM within each packaged ABBA; no GPU/VRAM claim"
+    },
+    "job_time_comparison": {
+      "scope": "observed durations between command-group timestamps on different hosted VMs of the same model; not a controlled whole-job A/B",
+      "old_seconds": 2299.93,
+      "new_seconds": 1990.659,
+      "old_stages_seconds": {
+        "build": 402.156,
+        "paired": 1404.605,
+        "rgb": 22.148,
+        "active-preview": 340.989,
+        "features": 64.437,
+        "locked": 45.003
+      },
+      "new_stages_seconds": {
+        "build": 334.345,
+        "paired": 1239.632,
+        "rgb": 11.727,
+        "active-preview": 281.739,
+        "features": 53.949,
+        "locked": 48.154
+      },
+      "new_dag_realize_seconds": 313.79
+    },
+    "gates": {
+      "scale-1.0": {
+        "gate": {
+          "paired": true,
+          "true_edge_p95_at_most_one_frame_slower": true,
+          "zero_hidden_commits": true,
+          "quiet_search": true,
+          "full_visible_idle_windows": true,
+          "unchanged_hidden_home_search_pixels": true
+        },
+        "old_edge_p95_ms": 18.476953,
+        "new_edge_p95_ms": 18.390949,
+        "pass": true
+      },
+      "scale-1.25": {
+        "gate": {
+          "paired": true,
+          "true_edge_p95_at_most_one_frame_slower": true,
+          "zero_hidden_commits": true,
+          "quiet_search": true,
+          "full_visible_idle_windows": true,
+          "unchanged_hidden_home_search_pixels": true
+        },
+        "old_edge_p95_ms": 19.725319,
+        "new_edge_p95_ms": 19.720266,
+        "pass": true
+      },
+      "secondary-125": {
+        "gate": {
+          "paired": true,
+          "true_edge_p95_at_most_one_frame_slower": true,
+          "zero_hidden_commits": true,
+          "quiet_search": true,
+          "full_visible_idle_windows": true,
+          "unchanged_hidden_home_search_pixels": true
+        },
+        "old_edge_p95_ms": 19.724578,
+        "new_edge_p95_ms": 19.749426,
+        "pass": true
+      }
+    },
+    "observed": {
+      "scale-1.0": {
+        "native_control": {
+          "inputs": {
+            "START": 20,
+            "F10": 20,
+            "toggle": 20
+          },
+          "edge_ms": {
+            "n": 20,
+            "p50": 18.3550695,
+            "p95": 18.476953
+          },
+          "warm_hidden_pss_kib": 8520.5,
+          "warm_hidden_rss_kib": 10376.0,
+          "warm_hidden_one_core_pct": 0.0007299267464054757,
+          "visible_pss_kib": 8247.0,
+          "visible_rss_kib": 10078.0,
+          "hidden_commits": 0
+        },
+        "native_candidate": {
+          "inputs": {
+            "START": 20,
+            "F10": 20,
+            "toggle": 20
+          },
+          "edge_ms": {
+            "n": 20,
+            "p50": 18.370343,
+            "p95": 18.390949
+          },
+          "warm_hidden_pss_kib": 7677.5,
+          "warm_hidden_rss_kib": 9546.0,
+          "warm_hidden_one_core_pct": 0.0007099284919398402,
+          "visible_pss_kib": 7375.0,
+          "visible_rss_kib": 9232.0,
+          "hidden_commits": 0
+        }
+      },
+      "scale-1.25": {
+        "native_control": {
+          "inputs": {
+            "START": 20,
+            "F10": 20,
+            "toggle": 20
+          },
+          "edge_ms": {
+            "n": 20,
+            "p50": 19.6646165,
+            "p95": 19.725319
+          },
+          "warm_hidden_pss_kib": 8638.0,
+          "warm_hidden_rss_kib": 10484.0,
+          "warm_hidden_one_core_pct": 0.0007549227137929314,
+          "visible_pss_kib": 8420.5,
+          "visible_rss_kib": 10252.0,
+          "hidden_commits": 0
+        },
+        "native_candidate": {
+          "inputs": {
+            "START": 20,
+            "F10": 20,
+            "toggle": 20
+          },
+          "edge_ms": {
+            "n": 20,
+            "p50": 19.6902805,
+            "p95": 19.720266
+          },
+          "warm_hidden_pss_kib": 7682.5,
+          "warm_hidden_rss_kib": 9542.0,
+          "warm_hidden_one_core_pct": 0.0006349364483641603,
+          "visible_pss_kib": 7368.0,
+          "visible_rss_kib": 9232.0,
+          "hidden_commits": 0
+        }
+      },
+      "secondary-125": {
+        "native_control": {
+          "inputs": {
+            "START": 4,
+            "F10": 4,
+            "toggle": 4
+          },
+          "edge_ms": {
+            "n": 4,
+            "p50": 19.6713315,
+            "p95": 19.724578
+          },
+          "warm_hidden_pss_kib": 8693.5,
+          "warm_hidden_rss_kib": 10526.0,
+          "warm_hidden_one_core_pct": 0.0008549145918889912,
+          "visible_pss_kib": 8514.5,
+          "visible_rss_kib": 10326.0,
+          "hidden_commits": 0
+        },
+        "native_candidate": {
+          "inputs": {
+            "START": 4,
+            "F10": 4,
+            "toggle": 4
+          },
+          "edge_ms": {
+            "n": 4,
+            "p50": 19.698278,
+            "p95": 19.749426
+          },
+          "warm_hidden_pss_kib": 7738.5,
+          "warm_hidden_rss_kib": 9582.0,
+          "warm_hidden_one_core_pct": 0.0007099272335582842,
+          "visible_pss_kib": 7565.5,
+          "visible_rss_kib": 9394.0,
+          "hidden_commits": 0
+        }
+      }
+    },
+    "preview": {
+      "1.0": {
+        "pass": true,
+        "static_rules_pass": true,
+        "reasons": [],
+        "paired_delta_candidate_minus_baseline_one_core_percent_points": -8.020723828632047
+      },
+      "1.25": {
+        "pass": true,
+        "static_rules_pass": true,
+        "reasons": [],
+        "paired_delta_candidate_minus_baseline_one_core_percent_points": -8.46132710318194
+      }
+    },
+    "input_total": 264,
+    "same_minute_strict_rgb": {
+      "1.0": {
+        "exact_rgb": true,
+        "measured_minute": "2026-12-20T03:07:00+00:00",
+        "same_minute_pairs": 3
+      },
+      "1.25": {
+        "exact_rgb": true,
+        "measured_minute": "2026-12-20T03:07:00+00:00",
+        "same_minute_pairs": 3
+      }
+    }
   }
 }
