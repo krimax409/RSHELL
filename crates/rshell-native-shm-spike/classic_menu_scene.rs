@@ -39,6 +39,90 @@ pub(crate) enum MenuHit {
     FolderTitle,
     SearchField,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ContextAction {
+    Open,
+    Pin,
+}
+
+pub(crate) struct MenuContext {
+    pub app_id: String,
+    rect: Rect,
+    pub selected: Option<ContextAction>,
+}
+
+impl MenuContext {
+    pub fn new(app_id: String, x: f64, y: f64, keyboard: bool) -> Self {
+        const WIDTH: f32 = 268.;
+        const HEIGHT: f32 = 100.;
+        // The menu keeps focus on its existing input surface. Clamp the flyout
+        // inside its raster even when the last visible tile is near a corner.
+        let x = (x as f32).clamp(1., PANEL.w - WIDTH - 1.);
+        let y = (y as f32).clamp(1., PANEL.h - HEIGHT - 1.);
+        Self {
+            app_id,
+            rect: Rect::new(x, y, WIDTH, HEIGHT),
+            selected: keyboard.then_some(ContextAction::Open),
+        }
+    }
+
+    fn row(&self, action: ContextAction) -> Rect {
+        let i = usize::from(action == ContextAction::Pin);
+        Rect::new(self.rect.x + 5., self.rect.y + 29. + 34. * i as f32, self.rect.w - 10., 32.)
+    }
+
+    pub fn at(&self, x: f64, y: f64) -> Option<(ContextAction, Rect)> {
+        [ContextAction::Open, ContextAction::Pin].into_iter().find_map(|action| {
+            let r = self.row(action);
+            r.contains(x, y).then_some((action, r))
+        })
+    }
+
+    pub fn step(&mut self, up: bool) {
+        self.selected = Some(match self.selected {
+            Some(ContextAction::Open) => ContextAction::Pin,
+            Some(ContextAction::Pin) => ContextAction::Open,
+            None if up => ContextAction::Pin,
+            None => ContextAction::Open,
+        });
+    }
+}
+
+pub(crate) fn paint_context(
+    p: &mut Painter, c: &mut Canvas, cat: &Catalog, context: &MenuContext, visual: Visual,
+) {
+    let Some(app) = cat.entries().iter().find(|app| app.id == context.app_id) else { return };
+    let r = context.rect;
+    c.fill(r, [15, 15, 15, 245]);
+    c.frame(r, 1., STRONG);
+    sheet_header(p, c, Rect::new(r.x + 1., r.y + 1., r.w - 2., 28.), bounded(&app.name), "APP");
+    let pinned = cat.pins().iter().any(|pin| match pin {
+        Pin::App(id) => id == &app.id,
+        Pin::Folder { apps, .. } => apps.contains(&app.id),
+    });
+    let (pin_icon, pin_text) = if pinned {
+        ("icons/unpin.svg", "Открепить от начального экрана")
+    } else {
+        ("icons/pin.svg", "Закрепить на начальном экране")
+    };
+    for (action, n, glyph, name) in [
+        (ContextAction::Open, "01", "icons/open.svg", "Открыть"),
+        (ContextAction::Pin, "02", pin_icon, pin_text),
+    ] {
+        let r = context.row(action);
+        let selected = context.selected == Some(action);
+        c.fill(r, visual.background(r, selected));
+        c.frame(r, 1., if selected { ACCENT } else { faded(ACCENT, visual.level(r)) });
+        label(p, c, Rect::new(r.x + 8., r.y, 16., r.h), Align::Left, n,
+            8., Weight::Regular, INK3, 0.);
+        p.glyph(c, Rect::new(r.x + 33., r.mid_y() - 6.5, 13., 13.), glyph, INK2);
+        let text = short(p, c, name, r.w - 63., 11.);
+        label(p, c, Rect::new(r.x + 55., r.y, r.w - 63., r.h), Align::Left,
+            &text, 11., Weight::Regular, INK, 0.);
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct MenuStyle<'a> {
     pub user: &'a str,
@@ -1234,6 +1318,24 @@ mod tests {
             caret: false,
             visual: Visual::default(),
         }
+    }
+
+    #[test]
+    fn context_flyout_has_two_distinct_rows_even_at_bottom_right() {
+        let mut ctx = MenuContext::new("stable-id".into(), 639., 719., false);
+        assert!(ctx.rect.right() < PANEL.right());
+        assert!(ctx.rect.bottom() < PANEL.bottom());
+        assert!(ctx.at(f64::from(ctx.rect.x + 10.), f64::from(ctx.rect.y + 12.)).is_none());
+        let open = ctx.row(ContextAction::Open);
+        let pin = ctx.row(ContextAction::Pin);
+        assert_eq!(ctx.at(f64::from(open.mid_x()), f64::from(open.mid_y())), Some((ContextAction::Open, open)));
+        assert_eq!(ctx.at(f64::from(pin.mid_x()), f64::from(pin.mid_y())), Some((ContextAction::Pin, pin)));
+        assert!(ctx.at(2., 2.).is_none());
+        ctx.step(true);
+        assert_eq!(ctx.selected, Some(ContextAction::Pin));
+        ctx.step(false);
+        assert_eq!(ctx.selected, Some(ContextAction::Open));
+        assert_eq!(MenuContext::new("stable-id".into(), 0., 0., true).selected, Some(ContextAction::Open));
     }
 
     #[test]

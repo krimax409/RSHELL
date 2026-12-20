@@ -12,7 +12,7 @@ use crate::{
     },
     classic_icons::{self, Icon},
     classic_menu_model::{self, Action, ClassicMenu, Key},
-    classic_menu_scene::{self, MenuHit, MenuStyle, ScrollState},
+    classic_menu_scene::{self, ContextAction, MenuContext, MenuHit, MenuStyle, ScrollState},
     classic_motion::{Motion, MotionSample, Visual},
     classic_painter::{IconRequest, Painter},
     classic_popup_model::{self, PopupAction, PopupModel},
@@ -430,6 +430,7 @@ struct Menu {
     ime_cursor_rect: Option<(i32, i32, i32, i32)>,
     dirty: bool,
     power: Option<PowerView>,
+    context: Option<Box<MenuContext>>,
     animation: Animation,
     raster: Raster,
     overlay: Option<MenuOverlay>,
@@ -1481,6 +1482,7 @@ impl Classic {
             ime_cursor_rect: None,
             dirty: true,
             power: None,
+            context: None,
             animation: Animation::default(),
             raster: Raster::default(),
             overlay: None,
@@ -1528,6 +1530,9 @@ impl Classic {
                     .as_ref()
                     .filter(|m| m.generation == g && m.power.is_none())?;
                 let (x, y) = m.placement?.local(x, y);
+                if let Some(context) = &m.context {
+                    return context.at(x, y).map(|(_, rect)| rect);
+                }
                 m.hits
                     .iter()
                     .rev()
@@ -1599,7 +1604,7 @@ impl Classic {
     fn pin_drag_press(&mut self, id: SurfaceId, x: f64, y: f64) {
         use classic_menu_model::View;
         let Some(m) = self.menu.as_mut().filter(|m| {
-            id == SurfaceId::Menu(m.generation) && m.power.is_none() && m.state.view() == View::Home
+            id == SurfaceId::Menu(m.generation) && m.power.is_none() && m.context.is_none() && m.state.view() == View::Home
         }) else {
             return;
         };
@@ -1801,6 +1806,35 @@ impl Classic {
         }
     }
 
+    fn open_menu_context(&mut self, index: usize, x: f64, y: f64, keyboard: bool) {
+        let Some(m) = self.menu.as_mut() else { return };
+        let Some(app) = self.catalog.entries().get(index) else { return };
+        m.context = Some(Box::new(MenuContext::new(app.id.clone(), x, y, keyboard)));
+        m.dirty = true;
+        if self.lab {
+            println!("classic-menu-context-open app={}", app.id);
+        }
+    }
+
+    fn menu_context_action(&mut self, action: Option<ContextAction>) {
+        let Some(m) = self.menu.as_mut() else { return };
+        let Some(context) = m.context.take() else { return };
+        m.dirty = true;
+        let Some(action) = action else { return };
+        let Some(index) = self.catalog.entries().iter().position(|app| app.id == context.app_id) else { return };
+        match action {
+            ContextAction::Open => self.action(Action::Launch(index)),
+            ContextAction::Pin => {
+                if self.catalog.toggle_classic_pin(index) {
+                    m.state.refresh_pins(&self.catalog);
+                    if self.lab {
+                        println!("classic-menu-context-pin app={}", context.app_id);
+                    }
+                }
+            }
+        }
+    }
+
     fn input_key(&mut self, key: Key) {
         if let Some(m) = &self.menu
             && m.focused
@@ -1826,6 +1860,44 @@ impl Classic {
                     None
                 };
                 m.dirty = true;
+            }
+            return;
+        }
+        if let Some(context) = m.context.as_mut() {
+            match key {
+                Key::Escape | Key::Context => self.menu_context_action(None),
+                Key::Enter => {
+                    let action = context.selected;
+                    if action.is_some() {
+                        self.menu_context_action(action);
+                    }
+                }
+                Key::Text(ref text) if text == " " => {
+                    let action = context.selected;
+                    if action.is_some() {
+                        self.menu_context_action(action);
+                    }
+                }
+                Key::Up | Key::Down | Key::Tab => {
+                    context.step(matches!(key, Key::Up));
+                    m.dirty = true;
+                }
+                Key::Home | Key::End => {
+                    context.selected = Some(if key == Key::Home { ContextAction::Open } else { ContextAction::Pin });
+                    m.dirty = true;
+                }
+                _ => {}
+            }
+            return;
+        }
+        if matches!(key, Key::Context) && m.folder_edit.is_none() {
+            if let Some(classic_menu_model::Item::App(index)) = m.state.selection() {
+                let (x, y) = m.hits.iter().rev().find_map(|(r, hit)| {
+                    matches!(hit, MenuHit::Item(classic_menu_model::Item::App(i))
+                        | MenuHit::PinTile(classic_menu_model::Item::App(i)) if *i == index)
+                        .then_some((f64::from(r.mid_x()), f64::from(r.mid_y())))
+                }).unwrap_or((320., 360.));
+                self.open_menu_context(index, x, y, true);
             }
             return;
         }
@@ -1974,6 +2046,12 @@ impl Classic {
                     return;
                 };
                 let (lx, ly) = place.local(x, y);
+                if let Some(context) = &m.context {
+                    let action = context.at(lx, ly).map(|(action, _)| action);
+                    // The first click outside dismisses only the flyout.
+                    self.menu_context_action(action);
+                    return;
+                }
                 if !Rect::new(0., 0., 640., 720.).contains(lx, ly) {
                     self.close_menu();
                     return;
@@ -2770,6 +2848,24 @@ impl Classic {
     fn secondary_click(&mut self, at: SurfaceId, x: f64, y: f64, qh: &QueueHandle<Self>) {
         if let SurfaceId::Popup(id) = at {
             self.popup_click(id, x, y, true, qh);
+            return;
+        }
+
+        if let SurfaceId::Menu(g) = at {
+            let Some(m) = self.menu.as_ref().filter(|m| m.generation == g && m.power.is_none() && m.folder_edit.is_none()) else { return };
+            let Some(position) = m.placement else { return };
+            let (x, y) = position.local(x, y);
+            if m.context.as_ref().is_some_and(|context| context.at(x, y).is_some()) {
+                return;
+            }
+            let item = m.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, hit)| hit);
+            if let Some(MenuHit::Item(classic_menu_model::Item::App(index))
+                | MenuHit::PinTile(classic_menu_model::Item::App(index))) = item
+            {
+                self.open_menu_context(*index, x, y, false);
+            } else {
+                self.menu_context_action(None);
+            }
             return;
         }
         let SurfaceId::Bar(id) = at else { return };
@@ -3834,6 +3930,11 @@ impl Classic {
             ));
             if let Some(view) = m.power {
                 view.paint(&mut self.painter, &mut canvas);
+            } else if let Some(context) = &m.context {
+                classic_menu_scene::paint_context(
+                    &mut self.painter, &mut canvas, &self.catalog, context,
+                    Visual { sample, pointer },
+                );
             } else if m.dirty
                 && self.motion_enabled
                 && let Some((x, y)) = pointer
@@ -4609,7 +4710,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
                     if let Some(m) = st
                         .menu
                         .as_mut()
-                        .filter(|m| m.generation == g && m.power.is_none() && m.drag.is_none())
+                        .filter(|m| m.generation == g && m.power.is_none() && m.drag.is_none() && m.context.is_none())
                     {
                         m.scroll.wheel(&m.state, value as f32);
                         m.dirty = true;
@@ -4655,6 +4756,8 @@ fn classic_key(map: &xkb::State, key: u32) -> Option<Key> {
         xkb::keysyms::KEY_Escape => Key::Escape,
         xkb::keysyms::KEY_BackSpace if mods(xkb::MOD_NAME_CTRL) => Key::Clear,
         xkb::keysyms::KEY_BackSpace => Key::Backspace,
+        xkb::keysyms::KEY_Menu => Key::Context,
+        xkb::keysyms::KEY_F10 if mods(xkb::MOD_NAME_SHIFT) && !mods(xkb::MOD_NAME_CTRL) && !mods(xkb::MOD_NAME_ALT) && !mods(xkb::MOD_NAME_LOGO) => Key::Context,
         xkb::keysyms::KEY_F2 if !mods(xkb::MOD_NAME_CTRL) && !mods(xkb::MOD_NAME_ALT) && !mods(xkb::MOD_NAME_LOGO) => Key::Rename,
         xkb::keysyms::KEY_Return | xkb::keysyms::KEY_KP_Enter => Key::Enter,
         xkb::keysyms::KEY_Left => Key::Left,

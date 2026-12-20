@@ -59,6 +59,7 @@ pub(crate) enum Key {
     Backspace,
     Clear,
     Rename,
+    Context,
     Escape,
     Enter,
     Left,
