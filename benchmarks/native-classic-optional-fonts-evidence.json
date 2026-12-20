@@ -1,0 +1,372 @@
+{
+  "workflow_run": 50581123151,
+  "job": 156074306027,
+  "github_artifact": 17347124308,
+  "github_artifact_sha256": "12636b273866beed79f7077e14c991e86b7bc14724243fade5a90da4c7df3c72",
+  "baseline_commit": "7dc74d76b138cf703ca1dfffd71fd1031e633bbd",
+  "candidate_commit": "78de47feb3afc11116308a0433c16384a79efc1b",
+  "both_scales": [
+    "1.0",
+    "1.25"
+  ],
+  "config": "RSHELL_CLASSIC_FONT_FALLBACKS",
+  "shipped_default_unchanged": true,
+  "tests": {
+    "locked_with_pinned_fonts": 6,
+    "coverage": "RTL Arabic context, CJK glyphs, lazy mapping and release"
+  },
+  "sources": {
+    "arabic": {
+      "path": "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf",
+      "sha256": "8c67eaa2f0086872628fc3f7f760386f83c8be5c5e9a1ba3a38891237b2ac7cb"
+    },
+    "cjk": {
+      "path": "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+      "sha256": "b76b0433203017ca80401b2ee0dd69350349871c4b19d504c34dbdd80541690a"
+    },
+    "baseline": {
+      "path": "/nix/store/z6lg3kyaqgm7ngc5w61d33n74m2cmxhi-start-menu-0.1.0/bin/start-menu",
+      "sha256": "ff47a19697dfb7d80b41a678cb88688b6ff54eead83aa0f8cc561e1ae63742ec"
+    },
+    "candidate": {
+      "path": "/nix/store/fk80w2l05mbbf1705fd7rv1flzc37kzg-start-menu-0.1.0/bin/start-menu",
+      "sha256": "ace7faa896c8c3264c41a09c19fe7d31506b77bb93b2b851b13ab3d8ef19a957"
+    }
+  },
+  "observations": {
+    "1.0/ordinary": {
+      "pixels": {
+        "different_label_pixels": [
+          0,
+          0
+        ],
+        "pass": true,
+        "scope": "real stable label pixels and mapped fonts; no OCR, CJK IME or color emoji claims"
+      },
+      "baseline": {
+        "labels": [
+          "Notes",
+          "Приложения"
+        ],
+        "phases": {
+          "before": {
+            "total": {
+              "pss": 5529,
+              "rss": 7284
+            },
+            "font_file_pss_kib": 0
+          },
+          "visible": {
+            "total": {
+              "pss": 8885,
+              "rss": 10708
+            },
+            "font_file_pss_kib": 0
+          },
+          "hidden_1s": {
+            "total": {
+              "pss": 6917,
+              "rss": 8740
+            },
+            "font_file_pss_kib": 0
+          }
+        }
+      },
+      "candidate": {
+        "labels": [
+          "Notes",
+          "Приложения"
+        ],
+        "phases": {
+          "before": {
+            "total": {
+              "pss": 5479,
+              "rss": 7228
+            },
+            "font_file_pss_kib": 0
+          },
+          "visible": {
+            "total": {
+              "pss": 8958,
+              "rss": 10828
+            },
+            "font_file_pss_kib": 0
+          },
+          "hidden_1s": {
+            "total": {
+              "pss": 6990,
+              "rss": 8860
+            },
+            "font_file_pss_kib": 0
+          }
+        }
+      }
+    },
+    "1.0/multilingual": {
+      "pixels": {
+        "different_label_pixels": [
+          180,
+          354
+        ],
+        "pass": true,
+        "scope": "real stable label pixels and mapped fonts; no OCR, CJK IME or color emoji claims"
+      },
+      "baseline": {
+        "labels": [
+          "سلام",
+          "混合 中文"
+        ],
+        "phases": {
+          "before": {
+            "total": {
+              "pss": 5600,
+              "rss": 7372
+            },
+            "font_file_pss_kib": 0
+          },
+          "visible": {
+            "total": {
+              "pss": 8940,
+              "rss": 10780
+            },
+            "font_file_pss_kib": 0
+          },
+          "hidden_1s": {
+            "total": {
+              "pss": 6972,
+              "rss": 8812
+            },
+            "font_file_pss_kib": 0
+          },
+          "hidden_10s": {
+            "total": {
+              "pss": 6972,
+              "rss": 8812
+            },
+            "font_file_pss_kib": 0
+          },
+          "hidden_60s": {
+            "total": {
+              "pss": 6972,
+              "rss": 8812
+            },
+            "font_file_pss_kib": 0
+          }
+        }
+      },
+      "candidate": {
+        "labels": [
+          "سلام",
+          "混合 中文"
+        ],
+        "phases": {
+          "before": {
+            "total": {
+              "pss": 5526,
+              "rss": 7284
+            },
+            "font_file_pss_kib": 0
+          },
+          "visible": {
+            "total": {
+              "pss": 10808,
+              "rss": 12680
+            },
+            "font_file_pss_kib": 1676
+          },
+          "hidden_1s": {
+            "total": {
+              "pss": 7164,
+              "rss": 9036
+            },
+            "font_file_pss_kib": 0
+          },
+          "hidden_10s": {
+            "total": {
+              "pss": 7164,
+              "rss": 9036
+            },
+            "font_file_pss_kib": 0
+          },
+          "hidden_60s": {
+            "total": {
+              "pss": 7164,
+              "rss": 9036
+            },
+            "font_file_pss_kib": 0
+          }
+        }
+      }
+    },
+    "1.25/ordinary": {
+      "pixels": {
+        "different_label_pixels": [
+          0,
+          0
+        ],
+        "pass": true,
+        "scope": "real stable label pixels and mapped fonts; no OCR, CJK IME or color emoji claims"
+      },
+      "baseline": {
+        "labels": [
+          "Notes",
+          "Приложения"
+        ],
+        "phases": {
+          "before": {
+            "total": {
+              "pss": 5693,
+              "rss": 7484
+            },
+            "font_file_pss_kib": 0
+          },
+          "visible": {
+            "total": {
+              "pss": 10014,
+              "rss": 11872
+            },
+            "font_file_pss_kib": 0
+          },
+          "hidden_1s": {
+            "total": {
+              "pss": 6930,
+              "rss": 8788
+            },
+            "font_file_pss_kib": 0
+          }
+        }
+      },
+      "candidate": {
+        "labels": [
+          "Notes",
+          "Приложения"
+        ],
+        "phases": {
+          "before": {
+            "total": {
+              "pss": 5649,
+              "rss": 7388
+            },
+            "font_file_pss_kib": 0
+          },
+          "visible": {
+            "total": {
+              "pss": 9990,
+              "rss": 11828
+            },
+            "font_file_pss_kib": 0
+          },
+          "hidden_1s": {
+            "total": {
+              "pss": 6902,
+              "rss": 8740
+            },
+            "font_file_pss_kib": 0
+          }
+        }
+      }
+    },
+    "1.25/multilingual": {
+      "pixels": {
+        "different_label_pixels": [
+          377,
+          700
+        ],
+        "pass": true,
+        "scope": "real stable label pixels and mapped fonts; no OCR, CJK IME or color emoji claims"
+      },
+      "baseline": {
+        "labels": [
+          "سلام",
+          "混合 中文"
+        ],
+        "phases": {
+          "before": {
+            "total": {
+              "pss": 5493,
+              "rss": 7224
+            },
+            "font_file_pss_kib": 0
+          },
+          "visible": {
+            "total": {
+              "pss": 10079,
+              "rss": 11956
+            },
+            "font_file_pss_kib": 0
+          },
+          "hidden_1s": {
+            "total": {
+              "pss": 6991,
+              "rss": 8868
+            },
+            "font_file_pss_kib": 0
+          },
+          "hidden_10s": {
+            "total": {
+              "pss": 6991,
+              "rss": 8868
+            },
+            "font_file_pss_kib": 0
+          },
+          "hidden_60s": {
+            "total": {
+              "pss": 6991,
+              "rss": 8868
+            },
+            "font_file_pss_kib": 0
+          }
+        }
+      },
+      "candidate": {
+        "labels": [
+          "سلام",
+          "混合 中文"
+        ],
+        "phases": {
+          "before": {
+            "total": {
+              "pss": 5440,
+              "rss": 7180
+            },
+            "font_file_pss_kib": 0
+          },
+          "visible": {
+            "total": {
+              "pss": 11882,
+              "rss": 13736
+            },
+            "font_file_pss_kib": 1708
+          },
+          "hidden_1s": {
+            "total": {
+              "pss": 7086,
+              "rss": 8940
+            },
+            "font_file_pss_kib": 0
+          },
+          "hidden_10s": {
+            "total": {
+              "pss": 7086,
+              "rss": 8940
+            },
+            "font_file_pss_kib": 0
+          },
+          "hidden_60s": {
+            "total": {
+              "pss": 7086,
+              "rss": 8940
+            },
+            "font_file_pss_kib": 0
+          }
+        }
+      }
+    }
+  },
+  "limitations": [
+    "configuration is opt-in",
+    "not system discovery",
+    "not CJK IME or color emoji",
+    "not desktop hardware metrics"
+  ]
+}

@@ -1,0 +1,2141 @@
+{
+  "workflow_run": 50580021762,
+  "job": 156070878705,
+  "github_artifact": 17348041407,
+  "github_artifact_sha256": "1f9d20f12d9b24cabbedf7c8f76906a63f387e0aafe453a7f73d2824d0eead27",
+  "runner": {
+    "cpu": "Intel Xeon Platinum 8573C",
+    "compositor": "private Sway/Pixman",
+    "physical_gpu": false
+  },
+  "baseline_commit": "65fa0b36d5e94f3bc68a3b0c86228fe43f58c68d",
+  "candidate_commit": "522f3c617ebc4655c4e4ca9798feaa1f29b1848b",
+  "baseline_app_tree": "95b0bf4ed07ef54398871796d154f75c35795397",
+  "candidate_app_tree": "3d4a987d2f06b37c79d160d5f1fe0ade67d1d9e2",
+  "package_elf_sha256": {
+    "base": "b87afc0515c2352989ca8adaf930ab22f59d418a2e9adde05d689bbe85776be8",
+    "candidate": "cedc0bb391dd1dfc214f16d757dea80b16ad00d97a86a7b40ab793714cce9cfd"
+  },
+  "scale_summary": {
+    "profiles": {
+      "1.0": {
+        "small": {
+          "complete": true,
+          "rgb_equal": true,
+          "no_hidden_pss_regression_mib": true,
+          "no_refresh_cpu_regression_ms": true,
+          "refresh_pss_median_delta_mib": -0.03759765625,
+          "refresh_cpu_median_delta_ms": -1.4275000000000002
+        },
+        "solid": {
+          "complete": true,
+          "rgb_equal": true,
+          "no_hidden_pss_regression_mib": true,
+          "no_refresh_cpu_regression_ms": true,
+          "refresh_pss_median_delta_mib": -2.0078125,
+          "refresh_cpu_median_delta_ms": -630.4175
+        },
+        "color": {
+          "complete": true,
+          "rgb_equal": true,
+          "no_hidden_pss_regression_mib": true,
+          "no_refresh_cpu_regression_ms": true,
+          "refresh_pss_median_delta_mib": -1.916015625,
+          "refresh_cpu_median_delta_ms": -634.1120000000001
+        }
+      },
+      "1.25": {
+        "small": {
+          "complete": true,
+          "rgb_equal": true,
+          "no_hidden_pss_regression_mib": true,
+          "no_refresh_cpu_regression_ms": true,
+          "refresh_pss_median_delta_mib": -0.37451171875,
+          "refresh_cpu_median_delta_ms": -1.4620000000000002
+        },
+        "solid": {
+          "complete": true,
+          "rgb_equal": true,
+          "no_hidden_pss_regression_mib": true,
+          "no_refresh_cpu_regression_ms": true,
+          "refresh_pss_median_delta_mib": -2.03515625,
+          "refresh_cpu_median_delta_ms": -633.366
+        },
+        "color": {
+          "complete": true,
+          "rgb_equal": true,
+          "no_hidden_pss_regression_mib": true,
+          "no_refresh_cpu_regression_ms": true,
+          "refresh_pss_median_delta_mib": -1.9248046875,
+          "refresh_cpu_median_delta_ms": -631.2875
+        }
+      }
+    },
+    "material_large_typed_cpu_win_by_scale": {
+      "1.0": true,
+      "1.25": true
+    },
+    "pass": true,
+    "scope": "exact private SNI geometry, sampled whole tree; CPU time across a controlled refresh window is not visible latency; allocator ownership is not inferred"
+  },
+  "trials": [
+    {
+      "scale": "1.0",
+      "profile": "small",
+      "block": 1,
+      "role": "base",
+      "timing": {
+        "scope": "RSHELL tree cgroup CPU; four signals, audited reads and 2 s settle, includes idle, not frame latency",
+        "begin_ns": 563717081700,
+        "end_ns": 565734221125,
+        "usage_begin_usec": 17902,
+        "usage_end_usec": 21164,
+        "usage_delta_usec": 3262,
+        "average_percent_one_core": 0.16171415617440524,
+        "available": true
+      },
+      "sampled_whole_tree": {
+        "elapsed_ms": 2017.139425,
+        "cpu_tree_ms": 3.262,
+        "cpu_tree_cores": 0.0016171415617440524,
+        "cpu_daemon_cores": 0.0,
+        "gpu": {
+          "available": false,
+          "reason": "no endpoint sample"
+        },
+        "rss_kib_peak_sampled": 8676,
+        "rss_kib_median_sampled": 8676.0,
+        "pss_kib_peak_sampled": 6827,
+        "pss_kib_median_sampled": 6827.0,
+        "resident_vram_bytes_peak_sampled": null,
+        "resident_vram_bytes_median_sampled": null,
+        "busiest_gpu_engine_percent": null,
+        "memory_samples": {
+          "eligible": 18,
+          "rss_kib": 18,
+          "pss_kib": 18,
+          "resident_vram_bytes": 0
+        }
+      },
+      "observed_points": {
+        "hidden-before-owner": {
+          "pss_kib": 5605,
+          "rss_kib": 7340
+        },
+        "hidden-four-icons": {
+          "pss_kib": 6815,
+          "rss_kib": 8664
+        },
+        "hidden-after-same-NewIcon": {
+          "pss_kib": 6827,
+          "rss_kib": 8676
+        },
+        "hidden-after-owner-exit-2s": {
+          "pss_kib": 6827,
+          "rss_kib": 8676
+        },
+        "hidden-after-owner-exit-10s": {
+          "pss_kib": 6827,
+          "rss_kib": 8676
+        }
+      },
+      "receipt": {
+        "initial_routes": {
+          "typed": 0,
+          "legacy": 0
+        },
+        "replacement_initial_routes": null,
+        "replacement_activate": null,
+        "replacement_update_typed": null,
+        "reads_after_refresh": [
+          2,
+          2,
+          2,
+          2
+        ],
+        "genuine_color_change": null,
+        "normal_owner_exit": true
+      }
+    },
+    {
+      "scale": "1.0",
+      "profile": "small",
+      "block": 1,
+      "role": "candidate",
+      "timing": {
+        "scope": "RSHELL tree cgroup CPU; four signals, audited reads and 2 s settle, includes idle, not frame latency",
+        "begin_ns": 583831862138,
+        "end_ns": 585847360894,
+        "usage_begin_usec": 18852,
+        "usage_end_usec": 20755,
+        "usage_delta_usec": 1903,
+        "average_percent_one_core": 0.09441831677320073,
+        "available": true
+      },
+      "sampled_whole_tree": {
+        "elapsed_ms": 2015.498756,
+        "cpu_tree_ms": 1.903,
+        "cpu_tree_cores": 0.0009441831677320072,
+        "cpu_daemon_cores": 0.0,
+        "gpu": {
+          "available": false,
+          "reason": "no endpoint sample"
+        },
+        "rss_kib_peak_sampled": 8712,
+        "rss_kib_median_sampled": 8712,
+        "pss_kib_peak_sampled": 6861,
+        "pss_kib_median_sampled": 6861,
+        "resident_vram_bytes_peak_sampled": null,
+        "resident_vram_bytes_median_sampled": null,
+        "busiest_gpu_engine_percent": null,
+        "memory_samples": {
+          "eligible": 17,
+          "rss_kib": 17,
+          "pss_kib": 17,
+          "resident_vram_bytes": 0
+        }
+      },
+      "observed_points": {
+        "hidden-before-owner": {
+          "pss_kib": 5459,
+          "rss_kib": 7200
+        },
+        "hidden-four-icons": {
+          "pss_kib": 6861,
+          "rss_kib": 8712
+        },
+        "hidden-after-same-NewIcon": {
+          "pss_kib": 6861,
+          "rss_kib": 8712
+        },
+        "hidden-after-owner-exit-2s": {
+          "pss_kib": 6861,
+          "rss_kib": 8712
+        },
+        "hidden-after-owner-exit-10s": {
+          "pss_kib": 6861,
+          "rss_kib": 8712
+        }
+      },
+      "receipt": {
+        "initial_routes": {
+          "typed": 0,
+          "legacy": 4
+        },
+        "replacement_initial_routes": null,
+        "replacement_activate": null,
+        "replacement_update_typed": null,
+        "reads_after_refresh": [
+          2,
+          2,
+          2,
+          2
+        ],
+        "genuine_color_change": null,
+        "normal_owner_exit": true
+      }
+    },
+    {
+      "scale": "1.0",
+      "profile": "small",
+      "block": 2,
+      "role": "base",
+      "timing": {
+        "scope": "RSHELL tree cgroup CPU; four signals, audited reads and 2 s settle, includes idle, not frame latency",
+        "begin_ns": 623982656782,
+        "end_ns": 625998440017,
+        "usage_begin_usec": 19090,
+        "usage_end_usec": 22492,
+        "usage_delta_usec": 3402,
+        "average_percent_one_core": 0.16876814634287798,
+        "available": true
+      },
+      "sampled_whole_tree": {
+        "elapsed_ms": 2015.783235,
+        "cpu_tree_ms": 3.402,
+        "cpu_tree_cores": 0.0016876814634287798,
+        "cpu_daemon_cores": 0.0,
+        "gpu": {
+          "available": false,
+          "reason": "no endpoint sample"
+        },
+        "rss_kib_peak_sampled": 8716,
+        "rss_kib_median_sampled": 8716,
+        "pss_kib_peak_sampled": 6902,
+        "pss_kib_median_sampled": 6902,
+        "resident_vram_bytes_peak_sampled": null,
+        "resident_vram_bytes_median_sampled": null,
+        "busiest_gpu_engine_percent": null,
+        "memory_samples": {
+          "eligible": 17,
+          "rss_kib": 17,
+          "pss_kib": 17,
+          "resident_vram_bytes": 0
+        }
+      },
+      "observed_points": {
+        "hidden-before-owner": {
+          "pss_kib": 5608,
+          "rss_kib": 7360
+        },
+        "hidden-four-icons": {
+          "pss_kib": 6890,
+          "rss_kib": 8704
+        },
+        "hidden-after-same-NewIcon": {
+          "pss_kib": 6902,
+          "rss_kib": 8716
+        },
+        "hidden-after-owner-exit-2s": {
+          "pss_kib": 6906,
+          "rss_kib": 8720
+        },
+        "hidden-after-owner-exit-10s": {
+          "pss_kib": 6906,
+          "rss_kib": 8720
+        }
+      },
+      "receipt": {
+        "initial_routes": {
+          "typed": 0,
+          "legacy": 0
+        },
+        "replacement_initial_routes": null,
+        "replacement_activate": null,
+        "replacement_update_typed": null,
+        "reads_after_refresh": [
+          2,
+          2,
+          2,
+          2
+        ],
+        "genuine_color_change": null,
+        "normal_owner_exit": true
+      }
+    },
+    {
+      "scale": "1.0",
+      "profile": "small",
+      "block": 2,
+      "role": "candidate",
+      "timing": {
+        "scope": "RSHELL tree cgroup CPU; four signals, audited reads and 2 s settle, includes idle, not frame latency",
+        "begin_ns": 603899576825,
+        "end_ns": 605914758809,
+        "usage_begin_usec": 17531,
+        "usage_end_usec": 19437,
+        "usage_delta_usec": 1906,
+        "average_percent_one_core": 0.09458202857772273,
+        "available": true
+      },
+      "sampled_whole_tree": {
+        "elapsed_ms": 2015.181984,
+        "cpu_tree_ms": 1.906,
+        "cpu_tree_cores": 0.0009458202857772274,
+        "cpu_daemon_cores": 0.0,
+        "gpu": {
+          "available": false,
+          "reason": "no endpoint sample"
+        },
+        "rss_kib_peak_sampled": 8612,
+        "rss_kib_median_sampled": 8612,
+        "pss_kib_peak_sampled": 6791,
+        "pss_kib_median_sampled": 6791,
+        "resident_vram_bytes_peak_sampled": null,
+        "resident_vram_bytes_median_sampled": null,
+        "busiest_gpu_engine_percent": null,
+        "memory_samples": {
+          "eligible": 17,
+          "rss_kib": 17,
+          "pss_kib": 17,
+          "resident_vram_bytes": 0
+        }
+      },
+      "observed_points": {
+        "hidden-before-owner": {
+          "pss_kib": 5493,
+          "rss_kib": 7260
+        },
+        "hidden-four-icons": {
+          "pss_kib": 6791,
+          "rss_kib": 8612
+        },
+        "hidden-after-same-NewIcon": {
+          "pss_kib": 6791,
+          "rss_kib": 8612
+        },
+        "hidden-after-owner-exit-2s": {
+          "pss_kib": 6791,
+          "rss_kib": 8612
+        },
+        "hidden-after-owner-exit-10s": {
+          "pss_kib": 6791,
+          "rss_kib": 8612
+        }
+      },
+      "receipt": {
+        "initial_routes": {
+          "typed": 0,
+          "legacy": 4
+        },
+        "replacement_initial_routes": null,
+        "replacement_activate": null,
+        "replacement_update_typed": null,
+        "reads_after_refresh": [
+          2,
+          2,
+          2,
+          2
+        ],
+        "genuine_color_change": null,
+        "normal_owner_exit": true
+      }
+    },
+    {
+      "scale": "1.0",
+      "profile": "solid",
+      "block": 1,
+      "role": "base",
+      "timing": {
+        "scope": "RSHELL tree cgroup CPU; four signals, audited reads and 2 s settle, includes idle, not frame latency",
+        "begin_ns": 645132057887,
+        "end_ns": 647532411008,
+        "usage_begin_usec": 967467,
+        "usage_end_usec": 1618979,
+        "usage_delta_usec": 651512,
+        "average_percent_one_core": 27.14233977909786,
+        "available": true
+      },
+      "sampled_whole_tree": {
+        "elapsed_ms": 2400.353121,
+        "cpu_tree_ms": 651.512,
+        "cpu_tree_cores": 0.2714233977909786,
+        "cpu_daemon_cores": 0.27079349047160467,
+        "gpu": {
+          "available": false,
+          "reason": "no endpoint sample"
+        },
+        "rss_kib_peak_sampled": 138788,
+        "rss_kib_median_sampled": 14024,
+        "pss_kib_peak_sampled": 136964,
+        "pss_kib_median_sampled": 12200,
+        "resident_vram_bytes_peak_sampled": null,
+        "resident_vram_bytes_median_sampled": null,
+        "busiest_gpu_engine_percent": null,
+        "memory_samples": {
+          "eligible": 21,
+          "rss_kib": 21,
+          "pss_kib": 21,
+          "resident_vram_bytes": 0
+        }
+      },
+      "observed_points": {
+        "hidden-before-owner": {
+          "pss_kib": 5608,
+          "rss_kib": 7328
+        },
+        "hidden-four-icons": {
+          "pss_kib": 9120,
+          "rss_kib": 10944
+        },
+        "hidden-after-same-NewIcon": {
+          "pss_kib": 12200,
+          "rss_kib": 14024
+        },
+        "hidden-after-owner-exit-2s": {
+          "pss_kib": 12168,
+          "rss_kib": 13992
+        },
+        "hidden-after-owner-exit-10s": {
+          "pss_kib": 12168,
+          "rss_kib": 13992
+        },
+        "hidden-after-owner-exit-60s": {
+          "pss_kib": 12168,
+          "rss_kib": 13992
+        }
+      },
+      "receipt": {
+        "initial_routes": {
+          "typed": 0,
+          "legacy": 0
+        },
+        "replacement_initial_routes": null,
+        "replacement_activate": null,
+        "replacement_update_typed": null,
+        "reads_after_refresh": [
+          2,
+          2,
+          2,
+          2
+        ],
+        "genuine_color_change": null,
+        "normal_owner_exit": true
+      }
+    },
+    {
+      "scale": "1.0",
+      "profile": "solid",
+      "block": 1,
+      "role": "candidate",
+      "timing": {
+        "scope": "RSHELL tree cgroup CPU; four signals, audited reads and 2 s settle, includes idle, not frame latency",
+        "begin_ns": 716623737011,
+        "end_ns": 718883413239,
+        "usage_begin_usec": 909769,
+        "usage_end_usec": 926183,
+        "usage_delta_usec": 16414,
+        "average_percent_one_core": 0.7263872494922755,
+        "available": true
+      },
+      "sampled_whole_tree": {
+        "elapsed_ms": 2259.676228,
+        "cpu_tree_ms": 16.414,
+        "cpu_tree_cores": 0.007263872494922755,
+        "cpu_daemon_cores": 0.008850825508617955,
+        "gpu": {
+          "available": false,
+          "reason": "no endpoint sample"
+        },
+        "rss_kib_peak_sampled": 11852,
+        "rss_kib_median_sampled": 11852,
+        "pss_kib_peak_sampled": 9980,
+        "pss_kib_median_sampled": 9980,
+        "resident_vram_bytes_peak_sampled": null,
+        "resident_vram_bytes_median_sampled": null,
+        "busiest_gpu_engine_percent": null,
+        "memory_samples": {
+          "eligible": 19,
+          "rss_kib": 19,
+          "pss_kib": 19,
+          "resident_vram_bytes": 0
+        }
+      },
+      "observed_points": {
+        "hidden-before-owner": {
+          "pss_kib": 5478,
+          "rss_kib": 7236
+        },
+        "hidden-four-icons": {
+          "pss_kib": 8952,
+          "rss_kib": 10824
+        },
+        "hidden-after-same-NewIcon": {
+          "pss_kib": 9980,
+          "rss_kib": 11852
+        },
+        "hidden-after-owner-exit-2s": {
+          "pss_kib": 9948,
+          "rss_kib": 11820
+        },
+        "hidden-after-owner-exit-10s": {
+          "pss_kib": 9948,
+          "rss_kib": 11820
+        },
+        "hidden-after-owner-exit-60s": {
+          "pss_kib": 9948,
+          "rss_kib": 11820
+        }
+      },
+      "receipt": {
+        "initial_routes": {
+          "typed": 0,
+          "legacy": 4
+        },
+        "replacement_initial_routes": null,
+        "replacement_activate": null,
+        "replacement_update_typed": null,
+        "reads_after_refresh": [
+          2,
+          2,
+          2,
+          2
+        ],
+        "genuine_color_change": null,
+        "normal_owner_exit": true
+      }
+    },
+    {
+      "scale": "1.0",
+      "profile": "solid",
+      "block": 2,
+      "role": "base",
+      "timing": {
+        "scope": "RSHELL tree cgroup CPU; four signals, audited reads and 2 s settle, includes idle, not frame latency",
+        "begin_ns": 809448067699,
+        "end_ns": 811846077007,
+        "usage_begin_usec": 919853,
+        "usage_end_usec": 1561996,
+        "usage_delta_usec": 642143,
+        "average_percent_one_core": 26.778169620015504,
+        "available": true
+      },
+      "sampled_whole_tree": {
+        "elapsed_ms": 2398.009308,
+        "cpu_tree_ms": 642.143,
+        "cpu_tree_cores": 0.267781696200155,
+        "cpu_daemon_cores": 0.2668880382844619,
+        "gpu": {
+          "available": false,
+          "reason": "no endpoint sample"
+        },
+        "rss_kib_peak_sampled": 144916,
+        "rss_kib_median_sampled": 13836.0,
+        "pss_kib_peak_sampled": 143093,
+        "pss_kib_median_sampled": 12013.0,
+        "resident_vram_bytes_peak_sampled": null,
+        "resident_vram_bytes_median_sampled": null,
+        "busiest_gpu_engine_percent": null,
+        "memory_samples": {
+          "eligible": 20,
+          "rss_kib": 20,
+          "pss_kib": 20,
+          "resident_vram_bytes": 0
+        }
+      },
+      "observed_points": {
+        "hidden-before-owner": {
+          "pss_kib": 5691,
+          "rss_kib": 7448
+        },
+        "hidden-four-icons": {
+          "pss_kib": 8933,
+          "rss_kib": 10756
+        },
+        "hidden-after-same-NewIcon": {
+          "pss_kib": 12013,
+          "rss_kib": 13836
+        },
+        "hidden-after-owner-exit-2s": {
+          "pss_kib": 11981,
+          "rss_kib": 13804
+        },
+        "hidden-after-owner-exit-10s": {
+          "pss_kib": 11981,
+          "rss_kib": 13804
+        }
+      },
+      "receipt": {
+        "initial_routes": {
+          "typed": 0,
+          "legacy": 0
+        },
+        "replacement_initial_routes": null,
+        "replacement_activate": null,
+        "replacement_update_typed": null,
+        "reads_after_refresh": [
+          2,
+          2,
+          2,
+          2
+        ],
+        "genuine_color_change": null,
+        "normal_owner_exit": true
+      }
+    },
+    {
+      "scale": "1.0",
+      "profile": "solid",
+      "block": 2,
+      "role": "candidate",
+      "timing": {
+        "scope": "RSHELL tree cgroup CPU; four signals, audited reads and 2 s settle, includes idle, not frame latency",
+        "begin_ns": 788054347289,
+        "end_ns": 790309335230,
+        "usage_begin_usec": 962952,
+        "usage_end_usec": 979358,
+        "usage_delta_usec": 16406,
+        "average_percent_one_core": 0.7275426933203276,
+        "available": true
+      },
+      "sampled_whole_tree": {
+        "elapsed_ms": 2254.987941,
+        "cpu_tree_ms": 16.406,
+        "cpu_tree_cores": 0.007275426933203276,
+        "cpu_daemon_cores": 0.008869227030602556,
+        "gpu": {
+          "available": false,
+          "reason": "no endpoint sample"
+        },
+        "rss_kib_peak_sampled": 11928,
+        "rss_kib_median_sampled": 11928,
+        "pss_kib_peak_sampled": 10121,
+        "pss_kib_median_sampled": 10121,
+        "resident_vram_bytes_peak_sampled": null,
+        "resident_vram_bytes_median_sampled": null,
+        "busiest_gpu_engine_percent": null,
+        "memory_samples": {
+          "eligible": 19,
+          "rss_kib": 19,
+          "pss_kib": 19,
+          "resident_vram_bytes": 0
+        }
+      },
+      "observed_points": {
+        "hidden-before-owner": {
+          "pss_kib": 5723,
+          "rss_kib": 7464
+        },
+        "hidden-four-icons": {
+          "pss_kib": 9093,
+          "rss_kib": 10900
+        },
+        "hidden-after-same-NewIcon": {
+          "pss_kib": 10121,
+          "rss_kib": 11928
+        },
+        "hidden-after-owner-exit-2s": {
+          "pss_kib": 10089,
+          "rss_kib": 11896
+        },
+        "hidden-after-owner-exit-10s": {
+          "pss_kib": 10089,
+          "rss_kib": 11896
+        }
+      },
+      "receipt": {
+        "initial_routes": {
+          "typed": 0,
+          "legacy": 4
+        },
+        "replacement_initial_routes": null,
+        "replacement_activate": null,
+        "replacement_update_typed": null,
+        "reads_after_refresh": [
+          2,
+          2,
+          2,
+          2
+        ],
+        "genuine_color_change": null,
+        "normal_owner_exit": true
+      }
+    },
+    {
+      "scale": "1.0",
+      "profile": "color",
+      "block": 1,
+      "role": "base",
+      "timing": {
+        "scope": "RSHELL tree cgroup CPU; four signals, audited reads and 2 s settle, includes idle, not frame latency",
+        "begin_ns": 831026553881,
+        "end_ns": 833425709115,
+        "usage_begin_usec": 982547,
+        "usage_end_usec": 1648829,
+        "usage_delta_usec": 666282,
+        "average_percent_one_core": 27.77152518343463,
+        "available": true
+      },
+      "sampled_whole_tree": {
+        "elapsed_ms": 2399.155234,
+        "cpu_tree_ms": 666.282,
+        "cpu_tree_cores": 0.2777152518343463,
+        "cpu_daemon_cores": 0.27509683018702075,
+        "gpu": {
+          "available": false,
+          "reason": "no endpoint sample"
+        },
+        "rss_kib_peak_sampled": 136120,
+        "rss_kib_median_sampled": 18280.0,
+        "pss_kib_peak_sampled": 134288,
+        "pss_kib_median_sampled": 16448.0,
+        "resident_vram_bytes_peak_sampled": null,
+        "resident_vram_bytes_median_sampled": null,
+        "busiest_gpu_engine_percent": null,
+        "memory_samples": {
+          "eligible": 20,
+          "rss_kib": 20,
+          "pss_kib": 20,
+          "resident_vram_bytes": 0
+        }
+      },
+      "observed_points": {
+        "hidden-before-owner": {
+          "pss_kib": 5614,
+          "rss_kib": 7380
+        },
+        "hidden-four-icons": {
+          "pss_kib": 11696,
+          "rss_kib": 13528
+        },
+        "hidden-after-same-NewIcon": {
+          "pss_kib": 16448,
+          "rss_kib": 18280
+        },
+        "hidden-after-owner-exit-2s": {
+          "pss_kib": 16448,
+          "rss_kib": 18280
+        },
+        "hidden-after-owner-exit-10s": {
+          "pss_kib": 16448,
+          "rss_kib": 18280
+        },
+        "hidden-after-owner-exit-60s": {
+          "pss_kib": 16448,
+          "rss_kib": 18280
+        }
+      },
+      "receipt": {
+        "initial_routes": {
+          "typed": 0,
+          "legacy": 0
+        },
+        "replacement_initial_routes": {
+          "typed": 0,
+          "legacy": 0
+        },
+        "replacement_activate": true,
+        "replacement_update_typed": 0,
+        "reads_after_refresh": [
+          2,
+          2,
+          2,
+          2
+        ],
+        "genuine_color_change": true,
+        "normal_owner_exit": true
+      }
+    },
+    {
+      "scale": "1.0",
+      "profile": "color",
+      "block": 1,
+      "role": "candidate",
+      "timing": {
+        "scope": "RSHELL tree cgroup CPU; four signals, audited reads and 2 s settle, includes idle, not frame latency",
+        "begin_ns": 904350573634,
+        "end_ns": 906626026972,
+        "usage_begin_usec": 996310,
+        "usage_end_usec": 1034700,
+        "usage_delta_usec": 38390,
+        "average_percent_one_core": 1.6871363327425,
+        "available": true
+      },
+      "sampled_whole_tree": {
+        "elapsed_ms": 2275.453338,
+        "cpu_tree_ms": 38.39,
+        "cpu_tree_cores": 0.016871363327424997,
+        "cpu_daemon_cores": 0.017578914641755664,
+        "gpu": {
+          "available": false,
+          "reason": "no endpoint sample"
+        },
+        "rss_kib_peak_sampled": 16116,
+        "rss_kib_median_sampled": 16116.0,
+        "pss_kib_peak_sampled": 14266,
+        "pss_kib_median_sampled": 14266.0,
+        "resident_vram_bytes_peak_sampled": null,
+        "resident_vram_bytes_median_sampled": null,
+        "busiest_gpu_engine_percent": null,
+        "memory_samples": {
+          "eligible": 20,
+          "rss_kib": 20,
+          "pss_kib": 20,
+          "resident_vram_bytes": 0
+        }
+      },
+      "observed_points": {
+        "hidden-before-owner": {
+          "pss_kib": 5678,
+          "rss_kib": 7424
+        },
+        "hidden-four-icons": {
+          "pss_kib": 11566,
+          "rss_kib": 13416
+        },
+        "hidden-after-same-NewIcon": {
+          "pss_kib": 14266,
+          "rss_kib": 16116
+        },
+        "hidden-after-owner-exit-2s": {
+          "pss_kib": 14266,
+          "rss_kib": 16116
+        },
+        "hidden-after-owner-exit-10s": {
+          "pss_kib": 14266,
+          "rss_kib": 16116
+        },
+        "hidden-after-owner-exit-60s": {
+          "pss_kib": 14266,
+          "rss_kib": 16116
+        }
+      },
+      "receipt": {
+        "initial_routes": {
+          "typed": 0,
+          "legacy": 4
+        },
+        "replacement_initial_routes": {
+          "typed": 0,
+          "legacy": 4
+        },
+        "replacement_activate": true,
+        "replacement_update_typed": 1,
+        "reads_after_refresh": [
+          2,
+          2,
+          2,
+          2
+        ],
+        "genuine_color_change": true,
+        "normal_owner_exit": true
+      }
+    },
+    {
+      "scale": "1.0",
+      "profile": "color",
+      "block": 2,
+      "role": "base",
+      "timing": {
+        "scope": "RSHELL tree cgroup CPU; four signals, audited reads and 2 s settle, includes idle, not frame latency",
+        "begin_ns": 1000253456543,
+        "end_ns": 1002651704904,
+        "usage_begin_usec": 949716,
+        "usage_end_usec": 1626777,
+        "usage_delta_usec": 677061,
+        "average_percent_one_core": 28.23147973372054,
+        "available": true
+      },
+      "sampled_whole_tree": {
+        "elapsed_ms": 2398.248361,
+        "cpu_tree_ms": 677.061,
+        "cpu_tree_cores": 0.2823147973372054,
+        "cpu_daemon_cores": 0.2835402750849623,
+        "gpu": {
+          "available": false,
+          "reason": "no endpoint sample"
+        },
+        "rss_kib_peak_sampled": 133968,
+        "rss_kib_median_sampled": 17992.0,
+        "pss_kib_peak_sampled": 132129,
+        "pss_kib_median_sampled": 16153.0,
+        "resident_vram_bytes_peak_sampled": null,
+        "resident_vram_bytes_median_sampled": null,
+        "busiest_gpu_engine_percent": null,
+        "memory_samples": {
+          "eligible": 20,
+          "rss_kib": 20,
+          "pss_kib": 20,
+          "resident_vram_bytes": 0
+        }
+      },
+      "observed_points": {
+        "hidden-before-owner": {
+          "pss_kib": 5591,
+          "rss_kib": 7364
+        },
+        "hidden-four-icons": {
+          "pss_kib": 11401,
+          "rss_kib": 13240
+        },
+        "hidden-after-same-NewIcon": {
+          "pss_kib": 16153,
+          "rss_kib": 17992
+        },
+        "hidden-after-owner-exit-2s": {
+          "pss_kib": 16153,
+          "rss_kib": 17992
+        },
+        "hidden-after-owner-exit-10s": {
+          "pss_kib": 16153,
+          "rss_kib": 17992
+        }
+      },
+      "receipt": {
+        "initial_routes": {
+          "typed": 0,
+          "legacy": 0
+        },
+        "replacement_initial_routes": {
+          "typed": 0,
+          "legacy": 0
+        },
+        "replacement_activate": true,
+        "replacement_update_typed": 0,
+        "reads_after_refresh": [
+          2,
+          2,
+          2,
+          2
+        ],
+        "genuine_color_change": true,
+        "normal_owner_exit": true
+      }
+    },
+    {
+      "scale": "1.0",
+      "profile": "color",
+      "block": 2,
+      "role": "candidate",
+      "timing": {
+        "scope": "RSHELL tree cgroup CPU; four signals, audited reads and 2 s settle, includes idle, not frame latency",
+        "begin_ns": 977327519504,
+        "end_ns": 979582701193,
+        "usage_begin_usec": 977297,
+        "usage_end_usec": 1014026,
+        "usage_delta_usec": 36729,
+        "average_percent_one_core": 1.6286492648974324,
+        "available": true
+      },
+      "sampled_whole_tree": {
+        "elapsed_ms": 2255.181689,
+        "cpu_tree_ms": 36.729,
+        "cpu_tree_cores": 0.016286492648974325,
+        "cpu_daemon_cores": 0.017736930108605543,
+        "gpu": {
+          "available": false,
+          "reason": "no endpoint sample"
+        },
+        "rss_kib_peak_sampled": 16232,
+        "rss_kib_median_sampled": 16232,
+        "pss_kib_peak_sampled": 14411,
+        "pss_kib_median_sampled": 14411,
+        "resident_vram_bytes_peak_sampled": null,
+        "resident_vram_bytes_median_sampled": null,
+        "busiest_gpu_engine_percent": null,
+        "memory_samples": {
+          "eligible": 19,
+          "rss_kib": 19,
+          "pss_kib": 19,
+          "resident_vram_bytes": 0
+        }
+      },
+      "observed_points": {
+        "hidden-before-owner": {
+          "pss_kib": 5697,
+          "rss_kib": 7460
+        },
+        "hidden-four-icons": {
+          "pss_kib": 11711,
+          "rss_kib": 13532
+        },
+        "hidden-after-same-NewIcon": {
+          "pss_kib": 14411,
+          "rss_kib": 16232
+        },
+        "hidden-after-owner-exit-2s": {
+          "pss_kib": 14411,
+          "rss_kib": 16232
+        },
+        "hidden-after-owner-exit-10s": {
+          "pss_kib": 14411,
+          "rss_kib": 16232
+        }
+      },
+      "receipt": {
+        "initial_routes": {
+          "typed": 0,
+          "legacy": 4
+        },
+        "replacement_initial_routes": {
+          "typed": 0,
+          "legacy": 4
+        },
+        "replacement_activate": true,
+        "replacement_update_typed": 1,
+        "reads_after_refresh": [
+          2,
+          2,
+          2,
+          2
+        ],
+        "genuine_color_change": true,
+        "normal_owner_exit": true
+      }
+    },
+    {
+      "scale": "1.25",
+      "profile": "small",
+      "block": 1,
+      "role": "base",
+      "timing": {
+        "scope": "RSHELL tree cgroup CPU; four signals, audited reads and 2 s settle, includes idle, not frame latency",
+        "begin_ns": 1022652678781,
+        "end_ns": 1024668462215,
+        "usage_begin_usec": 18896,
+        "usage_end_usec": 22263,
+        "usage_delta_usec": 3367,
+        "average_percent_one_core": 0.16703183205145836,
+        "available": true
+      },
+      "sampled_whole_tree": {
+        "elapsed_ms": 2015.783434,
+        "cpu_tree_ms": 3.367,
+        "cpu_tree_cores": 0.0016703183205145837,
+        "cpu_daemon_cores": 0.0,
+        "gpu": {
+          "available": false,
+          "reason": "no endpoint sample"
+        },
+        "rss_kib_peak_sampled": 9444,
+        "rss_kib_median_sampled": 9444,
+        "pss_kib_peak_sampled": 7573,
+        "pss_kib_median_sampled": 7573,
+        "resident_vram_bytes_peak_sampled": null,
+        "resident_vram_bytes_median_sampled": null,
+        "busiest_gpu_engine_percent": null,
+        "memory_samples": {
+          "eligible": 17,
+          "rss_kib": 17,
+          "pss_kib": 17,
+          "resident_vram_bytes": 0
+        }
+      },
+      "observed_points": {
+        "hidden-before-owner": {
+          "pss_kib": 5698,
+          "rss_kib": 7424
+        },
+        "hidden-four-icons": {
+          "pss_kib": 6925,
+          "rss_kib": 8796
+        },
+        "hidden-after-same-NewIcon": {
+          "pss_kib": 7573,
+          "rss_kib": 9444
+        },
+        "hidden-after-owner-exit-2s": {
+          "pss_kib": 7573,
+          "rss_kib": 9444
+        },
+        "hidden-after-owner-exit-10s": {
+          "pss_kib": 7573,
+          "rss_kib": 9444
+        }
+      },
+      "receipt": {
+        "initial_routes": {
+          "typed": 0,
+          "legacy": 0
+        },
+        "replacement_initial_routes": null,
+        "replacement_activate": null,
+        "replacement_update_typed": null,
+        "reads_after_refresh": [
+          2,
+          2,
+          2,
+          2
+        ],
+        "genuine_color_change": null,
+        "normal_owner_exit": true
+      }
+    },
+    {
+      "scale": "1.25",
+      "profile": "small",
+      "block": 1,
+      "role": "candidate",
+      "timing": {
+        "scope": "RSHELL tree cgroup CPU; four signals, audited reads and 2 s settle, includes idle, not frame latency",
+        "begin_ns": 1042956836763,
+        "end_ns": 1044972334775,
+        "usage_begin_usec": 19625,
+        "usage_end_usec": 21435,
+        "usage_delta_usec": 1810,
+        "average_percent_one_core": 0.08980410743267953,
+        "available": true
+      },
+      "sampled_whole_tree": {
+        "elapsed_ms": 2015.498012,
+        "cpu_tree_ms": 1.81,
+        "cpu_tree_cores": 0.0008980410743267952,
+        "cpu_daemon_cores": 0.0,
+        "gpu": {
+          "available": false,
+          "reason": "no endpoint sample"
+        },
+        "rss_kib_peak_sampled": 8680,
+        "rss_kib_median_sampled": 8680,
+        "pss_kib_peak_sampled": 6836,
+        "pss_kib_median_sampled": 6836,
+        "resident_vram_bytes_peak_sampled": null,
+        "resident_vram_bytes_median_sampled": null,
+        "busiest_gpu_engine_percent": null,
+        "memory_samples": {
+          "eligible": 17,
+          "rss_kib": 17,
+          "pss_kib": 17,
+          "resident_vram_bytes": 0
+        }
+      },
+      "observed_points": {
+        "hidden-before-owner": {
+          "pss_kib": 5538,
+          "rss_kib": 7316
+        },
+        "hidden-four-icons": {
+          "pss_kib": 6836,
+          "rss_kib": 8680
+        },
+        "hidden-after-same-NewIcon": {
+          "pss_kib": 6836,
+          "rss_kib": 8680
+        },
+        "hidden-after-owner-exit-2s": {
+          "pss_kib": 6836,
+          "rss_kib": 8680
+        },
+        "hidden-after-owner-exit-10s": {
+          "pss_kib": 6836,
+          "rss_kib": 8680
+        }
+      },
+      "receipt": {
+        "initial_routes": {
+          "typed": 0,
+          "legacy": 4
+        },
+        "replacement_initial_routes": null,
+        "replacement_activate": null,
+        "replacement_update_typed": null,
+        "reads_after_refresh": [
+          2,
+          2,
+          2,
+          2
+        ],
+        "genuine_color_change": null,
+        "normal_owner_exit": true
+      }
+    },
+    {
+      "scale": "1.25",
+      "profile": "small",
+      "block": 2,
+      "role": "base",
+      "timing": {
+        "scope": "RSHELL tree cgroup CPU; four signals, audited reads and 2 s settle, includes idle, not frame latency",
+        "begin_ns": 1083496488018,
+        "end_ns": 1085511954494,
+        "usage_begin_usec": 18455,
+        "usage_end_usec": 21772,
+        "usage_delta_usec": 3317,
+        "average_percent_one_core": 0.16457728468811306,
+        "available": true
+      },
+      "sampled_whole_tree": {
+        "elapsed_ms": 2015.466476,
+        "cpu_tree_ms": 3.317,
+        "cpu_tree_cores": 0.0016457728468811308,
+        "cpu_daemon_cores": 0.004961630530241575,
+        "gpu": {
+          "available": false,
+          "reason": "no endpoint sample"
+        },
+        "rss_kib_peak_sampled": 8624,
+        "rss_kib_median_sampled": 8624,
+        "pss_kib_peak_sampled": 6857,
+        "pss_kib_median_sampled": 6857,
+        "resident_vram_bytes_peak_sampled": null,
+        "resident_vram_bytes_median_sampled": null,
+        "busiest_gpu_engine_percent": null,
+        "memory_samples": {
+          "eligible": 17,
+          "rss_kib": 17,
+          "pss_kib": 17,
+          "resident_vram_bytes": 0
+        }
+      },
+      "observed_points": {
+        "hidden-before-owner": {
+          "pss_kib": 5597,
+          "rss_kib": 7312
+        },
+        "hidden-four-icons": {
+          "pss_kib": 6845,
+          "rss_kib": 8612
+        },
+        "hidden-after-same-NewIcon": {
+          "pss_kib": 6857,
+          "rss_kib": 8624
+        },
+        "hidden-after-owner-exit-2s": {
+          "pss_kib": 6857,
+          "rss_kib": 8624
+        },
+        "hidden-after-owner-exit-10s": {
+          "pss_kib": 6857,
+          "rss_kib": 8624
+        }
+      },
+      "receipt": {
+        "initial_routes": {
+          "typed": 0,
+          "legacy": 0
+        },
+        "replacement_initial_routes": null,
+        "replacement_activate": null,
+        "replacement_update_typed": null,
+        "reads_after_refresh": [
+          2,
+          2,
+          2,
+          2
+        ],
+        "genuine_color_change": null,
+        "normal_owner_exit": true
+      }
+    },
+    {
+      "scale": "1.25",
+      "profile": "small",
+      "block": 2,
+      "role": "candidate",
+      "timing": {
+        "scope": "RSHELL tree cgroup CPU; four signals, audited reads and 2 s settle, includes idle, not frame latency",
+        "begin_ns": 1063227090042,
+        "end_ns": 1065242164917,
+        "usage_begin_usec": 18643,
+        "usage_end_usec": 20593,
+        "usage_delta_usec": 1950,
+        "average_percent_one_core": 0.096770597668238,
+        "available": true
+      },
+      "sampled_whole_tree": {
+        "elapsed_ms": 2015.074875,
+        "cpu_tree_ms": 1.95,
+        "cpu_tree_cores": 0.0009677059766823801,
+        "cpu_daemon_cores": 0.0,
+        "gpu": {
+          "available": false,
+          "reason": "no endpoint sample"
+        },
+        "rss_kib_peak_sampled": 8696,
+        "rss_kib_median_sampled": 8696,
+        "pss_kib_peak_sampled": 6827,
+        "pss_kib_median_sampled": 6827,
+        "resident_vram_bytes_peak_sampled": null,
+        "resident_vram_bytes_median_sampled": null,
+        "busiest_gpu_engine_percent": null,
+        "memory_samples": {
+          "eligible": 17,
+          "rss_kib": 17,
+          "pss_kib": 17,
+          "resident_vram_bytes": 0
+        }
+      },
+      "observed_points": {
+        "hidden-before-owner": {
+          "pss_kib": 5596,
+          "rss_kib": 7344
+        },
+        "hidden-four-icons": {
+          "pss_kib": 6827,
+          "rss_kib": 8696
+        },
+        "hidden-after-same-NewIcon": {
+          "pss_kib": 6827,
+          "rss_kib": 8696
+        },
+        "hidden-after-owner-exit-2s": {
+          "pss_kib": 6827,
+          "rss_kib": 8696
+        },
+        "hidden-after-owner-exit-10s": {
+          "pss_kib": 6827,
+          "rss_kib": 8696
+        }
+      },
+      "receipt": {
+        "initial_routes": {
+          "typed": 0,
+          "legacy": 4
+        },
+        "replacement_initial_routes": null,
+        "replacement_activate": null,
+        "replacement_update_typed": null,
+        "reads_after_refresh": [
+          2,
+          2,
+          2,
+          2
+        ],
+        "genuine_color_change": null,
+        "normal_owner_exit": true
+      }
+    },
+    {
+      "scale": "1.25",
+      "profile": "solid",
+      "block": 1,
+      "role": "base",
+      "timing": {
+        "scope": "RSHELL tree cgroup CPU; four signals, audited reads and 2 s settle, includes idle, not frame latency",
+        "begin_ns": 1104910157898,
+        "end_ns": 1107310586763,
+        "usage_begin_usec": 1003774,
+        "usage_end_usec": 1652869,
+        "usage_delta_usec": 649095,
+        "average_percent_one_core": 27.040792979299557,
+        "available": true
+      },
+      "sampled_whole_tree": {
+        "elapsed_ms": 2400.428865,
+        "cpu_tree_ms": 649.095,
+        "cpu_tree_cores": 0.27040792979299555,
+        "cpu_daemon_cores": 0.27078494575593265,
+        "gpu": {
+          "available": false,
+          "reason": "no endpoint sample"
+        },
+        "rss_kib_peak_sampled": 142716,
+        "rss_kib_median_sampled": 14012,
+        "pss_kib_peak_sampled": 140847,
+        "pss_kib_median_sampled": 12143,
+        "resident_vram_bytes_peak_sampled": null,
+        "resident_vram_bytes_median_sampled": null,
+        "busiest_gpu_engine_percent": null,
+        "memory_samples": {
+          "eligible": 21,
+          "rss_kib": 21,
+          "pss_kib": 21,
+          "resident_vram_bytes": 0
+        }
+      },
+      "observed_points": {
+        "hidden-before-owner": {
+          "pss_kib": 5608,
+          "rss_kib": 7340
+        },
+        "hidden-four-icons": {
+          "pss_kib": 9063,
+          "rss_kib": 10932
+        },
+        "hidden-after-same-NewIcon": {
+          "pss_kib": 12143,
+          "rss_kib": 14012
+        },
+        "hidden-after-owner-exit-2s": {
+          "pss_kib": 12111,
+          "rss_kib": 13980
+        },
+        "hidden-after-owner-exit-10s": {
+          "pss_kib": 12111,
+          "rss_kib": 13980
+        },
+        "hidden-after-owner-exit-60s": {
+          "pss_kib": 12111,
+          "rss_kib": 13980
+        }
+      },
+      "receipt": {
+        "initial_routes": {
+          "typed": 0,
+          "legacy": 0
+        },
+        "replacement_initial_routes": null,
+        "replacement_activate": null,
+        "replacement_update_typed": null,
+        "reads_after_refresh": [
+          2,
+          2,
+          2,
+          2
+        ],
+        "genuine_color_change": null,
+        "normal_owner_exit": true
+      }
+    },
+    {
+      "scale": "1.25",
+      "profile": "solid",
+      "block": 1,
+      "role": "candidate",
+      "timing": {
+        "scope": "RSHELL tree cgroup CPU; four signals, audited reads and 2 s settle, includes idle, not frame latency",
+        "begin_ns": 1176680113732,
+        "end_ns": 1178932261088,
+        "usage_begin_usec": 955660,
+        "usage_end_usec": 972363,
+        "usage_delta_usec": 16703,
+        "average_percent_one_core": 0.741647741454445,
+        "available": true
+      },
+      "sampled_whole_tree": {
+        "elapsed_ms": 2252.147356,
+        "cpu_tree_ms": 16.703,
+        "cpu_tree_cores": 0.00741647741454445,
+        "cpu_daemon_cores": 0.008880413595814466,
+        "gpu": {
+          "available": false,
+          "reason": "no endpoint sample"
+        },
+        "rss_kib_peak_sampled": 11872,
+        "rss_kib_median_sampled": 11872,
+        "pss_kib_peak_sampled": 10015,
+        "pss_kib_median_sampled": 10015,
+        "resident_vram_bytes_peak_sampled": null,
+        "resident_vram_bytes_median_sampled": null,
+        "busiest_gpu_engine_percent": null,
+        "memory_samples": {
+          "eligible": 19,
+          "rss_kib": 19,
+          "pss_kib": 19,
+          "resident_vram_bytes": 0
+        }
+      },
+      "observed_points": {
+        "hidden-before-owner": {
+          "pss_kib": 5551,
+          "rss_kib": 7312
+        },
+        "hidden-four-icons": {
+          "pss_kib": 8987,
+          "rss_kib": 10844
+        },
+        "hidden-after-same-NewIcon": {
+          "pss_kib": 10015,
+          "rss_kib": 11872
+        },
+        "hidden-after-owner-exit-2s": {
+          "pss_kib": 9983,
+          "rss_kib": 11840
+        },
+        "hidden-after-owner-exit-10s": {
+          "pss_kib": 9983,
+          "rss_kib": 11840
+        },
+        "hidden-after-owner-exit-60s": {
+          "pss_kib": 9983,
+          "rss_kib": 11840
+        }
+      },
+      "receipt": {
+        "initial_routes": {
+          "typed": 0,
+          "legacy": 4
+        },
+        "replacement_initial_routes": null,
+        "replacement_activate": null,
+        "replacement_update_typed": null,
+        "reads_after_refresh": [
+          2,
+          2,
+          2,
+          2
+        ],
+        "genuine_color_change": null,
+        "normal_owner_exit": true
+      }
+    },
+    {
+      "scale": "1.25",
+      "profile": "solid",
+      "block": 2,
+      "role": "base",
+      "timing": {
+        "scope": "RSHELL tree cgroup CPU; four signals, audited reads and 2 s settle, includes idle, not frame latency",
+        "begin_ns": 1269917286359,
+        "end_ns": 1272313576192,
+        "usage_begin_usec": 961673,
+        "usage_end_usec": 1613165,
+        "usage_delta_usec": 651492,
+        "average_percent_one_core": 27.187529280812168,
+        "available": true
+      },
+      "sampled_whole_tree": {
+        "elapsed_ms": 2396.289833,
+        "cpu_tree_ms": 651.492,
+        "cpu_tree_cores": 0.27187529280812167,
+        "cpu_daemon_cores": 0.2754257815189754,
+        "gpu": {
+          "available": false,
+          "reason": "no endpoint sample"
+        },
+        "rss_kib_peak_sampled": 143684,
+        "rss_kib_median_sampled": 13884.0,
+        "pss_kib_peak_sampled": 141854,
+        "pss_kib_median_sampled": 12054.0,
+        "resident_vram_bytes_peak_sampled": null,
+        "resident_vram_bytes_median_sampled": null,
+        "busiest_gpu_engine_percent": null,
+        "memory_samples": {
+          "eligible": 20,
+          "rss_kib": 20,
+          "pss_kib": 20,
+          "resident_vram_bytes": 0
+        }
+      },
+      "observed_points": {
+        "hidden-before-owner": {
+          "pss_kib": 5701,
+          "rss_kib": 7468
+        },
+        "hidden-four-icons": {
+          "pss_kib": 8974,
+          "rss_kib": 10804
+        },
+        "hidden-after-same-NewIcon": {
+          "pss_kib": 12054,
+          "rss_kib": 13884
+        },
+        "hidden-after-owner-exit-2s": {
+          "pss_kib": 12022,
+          "rss_kib": 13852
+        },
+        "hidden-after-owner-exit-10s": {
+          "pss_kib": 12022,
+          "rss_kib": 13852
+        }
+      },
+      "receipt": {
+        "initial_routes": {
+          "typed": 0,
+          "legacy": 0
+        },
+        "replacement_initial_routes": null,
+        "replacement_activate": null,
+        "replacement_update_typed": null,
+        "reads_after_refresh": [
+          2,
+          2,
+          2,
+          2
+        ],
+        "genuine_color_change": null,
+        "normal_owner_exit": true
+      }
+    },
+    {
+      "scale": "1.25",
+      "profile": "solid",
+      "block": 2,
+      "role": "candidate",
+      "timing": {
+        "scope": "RSHELL tree cgroup CPU; four signals, audited reads and 2 s settle, includes idle, not frame latency",
+        "begin_ns": 1248256851733,
+        "end_ns": 1250510082046,
+        "usage_begin_usec": 945869,
+        "usage_end_usec": 963021,
+        "usage_delta_usec": 17152,
+        "average_percent_one_core": 0.7612182341521694,
+        "available": true
+      },
+      "sampled_whole_tree": {
+        "elapsed_ms": 2253.230313,
+        "cpu_tree_ms": 17.152,
+        "cpu_tree_cores": 0.007612182341521694,
+        "cpu_daemon_cores": 0.008876145454199737,
+        "gpu": {
+          "available": false,
+          "reason": "no endpoint sample"
+        },
+        "rss_kib_peak_sampled": 11892,
+        "rss_kib_median_sampled": 11892,
+        "pss_kib_peak_sampled": 10014,
+        "pss_kib_median_sampled": 10014,
+        "resident_vram_bytes_peak_sampled": null,
+        "resident_vram_bytes_median_sampled": null,
+        "busiest_gpu_engine_percent": null,
+        "memory_samples": {
+          "eligible": 19,
+          "rss_kib": 19,
+          "pss_kib": 19,
+          "resident_vram_bytes": 0
+        }
+      },
+      "observed_points": {
+        "hidden-before-owner": {
+          "pss_kib": 5568,
+          "rss_kib": 7268
+        },
+        "hidden-four-icons": {
+          "pss_kib": 8986,
+          "rss_kib": 10864
+        },
+        "hidden-after-same-NewIcon": {
+          "pss_kib": 10014,
+          "rss_kib": 11892
+        },
+        "hidden-after-owner-exit-2s": {
+          "pss_kib": 9982,
+          "rss_kib": 11860
+        },
+        "hidden-after-owner-exit-10s": {
+          "pss_kib": 9982,
+          "rss_kib": 11860
+        }
+      },
+      "receipt": {
+        "initial_routes": {
+          "typed": 0,
+          "legacy": 4
+        },
+        "replacement_initial_routes": null,
+        "replacement_activate": null,
+        "replacement_update_typed": null,
+        "reads_after_refresh": [
+          2,
+          2,
+          2,
+          2
+        ],
+        "genuine_color_change": null,
+        "normal_owner_exit": true
+      }
+    },
+    {
+      "scale": "1.25",
+      "profile": "color",
+      "block": 1,
+      "role": "base",
+      "timing": {
+        "scope": "RSHELL tree cgroup CPU; four signals, audited reads and 2 s settle, includes idle, not frame latency",
+        "begin_ns": 1291653249159,
+        "end_ns": 1294050685070,
+        "usage_begin_usec": 975763,
+        "usage_end_usec": 1640585,
+        "usage_delta_usec": 664822,
+        "average_percent_one_core": 27.73054315861543,
+        "available": true
+      },
+      "sampled_whole_tree": {
+        "elapsed_ms": 2397.435911,
+        "cpu_tree_ms": 664.822,
+        "cpu_tree_cores": 0.2773054315861543,
+        "cpu_daemon_cores": 0.28363636203161885,
+        "gpu": {
+          "available": false,
+          "reason": "no endpoint sample"
+        },
+        "rss_kib_peak_sampled": 139440,
+        "rss_kib_median_sampled": 18140.0,
+        "pss_kib_peak_sampled": 137590,
+        "pss_kib_median_sampled": 16290.0,
+        "resident_vram_bytes_peak_sampled": null,
+        "resident_vram_bytes_median_sampled": null,
+        "busiest_gpu_engine_percent": null,
+        "memory_samples": {
+          "eligible": 20,
+          "rss_kib": 20,
+          "pss_kib": 20,
+          "resident_vram_bytes": 0
+        }
+      },
+      "observed_points": {
+        "hidden-before-owner": {
+          "pss_kib": 5565,
+          "rss_kib": 7300
+        },
+        "hidden-four-icons": {
+          "pss_kib": 11538,
+          "rss_kib": 13388
+        },
+        "hidden-after-same-NewIcon": {
+          "pss_kib": 16290,
+          "rss_kib": 18140
+        },
+        "hidden-after-owner-exit-2s": {
+          "pss_kib": 16290,
+          "rss_kib": 18140
+        },
+        "hidden-after-owner-exit-10s": {
+          "pss_kib": 16290,
+          "rss_kib": 18140
+        },
+        "hidden-after-owner-exit-60s": {
+          "pss_kib": 16290,
+          "rss_kib": 18140
+        }
+      },
+      "receipt": {
+        "initial_routes": {
+          "typed": 0,
+          "legacy": 0
+        },
+        "replacement_initial_routes": {
+          "typed": 0,
+          "legacy": 0
+        },
+        "replacement_activate": true,
+        "replacement_update_typed": 0,
+        "reads_after_refresh": [
+          2,
+          2,
+          2,
+          2
+        ],
+        "genuine_color_change": true,
+        "normal_owner_exit": true
+      }
+    },
+    {
+      "scale": "1.25",
+      "profile": "color",
+      "block": 1,
+      "role": "candidate",
+      "timing": {
+        "scope": "RSHELL tree cgroup CPU; four signals, audited reads and 2 s settle, includes idle, not frame latency",
+        "begin_ns": 1365299604467,
+        "end_ns": 1367553520519,
+        "usage_begin_usec": 961809,
+        "usage_end_usec": 1000997,
+        "usage_delta_usec": 39188,
+        "average_percent_one_core": 1.7386628026907542,
+        "available": true
+      },
+      "sampled_whole_tree": {
+        "elapsed_ms": 2253.916052,
+        "cpu_tree_ms": 39.188,
+        "cpu_tree_cores": 0.017386628026907543,
+        "cpu_daemon_cores": 0.01331016741878193,
+        "gpu": {
+          "available": false,
+          "reason": "no endpoint sample"
+        },
+        "rss_kib_peak_sampled": 16272,
+        "rss_kib_median_sampled": 16272,
+        "pss_kib_peak_sampled": 14452,
+        "pss_kib_median_sampled": 14452,
+        "resident_vram_bytes_peak_sampled": null,
+        "resident_vram_bytes_median_sampled": null,
+        "busiest_gpu_engine_percent": null,
+        "memory_samples": {
+          "eligible": 19,
+          "rss_kib": 19,
+          "pss_kib": 19,
+          "resident_vram_bytes": 0
+        }
+      },
+      "observed_points": {
+        "hidden-before-owner": {
+          "pss_kib": 5818,
+          "rss_kib": 7580
+        },
+        "hidden-four-icons": {
+          "pss_kib": 11748,
+          "rss_kib": 13568
+        },
+        "hidden-after-same-NewIcon": {
+          "pss_kib": 14452,
+          "rss_kib": 16272
+        },
+        "hidden-after-owner-exit-2s": {
+          "pss_kib": 14452,
+          "rss_kib": 16272
+        },
+        "hidden-after-owner-exit-10s": {
+          "pss_kib": 14452,
+          "rss_kib": 16272
+        },
+        "hidden-after-owner-exit-60s": {
+          "pss_kib": 14452,
+          "rss_kib": 16272
+        }
+      },
+      "receipt": {
+        "initial_routes": {
+          "typed": 0,
+          "legacy": 4
+        },
+        "replacement_initial_routes": {
+          "typed": 0,
+          "legacy": 4
+        },
+        "replacement_activate": true,
+        "replacement_update_typed": 1,
+        "reads_after_refresh": [
+          2,
+          2,
+          2,
+          2
+        ],
+        "genuine_color_change": true,
+        "normal_owner_exit": true
+      }
+    },
+    {
+      "scale": "1.25",
+      "profile": "color",
+      "block": 2,
+      "role": "base",
+      "timing": {
+        "scope": "RSHELL tree cgroup CPU; four signals, audited reads and 2 s settle, includes idle, not frame latency",
+        "begin_ns": 1462143604334,
+        "end_ns": 1464540713169,
+        "usage_begin_usec": 998692,
+        "usage_end_usec": 1673422,
+        "usage_delta_usec": 674730,
+        "average_percent_one_core": 28.147658135013298,
+        "available": true
+      },
+      "sampled_whole_tree": {
+        "elapsed_ms": 2397.108835,
+        "cpu_tree_ms": 674.73,
+        "cpu_tree_cores": 0.281476581350133,
+        "cpu_daemon_cores": 0.2795033709848222,
+        "gpu": {
+          "available": false,
+          "reason": "no endpoint sample"
+        },
+        "rss_kib_peak_sampled": 135324,
+        "rss_kib_median_sampled": 18296.0,
+        "pss_kib_peak_sampled": 133460,
+        "pss_kib_median_sampled": 16432.0,
+        "resident_vram_bytes_peak_sampled": null,
+        "resident_vram_bytes_median_sampled": null,
+        "busiest_gpu_engine_percent": null,
+        "memory_samples": {
+          "eligible": 20,
+          "rss_kib": 20,
+          "pss_kib": 20,
+          "resident_vram_bytes": 0
+        }
+      },
+      "observed_points": {
+        "hidden-before-owner": {
+          "pss_kib": 5548,
+          "rss_kib": 7308
+        },
+        "hidden-four-icons": {
+          "pss_kib": 11680,
+          "rss_kib": 13544
+        },
+        "hidden-after-same-NewIcon": {
+          "pss_kib": 16432,
+          "rss_kib": 18296
+        },
+        "hidden-after-owner-exit-2s": {
+          "pss_kib": 16432,
+          "rss_kib": 18296
+        },
+        "hidden-after-owner-exit-10s": {
+          "pss_kib": 16432,
+          "rss_kib": 18296
+        }
+      },
+      "receipt": {
+        "initial_routes": {
+          "typed": 0,
+          "legacy": 0
+        },
+        "replacement_initial_routes": {
+          "typed": 0,
+          "legacy": 0
+        },
+        "replacement_activate": true,
+        "replacement_update_typed": 0,
+        "reads_after_refresh": [
+          2,
+          2,
+          2,
+          2
+        ],
+        "genuine_color_change": true,
+        "normal_owner_exit": true
+      }
+    },
+    {
+      "scale": "1.25",
+      "profile": "color",
+      "block": 2,
+      "role": "candidate",
+      "timing": {
+        "scope": "RSHELL tree cgroup CPU; four signals, audited reads and 2 s settle, includes idle, not frame latency",
+        "begin_ns": 1438690877643,
+        "end_ns": 1440948231695,
+        "usage_begin_usec": 966603,
+        "usage_end_usec": 1004392,
+        "usage_delta_usec": 37789,
+        "average_percent_one_core": 1.6740395670993307,
+        "available": true
+      },
+      "sampled_whole_tree": {
+        "elapsed_ms": 2257.354052,
+        "cpu_tree_ms": 37.789,
+        "cpu_tree_cores": 0.016740395670993308,
+        "cpu_daemon_cores": 0.01771986098705264,
+        "gpu": {
+          "available": false,
+          "reason": "no endpoint sample"
+        },
+        "rss_kib_peak_sampled": 16168,
+        "rss_kib_median_sampled": 16168,
+        "pss_kib_peak_sampled": 14328,
+        "pss_kib_median_sampled": 14328,
+        "resident_vram_bytes_peak_sampled": null,
+        "resident_vram_bytes_median_sampled": null,
+        "busiest_gpu_engine_percent": null,
+        "memory_samples": {
+          "eligible": 19,
+          "rss_kib": 19,
+          "pss_kib": 19,
+          "resident_vram_bytes": 0
+        }
+      },
+      "observed_points": {
+        "hidden-before-owner": {
+          "pss_kib": 5448,
+          "rss_kib": 7192
+        },
+        "hidden-four-icons": {
+          "pss_kib": 11628,
+          "rss_kib": 13468
+        },
+        "hidden-after-same-NewIcon": {
+          "pss_kib": 14328,
+          "rss_kib": 16168
+        },
+        "hidden-after-owner-exit-2s": {
+          "pss_kib": 14328,
+          "rss_kib": 16168
+        },
+        "hidden-after-owner-exit-10s": {
+          "pss_kib": 14328,
+          "rss_kib": 16168
+        }
+      },
+      "receipt": {
+        "initial_routes": {
+          "typed": 0,
+          "legacy": 4
+        },
+        "replacement_initial_routes": {
+          "typed": 0,
+          "legacy": 4
+        },
+        "replacement_activate": true,
+        "replacement_update_typed": 1,
+        "reads_after_refresh": [
+          2,
+          2,
+          2,
+          2
+        ],
+        "genuine_color_change": true,
+        "normal_owner_exit": true
+      }
+    }
+  ],
+  "real_input_distributions": {
+    "1.0": {
+      "baseline": {
+        "quiet": {
+          "n": 12,
+          "n_expected": 12,
+          "edge_to_present_ms": {
+            "n": 12,
+            "p50": 15.965962999999999,
+            "p95": 16.007699
+          },
+          "key_to_readback_upper_ms": {
+            "n": 12,
+            "p50": 23.6945375,
+            "p95": 24.532995
+          }
+        },
+        "burst": {
+          "n": 12,
+          "n_expected": 12,
+          "edge_to_present_ms": {
+            "n": 12,
+            "p50": 15.983211,
+            "p95": 16.027864
+          },
+          "key_to_readback_upper_ms": {
+            "n": 12,
+            "p50": 24.959924,
+            "p95": 26.785307
+          }
+        }
+      },
+      "candidate": {
+        "quiet": {
+          "n": 12,
+          "n_expected": 12,
+          "edge_to_present_ms": {
+            "n": 12,
+            "p50": 15.963650000000001,
+            "p95": 16.067442
+          },
+          "key_to_readback_upper_ms": {
+            "n": 12,
+            "p50": 22.7736295,
+            "p95": 24.790997
+          }
+        },
+        "burst": {
+          "n": 12,
+          "n_expected": 12,
+          "edge_to_present_ms": {
+            "n": 12,
+            "p50": 15.965119000000001,
+            "p95": 16.008585
+          },
+          "key_to_readback_upper_ms": {
+            "n": 12,
+            "p50": 25.0173725,
+            "p95": 27.271084
+          }
+        }
+      }
+    },
+    "1.25": {
+      "baseline": {
+        "quiet": {
+          "n": 12,
+          "n_expected": 12,
+          "edge_to_present_ms": {
+            "n": 12,
+            "p50": 15.9889615,
+            "p95": 16.021659
+          },
+          "key_to_readback_upper_ms": {
+            "n": 12,
+            "p50": 26.4615045,
+            "p95": 39.188639
+          }
+        },
+        "burst": {
+          "n": 12,
+          "n_expected": 12,
+          "edge_to_present_ms": {
+            "n": 12,
+            "p50": 15.997749,
+            "p95": 16.033468
+          },
+          "key_to_readback_upper_ms": {
+            "n": 12,
+            "p50": 32.0600865,
+            "p95": 47.665696
+          }
+        }
+      },
+      "candidate": {
+        "quiet": {
+          "n": 12,
+          "n_expected": 12,
+          "edge_to_present_ms": {
+            "n": 12,
+            "p50": 15.9751905,
+            "p95": 16.045653
+          },
+          "key_to_readback_upper_ms": {
+            "n": 12,
+            "p50": 25.835383999999998,
+            "p95": 26.298311
+          }
+        },
+        "burst": {
+          "n": 12,
+          "n_expected": 12,
+          "edge_to_present_ms": {
+            "n": 12,
+            "p50": 16.0045655,
+            "p95": 16.072464
+          },
+          "key_to_readback_upper_ms": {
+            "n": 12,
+            "p50": 29.7281635,
+            "p95": 43.789817
+          }
+        }
+      }
+    }
+  },
+  "rejected_artifacts": [
+    17346932433,
+    17342491142
+  ]
+}
