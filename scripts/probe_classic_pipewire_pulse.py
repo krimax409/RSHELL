@@ -9,6 +9,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
@@ -54,6 +55,45 @@ def index(value):
     require(type(value) is int and 0 <= value < 2**32-1, "unexpected private index")
     return value
 
+
+
+CONFIGURED_UPDATE = re.compile(
+    r"update: id:0 key:'(default\.configured\.audio\.(?:sink|source))' "
+    r"value:'([^']*)' type:'Spa:String:JSON'"
+)
+
+
+def configured_node_matches(metadata, node_name):
+    # Compare one exact JSON object per configured core key. Don't accept an
+    # effective default, another subject, ambiguous events, or a substring.
+    seen = set()
+    for line in metadata.splitlines():
+        match = CONFIGURED_UPDATE.fullmatch(line)
+        if match is None:
+            continue
+        key, value = match.groups()
+        try:
+            fields = json.loads(value, object_pairs_hook=list)
+        except json.JSONDecodeError:
+            return False
+        if key in seen or fields != [("name", node_name)]:
+            return False
+        seen.add(key)
+    return seen == {"default.configured.audio.sink", "default.configured.audio.source"}
+
+
+def monitor_alias(sink, source):
+    node = sink["name"]
+    alias = f"{node}.monitor"
+    # Pulse 1.0.5 exports both views of the same PipeWire node. Verify
+    # both directions, including the shared native index, before writing.
+    require(
+        source["name"] == alias and sink.get("monitor_source") == alias
+        and source.get("monitor_source") == node
+        and index(source["index"]) == index(sink["index"]),
+        f"{alias} is not the verified monitor of {node}",
+    )
+    return alias
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -142,7 +182,8 @@ def main():
             rows = run("list", kind)
             require(isinstance(rows, list), f"unexpected {kind} JSON")
             names = {node["name"] for node in rows}
-            require(names <= expected, f"unexpected {kind} outside null fixture")
+            require(names <= expected and len(rows) == len(names),
+                    f"unexpected or duplicate {kind} outside null fixture")
             return rows if names == expected else None
 
         last_metadata = None
@@ -163,14 +204,6 @@ def main():
                        line.rpartition(" ")[-1].isascii() and line.rpartition(" ")[-1].isdigit()
                        for line in out.splitlines())
 
-        def configured_default(output, source):
-            # Configured defaults are metadata; we don't install a policy
-            # that promotes them to effective defaults in pactl info.
-            meta = private_metadata("-n", "default")
-            expected = (("default.configured.audio.sink", output),
-                        ("default.configured.audio.source", source))
-            return all(any(f"key:'{key}'" in line and f'"{value}"' in line
-                           for line in meta.splitlines()) for key, value in expected)
 
         try:
             core = start("pipewire", "rshell-core.conf")
@@ -194,10 +227,19 @@ def main():
             print(json.dumps({"stage": "verified-private-null-graph",
                               "sinks": sorted(n["name"] for n in sinks),
                               "sources": sorted(n["name"] for n in sources)}, ensure_ascii=True), flush=True)
-            for suffix in ("a", "b"):
-                run("set-default-sink", f"rshell_qa_{suffix}", decode=False)
-                run("set-default-source", f"rshell_qa_{suffix}.monitor", decode=False)
-                wait_for(lambda: configured_default(f"rshell_qa_{suffix}", f"rshell_qa_{suffix}.monitor"))
+            for node in ("rshell_qa_a", "rshell_qa_b"):
+                sink = next(row for row in sinks if row["name"] == node)
+                source = next(row for row in sources if row["name"] == f"{node}.monitor")
+                alias = monitor_alias(sink, source)
+                run("set-default-sink", node, decode=False)
+                run("set-default-source", alias, decode=False)
+                # PipeWire 1.0.5 do_set_default resolves the Pulse alias,
+                # then writes PW_KEY_NODE_NAME, without the .monitor suffix.
+                wait_for(lambda: configured_node_matches(private_metadata("-n", "default"), node))
+                print(json.dumps({"stage": "verified-configured-null-defaults",
+                                  "sink": node, "pulse_source_alias": alias,
+                                  "source_configured_node": node,
+                                  "effective_defaults_verified": False}), flush=True)
             sink = next(row for row in sinks if row["name"] == "rshell_qa_b")
             run("set-sink-mute", "rshell_qa_b", "1", decode=False)
             run("set-sink-volume", "rshell_qa_b", "42%", decode=False)
