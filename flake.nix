@@ -45,14 +45,25 @@
       };
 
       # Both packages need the workspace definitions; docs stay outside their store inputs.
+      sourceFiles = pkgs.lib.fileset.unions [
+        ./Cargo.toml
+        ./Cargo.lock
+        ./rust-toolchain.toml
+        ./crates
+      ];
       src = pkgs.lib.fileset.toSource {
         root = ./.;
-        fileset = pkgs.lib.fileset.unions [
-          ./Cargo.toml
-          ./Cargo.lock
-          ./rust-toolchain.toml
-          ./crates
-        ];
+        fileset = sourceFiles;
+      };
+      # The standalone native binary includes shared code/assets from start-menu,
+      # but never builds either set of examples or the patched GPUI renderer.
+      nativeSrc = pkgs.lib.fileset.toSource {
+        root = ./.;
+        fileset = pkgs.lib.fileset.difference sourceFiles (pkgs.lib.fileset.unions [
+          ./crates/start-menu/examples
+          ./crates/rshell-tray-core/examples
+          ./crates/third-party/gpui-fast-wgpu
+        ]);
       };
 
       gpui = rustPlatform.buildRustPackage {
@@ -78,7 +89,7 @@
       native-test = nativeRustPlatform.buildRustPackage {
         pname = "rshell-native-test";
         version = "0.1.0";
-        inherit src;
+        src = nativeSrc;
         cargoRoot = "crates/rshell-native-shm-spike";
         buildAndTestSubdir = "crates/rshell-native-shm-spike";
         cargoLock.lockFile = ./crates/rshell-native-shm-spike/Cargo.lock;

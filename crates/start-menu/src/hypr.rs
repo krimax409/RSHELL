@@ -308,14 +308,27 @@ impl Snapshot {
     }
 
     pub(crate) fn read_with(mut request: impl FnMut(&str) -> io::Result<String>) -> Option<Self> {
-        // Retain the last good layout rather than replacing it with empty lists
-        // during temporary compositor/IPC failures.
+        let clients = Self::read_clients_with(&mut request)?;
+        Self::read_with_clients(clients, request)
+    }
+
+    pub(crate) fn read_clients_with(mut request: impl FnMut(&str) -> io::Result<String>) -> Option<Vec<Client>> {
         let mut clients: Vec<Client> = json("j/clients", &mut request)?;
         // Special workspaces (scratchpads) have negative ids and stay off the taskbar.
         clients.retain(|c| c.mapped && !c.hidden && c.workspace.id > 0);
         // j/clients comes in creation order; the taskbar follows the layout instead:
         // columns left to right, windows in a column top to bottom (stable for ties).
         clients.sort_by_key(|c| (c.workspace.id, c.at[0], c.at[1]));
+        Some(clients)
+    }
+
+    /// Complete a refresh without asking Hyprland for its already parsed client reply twice.
+    pub(crate) fn read_with_clients(
+        clients: Vec<Client>,
+        mut request: impl FnMut(&str) -> io::Result<String>,
+    ) -> Option<Self> {
+        // Retain the last good layout rather than replacing it with empty lists
+        // during temporary compositor/IPC failures.
         let monitors = json("j/monitors", &mut request)?;
         let mut workspaces: Vec<Workspace> = json("j/workspaces", &mut request)?;
         let active_window = json::<ActiveWindow>("j/activewindow", &mut request)?.address;
