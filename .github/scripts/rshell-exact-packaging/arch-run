@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Do not synthesize hosted state. The original verified harness also enforces
+# runner/container provenance; its pacman operations are confined to the image.
+bash /helpers/arch-base
+trap 'cp -r /evidence/. /release/arch/' EXIT
+cd /candidate
+runuser -u builder -- cargo build --jobs 2 --locked --release \
+    --manifest-path scripts/fixtures/classic-rust/Cargo.toml \
+    --target-dir /build/input-fixtures \
+    --example vpointer --example vkeyboard --example gridlines_tray \
+    >/evidence/arch-input-fixture-build.log 2>&1
+runuser -u builder -- python3 -B /helpers/with-keyboard.py /candidate /build/input-fixtures/release/examples/vkeyboard --cli /usr/bin/start-menu --out /evidence/wayland
+runuser -u builder -- python3 -B /helpers/input.py /candidate /usr/bin/start-menu \
+    /build/input-fixtures/release/examples /evidence/packaged-first-input
+grep -Fx 'TryExec=start-menu' /usr/share/applications/rshell-start-menu.desktop
+python3 -B /helpers/verify-results /evidence arch
