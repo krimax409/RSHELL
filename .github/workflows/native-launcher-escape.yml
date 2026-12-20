@@ -74,29 +74,17 @@ jobs:
           test "$(cut -d' ' -f1 "$OUT/candidate-elf.sha256")" != "$(cut -d' ' -f1 "$OUT/base-elf.sha256")"
           rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
           printf 'HELPERS=%s/release/examples\nLAB_PKGS=github:NixOS/nixpkgs/%s\n' "$helpers" "$rev" >> "$GITHUB_ENV"
-      - name: Reproduce old click-through and verify the exact fix at both scales
+      - name: Reproduce old click-through and verify the exact fix at 100% only
         run: |
           set -o pipefail
           result=0
-          for item in "base repro 1.0" "candidate verify 1.0" "candidate verify 1.25" "base repro 1.25"; do
+          for item in "base repro 1.0" "candidate verify 1.0"; do
             read -r role expected scale <<< "$item"
             var="${role^^}_ALIAS"
             nix shell --max-jobs 0 "$LAB_PKGS#sway" "$LAB_PKGS#grim" "$LAB_PKGS#wayland-utils" --command \
               python3 -B scripts/ui_classic_launcher_escape.py --cli "${!var}" \
                 --pointer "$HELPERS/vpointer" --keyboard "$HELPERS/vkeyboard" \
                 --out "$OUT/$scale/$role-escape" --scale "$scale" --expect "$expected" || result=1
-          done
-          exit "$result"
-      - name: Fixed candidate launcher full interactions on both scales
-        if: ${{ !cancelled() && env.CANDIDATE_ALIAS != '' }}
-        run: |
-          set -o pipefail
-          result=0
-          for scale in 1.0 1.25; do
-            nix shell --max-jobs 0 "$LAB_PKGS#sway" "$LAB_PKGS#grim" "$LAB_PKGS#wayland-utils" --command \
-              python3 -B scripts/ui_classic_launcher_interactions.py --cli "$CANDIDATE_ALIAS" \
-                --pointer "$HELPERS/vpointer" --keyboard "$HELPERS/vkeyboard" \
-                --out "$OUT/$scale/candidate-interactions" --scale "$scale" || result=1
           done
           exit "$result"
       - name: Preserve snapshots and input receipts

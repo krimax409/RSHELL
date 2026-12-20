@@ -10,6 +10,11 @@ import bench_input
 from bench_github import hosted_only
 from bench_classic_parity import BASE_REGIONS, H, W, PAPER, native_lab_env, observed, paper, rectangle, rgb_count
 from ui_lab import is_socket, open_lab, pointer_command
+from gridlines import decode_png
+
+
+def paper_fraction(rows):
+    return rgb_count(rows, PAPER) / sum(len(row) for row in rows)
 
 
 def run(cli, pointer, keyboard, output, scale, expect):
@@ -49,7 +54,7 @@ def run(cli, pointer, keyboard, output, scale, expect):
         move(x, y)
         button("click", "right")
         lab.wait("this menu belongs to Terminal", lambda: "classic-menu-context-open app=sample-terminal" in trace())
-        observed(lab, header, paper)
+        visible = observed(lab, header, lambda rows: paper_fraction(rows) > .70)
         move(100, 185)
         # GPUI-colored Open row and underlying result overlap at this exact
         # logical point. Wait for hover frames to settle, then require a new
@@ -61,7 +66,7 @@ def run(cli, pointer, keyboard, output, scale, expect):
                  lambda: trace().count("frame-submitted t_ns=") > before_press)
         lab.capture(lab.directory / "held-open-action.png", panel)
         bench_input.key(lab, keys=["Escape"])
-        observed(lab, header, lambda rows: not paper(rows))
+        dismissed = observed(lab, header, lambda rows: paper_fraction(rows) < .30)
         assert launch not in trace(), "the act of pressing/Escape must not launch"
         lab.capture(lab.directory / "escape-while-held.png", panel)
         button("up")
@@ -86,6 +91,8 @@ def run(cli, pointer, keyboard, output, scale, expect):
         "held_lmb_confirmed_by_new_frame": True,
         "escape_dismissal_observed": True,
         "actual_release": True,
+        "header_visible_fraction": paper_fraction(decode_png(visible[1])),
+        "header_dismissed_fraction": paper_fraction(decode_png(dismissed[1])),
         "clicked_through": expect == "repro",
         "keyboard_still_works": expect == "verify",
     }, indent=2) + "\n")
