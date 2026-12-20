@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Real pinned Noctalia provider; translated events are ONLY a private Hyprland lab fixture."""
 import argparse
+import json
 from pathlib import Path
 import re
 import shlex
@@ -224,16 +225,28 @@ def run(args, scale, out):
                              "under_count_observed":int(row2[1]) < 2}
         bench.write_json(out/"partial.json",result)
 
-        n = surface_count("panel")
+        def control_layers():
+            names=layer_names(noclog.read_text())
+            return sum(name in ("panel","attached-panel","floating-panel") for name in names)
+        def panel_status():
+            return json.loads(noc("status"))
+        n = control_layers()
+        panel_area=rectangle((0,48,W,H-88))
+        before_panel=decode_png(lab.run("grim","-g",panel_area,"-",capture_output=True).stdout)
         pointer_command(fifo,("abs",*map(str,p)))
         pointer_command(fifo,("click","left"))
         # RSHELL outgoing command and actual compositor panel from the real
         # provider; the incoming Hyprland route isn't claimed as real here.
         bell("off",0)
-        lab.wait("real provider control center opened",lambda:surface_count("panel")>n)
-        lab.capture(lab.directory/"noctalia-open-notification-panel.png")
+        lab.wait("real provider control-center status and Wayland role",
+                 lambda: control_layers()>n and panel_status().get("activePanelId")=="control-center")
+        panel=observed(lab,panel_area,lambda pixels:changed_pixels(before_panel,pixels)>6000)
+        commit_png(lab,"noctalia-open-notification-panel",panel)
         result["bell_opened_real_panel"] = True
+        result["provider_layer_names"] = layer_names(noclog.read_text())
+        bench.write_json(out/"partial.json",result)
         noc("panel-close","control-center")
+        lab.wait("real provider panel closed",lambda: panel_status().get("panelOpen") is False)
         # Let the real provider's close animation finish before clicking the bar.
         time.sleep(.35)
         pointer_command(fifo,("abs",*map(str,p)))
