@@ -68,7 +68,7 @@ if os.read(gate, 1) != b"1":
     sys.exit(125)
 os.close(gate)
 try:
-    os.execv(binary, [binary, "daemon"])
+    os.execv(binary, sys.argv[4:])
 except OSError as err:
     os.write(result, str(err).encode())
     sys.exit(126)
@@ -165,7 +165,7 @@ def timed_read(fd):
     return os.read(fd, 1024)
 
 
-def gated_launch(lab, group, membership, *, observer=None):
+def gated_launch(lab, group, membership, *, observer=None, command=None):
     gate_read, gate_write = os.pipe()
     ready_read, ready_write = os.pipe()
     result_read, result_write = os.pipe()
@@ -178,7 +178,8 @@ def gated_launch(lab, group, membership, *, observer=None):
     try:
         spawn_ns = monotonic()
         daemon = lab.spawn("daemon", sys.executable, "-c", GATED_EXEC,
-                           str(gate_read), str(ready_write), str(result_write), str(lab.binary),
+                           str(gate_read), str(ready_write), str(result_write),
+                           *(command if command is not None else (str(lab.binary), "daemon")),
                            pass_fds=(gate_read, ready_write, result_write))
         spawn_return_ns = monotonic()
         for fd in (gate_read, ready_write, result_write):
