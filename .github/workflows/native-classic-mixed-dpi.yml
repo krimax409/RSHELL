@@ -88,12 +88,18 @@ jobs:
             echo "Legacy compositor unavailable from the pinned cache; integer Wayland lane not proven."
             exit 1
           fi
-          for role in base candidate; do
+          status=0
+          for role in candidate base; do
+            comparison=()
+            if [[ "$role" == base ]]; then comparison+=(--observe-integer-control); fi
             rc=0
-            nix shell --max-jobs 0 "$LEGACY_SWAY" "$DPI_NIXPKGS#grim" "$DPI_NIXPKGS#wayland-utils" --command               python3 -B scripts/ui_classic_mixed_dpi.py --cli "$RUNNER_TEMP/dpi-$role/bin/start-menu" --integer                 --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --out "$OUT/integer-$role" || rc=$?
+            nix shell --max-jobs 0 "$LEGACY_SWAY" "$DPI_NIXPKGS#grim" "$DPI_NIXPKGS#wayland-utils" --command \
+              python3 -B scripts/ui_classic_mixed_dpi.py --cli "$RUNNER_TEMP/dpi-$role/bin/start-menu" --integer \
+                --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --out "$OUT/integer-$role" "${comparison[@]}" || rc=$?
             printf '%s\n' "$rc" > "$OUT/integer-$role.exit"
-            if [[ "$role" == candidate && "$rc" != 0 ]]; then exit "$rc"; fi
+            if [[ "$rc" != 0 ]]; then status=1; fi
           done
+          exit "$status"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: always()
         with:

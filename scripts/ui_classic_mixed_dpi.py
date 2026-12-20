@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import re
+import struct
 
 import bench_github as bench
 import bench_input
@@ -92,6 +93,10 @@ def run(args, route):
         def snapshot(name):
             lab.capture(lab.directory/(name+".png"))
         snapshot("owner-before")
+        frame = re.compile(rf"surface=menu output={target} seq=(\d+).*total_px=(\d+)")
+        if not frame.findall(trace.read_text()):
+            raise RuntimeError("menu frame not owned by the expected output")
+
         def set_scale(scale, name):
             mark=len(trace.read_text())
             cmd=f"output {target} mode {round(W*scale)}x{round(H*scale)} scale {scale}"
@@ -99,17 +104,39 @@ def run(args, route):
             if not all(reply.get("success") for reply in replies):
                 raise RuntimeError(f"Sway rejected dynamic mode/scale: {replies}")
             topology(scale if not index else 1, scale if index else secondary,name)
-            def presented():
-                log=trace.read_text()[mark:]
-                matches=re.findall(rf"surface=menu output={target} seq=(\d+).*total_px=(\d+)",log)
-                return next(((seq,int(area)) for seq,area in reversed(matches)
-                             if re.search(rf"^classic-motion-present seq={seq} ",log,re.M)
-                             and int(area)==round(640*scale)*round(720*scale)),None)
-            seq,area=lab.wait("correctly sized actually presented owning menu",presented)
+            expected = round(640*scale)*round(720*scale)
+            def updated():
+                log = trace.read_text()[mark:]
+                for seq, area in reversed(frame.findall(log)):
+                    presented = bool(re.search(rf"^classic-motion-present seq={seq} ",log,re.M))
+                    # Old wlroots headless often sends no Presented event.
+                    # Never use that lane for latency; independently verify its
+                    # actual screencopy, below, after the correctly sized commit.
+                    if int(area) == expected and (args.integer or presented):
+                        return seq, int(area), presented
+                return None
+            check_name = "correctly sized owning menu after " + name
+            try:
+                seq, area, presented = lab.wait(check_name,updated)
+            except RuntimeError as err:
+                if not args.observe_integer_control or str(err) != f"timed out waiting for {check_name}":
+                    raise
+                # Allow only the missing-size failure on the old control, not
+                # missed focus/input, process exits, or broken compositor setup.
+                seq, last = frame.findall(trace.read_text())[-1]
+                area, presented = int(last), False
+                if area == expected:
+                    raise
             observed(lab,badge,paper)
             observed(lab,result,green)
-            snapshot(name)
-            return {"seq":seq,"pixels":area,"scale":scale}
+            capture = lab.run("grim", "-o", target, "-",capture_output=True).stdout
+            width,height = struct.unpack_from(">II",capture,16)
+            if (width,height) != (round(W*scale),round(H*scale)):
+                raise RuntimeError(f"owning output screencopy size {width}x{height} at {scale}")
+            (lab.directory/(name+".png")).write_bytes(capture)
+            return {"seq":seq,"pixels":area,"expected_pixels":expected,"scale":scale,
+                    "correct_size":area == expected,"wp_presentation":presented,
+                    "screencopy":[width,height]}
 
         changes = []
         if index:
@@ -118,6 +145,11 @@ def run(args, route):
         before = observed(lab,field,lambda _:True)
         bench_input.key(lab,text="x")
         observed(lab,field,lambda rows:rows != decode_png(before[1]))
+        mark = len(trace.read_text())
+        bench_input.key(lab,keys=["Escape"])
+        lab.wait("first Escape clears search without closing",
+                 lambda: "classic-search-frame query_empty=true" in trace.read_text()[mark:])
+        observed(lab,badge,paper)
         bench_input.key(lab,keys=["Escape"])
         observed(lab,badge,lambda rows:not paper(rows))
         bench.write_json(out/"result.json",{"route":route,"owning_output":target,"changes":changes,
@@ -130,7 +162,10 @@ def main():
     for name in ("cli","pointer","keyboard","out"):
         parser.add_argument("--"+name,type=Path,required=True)
     parser.add_argument("--integer",action="store_true")
+    parser.add_argument("--observe-integer-control",action="store_true")
     args=parser.parse_args()
+    if args.observe_integer_control and not args.integer:
+        parser.error("--observe-integer-control requires a real integer-only compositor")
     bench.hosted_only()
     for route in ("F10-primary","START-secondary"):
         run(args,route)
