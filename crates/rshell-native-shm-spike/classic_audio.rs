@@ -585,6 +585,202 @@ impl Drop for Model {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    #[ignore = "requires scripts/test_classic_pactl.py and an owned private PulseAudio fixture"]
+    fn real_pactl_private_null_audio() {
+        use std::{
+            os::unix::{
+                fs::{FileTypeExt, MetadataExt},
+                net::UnixStream,
+            },
+            path::PathBuf,
+        };
+        let root =
+            PathBuf::from(env::var_os("RSHELL_PULSE_QA_ROOT").expect("private harness root"));
+        let runtime = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").expect("private runtime"));
+        let expected_pid: i32 = env::var("RSHELL_PULSE_QA_PID").unwrap().parse().unwrap();
+        let private = |p: &std::path::Path| {
+            let m = fs::symlink_metadata(p).unwrap();
+            assert!(
+                m.is_dir() && m.mode() & 0o777 == 0o700,
+                "private fixture directory"
+            );
+            m.uid()
+        };
+        assert_eq!(root.parent(), Some(std::path::Path::new("/tmp")));
+        assert!(
+            root.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("rshell-pulse-qa.")
+        );
+        assert_eq!(root.canonicalize().unwrap(), root);
+        let uid = private(&root);
+        assert!(env::var_os("PULSE_SERVER").is_none());
+        let mut ex = Pactl;
+        let cancelled = AtomicBool::new(false);
+        let now = || Instant::now() + REQUEST_TIME;
+        if env::var_os("RSHELL_PULSE_QA_MISSING").is_some() {
+            assert_eq!(runtime, root.join("missing"));
+            assert_eq!(private(&runtime), uid);
+            assert!(!runtime.join("pulse").exists());
+            assert_eq!(
+                refresh(&mut ex, now(), &cancelled).unwrap_err(),
+                Error::Unavailable
+            );
+            return;
+        }
+
+        assert_eq!(runtime, root.join("runtime"));
+        assert_eq!(private(&runtime), uid);
+        assert_eq!(private(&runtime.join("pulse")), uid);
+        let sock = runtime.join("pulse/native");
+        let s = fs::symlink_metadata(&sock).unwrap();
+        assert!(s.file_type().is_socket() && s.uid() == uid);
+        let peer =
+            crate::live_native::peer_credentials(&UnixStream::connect(&sock).unwrap()).unwrap();
+        assert_eq!((peer.pid, peer.uid), (expected_pid, uid));
+        let current = refresh(&mut ex, now(), &cancelled).unwrap();
+        let names = |rows: &[Row]| {
+            let mut keys: Vec<String> = rows
+                .iter()
+                .filter_map(|row| row.target.name.clone())
+                .collect();
+            keys.sort_unstable();
+            keys
+        };
+        assert_eq!(names(&current.outputs), ["rshell_qa_a", "rshell_qa_b"]);
+        assert_eq!(
+            names(&current.inputs),
+            ["rshell_qa_a.monitor", "rshell_qa_b.monitor"]
+        );
+        let a = current.outputs.iter().find(|row| row.is_default).unwrap();
+        let b = current
+            .outputs
+            .iter()
+            .find(|row| row.target.name.as_deref() == Some("rshell_qa_b"))
+            .unwrap();
+        let bm = current
+            .inputs
+            .iter()
+            .find(|row| row.target.name.as_deref() == Some("rshell_qa_b.monitor"))
+            .unwrap();
+        assert_eq!(a.target.name.as_deref(), Some("rshell_qa_a"));
+        assert_eq!(
+            current
+                .inputs
+                .iter()
+                .find(|r| r.is_default)
+                .unwrap()
+                .target
+                .name
+                .as_deref(),
+            Some("rshell_qa_a.monitor")
+        );
+        assert_eq!(current.playback.len(), 1);
+        let stream = &current.playback[0];
+        assert_eq!(stream.label, "RSHELL-Pulse-QA");
+        assert_eq!(stream.routed_output, Some(a.target.index));
+        assert!(stream.allows(Action::SetMute(true)));
+        assert!(!stream.allows(Action::Default));
+
+        for (row, action) in [
+            (b, Action::Default),
+            (bm, Action::Default),
+            (b, Action::SetMute(true)),
+            (b, Action::SetVolume(42)),
+            (bm, Action::SetVolume(51)),
+            (stream, Action::SetMute(true)),
+            (stream, Action::SetVolume(37)),
+        ] {
+            mutate(
+                &mut ex,
+                &row.target,
+                action,
+                &current.cookie,
+                now(),
+                &cancelled,
+            )
+            .unwrap();
+        }
+        let fresh = refresh(&mut ex, now(), &cancelled).unwrap();
+        let b_new = fresh.outputs.iter().find(|r| r.is_default).unwrap();
+        let bm_new = fresh.inputs.iter().find(|r| r.is_default).unwrap();
+        assert_eq!(b_new.target, b.target);
+        assert_eq!((b_new.volume_percent, b_new.muted), (Some(42), Some(true)));
+        assert_eq!(bm_new.target, bm.target);
+        assert_eq!(bm_new.volume_percent, Some(51));
+        assert_eq!(
+            (fresh.playback[0].volume_percent, fresh.playback[0].muted),
+            (Some(37), Some(true))
+        );
+
+        let mut model = Model::default();
+        model.set_visible(true);
+        let refresh_work = model.request_refresh().unwrap();
+        assert!(model.accept(refresh_work.run(&mut ex)) && model.error.is_none());
+        let revision = model.revision();
+        assert!(
+            model
+                .request_action(revision.wrapping_sub(1), &b.target, Action::SetVolume(9))
+                .is_none()
+        );
+        let pending = model
+            .request_action(revision, &b.target, Action::SetVolume(9))
+            .unwrap();
+        model.set_visible(false);
+        let reply = pending.run(&mut ex);
+        assert_eq!(reply.result.as_ref().unwrap_err(), &Error::Stale);
+        assert!(!model.accept(reply));
+        assert_eq!(
+            mutate(
+                &mut ex,
+                &b.target,
+                Action::SetVolume(9),
+                "wrong-generation",
+                now(),
+                &cancelled
+            ),
+            Err(Error::Stale)
+        );
+
+        // Remove only the fixture's own null-sink module, then reject the
+        // actual stale device without affecting the other null sink.
+        let modules = json(&mut ex, &["list", "modules"], now(), &cancelled).unwrap();
+        let a_module = modules
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| {
+                m["name"] == "module-null-sink"
+                    && m["argument"].as_str().is_some_and(|s| {
+                        s.split_ascii_whitespace()
+                            .any(|token| token == "sink_name=rshell_qa_a")
+                    })
+            })
+            .unwrap()["index"]
+            .as_u64()
+            .unwrap()
+            .to_string();
+        ex.run(&["unload-module", &a_module], now(), &cancelled)
+            .unwrap();
+        assert_eq!(
+            mutate(
+                &mut ex,
+                &a.target,
+                Action::SetMute(true),
+                &current.cookie,
+                now(),
+                &cancelled
+            ),
+            Err(Error::Stale)
+        );
+        let last = refresh(&mut ex, now(), &cancelled).unwrap();
+        assert_eq!(names(&last.outputs), ["rshell_qa_b"]);
+        assert_eq!(last.outputs[0].volume_percent, Some(42));
+    }
+
     use super::*;
     use std::collections::VecDeque;
 

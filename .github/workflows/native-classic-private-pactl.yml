@@ -1,0 +1,57 @@
+name: Native Classic real PulseAudio on owned private null devices
+on:
+  push:
+    branches:
+      - ci-lab/native-center-real-pulse-v1
+permissions:
+  contents: read
+jobs:
+  production_adapter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Install only disposable test tools
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev pkg-config pulseaudio pulseaudio-utils
+          mkdir -p .classic-private-audio
+          git rev-parse HEAD HEAD:crates > .classic-private-audio/source.txt
+          pactl --version > .classic-private-audio/pactl-version.txt
+      - name: Check stock PulseAudio JSON and commands in the first private fixture
+        run: |
+          set -o pipefail
+          python3 -B scripts/test_classic_pactl.py --probe-only | tee .classic-private-audio/wire.jsonl
+      - name: Build the locked existing Pactl adapter with guarded tests
+        run: |
+          set -euo pipefail
+          cargo test --jobs 2 --locked --manifest-path crates/rshell-native-shm-spike/Cargo.toml \
+            --bin rshell-native-shm-spike --no-run --message-format=json > .classic-private-audio/build.jsonl
+          bin="$(python3 -B - <<'PY'
+          import json, pathlib
+          items = [json.loads(row) for row in pathlib.Path(".classic-private-audio/build.jsonl").read_text().splitlines()]
+          candidates = [x["executable"] for x in items if x.get("reason") == "compiler-artifact" and x.get("executable")
+                        and x["target"]["name"] == "rshell-native-shm-spike" and x["profile"]["test"]]
+          assert len(candidates) == 1
+          print(candidates[0])
+          PY
+          )"
+          printf 'TEST_BIN=%s\n' "$bin" >> "$GITHUB_ENV"
+      - name: Exercise existing production commands, cancellation and unavailable backend
+        run: |
+          set -euo pipefail
+          python3 -B scripts/test_classic_pactl.py --test-bin "$TEST_BIN" | tee .classic-private-audio/adapter.jsonl
+      - name: Publish stock PulseAudio and actual production-command receipts
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-classic-real-private-pactl
+          path: .classic-private-audio/
+          include-hidden-files: true
+          retention-days: 30
