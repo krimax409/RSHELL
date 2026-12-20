@@ -1,0 +1,168 @@
+diff --git a/crates/rshell-native-shm-spike/classic_wayland.rs b/crates/rshell-native-shm-spike/classic_wayland.rs
+index 66edb13..5fcc55b 100644
+--- a/crates/rshell-native-shm-spike/classic_wayland.rs
++++ b/crates/rshell-native-shm-spike/classic_wayland.rs
+@@ -562,6 +562,9 @@ struct PreviewCard {
+ #[derive(Default)]
+ struct CenterPopup {
+     view: center::View,
++    // These pages hold only the CPU staging pixels, never the compositor's
++    // wl_shm buffer. Keep them out of malloc and drop them with this popup.
++    raster: Raster,
+     metrics: system::Model,
+     worker: Option<SystemWorker>,
+     system_attempted: bool,
+@@ -614,6 +617,13 @@ enum PopupView {
+     },
+ }
+ impl PopupView {
++    fn center_raster(&mut self) -> Option<&mut Raster> {
++        match self {
++            Self::Center(panel) => Some(&mut panel.raster),
++            _ => None,
++        }
++    }
++
+     fn size(&self) -> (u32, u32) {
+         match self {
+             Self::Center(_) => center::preferred_size(),
+@@ -2882,6 +2892,9 @@ impl Classic {
+             integer,
+         };
+         let live_preview = matches!(&p.view, PopupView::Preview(card) if card.live);
++        // Detach the Center's staging pages while painting its view. Other
++        // popup kinds keep their original scratch and transport paths.
++        let mut center_raster = p.view.center_raster().map(std::mem::take);
+         let mut frame = Vec::new();
+         let mut reusable = None;
+         let mut canvas = if live_preview {
+@@ -2895,6 +2908,8 @@ impl Classic {
+                 .raster
+                 .begin((bw, bh), (w as f32, h as f32), None)?
+                 .0
++        } else if let Some(raster) = center_raster.as_mut() {
++            raster.begin((bw, bh), (w as f32, h as f32), None)?.0
+         } else {
+             frame = vec![0; rgba_size(bw, bh)?];
+             Canvas::new(&mut frame, bw, bh, w as f32, h as f32)
+@@ -3096,7 +3111,15 @@ impl Classic {
+             slot.busy = true;
+             slot.storage.buffer.clone()
+         } else {
+-            buffer(&self.shm, qh, bw, bh, Some(&frame), DrawBuffer::Popup(p.id))?
++            let bytes = center_raster
++                .as_ref()
++                .map_or(frame.as_slice(), Raster::bytes);
++            let result = buffer(&self.shm, qh, bw, bh, Some(bytes), DrawBuffer::Popup(p.id));
++            if let Some(raster) = center_raster {
++                // buffer() has copied the bytes to a distinct wl_shm file.
++                *p.view.center_raster().expect("same Center popup") = raster;
++            }
++            result?
+         };
+         if !p.opened
+             && let Some(request) = p.view.request()
+@@ -4974,6 +4997,103 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[test]
++    fn center_raster_is_scoped_to_popup() -> Result<()> {
++        use std::{io::Read, process::Command};
++
++        // An isolated test subprocess prevents another test from mapping the
++        // just-unmapped address between Drop and the /proc snapshot.
++        const CHILD: &str = "RSHELL_TEST_CENTER_RASTER_CHILD";
++        const PASS: &str = "Center raster mappings verified";
++        if std::env::var_os(CHILD).is_none() {
++            let child = Command::new(std::env::current_exe()?)
++                .args([
++                    "--exact",
++                    "classic_wayland::tests::center_raster_is_scoped_to_popup",
++                    "--test-threads=1",
++                    "--nocapture",
++                ])
++                .env(CHILD, "1")
++                .output()?;
++            assert!(
++                child.status.success() && String::from_utf8_lossy(&child.stdout).contains(PASS),
++                "raster lifecycle subtest failed: {}{}",
++                String::from_utf8_lossy(&child.stdout),
++                String::from_utf8_lossy(&child.stderr)
++            );
++            return Ok(());
++        }
++
++        fn mapped(maps: &mut String, address: usize) -> io::Result<bool> {
++            maps.clear();
++            File::open("/proc/self/maps")?.read_to_string(maps)?;
++            Ok(maps.lines().any(|line| {
++                let Some((lo, hi)) = line
++                    .split_whitespace()
++                    .next()
++                    .and_then(|r| r.split_once('-'))
++                else {
++                    return false;
++                };
++                match (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16)) {
++                    (Ok(lo), Ok(hi)) => (lo..hi).contains(&address),
++                    _ => false,
++                }
++            }))
++        }
++
++        let mut maps = String::with_capacity(128 * 1024);
++        let (w, h) = center::preferred_size();
++        let physical = |scale| (pixels(w, scale), pixels(h, scale));
++        let logical = (w as f32, h as f32);
++        let mut open = Some(PopupView::Center(Box::default()));
++        let raster = open.as_mut().unwrap().center_raster().unwrap();
++        assert!(
++            raster.pages.is_none(),
++            "opening owns no scratch until paint"
++        );
++        {
++            let (mut canvas, damage) = raster.begin(physical(120), logical, None)?;
++            assert!(
++                damage.is_none(),
++                "Center keeps the original full-damage paint"
++            );
++            canvas.fill(Rect::new(0., 0., 3., 3.), [1, 2, 3, 255]);
++        }
++        let first = raster.bytes().as_ptr() as usize;
++        assert!(raster.bytes().iter().any(|byte| *byte != 0));
++        assert!(mapped(&mut maps, first)?);
++        raster.begin(physical(120), logical, None)?;
++        assert_eq!(raster.bytes().as_ptr() as usize, first);
++        assert!(raster.bytes().iter().all(|byte| *byte == 0));
++
++        raster.begin(physical(150), logical, None)?;
++        let scaled = raster.bytes().as_ptr() as usize;
++        assert_ne!(scaled, first, "size changes replace the mapping");
++        assert_eq!(raster.bytes().len(), rgba_size(700, 588)?);
++        assert!(!mapped(&mut maps, first)?);
++        assert!(mapped(&mut maps, scaled)?);
++        drop(open.take());
++        assert!(!mapped(&mut maps, scaled)?);
++
++        let on_exit = {
++            let mut reopened = PopupView::Center(Box::default());
++            let raster = reopened.center_raster().unwrap();
++            assert!(
++                raster.pages.is_none(),
++                "reopened view has no global scratch"
++            );
++            raster.begin(physical(150), logical, None)?;
++            let address = raster.bytes().as_ptr() as usize;
++            assert!(mapped(&mut maps, address)?);
++            address
++        };
++        assert!(!mapped(&mut maps, on_exit)?);
++        println!("{PASS}");
++        Ok(())
++    }
++
+     #[test]
+     fn default_edge_enter_arms_same_turn_without_a_timer() {
+         let t = Instant::now();

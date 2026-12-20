@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""Check all archived sub-gates after the existing runtime smoke."""
+import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+quick = json.loads((path / "wayland/result.json").read_text())
+if quick != {"modes": ["normal", "cold", "launcher-only"], "pass": True}:
+    raise SystemExit("installed main scenarios missing")
+for scenario in ("cold-show", "no-bar", "reload"):
+    result = json.loads((path / "packaged-first-input" / scenario / "result.json").read_text())
+    if result != {"mode": scenario, "pass": True}:
+        raise SystemExit(f"installed input check missing: {scenario}")
+if sys.argv[2] == "nix":
+    rollback = json.loads((path / "rollback/result.json").read_text())
+    attempts = rollback["modes"]
+    if (rollback["pass"] is not True or [a["stage"] for a in attempts] !=
+        ["native-before", "gpui-rollback", "native-restored"] or
+        any(x["clean_exit"] is not True for x in attempts) or
+        len(set(a["ipc"] for a in attempts)) != 1):
+        raise SystemExit("Nix rollback check missing")
+elif sys.argv[2] != "arch":
+    raise SystemExit("unknown platform")

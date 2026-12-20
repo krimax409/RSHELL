@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# This script only runs inside the disposable official Arch container in the
+# hosted runner, never on a user's machine. makepkg and Sway run unprivileged.
+set -euo pipefail
+[[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]
+[[ -f /.dockerenv && "$EUID" -eq 0 && -f /etc/arch-release ]] ||
+    { echo "Run inside the disposable Arch CI container only" >&2; exit 1; }
+
+pacman -Syu --needed --noconfirm rust pkgconf sway grim dbus python libcap
+useradd --create-home builder
+install -d -o builder -g builder /build /evidence
+mkdir -p /release/arch
+save_evidence() {
+    local rc=$?
+    cp -r /evidence/. /release/arch/
+    find /build -maxdepth 1 -type f -name '*.log' -exec cp -t /release/arch/ -- {} +
+    return "$rc"
+}
+trap save_evidence EXIT
+cp /release/PKGBUILD /release/*.tar.gz /release/SHA256SUMS /build/
+chown -R builder:builder /build
+cd /build
+runuser -u builder -- sha256sum --check SHA256SUMS
+runuser -u builder -- makepkg --printsrcinfo > /evidence/.SRCINFO
+runuser -u builder -- makepkg --noconfirm --log
+shopt -s nullglob
+packages=(rshell-*.pkg.tar.zst)
+[[ "${#packages[@]}" == 1 ]]
+sha256sum -- "${packages[@]}" > /release/ARCH-SHA256SUMS
+sha256sum --strict -c /release/ARCH-SHA256SUMS
+pacman -U --noconfirm "${packages[0]}"
+pacman -Q > /evidence/arch-packages.txt
+if pacman -Qi rshell | grep -E '^Depends On *:.*(gpui|wgpu|vulkan|mesa|llvm)'; then
+    echo "Unexpected GPUI/GPU runtime dependency in Arch package" >&2
+    exit 1
+fi
+pacman -Ql rshell > /evidence/installed-files.txt
+rustc -vV > /evidence/rustc.txt
+desktop=/usr/share/applications/rshell-start-menu.desktop
+test -f "$desktop"
+grep -Fx 'Exec=start-menu show' "$desktop"
+runuser -u builder -- /candidate/packaging/check-installed /usr/bin/start-menu /evidence
+
+# Arch's sway post_install grants CAP_SYS_NICE+ep. The container bounding
+# set intentionally omits CAP_SYS_NICE: execve can reject Sway before main.
+# Headless Pixman needs no realtime scheduling; drop only this optional
+# file capability inside the disposable container. Never add a Docker cap.
+sway_bin=/usr/bin/sway
+before_caps="$(getcap "$sway_bin")"
+printf 'before=%s\n' "${before_caps:-none}" > /evidence/sway-capabilities.txt
+grep '^CapBnd:' /proc/self/status >> /evidence/sway-capabilities.txt
+case "$before_caps" in
+    "$sway_bin cap_sys_nice=ep") setcap -r "$sway_bin" ;;
+    "") ;; # Upstream may stop granting it in a later package.
+    *) echo "Unexpected Sway file capabilities: $before_caps" >&2; exit 1 ;;
+esac
+test -z "$(getcap "$sway_bin")"
+printf 'after=none\n' >> /evidence/sway-capabilities.txt
+runuser -u builder -- "$sway_bin" --version > /evidence/sway-version.txt
+cp /evidence/.SRCINFO /release/SRCINFO
