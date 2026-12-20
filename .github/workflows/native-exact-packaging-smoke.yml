@@ -1,0 +1,162 @@
+name: Exact Native Classic package smoke
+
+on:
+  push:
+    branches:
+      - ci-lab/native-exact-packaging-smoke-v1
+    paths:
+      - .github/workflows/native-exact-packaging-smoke.yml
+      - .github/scripts/rshell-exact-packaging/**
+      - .github/qa/restore-native-packaging-source.sh
+
+permissions:
+  contents: read
+
+concurrency:
+  group: exact-native-package-smoke-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PRODUCT_PUBLIC_SHA: b7bada60593c7944adb0e32c2b2e0daa982e9579
+  PRODUCT_SHA: 50d9cfadfa948c403a5c7713474810e9745afd97
+  ARCH_IMAGE: docker.io/library/archlinux@sha256:77c25013573c376b92eb96021aa0e2920d7430c0cb81c44dcfe98838d4b05b4a
+
+jobs:
+  nix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Validate checkout parameter
+        run: '[[ "$PRODUCT_PUBLIC_SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: workflow-source
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ env.PRODUCT_PUBLIC_SHA }}
+          path: .reviewed-source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Enforce exact product identity
+        run: |
+          set -euo pipefail
+          mkdir evidence
+          if [[ "$PRODUCT_PUBLIC_SHA" != "$PRODUCT_SHA" ]]; then
+            bash "$GITHUB_WORKSPACE/workflow-source/.github/qa/restore-native-packaging-source.sh" \
+              "$GITHUB_WORKSPACE/.reviewed-source" "$PRODUCT_PUBLIC_SHA"
+          fi
+          bash workflow-source/.github/scripts/rshell-exact-packaging/verify-source .reviewed-source evidence/SOURCE
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build packages and validate native desktop, alias and closure
+        working-directory: .reviewed-source
+        run: |
+          set -euo pipefail
+          evidence="$GITHUB_WORKSPACE/evidence"
+          sha256sum flake.lock Cargo.lock crates/rshell-native-shm-spike/Cargo.lock > "$evidence/locks.sha256"
+          out="$(nix build --no-write-lock-file --no-link --print-out-paths .#default)"
+          [[ "$(readlink "$out/bin/start-menu")" = rshell-native-shm-spike ]]
+          desktop="$out/share/applications/rshell-start-menu.desktop"
+          grep -Fx "Exec=$out/bin/start-menu show" "$desktop"
+          grep -Fx "TryExec=$out/bin/start-menu" "$desktop"
+          cp "$desktop" "$evidence/rshell-start-menu.desktop"
+          nix-store -qR "$out" > "$evidence/nix-closure.txt"
+          if grep -Ei '(^|[- /])(gpui|wgpu|mesa|libglvnd|vulkan-loader|llvm)([- ./]|$)' "$evidence/nix-closure.txt"; then
+            echo "GPU library found in the default Nix closure" >&2
+            exit 1
+          fi
+          packaging/check-installed "$out/bin/start-menu" "$evidence"
+          printf '%s\n' "$out/bin/start-menu" > "$evidence/native-start-menu.txt"
+          gpui="$(nix build --no-write-lock-file --no-link --print-out-paths .#gpui)"
+          test -x "$gpui/bin/start-menu"
+          "$gpui/bin/start-menu" --help > "$evidence/gpui-help.txt"
+          grep -q start-menu "$evidence/gpui-help.txt"
+          sha256sum "$gpui/bin/start-menu" > "$evidence/gpui-executable.sha256"
+          printf '%s\n' "$gpui/bin/start-menu" > "$evidence/gpui-start-menu.txt"
+      - name: Installed private Wayland CLI, first input and packaged rollback
+        working-directory: .reviewed-source
+        run: |
+          set -euo pipefail
+          evidence="$GITHUB_WORKSPACE/evidence"
+          helpers="$GITHUB_WORKSPACE/workflow-source/.github/scripts/rshell-exact-packaging"
+          fixtures="$RUNNER_TEMP/package-fixtures"
+          native="$(cat "$evidence/native-start-menu.txt")"
+          gpui="$(cat "$evidence/gpui-start-menu.txt")"
+          nix develop --no-write-lock-file .#ui -c cargo build --jobs 2 --locked --release \
+            --manifest-path scripts/fixtures/classic-rust/Cargo.toml --target-dir "$fixtures" \
+            --example vpointer --example vkeyboard --example gridlines_tray
+          nix develop --no-write-lock-file .#ui -c env -u LD_LIBRARY_PATH \
+            python3 -B packaging/smoke-installed.py --cli "$native" --out "$evidence/wayland"
+          nix develop --no-write-lock-file .#ui -c env -u LD_LIBRARY_PATH \
+            python3 -B "$helpers/input.py" "$PWD" "$native" "$fixtures/release/examples" \
+              "$evidence/packaged-first-input"
+          nix develop --no-write-lock-file .#ui -c env -u LD_LIBRARY_PATH \
+            python3 -B packaging/smoke-installed.py --cli "$native" --rollback-gpui "$gpui" \
+              --out "$evidence/rollback"
+          python3 -B "$helpers/verify-results" "$evidence" nix
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: exact-native-nix-evidence
+          path: evidence/
+          if-no-files-found: warn
+
+  arch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Validate checkout parameter
+        run: '[[ "$PRODUCT_PUBLIC_SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: workflow-source
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ env.PRODUCT_PUBLIC_SHA }}
+          path: .reviewed-source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Enforce exact product identity and prepare pinned source kit
+        run: |
+          set -euo pipefail
+          [[ "$ARCH_IMAGE" =~ ^docker[.]io/library/archlinux@sha256:[0-9a-f]{64}$ ]]
+          out="$GITHUB_WORKSPACE/evidence"
+          mkdir "$out"
+          if [[ "$PRODUCT_PUBLIC_SHA" != "$PRODUCT_SHA" ]]; then
+            bash "$GITHUB_WORKSPACE/workflow-source/.github/qa/restore-native-packaging-source.sh" \
+              "$GITHUB_WORKSPACE/.reviewed-source" "$PRODUCT_PUBLIC_SHA"
+          fi
+          bash workflow-source/.github/scripts/rshell-exact-packaging/verify-source .reviewed-source "$out/CI-SOURCE"
+          (
+            cd .reviewed-source
+            LC_ALL=C TZ=UTC packaging/arch/make-release-source 0.1.0 "$PRODUCT_SHA" "$out"
+          )
+          cd "$out"
+          sha256sum --strict -c SHA256SUMS
+          printf '%s  rshell-0.1.0-%s.tar.gz\n' \
+            04b14def2a17268e7a9c96c969f155a2c2ec5c4cbb3dca3ece9773a70bed091b "$PRODUCT_SHA" | sha256sum --strict -c -
+      - name: Make package and smoke installed CLI in pinned official Arch container
+        run: |
+          set -euo pipefail
+          docker pull "$ARCH_IMAGE"
+          docker image inspect --format '{{json .RepoDigests}}' "$ARCH_IMAGE" > evidence/arch-image.json
+          docker run --rm --env GITHUB_ACTIONS --env RUNNER_ENVIRONMENT \
+            -v "$GITHUB_WORKSPACE/.reviewed-source:/candidate:ro" \
+            -v "$GITHUB_WORKSPACE/evidence:/release:rw" \
+            -v "$GITHUB_WORKSPACE/workflow-source/.github/scripts/rshell-exact-packaging:/helpers:ro" \
+            "$ARCH_IMAGE" bash /helpers/arch-run
+          cd evidence
+          sha256sum --strict -c ARCH-SHA256SUMS
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: exact-native-arch-evidence
+          path: |
+            evidence/
+            !evidence/arch/.SRCINFO
+            !evidence/rshell-*.tar.gz
+            !evidence/rshell-*.pkg.tar.zst
+          if-no-files-found: warn
