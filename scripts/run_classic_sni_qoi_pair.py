@@ -86,9 +86,18 @@ def main():
                         continue
                     data = json.loads(found[0].read_text())
                     typed = data.get("typed_bodies",-1)
+                    initial = data.get("initial_routes",{})
+                    replacement = data.get("replacement_initial_routes",{})
+                    expected_legacy = (lambda n: n>=4) if role=="candidate" else (lambda n: n==0)
                     if not (data.get("normal_owner_exit") and data.get("visible_marker_exit_confirmed")
+                            and initial.get("typed")==0 and expected_legacy(initial.get("legacy",-1))
                             and (typed >= 4 if role == "candidate" else typed == 0)
-                            and (profile != "color" or data.get("genuine_color_change"))
+                            and (profile != "color" or (data.get("genuine_color_change")
+                                 and data.get("replacement_activate")
+                                 and replacement.get("typed")==0
+                                 and expected_legacy(replacement.get("legacy",-1))
+                                 and (data.get("replacement_update_typed",0)>0 if role=="candidate"
+                                      else data.get("replacement_update_typed")==0)))
                             and all(phase in data["samples"] for phase in EARLY)
                             and (60 not in ages or "hidden-after-owner-exit-60s" in data["samples"])):
                         errors.append({"role": role, "reason": "missing real owner/refresh/borrow/changed-icon proof"})

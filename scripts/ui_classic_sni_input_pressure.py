@@ -29,7 +29,7 @@ def run(args, role, scale, block, out):
         with bench.daemon_group() as (group, membership), open_lab(
             binary, size=(W,H), fixture="bar-worst", pointer=args.pointer,
             keyboard=args.keyboard, artifacts=out, defer_daemon=True,
-            output_scale=scale, bar={"autohide":True,"seconds":False},
+            output_scale=scale, bar={"autohide":True,"seconds":False}, menu={"scale":1.0},
         ) as lab:
             lab.env.update(native_lab_env(lab))
             lab.env["RSHELL_CLASSIC_LAB_TRACE"]="1"
@@ -73,14 +73,23 @@ def run(args, role, scale, block, out):
             def actual_tray_and_start(rows):
                 return fingerprints(rows,scale) is not None and rgb_count(rows,PAPER)>75
             _, initial=observed(lab,bar,actual_tray_and_start,timeout=10)
-            dx,dy=bench_input.paper_plate(decode_png(initial),scale=scale)
-            bx,by,_,_=BASE_REGIONS["bar"]
-            start_at=(bx+dx,by+dy)
+            (lab.directory/"initial-bar.png").write_bytes(initial)
+            # paper_plate already returns an absolute screen Y (BAR_Y plus
+            # crop offset). Only X is relative to the extracted bar crop.
+            dx,screen_y=bench_input.paper_plate(decode_png(initial),scale=scale)
+            bx,_,_,_=BASE_REGIONS["bar"]
+            start_at=(bx+dx,screen_y)
+            bench.write_json(out/"calibration-start.json",{"absolute_wayland_xy":start_at})
+            if not (0 <= start_at[0] < W and H-40 <= start_at[1] < H):
+                raise RuntimeError(f"START calibration outside bar: {start_at}")
             move(start_at)
+            start_request=bench.monotonic()
             pointer_command(fifo,("click","left"))
-            observed(lab,regions["menu-badge"],paper)
+            wait_actual_start(log,start_request)
+            commit_png(lab,"initial-start",observed(lab,regions["menu-badge"],paper))
             first, full = calibration(lab,regions["field"])
-            bench_input.key(lab,keys=["Escape","Escape"])
+            bench_input.key(lab,keys=["Escape"])
+            observed(lab, regions["menu-badge"], lambda pixels:not paper(pixels))
             settle_hidden()
             result={"role":role,"scale":scale,"block":block,"trials":[],"initial_reads":reads()}
             if not all(result["initial_reads"]): raise RuntimeError("tray pressure peers missing")
@@ -104,6 +113,7 @@ def run(args, role, scale, block, out):
                                 event["provider_first_observed"] = lab.wait(
                                     "first real SNI reread of the pressure burst",
                                     lambda:observed_reads(initial_reads))
+                            event["read_counts_before_edge"]=reads()
                             event["edge_request_ns"]=bench.monotonic()
                             move(edge)
                             def presentation():
@@ -119,6 +129,7 @@ def run(args, role, scale, block, out):
                             when=click+50_000_000
                             before=bench.monotonic()
                             if before<when: time.sleep((when-before)/1e9)
+                            event["read_counts_before_key"]=reads()
                             event["key_request_ns"]=bench.monotonic()
                             if not check_click_pacing(click,event["key_request_ns"],50):
                                 raise RuntimeError("could not pace the first key after the real click")
@@ -171,9 +182,12 @@ def compare(items, repeats):
                                    ("edge_to_present_ms","key_to_readback_upper_ms")}}
     passed=all(row["pass"] for row in items)
     for lane in ("quiet","burst"):
+        passed &= all(summary[role][lane]["n"]==2*repeats for role in ROLES)
         for k in ("edge_to_present_ms","key_to_readback_upper_ms"):
             a,b=(summary[role][lane][k]["p95"] for role in ROLES)
             passed &= a is not None and b is not None and b <= a+16.7
+            if k == "edge_to_present_ms":
+                passed &= b is not None and b < 100
     return {"pass":passed,"summary":summary,
             "scope":"physically delivered private Wayland edge/presentation; query latency upper-bound from key request to verified screenshot; alternate real SNI bursts against quiet, not a physical GPU result",
             "rows":items}

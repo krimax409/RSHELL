@@ -127,6 +127,17 @@ def run(cli, pointer, keyboard, helper, out, scale, profile, after_exit_seconds)
         def reads():
             return tuple(tray_log.read_text().count(f"sni-pressure-read item={i}\n") for i in range(4,8))
 
+        def route_counts():
+            events=log.read_text()
+            return tuple(events.count(f"sni-private {mode}-pixmaps-body\n") for mode in ("typed","legacy"))
+
+        def activations(i):
+            r=call(i,"BenchActivations").stdout.strip()
+            matched=re.fullmatch(r"u (\d+)",r)
+            if not matched:
+                raise RuntimeError(f"missing typed activation receipt for item {i}: {r}")
+            return int(matched[1])
+
         hide()
         snapshot("hidden-before-owner")
         # Child authenticates the socket path, mode, owner and dbus-daemon PID.
@@ -137,7 +148,8 @@ def run(cli, pointer, keyboard, helper, out, scale, profile, after_exit_seconds)
         hide()
         snapshot("hidden-four-icons")
         before = reads()
-        before_typed = log.read_text().count("sni-private typed-pixmaps-body\n")
+        before_typed, before_legacy = route_counts()
+        result["initial_routes"]={"typed":before_typed,"legacy":before_legacy}
         # Short regular samples during the authentic refresh, outside
         # the app cgroup. This is a sampled peak, not an allocator count.
         sampler = bench.Samples(group,daemon.pid,"software")
@@ -224,11 +236,30 @@ def run(cli, pointer, keyboard, helper, out, scale, profile, after_exit_seconds)
             # Integrity challenge only after every passive measurement. A new
             # unique owner must display and an actual NewIcon must recolor the
             # first cell without replacing its three neighbors.
+            typed_before,legacy_before=route_counts()
             lab.spawn("tray-next-owner",helper,"4","--serve")
             four("tray-new-owner")
+            typed_new,legacy_new=route_counts()
+            result["replacement_initial_routes"]={"typed":typed_new-typed_before,"legacy":legacy_new-legacy_before}
             base = result["pixels"]["tray-new-owner"]
+            x0,y0,x1,y1=base[0]["box"]
+            bx,by,_,_=BASE_REGIONS["bar"]
+            sx=bx+round((x0+x1)/(2*scale))
+            sy=by+round((y0+y1)/(2*scale))
+            if not (0 <= sx < W and H-40 <= sy < H):
+                raise RuntimeError("replacement marker outside real tray hits")
+            before_actions=[activations(i) for i in range(4,8)]
+            move(sx,sy)
+            pointer_command(lab.directory/"pointer.pipe",("click","left"))
+            lab.wait("native pointer activated exactly the replacement fixture item",
+                     lambda: activations(4)==before_actions[0]+1)
+            after_actions=[activations(i) for i in range(4,8)]
+            if after_actions!=[before_actions[0]+1,*before_actions[1:]]:
+                raise RuntimeError("SNI activation hit an unrelated item")
+            result["replacement_activate"]=True
             call(4,"BenchSetIcon","b","true")
             four("tray-genuine-newicon",((238,40,250),*COLORS[1:]))
+            result["replacement_update_typed"]=route_counts()[0]-typed_new
             changed = result["pixels"]["tray-genuine-newicon"]
             result["genuine_color_change"] = (
                 changed[0]["full_rgba_sha256"] != base[0]["full_rgba_sha256"]

@@ -1,8 +1,8 @@
-name: Native Classic SNI with nonoverlapping wire and raster work
+name: Native Classic same-owner SNI refresh A/B
 on:
   push:
     branches:
-      - ci-lab/native-sni-deferred-raster-v1
+      - ci-lab/native-sni-same-owner-v1
 permissions:
   contents: read
 jobs:
@@ -13,8 +13,8 @@ jobs:
       CARGO_INCREMENTAL: "0"
       BASE_SHA: 65fa0b36d5e94f3bc68a3b0c86228fe43f58c68d
       BASE_TREE: 95b0bf4ed07ef54398871796d154f75c35795397
-      EXPECTED_CRATES: 068d5bbd220ba982cb5fd101259cec9a8bdcc70f
-      OUT: .native-sni-deferred-raster-ab
+      EXPECTED_CRATES: 3d4a987d2f06b37c79d160d5f1fe0ade67d1d9e2
+      OUT: .native-sni-same-owner-ab
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -33,9 +33,9 @@ jobs:
           test "$(git -C .sni-control rev-parse HEAD:crates)" = "$BASE_TREE"
           git fetch --no-tags --depth=1 ./.sni-control "$BASE_SHA"
           test "$(git rev-parse FETCH_HEAD)" = "$BASE_SHA"
-          observe_files=$'crates/rshell-native-shm-spike/classic_tray.rs\ncrates/rshell-native-shm-spike/classic_wayland.rs\ncrates/rshell-tray-core/src/pixels.rs\ncrates/rshell-tray-core/src/tray.rs'
+          observe_files=$'crates/rshell-native-shm-spike/classic_tray.rs\ncrates/rshell-native-shm-spike/classic_wayland.rs\ncrates/rshell-tray-core/src/tray.rs'
           test "$(git diff --name-only "$BASE_SHA" HEAD -- crates)" = "$observe_files"
-          git diff --exit-code "$BASE_SHA" HEAD -- flake.nix flake.lock rust-toolchain.toml
+          git diff --exit-code "$BASE_SHA" HEAD -- flake.nix flake.lock rust-toolchain.toml crates/rshell-tray-core/src/pixels.rs
           mkdir -p "$OUT"
           git rev-parse "$BASE_SHA" HEAD "$BASE_SHA:crates" HEAD:crates > "$OUT/sources.txt"
           lscpu > "$OUT/lscpu.txt"
@@ -99,6 +99,6 @@ jobs:
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: native-classic-sni-deferred-raster-ab
-          path: .native-sni-deferred-raster-ab/
+          path: .native-sni-same-owner-ab/
           include-hidden-files: true
           retention-days: 30
