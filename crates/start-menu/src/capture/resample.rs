@@ -80,6 +80,80 @@ impl Axis {
     }
 }
 
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+mod accum {
+    use std::arch::x86_64::{
+        __m128, _mm_add_ps, _mm_cvtepi32_ps, _mm_cvtsi32_si128, _mm_mul_ps, _mm_set1_ps,
+        _mm_setr_ps, _mm_setzero_ps, _mm_setzero_si128, _mm_unpacklo_epi8, _mm_unpacklo_epi16,
+    };
+
+    pub(super) struct Acc(__m128);
+
+    impl Acc {
+        #[inline(always)]
+        pub(super) fn zero() -> Self {
+            // SAFETY: SSE2 is a baseline feature of x86_64.
+            Self(unsafe { _mm_setzero_ps() })
+        }
+
+        #[inline(always)]
+        pub(super) fn bytes(&mut self, src: [u8; 4], weight: f32) {
+            // SAFETY: baseline SSE2; all inputs are register values. Load
+            // BGRA into the low 32 bits and zero-extend each lane before conversion.
+            unsafe {
+                let v = _mm_cvtsi32_si128(i32::from_le_bytes(src));
+                let z = _mm_setzero_si128();
+                let wide = _mm_unpacklo_epi16(_mm_unpacklo_epi8(v, z), z);
+                self.0 = _mm_add_ps(
+                    self.0,
+                    _mm_mul_ps(_mm_cvtepi32_ps(wide), _mm_set1_ps(weight)),
+                );
+            }
+        }
+
+        #[inline(always)]
+        pub(super) fn floats(&mut self, src: [f32; 4], weight: f32) {
+            // SAFETY: baseline SSE/SSE2, no memory access through raw pointers.
+            // Separate mul/add match the scalar tap arithmetic, without FMA.
+            unsafe {
+                let v = _mm_setr_ps(src[0], src[1], src[2], src[3]);
+                self.0 = _mm_add_ps(self.0, _mm_mul_ps(v, _mm_set1_ps(weight)));
+            }
+        }
+
+        #[inline(always)]
+        pub(super) fn lanes(self) -> [f32; 4] {
+            // SAFETY: equal-sized values with four f32 lanes in array order;
+            // both types accept every bit pattern. The documented `__m128`
+            // layout guarantees the same element order with no padding.
+            // This is a by-value conversion, so differing alignment is immaterial.
+            unsafe { std::mem::transmute(self.0) }
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+mod accum {
+    pub(super) struct Acc([f32; 4]);
+
+    impl Acc {
+        pub(super) fn zero() -> Self {
+            Self([0.; 4])
+        }
+        pub(super) fn bytes(&mut self, src: [u8; 4], weight: f32) {
+            self.floats(src.map(f32::from), weight);
+        }
+        pub(super) fn floats(&mut self, src: [f32; 4], weight: f32) {
+            for (dst, value) in self.0.iter_mut().zip(src) {
+                *dst += value * weight;
+            }
+        }
+        pub(super) fn lanes(self) -> [f32; 4] {
+            self.0
+        }
+    }
+}
+
 struct TapSpan {
     source: usize,
     weights: Range<usize>,
@@ -132,26 +206,24 @@ pub(super) fn resize(
         // write the pixel once. Repeatedly rewriting a full 4K accumulator
         // row was noticeably slower for wide kernels such as Lanczos3.
         for (x, dst) in filtered_row.iter_mut().enumerate() {
-            let mut value = [0.0_f32; 4];
+            let mut value = accum::Acc::zero();
             for (&weight, src) in weights.iter().zip(window[x..].iter().step_by(width)) {
-                for channel in 0..4 {
-                    value[channel] += src[channel] as f32 * weight;
-                }
+                value.bytes(*src, weight);
             }
-            *dst = value;
+            *dst = value.lanes();
         }
 
         for (dst, span) in out.as_chunks_mut::<4>().0.iter_mut().zip(&spans) {
-            let mut value = [0.0_f32; 4];
+            let mut value = accum::Acc::zero();
             for (&weight, src) in x_weights[span.weights.clone()]
                 .iter()
                 .zip(&filtered_row[span.source..])
             {
-                for channel in 0..4 {
-                    value[channel] += src[channel] * weight;
-                }
+                value.floats(*src, weight);
             }
-            *dst = value.map(|channel| channel.clamp(0., 255.).round() as u8);
+            *dst = value
+                .lanes()
+                .map(|channel| channel.clamp(0., 255.).round() as u8);
         }
     }
     Some(output)

@@ -1049,4 +1049,48 @@ mod tests {
         assert_eq!((thumb.width, thumb.height), (2047, 1));
         assert!(thumbnail_from_bgra(2048, 1, &bytes, SHM_FORMAT_XRGB8888, (0, 1)).is_none());
     }
+
+    #[test]
+    fn both_capture_formats_and_filters_match_reference() {
+        use image::{ImageBuffer, Rgba, imageops};
+        for (w, h, limit) in [
+            (960, 360, (448, 250)),
+            (77, 99, (32, 31)),
+            (1, 19, (1, 8)),
+            (65, 7, (32, 7)),
+        ] {
+            for format in [SHM_FORMAT_XRGB8888, SHM_FORMAT_ARGB8888] {
+                let mut bytes = vec![0; (w * h * 4) as usize];
+                let mut rng = 43_u32;
+                for pixel in bytes.as_chunks_mut::<4>().0 {
+                    for channel in pixel.iter_mut() {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 17;
+                        rng ^= rng << 5;
+                        *channel = rng as u8;
+                    }
+                    if format == SHM_FORMAT_ARGB8888 {
+                        let alpha = pixel[3];
+                        for channel in &mut pixel[..3] {
+                            *channel = (u16::from(*channel) * u16::from(alpha) / 255) as u8;
+                        }
+                    }
+                }
+                let input = ImageBuffer::<Rgba<u8>, _>::from_raw(w, h, bytes.as_slice()).unwrap();
+                for (filter, reference) in [
+                    (Filter::Triangle, imageops::FilterType::Triangle),
+                    (Filter::Lanczos3, imageops::FilterType::Lanczos3),
+                ] {
+                    let actual =
+                        thumbnail_with_filter(w, h, &bytes, format, limit, filter).unwrap();
+                    let mut expected =
+                        imageops::resize(&input, actual.width, actual.height, reference).into_raw();
+                    for pixel in expected.as_chunks_mut::<4>().0 {
+                        straighten_pixel(pixel, format);
+                    }
+                    assert_eq!(&*actual.bgra, &expected);
+                }
+            }
+        }
+    }
 }

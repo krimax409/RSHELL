@@ -85,7 +85,8 @@ impl Painter {
         track: f32,
     ) -> f32 {
         let style = Self::style(c, size, weight, color, track);
-        let metrics = self.text.measure_line(text, style);
+        let prepared = self.text.prepare_line(text, style);
+        let metrics = prepared.metrics;
         let width = metrics.advance_px / c.sx;
         if !c.painting(rect) || metrics.glyphs == 0 {
             return width;
@@ -103,7 +104,7 @@ impl Painter {
             height: c.height as u32,
             stride: c.stride,
         };
-        self.text.draw_line(
+        self.text.draw_prepared(
             raw,
             classic_text::Clip {
                 x: clip.x as i32,
@@ -113,8 +114,7 @@ impl Painter {
             },
             x * c.sx,
             baseline,
-            text,
-            style,
+            prepared,
         );
         width
     }
@@ -215,5 +215,99 @@ impl Painter {
     }
     pub fn remember(&mut self, request: IconRequest, icon: Option<Icon>) -> bool {
         self.icons.remember_file(request.path, request.side, icon)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn legacy_label(
+        painter: &mut Painter,
+        c: &mut Canvas<'_>,
+        rect: Rect,
+        align: Align,
+        text: &str,
+        size: f32,
+        weight: Weight,
+        color: Color,
+        track: f32,
+    ) -> f32 {
+        let style = Painter::style(c, size, weight, color, track);
+        let metrics = painter.text.measure_line(text, style);
+        let width = metrics.advance_px / c.sx;
+        if !c.painting(rect) || metrics.glyphs == 0 {
+            return width;
+        }
+        let x = match align {
+            Align::Left => rect.x,
+            Align::Center => rect.mid_x() - width * 0.5,
+            Align::Right => rect.right() - width,
+        };
+        let baseline = rect.mid_y() * c.sy + (metrics.ascent_px - metrics.descent_px) * 0.5;
+        let clip = c.pixels(rect);
+        let raw = classic_text::Canvas {
+            bytes: &mut *c.bytes,
+            width: c.width as u32,
+            height: c.height as u32,
+            stride: c.stride,
+        };
+        painter.text.draw_line(
+            raw,
+            classic_text::Clip {
+                x: clip.x as i32,
+                y: clip.y as i32,
+                width: clip.w as u32,
+                height: clip.h as u32,
+            },
+            x * c.sx,
+            baseline,
+            text,
+            style,
+        );
+        width
+    }
+
+    #[test]
+    fn label_shapes_once_and_matches_legacy_pixels_for_alignment_scaling_and_damage() {
+        for (w, h) in [(240u32, 90u32), (300, 113)] {
+            for align in [Align::Left, Align::Center, Align::Right] {
+                for clip in [
+                    None,
+                    Some(Rect::new(37., 14., 75., 16.)),
+                    Some(Rect::new(0., 0., 1., 1.)),
+                ] {
+                    let rect = Rect::new(17.25, 10.5, 151., 28.);
+                    let draw = |once: bool| {
+                        let mut p = Painter::new();
+                        let mut pixels = vec![47; (w * h * 4) as usize];
+                        let mut c = Canvas::new(&mut pixels, w, h, 240., 90.).unwrap();
+                        if let Some(clip) = clip {
+                            c.restrict_damage(clip);
+                        }
+                        let visible = c.painting(rect);
+                        let text = "Сверхдлинная строка — ёж и ё / fallback".repeat(4);
+                        let color = [211, 199, 183, 255];
+                        let width = if once {
+                            p.label(&mut c, rect, align, &text, 13., Weight::Regular, color, 0.)
+                        } else {
+                            legacy_label(
+                                &mut p,
+                                &mut c,
+                                rect,
+                                align,
+                                &text,
+                                13.,
+                                Weight::Regular,
+                                color,
+                                0.,
+                            )
+                        };
+                        assert_eq!(p.text.shape_calls, if once || !visible { 1 } else { 2 });
+                        (width.to_bits(), pixels)
+                    };
+                    assert_eq!(draw(true), draw(false));
+                }
+            }
+        }
     }
 }

@@ -100,12 +100,20 @@ pub struct CacheStats {
 pub struct ClassicText {
     fonts: FontSystem,
     shape: ShapeBuffer,
+    #[cfg(test)]
+    pub(crate) shape_calls: usize,
     scaler: SwashCache,
     images: HashMap<CacheKey, Option<SwashImage>>,
     fifo: VecDeque<CacheKey>,
     fallback_paths: Vec<PathBuf>,
     stats: CacheStats,
     opacity: Palette,
+}
+
+pub(crate) struct PreparedLine {
+    pub(crate) metrics: LineMetrics,
+    layout: Option<LayoutLine>,
+    color: [u8; 4],
 }
 
 impl Default for ClassicText {
@@ -124,6 +132,8 @@ impl ClassicText {
         Self {
             fonts,
             shape: ShapeBuffer::default(),
+            #[cfg(test)]
+            shape_calls: 0,
             scaler: SwashCache::new(),
             images: HashMap::new(),
             fifo: VecDeque::new(),
@@ -182,21 +192,47 @@ impl ClassicText {
         self.layout(text, style).0
     }
 
+    #[cfg(test)]
     pub fn draw_line(
         &mut self,
-        mut canvas: Canvas<'_>,
+        canvas: Canvas<'_>,
         clip: Clip,
         x_px: f32,
         baseline_px: f32,
         text: &str,
         style: TextStyle,
     ) -> LineMetrics {
+        let prepared = self.prepare_line(text, style);
+        self.draw_prepared(canvas, clip, x_px, baseline_px, prepared)
+    }
+
+    pub(crate) fn prepare_line(&mut self, text: &str, style: TextStyle) -> PreparedLine {
         let (metrics, layout) = self.layout(text, style);
-        if !canvas.valid() || !x_px.is_finite() || !baseline_px.is_finite() || style.rgba[3] == 0 {
+        PreparedLine {
+            metrics,
+            layout,
+            color: style.rgba,
+        }
+    }
+
+    pub(crate) fn draw_prepared(
+        &mut self,
+        mut canvas: Canvas<'_>,
+        clip: Clip,
+        x_px: f32,
+        baseline_px: f32,
+        prepared: PreparedLine,
+    ) -> LineMetrics {
+        let PreparedLine {
+            metrics,
+            layout,
+            color,
+        } = prepared;
+        if !canvas.valid() || !x_px.is_finite() || !baseline_px.is_finite() || color[3] == 0 {
             return metrics;
         }
         if let Some(line) = layout {
-            let [r, g, b, _] = style.rgba;
+            let [r, g, b, _] = color;
             let opacity = self.opacity.for_rgb([r, g, b]);
             for glyph in line.glyphs {
                 let physical = glyph.physical((x_px, baseline_px), 1.0);
@@ -209,7 +245,7 @@ impl ClassicText {
                     let bytes = image.as_ref().map_or(0, |img| img.data.capacity());
                     if bytes > LIMIT_BYTES {
                         if let Some(image) = image.as_ref() {
-                            canvas.paint(clip, physical.x, physical.y, style.rgba, opacity, image);
+                            canvas.paint(clip, physical.x, physical.y, color, opacity, image);
                         }
                         continue;
                     }
@@ -227,7 +263,7 @@ impl ClassicText {
                     self.stats.entries = self.images.len();
                 }
                 if let Some(Some(image)) = self.images.get(&key) {
-                    canvas.paint(clip, physical.x, physical.y, style.rgba, opacity, image);
+                    canvas.paint(clip, physical.x, physical.y, color, opacity, image);
                 }
             }
         }
@@ -262,6 +298,10 @@ impl ClassicText {
             // No trailing extra space, matching stock tracked labels. The
             // clock's U+00B7 is a real cell, never a reason to drop all tracking.
             list.add_span(0..last, &attrs.letter_spacing(style.tracking_px / style.px));
+        }
+        #[cfg(test)]
+        {
+            self.shape_calls += 1;
         }
         let shaped = ShapeLine::new(&mut self.fonts, text, &list, Shaping::Advanced, 4);
         let mut lines = Vec::with_capacity(1);

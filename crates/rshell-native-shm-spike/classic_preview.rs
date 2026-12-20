@@ -117,6 +117,10 @@ impl Preview {
         Ok(true)
     }
 
+    pub fn is_live(&self) -> bool {
+        self.active.as_ref().is_some_and(|(cancel, _)| cancel.live)
+    }
+
     /// A vanished live source must not leave the last frame on screen.
     /// A one-shot (e.g. on battery) is intentionally kept until pointer leave.
     pub fn live_ended(&self) -> bool {

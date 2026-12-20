@@ -440,24 +440,36 @@ impl<'a> Canvas<'a> {
             return;
         }
         let p = self.pixels(r);
-        for y in p.y..p.y + p.h {
-            let sy = (((y as f32 + 0.5) / self.sy - r.y) / r.h * height as f32)
-                .clamp(0., (height - 1) as f32) as usize;
-            for x in p.x..p.x + p.w {
+        if p.w == 0 || p.h == 0 {
+            return;
+        }
+        let source_stride = width as usize * 4;
+        // The horizontal sampling map is the same for every row. Keep only a
+        // small stripe on the stack, so preview paint needs no extra heap or
+        // per-card cache even at larger fractional scales.
+        let mut columns = [0_usize; 128];
+        for left in (p.x..p.x + p.w).step_by(columns.len()) {
+            let count = (p.x + p.w - left).min(columns.len());
+            for (i, offset) in columns[..count].iter_mut().enumerate() {
+                let x = left + i;
                 let sx = (((x as f32 + 0.5) / self.sx - r.x) / r.w * width as f32)
                     .clamp(0., (width - 1) as f32) as usize;
-                let start = 4 * (sy * width as usize + sx);
-                let px = &source[start..start + 4];
-                let dst = self.stride * y + 4 * x;
-                over(
-                    &mut self.bytes[dst..dst + 4],
-                    [
-                        mul8(px[0], px[3]),
-                        mul8(px[1], px[3]),
-                        mul8(px[2], px[3]),
-                        px[3],
-                    ],
-                );
+                *offset = sx * 4;
+            }
+            for y in p.y..p.y + p.h {
+                let sy = (((y as f32 + 0.5) / self.sy - r.y) / r.h * height as f32)
+                    .clamp(0., (height - 1) as f32) as usize;
+                let row = &source[sy * source_stride..(sy + 1) * source_stride];
+                let pos = self.stride * y + 4 * left;
+                let dst = &mut self.bytes[pos..pos + count * 4];
+                for (out, &start) in dst.chunks_exact_mut(4).zip(&columns) {
+                    let px = &row[start..start + 4];
+                    match px[3] {
+                        0 => {}
+                        255 => out.copy_from_slice(px),
+                        a => over(out, [mul8(px[0], a), mul8(px[1], a), mul8(px[2], a), a]),
+                    }
+                }
             }
         }
     }
@@ -499,6 +511,90 @@ impl<'a> Canvas<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn thumbnail_stripes_match_reference_at_fractional_clips_and_all_alphas() {
+        fn reference(c: &mut Canvas<'_>, r: Rect, width: u32, height: u32, source: &[u8]) {
+            let p = c.pixels(r);
+            for y in p.y..p.y + p.h {
+                let sy = (((y as f32 + 0.5) / c.sy - r.y) / r.h * height as f32)
+                    .clamp(0., (height - 1) as f32) as usize;
+                for x in p.x..p.x + p.w {
+                    let sx = (((x as f32 + 0.5) / c.sx - r.x) / r.w * width as f32)
+                        .clamp(0., (width - 1) as f32) as usize;
+                    let start = 4 * (sy * width as usize + sx);
+                    let px = &source[start..start + 4];
+                    let dst = c.stride * y + 4 * x;
+                    over(
+                        &mut c.bytes[dst..dst + 4],
+                        [
+                            mul8(px[0], px[3]),
+                            mul8(px[1], px[3]),
+                            mul8(px[2], px[3]),
+                            px[3],
+                        ],
+                    );
+                }
+            }
+        }
+        let mut prng = 43_u32;
+        let mut random = || {
+            prng ^= prng << 13;
+            prng ^= prng >> 17;
+            prng ^= prng << 5;
+            prng as u8
+        };
+        for (physical_w, physical_h, logical_w, logical_h) in [
+            (5, 6, 5., 6.),
+            (256, 150, 256., 150.),
+            (320, 188, 256., 150.),
+            (512, 300, 256., 150.),
+            (975, 460, 450., 230.),
+        ] {
+            for mode in 0..3 {
+                let mut src = vec![0; 448 * 168 * 4];
+                for rgba in src.chunks_exact_mut(4) {
+                    rgba.copy_from_slice(&[
+                        random(),
+                        random(),
+                        random(),
+                        match mode {
+                            0 => 0,
+                            1 => 255,
+                            _ => random(),
+                        },
+                    ]);
+                }
+                let rect = Rect::new(-8.1, 5.95, logical_w + 13.3, logical_h - 6.1);
+                for clipped in [false, true] {
+                    let mut a: Vec<_> =
+                        (0..physical_w * physical_h * 4).map(|_| random()).collect();
+                    let mut b = a.clone();
+                    let canvas = |bytes| {
+                        let mut c =
+                            Canvas::new(bytes, physical_w, physical_h, logical_w, logical_h)
+                                .unwrap();
+                        if clipped {
+                            c.clip = Rect::new(0.7, 1.15, logical_w - 3.2, logical_h - 3.6);
+                            c.restrict_damage(Rect::new(
+                                1.7,
+                                1.95,
+                                logical_w - 4.7,
+                                logical_h - 4.8,
+                            ));
+                        }
+                        c
+                    };
+                    reference(&mut canvas(&mut a), rect, 448, 168, &src);
+                    canvas(&mut b).thumbnail(rect, 448, 168, &src);
+                    assert!(
+                        a == b,
+                        "{physical_w}x{physical_h}, alpha mode {mode}, clipped={clipped}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn rectangular_window_thumbnail_paints_pixels_and_rejects_bad_geometry() {
         let mut pixels = vec![0; 8];
