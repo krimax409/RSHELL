@@ -240,6 +240,34 @@ impl ClassicMenu {
     }
 
     pub fn refresh_pins(&mut self, catalog: &Catalog) {
+        if self.folder.is_some() {
+            let selected = self.folder_sel.and_then(|i| self.folder_apps.get(i).copied());
+            let prior = &self.folder_apps;
+            let ids = catalog.entries();
+            let folder = catalog.pins().iter().enumerate().find_map(|(i, pin)| {
+                let Pin::Folder { apps, .. } = pin else { return None };
+                apps.iter().any(|id| {
+                    prior.iter().any(|&index| ids.get(index).is_some_and(|app| &app.id == id))
+                }).then_some((i, apps))
+            });
+            match folder {
+                Some((index, apps)) => {
+                    self.folder = Some(index);
+                    self.folder_apps = apps.iter()
+                        .filter_map(|id| ids.iter().position(|app| &app.id == id))
+                        .collect();
+                    self.folder_sel = selected.and_then(|app| self.folder_apps.iter().position(|&i| i == app));
+                    if let Some(i) = self.folder_sel {
+                        self.scroll = Some(ScrollTarget::FolderRow(i / FOLDER_COLS));
+                    }
+                }
+                None => {
+                    self.folder = None;
+                    self.folder_apps.clear();
+                    self.folder_sel = None;
+                }
+            }
+        }
         let updated = Self::new(catalog);
         self.pins = updated.pins;
         self.home_sel = None;
@@ -612,6 +640,33 @@ mod tests {
         assert_eq!(menu.key(&catalog, Key::Enter), Action::Launch(999));
         assert_eq!(menu.key(&catalog, Key::Escape), Action::None);
         assert_eq!(menu.key(&catalog, Key::Escape), Action::Close);
+    }
+
+    #[test]
+    fn open_folder_refresh_uses_new_order_and_keeps_keyboard_app() {
+        use crate::state::{Dragged, DropAt};
+        let mut catalog = fixture();
+        let mut menu = ClassicMenu::new(&catalog);
+        menu.key(&catalog, Key::Home);
+        menu.key(&catalog, Key::Enter);
+        assert!(catalog.drop_classic_pin(
+            &Dragged::App("app-4".into()),
+            &DropAt::InFolder { target: "app-8".into(), after: true },
+        ));
+        menu.refresh_pins(&catalog);
+        assert_eq!(menu.folder_items(), [5, 6, 7, 8, 4], "open folder must follow the persisted order");
+        assert_eq!(menu.selection(), Some(Item::App(4)));
+        assert_eq!(menu.key(&catalog, Key::Enter), Action::Launch(4));
+        for n in 4..8 {
+            assert!(catalog.drop_classic_pin(&Dragged::App(format!("app-{n}")), &DropAt::End));
+        }
+        // The mock has an uninstalled id in the former folder. Visible one-
+        // member groups remain real groups, but removal of every live member
+        // must close the open view rather than leave stale clickable apps.
+        assert!(catalog.drop_classic_pin(&Dragged::App("app-8".into()), &DropAt::End));
+        menu.refresh_pins(&catalog);
+        assert_eq!(menu.view(), View::Home);
+        assert!(menu.folder_items().is_empty());
     }
 
     #[test]

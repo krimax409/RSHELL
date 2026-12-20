@@ -77,6 +77,8 @@ const POPUP_LEAVE: Duration = Duration::from_millis(290);
 const MAX_OUTPUTS: usize = 8;
 const MAX_PIXEL_BYTES: usize = 128 * 1024 * 1024;
 const MAX_ICON_REQUESTS: usize = 48;
+const PIN_CLICK_SLOP: f64 = 6.;
+const PIN_SCROLL_FRAME: Duration = Duration::from_millis(16);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SurfaceId {
@@ -360,12 +362,24 @@ enum PinDrop {
     Before(classic_menu_model::Item),
     After(classic_menu_model::Item),
     Into(classic_menu_model::Item),
+    InFolder(classic_menu_model::Item, bool),
     End,
 }
 
 struct PinDrag {
     item: classic_menu_model::Item,
+    source: crate::state::Dragged,
     active: bool,
+    redraw: bool,
+    scroll_at: Option<Instant>,
+}
+
+impl PinDrag {
+    fn source_is_current(&self, cat: &crate::native_catalog::Catalog) -> bool {
+        use crate::state::Dragged;
+        let expected = match &self.source { Dragged::App(id) | Dragged::Folder(id) => id.as_str() };
+        pin_key(cat, self.item) == Some(expected)
+    }
 }
 
 fn pin_drop(
@@ -378,10 +392,13 @@ fn pin_drop(
     let (r, zone) = hits
         .iter()
         .rev()
-        .find(|(r, h)| r.contains(x, y) && matches!(h, MenuHit::PinTile(_) | MenuHit::PinEnd))?;
+        .find(|(r, h)| r.contains(x, y) && matches!(h, MenuHit::Item(_) | MenuHit::PinTile(_) | MenuHit::PinEnd))?;
     let drop = match *zone {
         MenuHit::PinEnd => PinDrop::End,
-        MenuHit::PinTile(target) if target == source => return None,
+        MenuHit::PinTile(target) | MenuHit::Item(target) if target == source => return None,
+        MenuHit::Item(target) if matches!(source, Item::App(_)) => {
+            PinDrop::InFolder(target, x >= f64::from(r.mid_x()))
+        }
         MenuHit::PinTile(target) => {
             let frac = (x - f64::from(r.x)) / f64::from(r.w);
             match source {
@@ -395,6 +412,22 @@ fn pin_drop(
         _ => return None,
     };
     Some((drop, *r))
+}
+
+fn drag_drop(
+    cat: &crate::native_catalog::Catalog,
+    state: &ClassicMenu, scroll: &ScrollState, drag: &PinDrag, x: f64, y: f64,
+) -> Option<(PinDrop, Rect)> {
+    use crate::{classic_menu_model::Item, state::{Dragged, Pin}};
+    let hit = classic_menu_scene::drag_target(state, scroll, x, y)?;
+    let (drop, rect) = pin_drop(&[hit], drag.item, x, y)?;
+    if let (PinDrop::Into(Item::Folder(index)), Dragged::App(id)) = (drop, &drag.source)
+        && matches!(cat.pins().get(index), Some(Pin::Folder { apps, .. }) if apps.contains(id))
+    {
+        // A member is already inside this folder; the middle is not a target.
+        return None;
+    }
+    Some((drop, rect))
 }
 
 fn pin_key(
@@ -436,6 +469,7 @@ struct Menu {
     overlay: Option<MenuOverlay>,
     hits: Vec<(Rect, MenuHit)>,
     drag: Option<PinDrag>,
+    drag_painted: Option<Rect>,
 }
 impl Menu {
     fn rename_folder(&mut self, catalog: &crate::native_catalog::Catalog) -> bool {
@@ -1488,6 +1522,7 @@ impl Classic {
             overlay: None,
             hits: Vec::new(),
             drag: None,
+            drag_painted: None,
         });
         self.changed = true;
     }
@@ -1602,98 +1637,125 @@ impl Classic {
     }
 
     fn pin_drag_press(&mut self, id: SurfaceId, x: f64, y: f64) {
-        use classic_menu_model::View;
+        use classic_menu_model::{Item, View};
+        use crate::state::Dragged;
         let Some(m) = self.menu.as_mut().filter(|m| {
-            id == SurfaceId::Menu(m.generation) && m.power.is_none() && m.context.is_none() && m.state.view() == View::Home
-        }) else {
-            return;
-        };
-        let Some(place) = m.placement else {
-            return;
-        };
+            id == SurfaceId::Menu(m.generation) && m.power.is_none() && m.context.is_none()
+                && m.folder_edit.is_none() && m.state.view() != View::Search
+        }) else { return };
+        let Some(place) = m.placement else { return };
         let (x, y) = place.local(x, y);
-        m.drag = m.hits.iter().rev().find_map(|(r, h)| match h {
-            MenuHit::Item(item) | MenuHit::PinTile(item) if r.contains(x, y) => Some(PinDrag {
-                item: *item,
-                active: false,
-            }),
-            _ => None,
-        });
-    }
-
-    fn pin_drag_motion(&mut self, id: SurfaceId, old_x: f64, old_y: f64, x: f64, y: f64) -> bool {
-        let Some((origin, px, py)) = self.left_down else {
-            return false;
-        };
-        let Some(m) = self
-            .menu
-            .as_mut()
-            .filter(|m| id == SurfaceId::Menu(m.generation) && origin == id)
-        else {
-            return false;
-        };
-        let Some(drag) = &mut m.drag else {
-            return false;
-        };
-        let Some(place) = m.placement else {
-            return false;
-        };
-        let was_active = drag.active;
-        drag.active |= (x - px).hypot(y - py) >= 6.;
-        if drag.active {
-            if self.lab && !was_active {
-                println!("classic-pinned-drag-start");
-            }
-            let old = place.local(old_x, old_y);
-            let new = place.local(x, y);
-            m.dirty |= !was_active
-                || pin_drop(&m.hits, drag.item, old.0, old.1)
-                    != pin_drop(&m.hits, drag.item, new.0, new.1);
-        }
-        drag.active
-    }
-
-    /// Returns true for an established drag even if the pointer left every
-    /// target. A drag release must never fall back to app activation.
-    fn finish_pin_drag(&mut self, id: SurfaceId, pointer: Option<(SurfaceId, f64, f64)>) -> bool {
-        use crate::state::{Dragged, DropAt};
-        use classic_menu_model::Item;
-        let Some(m) = self
-            .menu
-            .as_mut()
-            .filter(|m| id == SurfaceId::Menu(m.generation))
-        else {
-            return false;
-        };
-        let Some(drag) = m.drag.take().filter(|d| d.active) else {
-            return false;
-        };
-        m.dirty = true;
-        let apply = (|| {
-            if m.state.view() != classic_menu_model::View::Home {
-                return None;
-            }
-            let (on, x, y) = pointer?;
-            if on != id {
-                return None;
-            }
-            let (x, y) = m.placement?.local(x, y);
-            let (drop, _) = pin_drop(&m.hits, drag.item, x, y)?;
-            let key = pin_key(&self.catalog, drag.item)?.to_owned();
-            let from = match drag.item {
+        let hit = m.hits.iter().rev().find(|(r, _)| r.contains(x, y));
+        m.drag = hit.and_then(|(_, hit)| {
+            let item = match *hit {
+                MenuHit::Item(item) | MenuHit::PinTile(item) => item,
+                _ => return None,
+            };
+            let key = pin_key(&self.catalog, item)?.to_owned();
+            let source = match item {
                 Item::App(_) => Dragged::App(key),
                 Item::Folder(_) => Dragged::Folder(key),
             };
-            let at = match drop {
+            Some(PinDrag { item, source, active: false, redraw: false, scroll_at: None })
+        });
+    }
+
+    fn pin_drag_motion(&mut self, id: SurfaceId, x: f64, y: f64, now: Instant) -> bool {
+        let Some((origin, px, py)) = self.left_down else { return false };
+        let Some(m) = self.menu.as_mut().filter(|m| id == SurfaceId::Menu(m.generation) && origin == id)
+        else { return false };
+        let Some(drag) = &mut m.drag else { return false };
+        let Some(place) = m.placement else { return false };
+        let was_active = drag.active;
+        drag.active |= (x - px).hypot(y - py) >= PIN_CLICK_SLOP;
+        if !drag.active {
+            return false;
+        }
+        if !drag.source_is_current(&self.catalog) {
+            self.cancel_pin_drag(id);
+            return true;
+        }
+        if !was_active {
+            m.animation.model.set_pressed(None, now);
+            m.animation.model.set_hover(None, now);
+            if self.lab {
+                println!("classic-pinned-drag-start");
+            }
+        }
+        let (lx, ly) = place.local(x, y);
+        if matches!(m.state.view(), classic_menu_model::View::Folder(_))
+            && !classic_menu_scene::folder_bounds(&m.state).contains(lx, ly)
+        {
+            // GPUI closes the folder when a member is dragged out. The same
+            // gesture continues on the pinned shelf with the original app id.
+            m.state.key(&self.catalog, Key::Escape);
+            if let Some(target) = m.state.take_scroll_target() {
+                m.scroll.apply(&m.state, target);
+            }
+            m.dirty = true;
+        }
+        if m.scroll.drag_scroll_delta(&m.state, lx, ly) != 0. {
+            drag.scroll_at.get_or_insert(now + PIN_SCROLL_FRAME);
+        } else {
+            drag.scroll_at = None;
+        }
+        drag.redraw = true;
+        true
+    }
+
+    fn tick_pin_scroll(&mut self, now: Instant) {
+        let Some(m) = self.menu.as_mut() else { return };
+        let Some(drag) = m.drag.as_mut().filter(|drag| drag.scroll_at.is_some_and(|at| at <= now))
+        else { return };
+        drag.scroll_at = None;
+        let Some((id, x, y)) = self.pointer_at else { return };
+        if id != SurfaceId::Menu(m.generation) {
+            return;
+        }
+        let Some(place) = m.placement else { return };
+        let (lx, ly) = place.local(x, y);
+        let delta = m.scroll.drag_scroll_delta(&m.state, lx, ly);
+        if delta != 0. {
+            m.scroll.wheel(&m.state, delta);
+            m.dirty = true;
+            if m.scroll.drag_scroll_delta(&m.state, lx, ly) != 0. {
+                drag.scroll_at = Some(now + PIN_SCROLL_FRAME);
+            }
+        }
+    }
+
+    /// An established drag always consumes its release, including a rejected
+    /// drop. A short click must end on the same tile, not launch its neighbor.
+    fn finish_pin_drag(&mut self, id: SurfaceId, pointer: Option<(SurfaceId, f64, f64)>) -> bool {
+        use crate::state::DropAt;
+        let Some(m) = self.menu.as_mut().filter(|m| id == SurfaceId::Menu(m.generation))
+        else { return false };
+        let Some(drag) = m.drag.take() else { return false };
+        m.dirty |= drag.active;
+        let local = pointer.filter(|(on, _, _)| *on == id)
+            .and_then(|(_, x, y)| Some(m.placement?.local(x, y)));
+        if !drag.source_is_current(&self.catalog) {
+            return true;
+        }
+        if !drag.active {
+            return !local.is_some_and(|(x, y)| m.hits.iter().rev()
+                .find(|(r, _)| r.contains(x, y))
+                .is_some_and(|(_, hit)| matches!(hit, MenuHit::Item(item) | MenuHit::PinTile(item) if *item == drag.item)));
+        }
+        let apply = (|| {
+            let (x, y) = local?;
+            let (drop, _) = drag_drop(&self.catalog, &m.state, &m.scroll, &drag, x, y)?;
+            let key = |item| pin_key(&self.catalog, item).map(str::to_owned);
+            Some(match drop {
                 PinDrop::End => DropAt::End,
-                PinDrop::Before(item) => DropAt::Before(pin_key(&self.catalog, item)?.into()),
-                PinDrop::After(item) => DropAt::After(pin_key(&self.catalog, item)?.into()),
-                PinDrop::Into(item) => DropAt::Into(pin_key(&self.catalog, item)?.into()),
-            };
-            Some((from, at))
+                PinDrop::Before(item) => DropAt::Before(key(item)?),
+                PinDrop::After(item) => DropAt::After(key(item)?),
+                PinDrop::Into(item) => DropAt::Into(key(item)?),
+                PinDrop::InFolder(item, after) => DropAt::InFolder { target: key(item)?, after },
+            })
         })();
-        if let Some((from, at)) = apply
-            && self.catalog.drop_classic_pin(&from, &at)
+        if let Some(at) = apply
+            && self.catalog.drop_classic_pin(&drag.source, &at)
         {
             m.state.refresh_pins(&self.catalog);
             if self.lab {
@@ -3517,6 +3579,7 @@ impl Classic {
                 self.input_key(key);
             }
         }
+        self.tick_pin_scroll(now);
         let source = self.data.snapshot();
         if self.peek_until.is_some_and(|end| end <= now) {
             self.peek_until = None;
@@ -3583,6 +3646,7 @@ impl Classic {
             }))
             .chain(self.clock.as_ref().map(|(_, d)| *d))
             .chain(self.menu.as_ref().and_then(|m| m.focus_loss))
+            .chain(self.menu.as_ref().and_then(|m| m.drag.as_ref()?.scroll_at))
             .chain(self.repeat.map(|(_, at, _)| at))
             .chain(self.popup.as_ref().and_then(|p| p.timing.deadline()))
             .chain(self.pending_popup.as_ref().map(|p| p.expire))
@@ -3591,8 +3655,10 @@ impl Classic {
 
     fn draw(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
         let bar_ready = |o: &Output| (o.dirty || o.animation.due) && o.layer.configured();
-        let menu_ready =
-            |m: &Menu| (m.dirty || m.animation.due) && m.layer.configured() && m.pending < 2;
+        let menu_ready = |m: &Menu| {
+            (m.dirty || m.animation.due || m.drag.as_ref().is_some_and(|d| d.redraw))
+                && m.layer.configured() && m.pending < 2
+        };
         if !self.outputs.values().any(bar_ready) && !self.menu.as_ref().is_some_and(menu_ready) {
             return self.draw_popup(qh);
         }
@@ -3880,41 +3946,60 @@ impl Classic {
                 "input"
             };
             let sample = m.animation.sample(now, self.motion_enabled);
-            let footprint = (!m.dirty && !geometry_changed && overlay.is_none())
-                .then(|| m.animation.damage(sample, classic_menu_scene::FOCUS_RULE))
-                .flatten();
-            let (mut canvas, damage) = m.raster.begin(size, (640., 720.), footprint)?;
             let pointer = pointer
                 .filter(|(target, _, _)| *target == surface_id)
                 .map(|(_, x, y)| place.local(x, y));
+            let drag = m.drag.as_ref().filter(|d| d.active);
+            let (ghost, drop) = match (drag, pointer) {
+                (Some(d), Some((x, y))) => (
+                    classic_menu_scene::drag_ghost_rect(x, y).map(|r| (r, d.item)),
+                    drag_drop(&self.catalog, &m.state, &m.scroll, d, x, y),
+                ),
+                _ => (None, None),
+            };
+            let highlight = drop.map(|(mark, r)| match mark {
+                PinDrop::Before(_) | PinDrop::InFolder(_, false) => Rect::new(r.x, r.y + 8., 3., (r.h - 16.).max(1.)),
+                PinDrop::After(_) | PinDrop::InFolder(_, true) => Rect::new(r.right() - 3., r.y + 8., 3., (r.h - 16.).max(1.)),
+                _ => r,
+            });
+            let union = |a: Option<Rect>, b: Option<Rect>| match (a, b) {
+                (Some(a), Some(b)) => Some(a.union(b)),
+                (a, b) => a.or(b),
+            };
+            let drag_rect = union(ghost.map(|(r, _)| r), highlight);
+            let footprint = (!m.dirty && !geometry_changed && overlay.is_none())
+                .then(|| union(
+                    m.animation.damage(sample, classic_menu_scene::FOCUS_RULE),
+                    union(m.drag_painted, drag_rect),
+                ))
+                .flatten();
+            let (mut canvas, damage) = m.raster.begin(size, (640., 720.), footprint)?;
+            let style = MenuStyle {
+                user: &self.menu_settings.user,
+                tint: (!separate_tint).then_some(self.menu_settings.opacity),
+                caret: m.folder_edit.is_none()
+                    && m.focused && (m.search_engaged || !m.state.preedit().is_empty()),
+                folder_title: m.folder_edit.as_ref().map(|edit| edit.view(m.focused)),
+                visual: Visual { sample, pointer: if drag.is_none() { pointer } else { None } },
+            };
             let (hits, caret_x) = classic_menu_scene::paint(
-                &mut self.painter,
-                &mut canvas,
-                &m.state,
-                &self.catalog,
-                &m.scroll,
-                MenuStyle {
-                    user: &self.menu_settings.user,
-                    tint: (!separate_tint).then_some(self.menu_settings.opacity),
-                    caret: m.folder_edit.is_none()
-                        && m.focused && (m.search_engaged || !m.state.preedit().is_empty()),
-                    folder_title: m.folder_edit.as_ref().map(|edit| edit.view(m.focused)),
-                    visual: Visual { sample, pointer },
-                },
+                &mut self.painter, &mut canvas, &m.state, &self.catalog, &m.scroll, style,
             );
             m.hits = hits;
-            if let Some(drag) = m.drag.as_ref().filter(|d| d.active)
-                && let Some((px, py)) = pointer
-                && let Some((mark, r)) = pin_drop(&m.hits, drag.item, px, py)
-            {
+            if let (Some((mark, _)), Some(r)) = (drop, highlight) {
                 use crate::classic_geometry::ACCENT;
-                match mark {
-                    PinDrop::Before(_) => canvas.fill(Rect::new(r.x, r.y, 2., r.h), ACCENT),
-                    PinDrop::After(_) => {
-                        canvas.fill(Rect::new(r.right() - 2., r.y, 2., r.h), ACCENT)
-                    }
-                    PinDrop::Into(_) | PinDrop::End => canvas.frame(r, 2., ACCENT),
+                if matches!(mark, PinDrop::Into(_) | PinDrop::End) {
+                    canvas.frame(r, 2., ACCENT);
+                } else {
+                    canvas.fill(r, ACCENT);
                 }
+            }
+            if let Some((r, item)) = ghost {
+                classic_menu_scene::paint_drag_ghost(&mut self.painter, &mut canvas, &self.catalog, r, item, &style);
+            }
+            m.drag_painted = drag_rect;
+            if let Some(drag) = &mut m.drag {
+                drag.redraw = false;
             }
             // Keyboard focus is on the transparent parent, not the positioned panel.
             let caret_y = if m.folder_edit.is_some() {
@@ -3936,6 +4021,7 @@ impl Classic {
                     Visual { sample, pointer },
                 );
             } else if m.dirty
+                && m.drag.as_ref().is_none_or(|d| !d.active)
                 && self.motion_enabled
                 && let Some((x, y)) = pointer
             {
@@ -4586,7 +4672,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
                             }
                         }
                         SurfaceId::Menu(_) => {
-                            if !st.pin_drag_motion(id, old_x, old_y, x, y)
+                            if !st.pin_drag_motion(id, x, y, now)
                                 && st.pointer_target(id, old_x, old_y)
                                     != st.pointer_target(id, x, y)
                             {
@@ -4625,7 +4711,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
                 let dragged = down.is_some_and(|(id, _, _)| st.finish_pin_drag(id, st.pointer_at));
                 let valid = match (st.pointer_at, down) {
                     (Some((id, x, y)), Some((a, px, py)))
-                        if !dragged && id == a && (x - px).hypot(y - py) < 6. =>
+                        if !dragged && id == a && (x - px).hypot(y - py) < PIN_CLICK_SLOP =>
                     {
                         Some((id, x, y))
                     }
@@ -5570,6 +5656,16 @@ mod preview_slot_tests {
 mod pin_drag_tests {
     use super::*;
     use classic_menu_model::Item;
+
+    #[test]
+    fn folder_drop_zones_choose_halves_and_reject_folders_and_self() {
+        let hits = [(Rect::new(0., 0., 96., 88.), MenuHit::Item(Item::App(1)))];
+        let drop = |item, x| pin_drop(&hits, item, x, 20.).map(|(zone, _)| zone);
+        assert!(drop(Item::App(2), 47.) == Some(PinDrop::InFolder(Item::App(1), false)));
+        assert!(drop(Item::App(2), 48.) == Some(PinDrop::InFolder(Item::App(1), true)));
+        assert!(drop(Item::App(1), 48.).is_none());
+        assert!(drop(Item::Folder(2), 47.).is_none());
+    }
 
     #[test]
     fn home_zones_use_gpui_quarters_and_no_drop_on_self_or_outside() {

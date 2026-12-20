@@ -96,7 +96,8 @@ pub(crate) fn paint_context(
     let r = context.rect;
     c.fill(r, [15, 15, 15, 245]);
     c.frame(r, 1., STRONG);
-    sheet_header(p, c, Rect::new(r.x + 1., r.y + 1., r.w - 2., 28.), bounded(&app.name), "APP");
+    let title = p.ellipsis(c, bounded(&app.name), r.w - 54., 11., Weight::Medium, 0.);
+    sheet_header(p, c, Rect::new(r.x + 1., r.y + 1., r.w - 2., 28.), &title, "APP");
     let pinned = cat.pins().iter().any(|pin| match pin {
         Pin::App(id) => id == &app.id,
         Pin::Folder { apps, .. } => apps.contains(&app.id),
@@ -223,6 +224,20 @@ impl ScrollState {
         }
         self.limit(menu);
     }
+    pub fn drag_scroll_delta(&self, menu: &ClassicMenu, x: f64, y: f64) -> f32 {
+        const EDGE: f32 = 48.;
+        const MAX_STEP: f32 = 14.;
+        if menu.view() != View::Home || !HOME.contains(x, y) {
+            return 0.;
+        }
+        let y = y as f32;
+        let above = (HOME.y + EDGE - y).max(0.);
+        let below = (y - (HOME.bottom() - EDGE)).max(0.);
+        let current = clamp_offset(self.home, home_total(menu), HOME.h);
+        let next = clamp_offset(current + (below - above) * MAX_STEP / EDGE, home_total(menu), HOME.h);
+        next - current
+    }
+
     fn limit(&mut self, menu: &ClassicMenu) {
         self.home = clamp_offset(self.home, home_total(menu), HOME.h);
         self.search = clamp_offset(self.search, search_total(menu), SEARCH_LIST.h);
@@ -374,18 +389,20 @@ fn tile(
     style: &MenuStyle<'_>,
 ) {
     c.fill(r, style.visual.background(r, selected));
-    let number = format!("{ordinal:02}");
-    label(
-        p,
-        c,
-        Rect::new(r.x + 8., r.y + 8., 24., 10.),
-        Align::Left,
-        &number,
-        8.,
-        Weight::Regular,
-        if selected { ACCENT } else { INK3 },
-        0.,
-    );
+    if ordinal != 0 {
+        let number = format!("{ordinal:02}");
+        label(
+            p,
+            c,
+            Rect::new(r.x + 8., r.y + 8., 24., 10.),
+            Align::Left,
+            &number,
+            8.,
+            Weight::Regular,
+            if selected { ACCENT } else { INK3 },
+            0.,
+        );
+    }
     let image = Rect::new(r.mid_x() - 16., r.y + 13., 32., 32.);
     let name = match item {
         Item::App(index) => {
@@ -597,6 +614,103 @@ fn footer(p: &mut Painter, c: &mut Canvas, style: &MenuStyle<'_>, hits: &mut Vec
     hit(hits, c, r, MenuHit::Power);
 }
 
+fn home_rows(m: &ClassicMenu, scroll: &ScrollState) -> impl Iterator<Item = (usize, Row, Rect)> {
+    let y = HOME.y - clamp_offset(scroll.home, home_total(m), HOME.h);
+    m.home_rows().iter().copied().enumerate().scan(y, |y, (index, row)| {
+        let r = Rect::new(HOME.x, *y, HOME.w, height(row));
+        *y += r.h;
+        (r.y < HOME.bottom()).then_some((index, row, r))
+    })
+}
+
+fn home_tile(y: f32, col: usize) -> Rect {
+    Rect::new(33. + TILE_WIDTH * col as f32, y, TILE_WIDTH, TILE_HEIGHT)
+}
+
+fn home_pin_end(y: f32, h: f32, len: usize) -> Rect {
+    let x = 33. + len as f32 * TILE_WIDTH;
+    Rect::new(x, y, 607. - x, h)
+}
+
+pub(crate) fn folder_bounds(m: &ClassicMenu) -> Rect {
+    Rect::new(112., FOLDER_TOP, 416., 98. + folder_total(m).min(FOLDER_BODY_MAX))
+}
+
+fn folder_body(m: &ClassicMenu) -> Rect {
+    let rect = folder_bounds(m);
+    Rect::new(rect.x + 16., FOLDER_TILE_TOP, rect.w - 32., rect.h - 98.)
+}
+
+fn folder_tile(viewport: Rect, offset: f32, i: usize) -> Rect {
+    Rect::new(
+        viewport.x + TILE_WIDTH * (i % FOLDER_COLS) as f32,
+        viewport.y + TILE_HEIGHT * (i / FOLDER_COLS) as f32 - offset,
+        TILE_WIDTH, TILE_HEIGHT,
+    )
+}
+
+// Input targets use the current layout, not the last submitted frame's hit
+// list. Autoscroll or leaving a folder may move targets before a same-batch
+// button release; the layout below is also used by the painter.
+pub(crate) fn drag_target(
+    m: &ClassicMenu, scroll: &ScrollState, x: f64, y: f64,
+) -> Option<(Rect, MenuHit)> {
+    match m.view() {
+        View::Home if HOME.contains(x, y) => {
+            let (index, row, r) = home_rows(m, scroll).find(|(_, _, rect)| rect.contains(x, y))?;
+            let active = match row {
+                Row::Pins { len, .. } => {
+                    for col in 0..len {
+                        let tile = home_tile(r.y, col);
+                        if tile.contains(x, y) {
+                            return Some((tile.intersection(HOME), MenuHit::PinTile(m.home_item(index, col)?)));
+                        }
+                    }
+                    home_pin_end(r.y, r.h, len)
+                }
+                Row::EmptyPins | Row::EndZone => home_pin_end(r.y, r.h, 0),
+                _ => return None,
+            };
+            active.contains(x, y).then_some((active.intersection(HOME), MenuHit::PinEnd))
+        }
+        View::Folder(_) => {
+            let body = folder_body(m);
+            if !body.contains(x, y) {
+                return None;
+            }
+            let offset = clamp_offset(scroll.folder, folder_total(m), body.h);
+            let row = ((y as f32 - body.y + offset) / TILE_HEIGHT) as usize;
+            let col = ((x as f32 - body.x) / TILE_WIDTH) as usize;
+            let n = row * FOLDER_COLS + col;
+            let index = *m.folder_items().get(n)?;
+            Some((folder_tile(body, offset, n).intersection(body), MenuHit::Item(Item::App(index))))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn drag_ghost_rect(x: f64, y: f64) -> Option<Rect> {
+    if !PANEL.contains(x, y) {
+        return None;
+    }
+    // Offset from the cursor so the insertion marker remains visible.
+    let x = x as f32 + 10.;
+    let y = y as f32 + 10.;
+    Some(Rect::new(
+        if x + TILE_WIDTH <= PANEL.right() { x } else { x - TILE_WIDTH - 20. },
+        if y + TILE_HEIGHT <= PANEL.bottom() { y } else { y - TILE_HEIGHT - 20. },
+        TILE_WIDTH, TILE_HEIGHT,
+    ))
+}
+
+pub(crate) fn paint_drag_ghost(
+    p: &mut Painter, c: &mut Canvas, cat: &Catalog, r: Rect, item: Item, style: &MenuStyle<'_>,
+) {
+    c.fill(r, [15, 15, 15, 238]);
+    c.frame(r, 1., STRONG);
+    tile(p, c, cat, r, item, 0, false, &MenuStyle { visual: Visual::default(), ..*style });
+}
+
 fn home(
     p: &mut Painter,
     c: &mut Canvas,
@@ -608,13 +722,7 @@ fn home(
 ) {
     let clip = c.clip;
     c.clip = clip.intersection(HOME);
-    let mut y = HOME.y - clamp_offset(scroll.home, home_total(m), HOME.h);
-    for (index, row) in m.home_rows().iter().copied().enumerate() {
-        let r = Rect::new(1., y, 638., height(row));
-        y += r.h;
-        if r.y >= HOME.bottom() {
-            break;
-        }
+    for (index, row, r) in home_rows(m, scroll) {
         if !r.intersects(c.clip) {
             continue;
         }
@@ -711,7 +819,7 @@ fn home(
                 line(c, 1., r.bottom() - 1., 638.);
             }
             Row::EmptyPins => {
-                let inset = Rect::new(33., r.y, 574., r.h);
+                let inset = home_pin_end(r.y, r.h, 0);
                 c.frame(inset, 1., RULE);
                 hit(hits, c, inset, MenuHit::PinEnd);
                 label(
@@ -729,8 +837,7 @@ fn home(
             Row::Pins { start, len } | Row::Apps { start, len } => {
                 for col in 0..len {
                     if let Some(item) = m.home_item(index, col) {
-                        let r =
-                            Rect::new(33. + TILE_WIDTH * col as f32, r.y, TILE_WIDTH, TILE_HEIGHT);
+                        let r = home_tile(r.y, col);
                         tile(
                             p,
                             c,
@@ -754,11 +861,10 @@ fn home(
                     }
                 }
                 if matches!(row, Row::Pins { .. }) && len < HOME_COLS {
-                    let x = 33. + len as f32 * TILE_WIDTH;
-                    hit(hits, c, Rect::new(x, r.y, 607. - x, r.h), MenuHit::PinEnd);
+                    hit(hits, c, home_pin_end(r.y, r.h, len), MenuHit::PinEnd);
                 }
             }
-            Row::EndZone => hit(hits, c, Rect::new(33., r.y, 574., r.h), MenuHit::PinEnd),
+            Row::EndZone => hit(hits, c, home_pin_end(r.y, r.h, 0), MenuHit::PinEnd),
             Row::Gap(_) => {}
         }
     }
@@ -1174,8 +1280,7 @@ fn folder(
     let Some(Pin::Folder { name, .. }) = cat.pins().get(pin) else {
         return None;
     };
-    let body = folder_total(m).min(FOLDER_BODY_MAX);
-    let rect = Rect::new(112., FOLDER_TOP, 416., 98. + body);
+    let rect = folder_bounds(m);
     c.fill(PANEL, [0, 0, 0, 102]);
     hits.clear();
     for area in [
@@ -1214,17 +1319,12 @@ fn folder(
     hit(hits, c, FOLDER_TITLE, MenuHit::FolderTitle);
     line(c, rect.x + 1., rect.y + 64., rect.w - 2.);
     let clip = c.clip;
-    let viewport = Rect::new(rect.x + 16., FOLDER_TILE_TOP, rect.w - 32., body);
+    let viewport = folder_body(m);
     c.clip = clip.intersection(viewport);
-    let offset = clamp_offset(scroll.folder, folder_total(m), body);
+    let offset = clamp_offset(scroll.folder, folder_total(m), viewport.h);
     let first = (offset / TILE_HEIGHT).floor() as usize * FOLDER_COLS;
     for (i, &index) in m.folder_items().iter().enumerate().skip(first) {
-        let r = Rect::new(
-            viewport.x + TILE_WIDTH * (i % FOLDER_COLS) as f32,
-            viewport.y + TILE_HEIGHT * (i / FOLDER_COLS) as f32 - offset,
-            TILE_WIDTH,
-            TILE_HEIGHT,
-        );
+        let r = folder_tile(viewport, offset, i);
         if r.y >= viewport.bottom() {
             break;
         }
@@ -1318,6 +1418,20 @@ mod tests {
             caret: false,
             visual: Visual::default(),
         }
+    }
+
+    #[test]
+    fn drag_geometry_has_real_pinned_targets_and_bounds_the_ghost() {
+        let cat = fixture();
+        let m = ClassicMenu::new(&cat);
+        let scroll = ScrollState::default();
+        assert!(drag_target(&m, &scroll, 155., 154.).is_some());
+        assert!(drag_target(&m, &scroll, 10., 50.).is_none());
+        assert!(drag_target(&m, &scroll, 160., 670.).is_none());
+        assert_eq!(scroll.drag_scroll_delta(&m, 500., 664.), 0.);
+        let corner = drag_ghost_rect(639., 719.).unwrap();
+        assert!(corner.right() <= PANEL.right() && corner.bottom() <= PANEL.bottom());
+        assert!(drag_ghost_rect(641., 400.).is_none());
     }
 
     #[test]
