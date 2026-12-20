@@ -11,8 +11,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      APP_SHA: a3adc77cc0cc66a6ffb15cb73ee8c6c89a0bcbfb
-      PKG_SHA: 197457c53ed6b139022fcebaf3b305344313ed838ac38510ca9874de33c45379
+      APP_SHA: 1a3df92f4e0f2164b8225fed3470d2585611c940
+      PKG_SHA: 2b95213ff0ffae86b0144905e2e2d8bedde56e6a1713d351853eb5d9d8994dbb
       IMAGE: docker.io/library/ubuntu@sha256:2cdbdced2e493da98397988c0b9d4da21e8d4e4294a9bda51ee17d2df95e246a
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -30,21 +30,23 @@ jobs:
         run: |
           set -euo pipefail
           test "$GITHUB_REPOSITORY" = krimax409/RSHELL
-          test "$(git -C application rev-parse HEAD:crates)" = 97a52d3fafc684559fa53b065f832f6788214f49
+          test "$(git -C application rev-parse HEAD:crates)" = 95b0bf4ed07ef54398871796d154f75c35795397
           test "$(git -C application rev-parse HEAD)" = "$APP_SHA"
           export SOURCE_DATE_EPOCH="$(git -C application show -s --format=%ct HEAD)"
           tmp="$(mktemp -d)"
           mkdir -p "$tmp/source" ubuntu-evidence
           git -C application archive HEAD | tar -xf - -C "$tmp/source"
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17340096638" --jq .workflow_run.id > "$tmp/run-id"
-          grep -Fx 50562773109 "$tmp/run-id"
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17340096638/zip" > "$tmp/artifact.zip"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17341973914" --jq .workflow_run.id > "$tmp/run-id"
+          grep -Fx 50568446388 "$tmp/run-id"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17341973914/zip" > "$tmp/artifact.zip"
+          echo "889299d801227321476e61b0f70779b25103a806fdeb4c96724921d1d22c36cc  $tmp/artifact.zip" | sha256sum --check
+          unzip -p "$tmp/artifact.zip" SOURCE | grep -Fx "app=$APP_SHA"
           pkg=rshell_0.1.0-1_amd64.deb
           unzip -p "$tmp/artifact.zip" "$pkg" > "ubuntu-evidence/$pkg"
-          test "$(stat -c %s "ubuntu-evidence/$pkg")" = 1933032
+          test "$(stat -c %s "ubuntu-evidence/$pkg")" = 1938700
           echo "$PKG_SHA  ubuntu-evidence/$pkg" | sha256sum --check
           sha256sum /etc/ssl/certs/ca-certificates.crt > ubuntu-evidence/runner-ca.sha256
-          printf 'run=50562773109\nartifact=17340096638\napp=%s\nimage=%s\ndeb=%s\n' \
+          printf 'run=50568446388\nartifact=17341973914\napp=%s\nimage=%s\ndeb=%s\n' \
             "$APP_SHA" "$IMAGE" "$PKG_SHA" > ubuntu-evidence/SOURCE
           docker run --rm --platform linux/amd64 --env GITHUB_ACTIONS --env RUNNER_ENVIRONMENT \
             --env SOURCE_DATE_EPOCH -v "$tmp/source:/source:ro" -v "$PWD/packaging/debian:/recipe:ro" \
