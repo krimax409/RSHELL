@@ -159,6 +159,69 @@ struct TapSpan {
     weights: Range<usize>,
 }
 
+// Keep the arithmetic and accumulation order identical in the one-shot
+// and streaming paths; this helper does not retain anything between frames.
+struct Taps {
+    spans: Vec<TapSpan>,
+    weights: Vec<f32>,
+}
+
+impl Taps {
+    fn new(axis: Axis, count: usize, current: &mut Vec<f32>) -> Self {
+        let mut table = Self {
+            spans: Vec::with_capacity(count),
+            weights: Vec::new(),
+        };
+        for out in 0..count {
+            let source = axis.weights(out, current);
+            let start = table.weights.len();
+            table.weights.extend_from_slice(current);
+            table.spans.push(TapSpan {
+                source,
+                weights: start..table.weights.len(),
+            });
+        }
+        table
+    }
+}
+
+#[inline]
+fn sample_row(
+    output: &mut [u8],
+    filtered_row: &mut [[f32; 4]],
+    window: &[[u8; 4]],
+    vertical: &[f32],
+    horizontal: &Taps,
+) {
+    let width = filtered_row.len();
+    // Keep four channel sums local for the full vertical tap span, then
+    // write the pixel once. Repeating a whole 4K row is slower with wide taps.
+    for (x, dst) in filtered_row.iter_mut().enumerate() {
+        let mut value = accum::Acc::zero();
+        for (&weight, src) in vertical.iter().zip(window[x..].iter().step_by(width)) {
+            value.bytes(*src, weight);
+        }
+        *dst = value.lanes();
+    }
+    for (dst, span) in output
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(&horizontal.spans)
+    {
+        let mut value = accum::Acc::zero();
+        for (&weight, src) in horizontal.weights[span.weights.clone()]
+            .iter()
+            .zip(&filtered_row[span.source..])
+        {
+            value.floats(*src, weight);
+        }
+        *dst = value
+            .lanes()
+            .map(|channel| channel.clamp(0., 255.).round() as u8);
+    }
+}
+
 /// Downsample without changing channel order or undoing premultiplication.
 /// Scratch is O(source width + target width + source height), not a 4×f32 image.
 pub(super) fn resize(
@@ -181,50 +244,16 @@ pub(super) fn resize(
     }
     let out_stride = out_width.checked_mul(4)?;
     let mut output = vec![0; out_stride.checked_mul(out_height)?];
-    let x_axis = Axis::new(width, out_width, filter);
-    let y_axis = Axis::new(height, out_height, filter);
     let mut weights = Vec::new();
-    let mut x_weights = Vec::new();
-    let mut spans = Vec::with_capacity(out_width);
-    for x in 0..out_width {
-        let source = x_axis.weights(x, &mut weights);
-        let offset = x_weights.len();
-        x_weights.extend_from_slice(&weights);
-        spans.push(TapSpan {
-            source,
-            weights: offset..x_weights.len(),
-        });
-    }
-
+    let horizontal = Taps::new(Axis::new(width, out_width, filter), out_width, &mut weights);
+    let y_axis = Axis::new(height, out_height, filter);
     let mut filtered_row = vec![[0.0_f32; 4]; width];
     for (y, out) in output.chunks_exact_mut(out_stride).enumerate() {
         let first = y_axis.weights(y, &mut weights);
         let window = source[first * stride..(first + weights.len()) * stride]
             .as_chunks::<4>()
             .0;
-        // Keep four channel sums local for the full vertical tap span, then
-        // write the pixel once. Repeatedly rewriting a full 4K accumulator
-        // row was noticeably slower for wide kernels such as Lanczos3.
-        for (x, dst) in filtered_row.iter_mut().enumerate() {
-            let mut value = accum::Acc::zero();
-            for (&weight, src) in weights.iter().zip(window[x..].iter().step_by(width)) {
-                value.bytes(*src, weight);
-            }
-            *dst = value.lanes();
-        }
-
-        for (dst, span) in out.as_chunks_mut::<4>().0.iter_mut().zip(&spans) {
-            let mut value = accum::Acc::zero();
-            for (&weight, src) in x_weights[span.weights.clone()]
-                .iter()
-                .zip(&filtered_row[span.source..])
-            {
-                value.floats(*src, weight);
-            }
-            *dst = value
-                .lanes()
-                .map(|channel| channel.clamp(0., 255.).round() as u8);
-        }
+        sample_row(out, &mut filtered_row, window, &weights, &horizontal);
     }
     Some(output)
 }

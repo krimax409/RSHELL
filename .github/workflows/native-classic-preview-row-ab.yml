@@ -1,0 +1,102 @@
+name: Native Classic active preview row sampling A/B
+on:
+  push:
+    branches:
+      - ci-lab/native-preview-row-ab-v1
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      BASE: 1a3df92f4e0f2164b8225fed3470d2585611c940
+      BASE_APP: 95b0bf4ed07ef54398871796d154f75c35795397
+      BASE_ELF: b87afc0515c2352989ca8adaf930ab22f59d418a2e9adde05d689bbe85776be8
+      APP: 8c96884d5f40e8b2af732dd29bf3872dbbe68508
+      OUT: .native-preview-row-ab
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 1a3df92f4e0f2164b8225fed3470d2585611c940
+          path: .preview-row-base
+          persist-credentials: false
+      - name: Pin both sources and attest the single resize file change
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD:crates)" = "$APP"
+          test "$(git -C .preview-row-base rev-parse HEAD)" = "$BASE"
+          test "$(git -C .preview-row-base rev-parse HEAD:crates)" = "$BASE_APP"
+          git fetch --no-tags --depth=1 ./.preview-row-base "$BASE"
+          test "$(git rev-parse FETCH_HEAD)" = "$BASE"
+          test "$(git diff --name-only "$BASE" HEAD -- crates)" = crates/start-menu/src/capture/resample.rs
+          git diff --exit-code "$BASE" HEAD -- flake.nix flake.lock rust-toolchain.toml
+          mkdir -p "$OUT"
+          printf 'baseline=%s\ncandidate=%s\nbaseline_crates=%s\ncandidate_crates=%s\n' "$BASE" "$GITHUB_SHA" "$BASE_APP" "$APP" > "$OUT/sources.txt"
+          lscpu > "$OUT/lscpu.txt"; uname -a > "$OUT/uname.txt"
+          python3 -B scripts/test_gridlines.py
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev dbus-daemon fonts-dejavu-core
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Realize both installed packages and the same input/source clients
+        id: build
+        run: |
+          set -euo pipefail
+          helpers="$RUNNER_TEMP/preview-row-helpers"
+          (
+            cargo build --jobs 2 --locked --release --example vpointer --example vkeyboard --example live-preview-target \
+              --manifest-path scripts/fixtures/classic-rust/Cargo.toml --target-dir "$helpers"
+          ) > "$OUT/helpers.log" 2>&1 &
+          fixture_pid=$!
+          scripts/build_native_release_pair.sh "path:$GITHUB_WORKSPACE/.preview-row-base" . "$RUNNER_TEMP/preview-row" "$OUT" \
+            > "$OUT/build.log" 2>&1 &
+          package_pid=$!
+          failed=0
+          wait "$fixture_pid" || failed=1
+          wait "$package_pid" || failed=1
+          if [[ "$failed" != 0 ]]; then
+            tail -80 "$OUT/helpers.log" "$OUT/build.log"
+            exit 1
+          fi
+          for role in base candidate; do
+            cli="$(readlink -f "$RUNNER_TEMP/preview-row-$role")/bin/start-menu"
+            test -x "$cli"
+            executable="$(readlink -f "$cli")"
+            sha256sum "$executable" > "$OUT/$role-elf.sha256"
+            readelf -W -l -d "$executable" > "$OUT/$role-elf.txt"
+            grep -E '(\(NEEDED\)|Requesting program interpreter)' "$OUT/$role-elf.txt" | sed 's/^[[:space:]]*//' | sort > "$OUT/$role-loader.txt"
+            printf '%s_ALIAS=%s\n' "${role^^}" "$cli" >> "$GITHUB_ENV"
+          done
+          test "$(cut -d' ' -f1 "$OUT/base-elf.sha256")" = "$BASE_ELF"
+          test "$(cut -d' ' -f1 "$OUT/candidate-elf.sha256")" != "$BASE_ELF"
+          cmp "$OUT/base-loader.txt" "$OUT/candidate-loader.txt"
+          echo "HELPERS=$helpers/release/examples" >> "$GITHUB_ENV"
+          pin="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          printf 'PIN=github:NixOS/nixpkgs/%s\n' "$pin" >> "$GITHUB_ENV"
+      - name: Compare real preview updates and exact stored RGB on one VM
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          nix shell --max-jobs 0 "$PIN#sway" "$PIN#grim" "$PIN#wayland-utils" --command \
+            python3 -B scripts/bench_classic_preview_ab.py --baseline "$BASE_ALIAS" --candidate "$CANDIDATE_ALIAS" \
+              --pointer "$HELPERS/vpointer" --keyboard "$HELPERS/vkeyboard" --preview-target "$HELPERS/live-preview-target" \
+              --profile-threads --blocks 4 --out "$OUT/scenes"
+      - name: Locked native tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          cargo test --locked --manifest-path crates/rshell-native-shm-spike/Cargo.toml \
+            --target-dir "$RUNNER_TEMP/native-preview-row-tests" 2>&1 | tee "$OUT/unit.log"
+      - name: Preserve frames, telemetry, source and failures
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-classic-preview-row-ab
+          path: .native-preview-row-ab/
+          include-hidden-files: true
+          retention-days: 30
