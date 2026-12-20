@@ -12,7 +12,8 @@ import threading
 import time
 
 import bench_github as bench
-from bench_classic_parity import (BASE_REGIONS, H, W, anchored, native_lab_env, observed,
+import bench_input
+from bench_classic_parity import (BASE_REGIONS, H, W, PRESENTED_EDGE, anchored, native_lab_env, observed, paper, wait_actual_start,
                                   rectangle, rgb_count, visual_score)
 from gridlines import decode_png
 from ui_lab import is_socket, open_lab, pointer_command
@@ -92,6 +93,61 @@ def screenshot(lab, role, number, barrier):
                  "png_sha256": hashlib.sha256(png).hexdigest(), "png": path.name}
 
 
+def start_proof(lab, alias, scale):
+    trace = lab.directory / "daemon.log"
+    bar, badge = rectangle(BAR), rectangle(BASE_REGIONS["menu-badge"])
+    fifo = lab.directory / "pointer.pipe"
+    def move(x, y):
+        pointer_command(fifo, ("abs", str(x), str(y)))
+    def start_in(rows):
+        try:
+            bench_input.paper_plate(rows, scale=scale)
+            return True
+        except RuntimeError:
+            return False
+    def latest_state():
+        return (VISIBLE.findall(trace.read_text()) or [None])[-1]
+    def keep(name, frame):
+        (lab.directory / (name + ".png")).write_bytes(frame[1])
+        return frame[0]
+    def click_open(name):
+        request = time.monotonic_ns()
+        pointer_command(fifo, ("click", "left"))
+        delivered = wait_actual_start(trace, request)
+        menu = keep(name, observed(lab, badge, paper))
+        return {"click_request_ns": request, "click_delivery_ns": delivered, "menu": menu}
+
+    move(25, 20)
+    lab.wait("native bar really hidden", lambda: latest_state() == "false")
+    hidden = keep("start-hidden-before", observed(lab, bar, lambda rows: not start_in(rows)))
+    if latest_state() != "false":
+        raise RuntimeError("hidden pixels and Wayland state disagree")
+    request = time.monotonic_ns()
+    move(W//2, H-1)
+    visible = observed(lab, bar, start_in)
+    def edge():
+        pairs = [(int(e), int(p)) for e,p in PRESENTED_EDGE.findall(trace.read_text())
+                 if request <= int(e) <= int(p) <= visible[0]["capture_end_ns"]]
+        return pairs[0] if len(pairs) == 1 else None
+    enter, presented = lab.wait("new hidden edge has genuine feedback", edge)
+    point = bench_input.paper_plate(decode_png(visible[1]), scale=scale)
+    move(*point)
+    first = click_open("start-hidden-menu")
+    lab.run(str(alias), "hide", "--classic-lab")
+    keep("start-consecutive-closed", observed(lab, badge, lambda rows: not paper(rows)))
+    if latest_state() != "true":
+        raise RuntimeError("consecutive START scenario did not retain the visible bar")
+    second = click_open("start-consecutive-menu")
+    # This arm exercises real consecutive opens without an edge movement.
+    # Do not publish it as another latency sample.
+    lab.run(str(alias), "hide", "--classic-lab")
+    return {"hidden": {"hidden_frame": hidden, "pointer_request_ns": request,
+                       "enter_ns": enter, "present_ns": presented,
+                       "edge_to_present_ms": (presented-enter)/1e6, **first},
+            "consecutive": {"visible_before_second_click": True, **second},
+            "hidden_n": 1}
+
+
 def run(args, scale, destination):
     with ExitStack() as stack, ThreadPoolExecutor(max_workers=2) as pool:
         labs = {role: setup(stack, args, alias, scale, destination / role)
@@ -159,6 +215,12 @@ def run(args, scale, destination):
             "fixture_urgent_overflow_ready": ready,
             "consensus": consensus, "same_minute_pairs": scores,
         })
+        if args.start_proof:
+            for role, lab in labs.items():
+                alias = args.baseline if role == "baseline" else args.candidate
+                proof = start_proof(lab, alias, scale)
+                (destination / role).mkdir(exist_ok=True)
+                bench.write_json(destination / role / "start-proof.json", proof)
         if not exact:
             raise RuntimeError("strict same-minute bar mismatch; see result.json and raw PNGs")
 
@@ -167,6 +229,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("baseline", "candidate", "pointer", "keyboard", "tray", "out"):
         parser.add_argument("--"+name, type=Path, required=True)
+    parser.add_argument("--start-proof", action="store_true")
     args = parser.parse_args()
     bench.hosted_only()
     args.out.mkdir(parents=True, exist_ok=True)

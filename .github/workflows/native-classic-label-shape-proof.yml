@@ -1,0 +1,87 @@
+name: Native Classic label shape supplemental strict proof
+on:
+  push:
+    branches:
+      - 'ci-lab/native-label-shape-proof-*'
+permissions:
+  contents: read
+jobs:
+  visual_only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CARGO_INCREMENTAL: "0"
+      BASE: 4bc9eecedd48cc093a9b8a0d49194d5d505547fd
+      SHAPE: 6684a224b7976293ba6e4113cc9b1e6924bcdb70
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Pin inputs and install only isolated lab linker dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          for sha in "$BASE" "$SHAPE"; do
+            git fetch --no-tags --depth=1 origin "$sha"
+            git worktree add --detach "$RUNNER_TEMP/shape-src-$sha" "$sha"
+            test "$(git -C "$RUNNER_TEMP/shape-src-$sha" rev-parse HEAD)" = "$sha"
+          done
+          test "$(git rev-parse "$BASE:crates")" = a4d60d18aeed8f4d8cfcb3a3bd708c67778ec27d
+          test "$(git rev-parse "$SHAPE:crates")" = 7bde3b62c9658db22ed8375d4864b983f43ec234
+          git diff --exit-code "$BASE" "$SHAPE" -- flake.nix flake.lock rust-toolchain.toml
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev dbus-daemon fonts-dejavu-core
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build exact packages and only standalone input/tray fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=.native-label-shape-proof
+          mkdir -p "$out"
+          helpers="$RUNNER_TEMP/native-elf-visual-helpers"
+          (
+            cargo build --jobs 2 --locked --release --example vpointer --example vkeyboard --example gridlines_tray \
+              --manifest-path scripts/fixtures/classic-rust/Cargo.toml --target-dir "$helpers"
+          ) > "$out/fixtures-build.log" 2>&1 &
+          fixtures=$!
+          (
+            nix build --no-write-lock-file --out-link "$RUNNER_TEMP/elf-visual-default" "path:$RUNNER_TEMP/shape-src-$BASE#default"
+            nix build --no-write-lock-file --out-link "$RUNNER_TEMP/elf-visual-alternate" "path:$RUNNER_TEMP/shape-src-$SHAPE#default"
+          ) > "$out/packages-build.log" 2>&1 &
+          packages=$!
+          ok=0
+          wait "$fixtures" || ok=1
+          wait "$packages" || ok=1
+          if [[ "$ok" != 0 ]]; then
+            tail -70 "$out/fixtures-build.log" "$out/packages-build.log"
+            exit 1
+          fi
+          base="$(readlink -f "$RUNNER_TEMP/elf-visual-default/bin/start-menu")"
+          candidate="$(readlink -f "$RUNNER_TEMP/elf-visual-alternate/bin/start-menu")"
+          sha256sum "$base" "$candidate" > "$out/visual-executable.sha256"
+          test "$(sha256sum "$base" | cut -d' ' -f1)" = ac4c46d2526a6832d49576a3adfdefdde2f3cef40d43cd16dde6b04fc60c3b97
+          test "$(sha256sum "$candidate" | cut -d' ' -f1)" = 0992416056f5787e1de4f77320c570c6cea17430680b4516eb02bb9ec648ad07
+          printf '%s\n' "$BASE" "$SHAPE" > "$out/source.txt"
+      - name: Strict full-bar pixels with naturally identical clock minutes
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=.native-label-shape-proof
+          helpers="$RUNNER_TEMP/native-elf-visual-helpers/release/examples"
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          pkgs="github:NixOS/nixpkgs/$rev"
+          nix shell --max-jobs 0 "$pkgs#sway" "$pkgs#grim" "$pkgs#wayland-utils" --command \
+            python3 -B scripts/ui_classic_same_minute.py \
+              --baseline "$RUNNER_TEMP/elf-visual-default/bin/start-menu" \
+              --candidate "$RUNNER_TEMP/elf-visual-alternate/bin/start-menu" \
+              --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --tray "$helpers/gridlines_tray" \
+              --start-proof --out "$out/visual"
+      - name: Publish original bar PNGs and full strict RGB results
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-label-shape-supplemental
+          path: .native-label-shape-proof/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30
