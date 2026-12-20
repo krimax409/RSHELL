@@ -92,6 +92,10 @@ def main():
             "context.modules = [\n"
             " { name = libpipewire-module-protocol-native }\n"
             " { name = libpipewire-module-client-node }\n"
+            # PipeWire 1.0.5's stock Pulse config registers these client
+            # factories/marshallers. Presence on the core alone is insufficient.
+            " { name = libpipewire-module-adapter }\n"
+            " { name = libpipewire-module-metadata }\n"
             " { name = libpipewire-module-protocol-pulse\n"
             f'   args = {{ server.address = [ "unix:{pulse_sock}" ] }} }}\n'
             "]\n"
@@ -132,12 +136,15 @@ def main():
             require(names <= expected, f"unexpected {kind} outside null fixture")
             return rows if names == expected else None
 
+        def private_metadata():
+            verify(core_sock, core)
+            return subprocess.run([tools["pw-metadata"], "-n", "default"], env=env,
+                                  capture_output=True, timeout=2, check=True, text=True).stdout
+
         def configured_default(output, source):
             # PipeWire Pulse writes configured defaults. Only a session
             # manager promotes them to effective defaults in pactl info.
-            verify(core_sock, core)
-            meta = subprocess.run([tools["pw-metadata"], "-n", "default"], env=env,
-                                  capture_output=True, timeout=2, check=True, text=True).stdout
+            meta = private_metadata()
             expected = (("default.configured.audio.sink", output),
                         ("default.configured.audio.source", source))
             return all(any(f"key:'{key}'" in line and f'"{value}"' in line
@@ -150,6 +157,7 @@ def main():
             info = wait_for(lambda: run("info"))
             require("PipeWire" in info.get("server_name", ""), "not the stock PipeWire Pulse server")
             require(isinstance(info.get("cookie"), str), "Pulse info cookie not a string")
+            wait_for(lambda: 'Found "default" metadata ' in private_metadata())
             # Refuse unexpected devices before loading or writing any settings.
             require(run("list", "sinks") == [] and run("list", "sources") == [], "nonempty graph before null sinks")
             for name in ("rshell_qa_a", "rshell_qa_b"):
@@ -177,7 +185,9 @@ def main():
                     ch.get("value_percent") == "51%" for ch in row["volume"].values())
             wait_for(expected_source)
             found = {}
+
             if args.require_playback:
+                print("PipeWire fixture stage: raw playback routing, no session manager", flush=True)
                 with open("/dev/zero", "rb") as zeros:
                     play = subprocess.Popen([tools["pacat"], endpoint, "--playback", "--raw",
                                              "--device=rshell_qa_b", "--property=application.name=RSHELL-PipeWire-QA"],
@@ -206,11 +216,19 @@ def main():
                               "cookie_is_zero": info["cookie"] == "0000:0000",
                               "playback_fields": {key: type(found.get(key)).__name__
                                                   for key in ("index", "client", "owner_module", "sink")},
-                              "playback_wire_verified": bool(found), "configured_defaults_verified": True,
+                              "playback_wire_verified": bool(found), "session_policy": "none",
+                              "configured_defaults_verified": True,
                               "null_device_volume_and_mute_verified": True,
                               "object_serial_reported": "object.serial" in found.get("properties", {}),
                               "scope": "raw-pactl-only; no physical audio or Rust/UI proof"}))
-        except (RuntimeError, subprocess.SubprocessError):
+        except (RuntimeError, subprocess.SubprocessError) as error:
+            stderr = getattr(error, "stderr", None)
+            if isinstance(stderr, bytes):
+                stderr = stderr[-1500:].decode(errors="replace")
+            elif isinstance(stderr, str):
+                stderr = stderr[-1500:]
+            if stderr:
+                print(f"failed private command stderr (tail): {stderr.rstrip()}", flush=True)
             for name in ("pipewire", "pipewire-pulse"):
                 log = root / f"{name}.log"
                 if log.exists():
