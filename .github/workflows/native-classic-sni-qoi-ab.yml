@@ -1,8 +1,8 @@
-name: Native Classic borrowed SNI GetAll payloads
+name: Native Classic borrowing plus bounded SNI codec
 on:
   push:
     branches:
-      - ci-lab/native-sni-typed-body-v1
+      - ci-lab/native-sni-typed-bounded-v1
 permissions:
   contents: read
 jobs:
@@ -13,8 +13,8 @@ jobs:
       CARGO_INCREMENTAL: "0"
       BASE_SHA: 65fa0b36d5e94f3bc68a3b0c86228fe43f58c68d
       BASE_TREE: 95b0bf4ed07ef54398871796d154f75c35795397
-      EXPECTED_CRATES: b3317fafb0f553213e98c7c8a0f853071df26e39
-      OUT: .native-sni-typed-body-ab
+      EXPECTED_CRATES: 9fad0553b28061879aeec22c7bfa5c1912b6117b
+      OUT: .native-sni-typed-bounded-ab
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -33,9 +33,8 @@ jobs:
           test "$(git -C .sni-control rev-parse HEAD:crates)" = "$BASE_TREE"
           git fetch --no-tags --depth=1 ./.sni-control "$BASE_SHA"
           test "$(git rev-parse FETCH_HEAD)" = "$BASE_SHA"
-          observe_files=$'crates/rshell-native-shm-spike/classic_tray.rs\ncrates/rshell-native-shm-spike/classic_wayland.rs\ncrates/rshell-tray-core/src/tray.rs'
+          observe_files=$'crates/rshell-native-shm-spike/classic_tray.rs\ncrates/rshell-native-shm-spike/classic_wayland.rs\ncrates/rshell-tray-core/src/pixels.rs\ncrates/rshell-tray-core/src/tray.rs'
           test "$(git diff --name-only "$BASE_SHA" HEAD -- crates)" = "$observe_files"
-          git diff --exit-code "$BASE_SHA" HEAD -- crates/rshell-tray-core/src/pixels.rs
           git diff --exit-code "$BASE_SHA" HEAD -- flake.nix flake.lock rust-toolchain.toml
           mkdir -p "$OUT"
           git rev-parse "$BASE_SHA" HEAD "$BASE_SHA:crates" HEAD:crates > "$OUT/sources.txt"
@@ -61,9 +60,7 @@ jobs:
           ) > "$OUT/helpers.log" 2>&1 &
           helpers=$!
           (
-            nix build --no-write-lock-file --max-jobs 2 --cores 2 \
-              --out-link "$RUNNER_TEMP/sni-qoi-base" "path:$GITHUB_WORKSPACE/.sni-control#default"
-            nix build --no-write-lock-file --max-jobs 2 --cores 2 --out-link "$RUNNER_TEMP/sni-qoi-candidate" .#default
+            scripts/build_native_release_pair.sh "path:$GITHUB_WORKSPACE/.sni-control" . "$RUNNER_TEMP/sni-qoi" "$OUT"
           ) > "$OUT/packages.log" 2>&1 &
           packages=$!
           rc=0
@@ -86,7 +83,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: native-classic-sni-typed-body-ab
-          path: .native-sni-typed-body-ab/
+          name: native-classic-sni-typed-bounded-ab
+          path: .native-sni-typed-bounded-ab/
           include-hidden-files: true
           retention-days: 30
