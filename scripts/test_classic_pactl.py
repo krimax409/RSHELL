@@ -147,7 +147,14 @@ def main():
                          if row["properties"].get("application.name") == "RSHELL-Pulse-QA"), None)
 
         stream = wait_for(playing)
-        require(isinstance(stream["client"], int), "playback lacks a stable client index")
+        # Stock pactl v17 encodes the client index as decimal text (or
+        # JSON null for an unowned stream), whereas synthetic or newer
+        # response formats may use a JSON integer. This fixture owns it.
+        client = stream["client"]
+        if isinstance(client, str) and client.isascii() and len(client) <= 10 and client.isdecimal():
+            client = int(client)
+        require(type(client) is int and 0 <= client < 0xffffffff,
+                "playback lacks a valid stable client index")
         require(isinstance(stream["mute"], bool), "playback mute is not boolean")
         require(len(stream["volume"]) == 2 and
                 all(x["value_percent"].endswith("%") for x in stream["volume"].values()),

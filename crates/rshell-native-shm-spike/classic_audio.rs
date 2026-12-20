@@ -682,6 +682,9 @@ mod tests {
         let stream = &current.playback[0];
         assert_eq!(stream.label, "RSHELL-Pulse-QA");
         assert_eq!(stream.routed_output, Some(a.target.index));
+        assert!(stream.target.identity[0].as_deref().is_some_and(|id| {
+            id.parse::<u32>().is_ok_and(|index| index < u32::MAX)
+        }));
         assert!(stream.allows(Action::SetMute(true)));
         assert!(!stream.allows(Action::Default));
 
