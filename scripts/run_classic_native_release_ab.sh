@@ -26,6 +26,7 @@ case "${1:?}" in
     python3 -B - "$out" <<'PYVAL' || status=1
 import json
 from pathlib import Path
+from statistics import median
 import sys
 root = Path(sys.argv[1])
 evidence = {}
@@ -38,7 +39,23 @@ for lane, trials, repeats in (("scale-1.0", 4, 5), ("scale-1.25", 4, 5),
     stable = [v for v in visual if v["state"] in {"hidden", "home", "search"}]
     old = m["arms"]["native_control"]["wayland_enter_to_present_ms"]["p95"]
     new = m["arms"]["native_candidate"]["wayland_enter_to_present_ms"]["p95"]
+    roles = ("native_control", "native_candidate")
+    residency = {
+        role: {
+            "hidden_median_pss_kib": m["arms"][role]["warm_hidden"]["pss_kib_median_sampled"]["p50"],
+            "hidden_median_cpu_cores": m["arms"][role]["warm_hidden"]["cpu_tree_cores"]["p50"],
+            "visible_median_pss_kib": median(r["visible_idle"]["pss_kib_median_sampled"]
+                                             for r in rows if r["role"] == role),
+        }
+        for role in roles
+    }
+    delta = {key: residency[roles[1]][key] - residency[roles[0]][key]
+             for key in residency[roles[0]]}
     gate = {
+        "no_half_mib_median_hidden_or_visible_pss_regression":
+            delta["hidden_median_pss_kib"] <= 512 and delta["visible_median_pss_kib"] <= 512,
+        "no_point_zero_five_hidden_cpu_percent_regression":
+            delta["hidden_median_cpu_cores"] <= .0005,
         "paired": m["pass"] and m["expected_edges_per_arm"] == trials * repeats
                   and len(rows) == trials * 2,
         "true_edge_p95_at_most_one_frame_slower": old is not None and new is not None
@@ -51,6 +68,7 @@ for lane, trials, repeats in (("scale-1.0", 4, 5), ("scale-1.25", 4, 5),
                   and all(v.get("passes_budget") is True for v in stable),
     }
     evidence[lane] = {"gate": gate, "old_edge_p95_ms": old, "new_edge_p95_ms": new,
+                      "residency": residency, "delta_candidate_minus_control": delta,
                       "pass": all(gate.values())}
 (root/"release-gates.json").write_text(json.dumps(evidence, indent=2) + "\n")
 if not all(v["pass"] for v in evidence.values()):

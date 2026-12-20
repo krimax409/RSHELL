@@ -1,8 +1,8 @@
-name: Packaged Native Classic release A/B
+name: Packaged Native Classic folder release A/B
 on:
   push:
     branches:
-      - 'ci-lab/native-release-ab-*'
+      - 'ci-lab/native-release-ab-folder-*'
 permissions:
   contents: read
 jobs:
@@ -11,9 +11,9 @@ jobs:
     timeout-minutes: 55
     env:
       CARGO_INCREMENTAL: "0"
-      BASE_SHA: a3adc77cc0cc66a6ffb15cb73ee8c6c89a0bcbfb
-      BASE_TREE: 97a52d3fafc684559fa53b065f832f6788214f49
-      CANDIDATE_TREE: 95b0bf4ed07ef54398871796d154f75c35795397
+      BASE_SHA: 1a3df92f4e0f2164b8225fed3470d2585611c940
+      BASE_TREE: 95b0bf4ed07ef54398871796d154f75c35795397
+      CANDIDATE_TREE: 430b8d2382c14cc4a8a7a5aebecbe43027973b21
       OUT: .native-release-ab
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -21,7 +21,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          ref: a3adc77cc0cc66a6ffb15cb73ee8c6c89a0bcbfb
+          ref: 1a3df92f4e0f2164b8225fed3470d2585611c940
           path: .native-release-control
           persist-credentials: false
       - name: Pin both app trees and prepare private lab dependencies
@@ -31,6 +31,7 @@ jobs:
           test "$(git rev-parse HEAD:crates)" = "$CANDIDATE_TREE"
           test "$(git -C .native-release-control rev-parse HEAD)" = "$BASE_SHA"
           test "$(git -C .native-release-control rev-parse HEAD:crates)" = "$BASE_TREE"
+          python3 -B scripts/test_gridlines.py
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev \
             libwayland-bin pkg-config dbus-daemon fonts-dejavu-core mesa-vulkan-drivers
@@ -52,12 +53,9 @@ jobs:
               "$helpers/input-method-v2.c" $(pkg-config --cflags --libs wayland-client) -o "$helpers/ime-peer"
           ) > "$OUT/helpers-build.log" 2>&1 &
           fixtures=$!
-          (
-            nix build --no-write-lock-file --max-jobs 2 --cores 2 \
-              --out-link "$RUNNER_TEMP/native-release-base" "path:$GITHUB_WORKSPACE/.native-release-control#default"
-            nix build --no-write-lock-file --max-jobs 2 --cores 2 \
-              --out-link "$RUNNER_TEMP/native-release-candidate" .#default
-          ) > "$OUT/packages-build.log" 2>&1 &
+          scripts/build_native_release_pair.sh \
+            "path:$GITHUB_WORKSPACE/.native-release-control" . "$RUNNER_TEMP/native-release" "$OUT" \
+            > "$OUT/packages-build.log" 2>&1 &
           packages=$!
           ok=0
           wait "$fixtures" || ok=1
@@ -92,6 +90,8 @@ jobs:
             grep -F '(NEEDED)' "$OUT/$role-elf.txt" | sed 's/^[[:space:]]*//' | sort > "$OUT/$role-needed.txt"
             ldd "$executable" > "$OUT/$role-shared-libs.txt"
           done
+          test "$(cut -d' ' -f1 "$OUT/base-elf.sha256")" = b87afc0515c2352989ca8adaf930ab22f59d418a2e9adde05d689bbe85776be8
+          test "$(cut -d' ' -f1 "$OUT/candidate-elf.sha256")" = ff47a19697dfb7d80b41a678cb88688b6ff54eead83aa0f8cc561e1ae63742ec
           cmp "$OUT/base-interpreter.txt" "$OUT/candidate-interpreter.txt"
           comm -13 "$OUT/base-needed.txt" "$OUT/candidate-needed.txt" > "$OUT/new-needed.txt"
           test ! -s "$OUT/new-needed.txt"
@@ -118,6 +118,16 @@ jobs:
           Path(out,"arms.json").write_text(json.dumps({"native_control":arm(base),"native_candidate":arm(candidate)}))
           Path(out,"features.json").write_text(json.dumps({"native":arm(candidate)}))
           PY
+      - name: Confirm the exact same folder rename and IME through real Wayland
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          for scale in 1.0 1.25; do
+            nix shell --max-jobs 0 "$CENTER_SWAY#sway" "$CENTER_SWAY#grim" "$CENTER_SWAY#wayland-utils" --command \
+              python3 -B scripts/ui_classic_folder_rename.py --baseline "$BASE_ALIAS" --cli "$CANDIDATE_ALIAS" \
+                --pointer "$HELPERS/release/examples/vpointer" --keyboard "$HELPERS/release/examples/vkeyboard" \
+                --ime-peer "$HELPERS/ime-peer" --out "$OUT/folder-rename" --scale "$scale"
+          done
       - name: Measure native crossover without treating sequential real-clock pixels as a gate
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
@@ -148,7 +158,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: native-classic-release-ab
+          name: native-classic-release-folder-ab
           path: .native-release-ab/
           include-hidden-files: true
           if-no-files-found: warn
