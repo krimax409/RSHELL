@@ -27,6 +27,8 @@ const DAMAGE: [&[[i32; 4]]; 4] = [
     &[[256, 172, 16, 16], [688, 172, 16, 16]],
 ];
 const DAMAGE_COLORS: [[u8; 3]; 4] = [[255, 215, 0], [59, 255, 45], [96, 95, 255], [255, 120, 0]];
+const STRESS_RECT: [[i32; 4]; 1] = [[448, 148, 64, 64]];
+const STRESS_COLORS: [[u8; 3]; 2] = [[17, 222, 164], [247, 51, 92]];
 const APP_ID: &str = "rshell-live-preview-target";
 
 #[derive(Default)]
@@ -140,6 +142,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             file.write_all(&pixels)?;
         }
+        // The last two immutable buffers preserve the split-control image
+        // and differ only inside the same 64-by-64 physical source rectangle.
+        let [[x, y, w, h]] = STRESS_RECT;
+        for [red, green, blue] in STRESS_COLORS {
+            for iy in y..y + h {
+                for ix in x..x + w {
+                    let start = (iy * STRIDE + ix * 4) as usize;
+                    pixels[start..start + 4].copy_from_slice(&[blue, green, red, 0xff]);
+                }
+            }
+            file.write_all(&pixels)?;
+        }
     } else {
         for [red, green, blue] in [[0xef, 0x24, 0xb5], [0x12, 0xda, 0xea]] {
             let mut pixels = [blue, green, red, 0xff].repeat((WIDTH * HEIGHT) as usize);
@@ -165,7 +179,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 1..=4, ())?;
     let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ())?;
     let wm: xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=1, ())?;
-    let frames = if partial { 5 } else { 4 };
+    let frames = if partial { 7 } else { 4 };
     let pool = shm.create_pool(file.as_fd(), frames * FRAME, &qh, ());
     let buffers: Vec<_> = (0..frames)
         .map(|i| {
@@ -208,6 +222,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     (Some(1), "64") => Some(2),
                     (Some(2), "128") => Some(3),
                     (Some(3), "split") => Some(4),
+                    (Some(4 | 6), "S0") => Some(5),
+                    (Some(5), "S1") => Some(6),
                     _ => None,
                 };
                 if let Some(next) = next {
@@ -215,7 +231,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let rects: &[[i32; 4]] = if next == 0 {
                         &[[0, 0, WIDTH, HEIGHT]]
                     } else {
-                        DAMAGE[next - 1]
+                        if next <= 4 {
+                            DAMAGE[next - 1]
+                        } else {
+                            &STRESS_RECT
+                        }
                     };
                     for &[x, y, w, h] in rects {
                         surface.damage_buffer(x, y, w, h);

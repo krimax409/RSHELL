@@ -286,6 +286,8 @@ fn worker(rx: std::sync::mpsc::Receiver<Request>) {
 #[derive(Default)]
 struct State {
     trace_damage: bool,
+    collect_damage: bool,
+    capture_geometry_changed: bool,
     transform: Option<u32>,
     damages: Vec<[i32; 4]>,
     damage_count: usize,
@@ -301,6 +303,7 @@ struct State {
 
 impl State {
     fn reset_capture(&mut self) {
+        self.capture_geometry_changed = false;
         self.width = 0;
         self.height = 0;
         self.formats.clear();
@@ -378,6 +381,11 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for State {
         use ext_image_copy_capture_session_v1::Event;
         match event {
             Event::BufferSize { width, height } => {
+                if state.collect_damage && state.constraints_done
+                    && (state.width, state.height) != (width, height)
+                {
+                    state.capture_geometry_changed = true;
+                }
                 state.width = width;
                 state.height = height;
             }
@@ -400,10 +408,15 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for State {
     ) {
         use ext_image_copy_capture_frame_v1::Event;
         match event {
-            Event::Transform { transform } if state.trace_damage => {
-                state.transform = Some(u32::from(transform));
+            Event::Transform { transform } if state.collect_damage => {
+                let t = u32::from(transform);
+                state.transform = Some(if state.transform.is_none_or(|old| old == t) {
+                    t
+                } else {
+                    u32::MAX // conflicting transform events: never partial
+                });
             }
-            Event::Damage { x, y, width, height } if state.trace_damage => {
+            Event::Damage { x, y, width, height } if state.collect_damage => {
                 state.damage_count = state.damage_count.saturating_add(1);
                 if state.damages.len() < 32 {
                     state.damages.push([x, y, width, height]);
@@ -621,7 +634,7 @@ impl Ctx {
             .map_err(|_| format!("capture height {} does not fit i32", session.height))?;
         self.state.ready = false;
         self.state.failed = None;
-        if self.state.trace_damage {
+        if self.state.collect_damage {
             self.state.transform = None;
             self.state.damages.clear();
             self.state.damage_count = 0;
@@ -777,6 +790,7 @@ pub fn stream_verified(
     let conn = Connection::from_socket(socket).map_err(|err| err.to_string())?;
     let mut ctx = Ctx::from_connection(conn)?;
     ctx.state.trace_damage = trace_damage;
+    ctx.state.collect_damage = fps != 0 || trace_damage;
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -815,6 +829,7 @@ fn stream_frames(
     let interval = Duration::from_secs_f64(1. / fps.max(1) as f64);
     let result = (|| -> Result<(), String> {
         let mut timeout = Some(FRAME_TIMEOUT);
+        let mut preceding_normal = false;
         while !stop.load(Ordering::Acquire) {
             let started = Instant::now();
             // The one native buffer is never written by the client. After
@@ -822,14 +837,37 @@ fn stream_frames(
             let refresh_all = !wait_for_damage || timeout.is_some();
             ctx.capture_frame(&session, &buffer, Some(stop), timeout, refresh_all)?;
             let captured = if wait_for_damage { Instant::now() } else { started };
-            let thumbnail = thumbnail_from_bgra(
-                session.width,
-                session.height,
-                buffer.bytes(),
-                buffer.format,
-                max,
-            )
-            .ok_or("cannot scale captured frame")?;
+            let normal = valid_damage_geometry(ctx.state.transform, ctx.state.stopped,
+                ctx.state.capture_geometry_changed, (ctx.state.width, ctx.state.height),
+                (session.width, session.height));
+            // Each successful ready advances the source damage baseline.
+            // Latest is the immediately preceding straight frame even if
+            // publish_if_changed suppressed an identical result: those bytes match.
+            let continuous = wait_for_damage && fps != 0 && !refresh_all;
+            let maybe_partial = if continuous && preceding_normal && normal
+                && ctx.state.damage_count == ctx.state.damages.len()
+            {
+                latest.snapshot().and_then(|previous| partial_thumbnail(
+                    previous, session.width, session.height, buffer.bytes(),
+                    buffer.format, max, &ctx.state.damages,
+                ))
+            } else {
+                None
+            };
+            let mode = if maybe_partial.is_some() {
+                "partial"
+            } else if continuous {
+                "fallback"
+            } else {
+                "full"
+            };
+            let thumbnail = maybe_partial.or_else(|| thumbnail_from_bgra(
+                session.width, session.height, buffer.bytes(), buffer.format, max,
+            )).ok_or("cannot scale captured frame")?;
+            preceding_normal = normal;
+            if ctx.state.trace_damage {
+                eprintln!("classic-preview-resize mode={mode}");
+            }
             if !stop.load(Ordering::Acquire) {
                 if wait_for_damage {
                     if latest.publish_if_changed(thumbnail) {
@@ -941,6 +979,60 @@ fn thumbnail_from_bgra(
     thumbnail_with_filter(width, height, bytes, format, max, Filter::Triangle)
 }
 
+fn valid_damage_geometry(
+    transform: Option<u32>,
+    stopped: bool,
+    changed: bool,
+    current: (u32, u32),
+    session: (u32, u32),
+) -> bool {
+    transform == Some(0) && !stopped && !changed && current == session
+}
+
+fn thumb_size(width: u32, height: u32, max: (u32, u32)) -> Option<(u32, u32)> {
+    if max.0 == 0 || max.1 == 0 || width == 0 || height == 0 {
+        return None;
+    }
+    let scale = (max.0 as f64 / width as f64)
+        .min(max.1 as f64 / height as f64)
+        .min(1.0);
+    Some((
+        ((width as f64 * scale).round() as u32).clamp(1, max.0),
+        ((height as f64 * scale).round() as u32).clamp(1, max.1),
+    ))
+}
+
+fn partial_thumbnail(
+    mut frame: Thumbnail, width: u32, height: u32, bytes: &[u8], format: u32,
+    max: (u32, u32), damage: &[[i32; 4]],
+) -> Option<Thumbnail> {
+    let (out_w, out_h) = thumb_size(width, height, max)?;
+    if (frame.width, frame.height) != (out_w, out_h)
+        || ![SHM_FORMAT_XRGB8888, SHM_FORMAT_ARGB8888].contains(&format)
+    {
+        return None;
+    }
+    let damage = damage.iter().map(|&[x, y, w, h]| {
+        Some(resample::Region {
+            x: usize::try_from(x).ok()?..usize::try_from(x.checked_add(w)?).ok()?,
+            y: usize::try_from(y).ok()?..usize::try_from(y.checked_add(h)?).ok()?,
+        })
+    }).collect::<Option<Vec<_>>>()?;
+    let region = resample::resize_damage(
+        bytes, width, height, out_w, out_h, Filter::Triangle, &damage, &mut frame.bgra,
+    )?;
+    let stride = out_w as usize * 4;
+    let bytes = Arc::make_mut(&mut frame.bgra);
+    for y in region.y {
+        for pixel in bytes[(y*stride + region.x.start*4)..(y*stride + region.x.end*4)]
+            .as_chunks_mut::<4>().0
+        {
+            straighten_pixel(pixel, format);
+        }
+    }
+    Some(frame)
+}
+
 fn thumbnail_with_filter(
     width: u32,
     height: u32,
@@ -950,15 +1042,8 @@ fn thumbnail_with_filter(
     filter: Filter,
 ) -> Option<Thumbnail> {
     let (_, expected) = checked_buffer_size(width, height).ok()?;
-    if max.0 == 0 || max.1 == 0 {
-        return None;
-    }
     let source = bytes.get(..expected)?;
-    let scale = (max.0 as f64 / width as f64)
-        .min(max.1 as f64 / height as f64)
-        .min(1.0);
-    let out_width = ((width as f64 * scale).round() as u32).clamp(1, max.0);
-    let out_height = ((height as f64 * scale).round() as u32).clamp(1, max.1);
+    let (out_width, out_height) = thumb_size(width, height, max)?;
     let mut bgra = if (out_width, out_height) == (width, height) {
         source.to_vec()
     } else {
@@ -1119,4 +1204,50 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn partial_ready_matches_full_straight_alpha_even_after_identical_ready() {
+        for format in [SHM_FORMAT_ARGB8888, SHM_FORMAT_XRGB8888] {
+            let (w,h) = (144, 96);
+            let max = (75,43);
+            let mut raw = [30, 20, 10, 64].repeat((w*h) as usize);
+            let latest = Latest::default();
+            latest.publish(thumbnail_from_bgra(w,h,&raw,format,max).unwrap());
+            for (step, rects) in [
+                (0, vec![[0,0,9,5], [12,7,5,7]]),
+                (1, vec![[0,0,9,5], [12,7,5,7]]),
+                (2, vec![[135,87,9,9]]),
+            ] {
+                for &[x,y,rw,rh] in &rects {
+                    for yy in y..y+rh {
+                        for xx in x..x+rw {
+                            let at = (yy as usize*w as usize + xx as usize)*4;
+                            raw[at..at+4].copy_from_slice(&[50, 45, 40, 100]);
+                        }
+                    }
+                }
+                let partial = partial_thumbnail(latest.snapshot().unwrap(), w,h,&raw,format,max,&rects).unwrap();
+                let full = thumbnail_from_bgra(w,h,&raw,format,max).unwrap();
+                assert_eq!(partial.bgra, full.bgra);
+                assert_eq!(latest.publish_if_changed(partial), step != 1);
+            }
+            for bad in [vec![], vec![[0,0,144,96]], vec![[144,0,1,1]],
+                vec![[0,0,0,1]], vec![[i32::MAX,0,2,1]]] {
+                assert!(partial_thumbnail(latest.snapshot().unwrap(),w,h,&raw,format,max,&bad).is_none());
+            }
+            assert!(partial_thumbnail(latest.snapshot().unwrap(),w,h,&raw,format,(20,20),&[[1,1,2,2]]).is_none());
+        }
+    }
+
+    #[test]
+    fn damage_requires_normal_transform_and_unchanged_live_geometry() {
+        let size = (960,360);
+        assert!(valid_damage_geometry(Some(0), false, false, size, size));
+        for transform in [None, Some(1), Some(u32::MAX)] {
+            assert!(!valid_damage_geometry(transform, false, false, size, size));
+        }
+        assert!(!valid_damage_geometry(Some(0), false, true, size, size));
+        assert!(!valid_damage_geometry(Some(0), true, false, size, size));
+        assert!(!valid_damage_geometry(Some(0), false, false, (960,361), size));
+    }
+
 }

@@ -59,16 +59,22 @@ impl Axis {
         }
     }
 
-    fn weights(&self, out: usize, weights: &mut Vec<f32>) -> usize {
+    fn bounds(&self, out: usize) -> Range<usize> {
         let center = (out as f32 + 0.5) * self.ratio;
-        // The casts saturate negative bounds at zero, then clamp to a
-        // nonempty interval of source samples.
+        // Saturate negative bounds at zero and clamp to a nonempty interval.
         let first = ((center - self.support).floor() as usize).min(self.input - 1);
         let last = ((center + self.support).ceil() as usize).clamp(first + 1, self.input);
+        first..last
+    }
+
+    fn weights(&self, out: usize, weights: &mut Vec<f32>) -> usize {
+        let bounds = self.bounds(out);
+        let first = bounds.start;
+        let center = (out as f32 + 0.5) * self.ratio;
         let center = center - 0.5;
         let mut total = 0.;
         weights.clear();
-        for sample in first..last {
+        for sample in bounds {
             let weight = self.filter.sample((sample as f32 - center) / self.scale);
             weights.push(weight);
             total += weight;
@@ -227,6 +233,134 @@ pub(super) fn resize(
         }
     }
     Some(output)
+}
+
+/// Buffer-coordinate damage, or the destination rectangle recomputed by the
+/// partial path. Half-open bounds.
+pub(super) struct Region {
+    pub x: Range<usize>,
+    pub y: Range<usize>,
+}
+
+/// Updates only the returned rectangle, writing raw filtered pixels there.
+/// The untouched bytes may already be straight-alpha. Callers must do a full
+/// resize on None; no pixels were written and the Arc was not copied.
+pub(super) fn resize_damage(
+    source: &[u8],
+    width: u32,
+    height: u32,
+    out_width: u32,
+    out_height: u32,
+    filter: Filter,
+    damage: &[Region],
+    previous: &mut std::sync::Arc<Vec<u8>>,
+) -> Option<Region> {
+    let (w, h) = (width as usize, height as usize);
+    let (ow, oh) = (out_width as usize, out_height as usize);
+    if ow == 0
+        || oh == 0
+        || ow > w
+        || oh > h
+        || (w, h) == (ow, oh)
+        || damage.is_empty()
+        || damage.len() > 32
+        || previous.len() != ow.checked_mul(oh)?.checked_mul(4)?
+    {
+        return None;
+    }
+    if damage.iter().any(|r| r.x == (0..w) && r.y == (0..h)) {
+        return None;
+    }
+    let stride = w.checked_mul(4)?;
+    let source = source.get(..stride.checked_mul(h)?)?.as_chunks::<4>().0;
+    let xa = Axis::new(w, ow, filter);
+    let ya = Axis::new(h, oh, filter);
+
+    // Every output whose exact tap bounds intersect a damaged source pixel
+    // must be recomputed. Bounds are monotone in destination coordinates.
+    fn first_false(mut end: usize, predicate: impl Fn(usize) -> bool) -> usize {
+        let mut begin = 0;
+        while begin < end {
+            let mid = begin + (end - begin) / 2;
+            if predicate(mid) {
+                begin = mid + 1;
+            } else {
+                end = mid;
+            }
+        }
+        begin
+    }
+    let mut rx = Range { start: ow, end: 0 };
+    let mut ry = Range { start: oh, end: 0 };
+    for r in damage {
+        if r.x.start >= r.x.end || r.y.start >= r.y.end || r.x.end > w || r.y.end > h {
+            return None;
+        }
+        rx.start = rx
+            .start
+            .min(first_false(ow, |x| xa.bounds(x).end <= r.x.start));
+        rx.end = rx
+            .end
+            .max(first_false(ow, |x| xa.bounds(x).start < r.x.end));
+        ry.start = ry
+            .start
+            .min(first_false(oh, |y| ya.bounds(y).end <= r.y.start));
+        ry.end = ry
+            .end
+            .max(first_false(oh, |y| ya.bounds(y).start < r.y.end));
+    }
+    if rx.is_empty() || ry.is_empty() {
+        return None;
+    }
+    let fx = xa.bounds(rx.start).start..xa.bounds(rx.end - 1).end;
+    // Large/dispersed updates use the existing full path. Bound vertical work
+    // as well as output work because strong downsampling widens source taps.
+    if fx.len().checked_mul(ry.len())? > w.checked_mul(oh)? / 4
+        || rx.len().checked_mul(ry.len())? > ow.checked_mul(oh)? / 4
+    {
+        return None;
+    }
+
+    let mut tmp = Vec::new();
+    let mut x_weights = Vec::new();
+    let mut spans = Vec::with_capacity(rx.len());
+    for x in rx.clone() {
+        let start = xa.weights(x, &mut tmp);
+        let offset = x_weights.len();
+        x_weights.extend_from_slice(&tmp);
+        spans.push(TapSpan {
+            source: start - fx.start,
+            weights: offset..x_weights.len(),
+        });
+    }
+
+    let mut filtered_row = vec![[0.; 4]; fx.len()];
+    let previous = std::sync::Arc::make_mut(previous).as_chunks_mut::<4>().0;
+    for y in ry.clone() {
+        let first = ya.weights(y, &mut tmp);
+        let window = &source[first * w..(first + tmp.len()) * w];
+        for (x, dst) in fx.clone().zip(&mut filtered_row) {
+            let mut value = accum::Acc::zero();
+            for (&weight, src) in tmp.iter().zip(window[x..].iter().step_by(w)) {
+                value.bytes(*src, weight);
+            }
+            *dst = value.lanes();
+        }
+        let dst = &mut previous[y * ow + rx.start..y * ow + rx.end];
+        for (dst, span) in dst.iter_mut().zip(&spans) {
+            let mut value = accum::Acc::zero();
+            for (&weight, src) in x_weights[span.weights.clone()]
+                .iter()
+                .zip(&filtered_row[span.source..])
+            {
+                value.floats(*src, weight);
+            }
+            *dst = value
+                .lanes()
+                .map(|channel| channel.clamp(0., 255.).round() as u8);
+        }
+    }
+    Some(Region { x: rx, y: ry })
 }
 
 #[cfg(test)]

@@ -347,7 +347,7 @@ def damage_union(rects, width, height, count):
     return area
 
 
-def preview_damage(lab, source, move):
+def preview_damage(lab, group, daemon, source, move):
     """Observe actual preview pixels and retain raw compositor damage receipts."""
     log = lab.directory / "daemon.log"
     source_log = lab.directory / "preview-target.log"
@@ -401,9 +401,81 @@ def preview_damage(lab, source, move):
     w,h,transform,requested_full,_,count,rects = initial[0]
     w,h = int(w),int(h)
     assert requested_full == "true" and damage_union(json.loads(rects),w,h,int(count)) == w*h
+    # The crop is centred well inside the source's 64px patch at either
+    # scale; full body screenshots additionally support exact cohort comparison.
+    spot = rectangle((px + pw//2 - 4, H-40 + py + 26 + (ph-26)//2 - 4, 8, 8))
+    palette = {"S0": (17, 222, 164), "S1": (247, 51, 92)}
+    def solid(rows, color):
+        return rgb_count(rows, color) >= .9 * sum(map(len, rows))
+
+    paced = []
+    for n, tag in enumerate(["S0", "S1"] * 3):
+        pending = control.with_suffix(".tmp")
+        pending.write_text(tag + "\n")
+        t = bench.monotonic()
+        pending.replace(control)
+        frame = observed(lab, spot, lambda pixels: solid(pixels, palette[tag]))
+        proof = f"damage-stress-paced-{n}-{tag}"
+        commit_png(lab, proof, observed(lab, crop, lambda rows: rgb_count(rows, palette[tag]) >= 40))
+        paced.append({"color": tag, "source_request_ns": t, "proof": proof, **frame[0]})
+
+    done = threading.Event()
+    changes, readbacks = [], []
+    def animate():
+        jitter = (.041, .058, .047, .067, .038, .054, .049)
+        while not done.wait(jitter[len(changes) % len(jitter)]):
+            tag = "S0" if len(changes) % 2 == 0 else "S1"
+            tmp = control.with_suffix(".tmp")
+            tmp.write_text(tag + "\n")
+            tmp.replace(control)
+            changes.append((time.monotonic_ns(), tag))
+
+    # Capture thread exists after six successful reads. Keep the same process
+    # group and stopwatch definitions as the unchanged full-source lane.
+    driver = threading.Thread(target=animate)
+    sampler = bench.Samples(group, daemon.pid, "software")
+    a = sampler.sample()
+    ta = bench_maps.thread_activity(group)
+    first_trace = len(damage.findall(log.read_text()))
+    first_commit = source_log.read_text().count("partial commit 5 ") + source_log.read_text().count("partial commit 6 ")
+    sampler.thread.start()
+    driver.start()
+    try:
+        until = time.monotonic() + 3
+        while time.monotonic() < until:
+            _, timestamp, pixels = bench.frame_at(lab, spot)
+            for tag, color in palette.items():
+                if solid(pixels, color) and (not readbacks or readbacks[-1][1] != tag):
+                    readbacks.append((timestamp, tag))
+    finally:
+        done.set()
+        driver.join()
+        tb = bench_maps.thread_activity(group)
+        b = sampler.sample()
+        sampler.close()
+    active = bench.phase_metrics(a, b, sampler.raw)
+    active["thread_cpu_profile"] = bench_maps.thread_activity_delta(ta, tb)
+    source_text = source_log.read_text()
+    commits = source_text.count("partial commit 5 ") + source_text.count("partial commit 6 ") - first_commit
+    pending = damage.findall(log.read_text())[first_trace:]
+    if len(changes) < 40 or commits < 25 or len(readbacks) < 5 or not pending:
+        raise RuntimeError(f"too few real stress observations: writes={len(changes)}, commits={commits}, colors={len(readbacks)}, damage={len(pending)}")
+    if len({tag for _, tag in readbacks}) != 2:
+        raise RuntimeError("both 64px stress states were not presented")
+
+    move(10, 10)
+    lab.wait("native bar fully hidden after damage stress", lambda: re.findall(
+        r"^classic-bar output=HEADLESS-1 visible=(true|false) ", log.read_text(), re.M)[-1:] == ["false"])
+    lab.wait("live capture stopped after stress", lambda: "classic-preview-stop" in log.read_text())
+    hidden_after = pulse_sample(group, daemon)
+    resize_modes = re.findall(r"^classic-preview-resize mode=(full|partial|fallback)$", log.read_text(), re.M)
+    stress = dict(active=active, hidden_after=hidden_after, source_update_ns=changes,
+                  source_commits=commits, rendered_color_observations=readbacks, paced_proof=paced,
+                  readback_region=spot, resize_modes=resize_modes)
+    bench.write_json(lab.directory / "preview-damage-stress.log", stress)
     return dict(observed=[16, 64, 128, "split"], compositor_damage=events, initial_transform=int(transform),
                 source_rect=source["rect"], preview_readback_region=crop,
-                initial_full=True, fixture_damage_buffer=True)
+                initial_full=True, fixture_damage_buffer=True, stress=stress)
 
 
 def run(args, cfg, case, scale):
@@ -450,7 +522,7 @@ def run(args, cfg, case, scale):
                 observed(lab, region, lambda rows: rgb_count(rows, (117, 194, 181)) >= 24)
                 result = tray_menu_action(lab, pointer, move, 0, 0, scale, region, keyboard=True)
             elif case == "preview-damage":
-                result = preview_damage(lab, source, move)
+                result = preview_damage(lab, group, daemon, source, move)
             else:
                 result = preview(lab, group, daemon, source, move, scale=scale, one_shot=case == "preview-static",
                              profile_threads=getattr(args, "profile_threads", False))
