@@ -1,0 +1,114 @@
+name: Native Classic Nix fixture-edit rebuild avoidance
+on:
+  push:
+    branches:
+      - ci-lab/native-nix-input-scope-v1
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      BASE_SHA: 7dc74d76b138cf703ca1dfffd71fd1031e633bbd
+      EXACT_CRATES: 430b8d2382c14cc4a8a7a5aebecbe43027973b21
+      EXACT_ELF: ff47a19697dfb7d80b41a678cb88688b6ff54eead83aa0f8cc561e1ae63742ec
+      OUT: .native-nix-input-scope
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 7dc74d76b138cf703ca1dfffd71fd1031e633bbd
+          path: .native-input-control
+          persist-credentials: false
+      - name: Pin both package sources and native crates
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD:crates)" = "$EXACT_CRATES"
+          test "$(git -C .native-input-control rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C .native-input-control rev-parse HEAD:crates)" = "$EXACT_CRATES"
+          mkdir -p "$OUT"
+          lscpu > "$OUT/lscpu.txt"; uname -a > "$OUT/uname.txt"
+          printf 'base=%s\ncandidate=%s\nboth_crates=%s\nexpected_elf=%s\n' \
+            "$BASE_SHA" "$GITHUB_SHA" "$EXACT_CRATES" "$EXACT_ELF" > "$OUT/sources.txt"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev dbus-daemon fonts-dejavu-core
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build both packages with identical installed native ELFs
+        id: build
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/nix-scope-fixtures"
+          (
+            cargo build --jobs 2 --locked --release --example vpointer --example vkeyboard --example gridlines_tray \
+              --manifest-path scripts/fixtures/classic-rust/Cargo.toml --target-dir "$tools"
+          ) > "$OUT/helpers.log" 2>&1 &
+          fixture_pid=$!
+          scripts/build_native_release_pair.sh "path:$GITHUB_WORKSPACE/.native-input-control" . "$RUNNER_TEMP/nix-scope" "$OUT" \
+            > "$OUT/realize.log" 2>&1 &
+          pair_pid=$!
+          rc=0
+          wait "$fixture_pid" || rc=1
+          wait "$pair_pid" || rc=1
+          if [[ "$rc" != 0 ]]; then
+            tail -80 "$OUT/helpers.log" "$OUT/realize.log"; exit 1
+          fi
+          for role in base candidate; do
+            cli="$(readlink -f "$RUNNER_TEMP/nix-scope-$role")/bin/start-menu"
+            executable="$(readlink -f "$cli")"
+            sha256sum "$executable" > "$OUT/$role-elf.sha256"
+            test "$(cut -d' ' -f1 "$OUT/$role-elf.sha256")" = "$EXACT_ELF"
+            readelf -W -l -d -V "$executable" > "$OUT/$role-readelf.txt"
+            test -L "$cli" && test -x "$cli"
+            printf '%s_ALIAS=%s\n' "${role^^}" "$cli" >> "$GITHUB_ENV"
+          done
+          cmp "$OUT/base-readelf.txt" "$OUT/candidate-readelf.txt"
+          printf 'HELPERS=%s\n' "$tools/release/examples" >> "$GITHUB_ENV"
+          pin="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          printf 'LAB_PKGS=github:NixOS/nixpkgs/%s\n' "$pin" >> "$GITHUB_ENV"
+      - name: Prove that harmless example and GPUI edits stop rebuilding Native
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          bash scripts/bench_native_nix_inputs.sh .native-input-control . "$OUT/nix-build-identities.tsv" "$OUT/edited"
+      - name: Exercise installed command aliases and real START on private Wayland
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          nix shell --max-jobs 0 "$LAB_PKGS#sway" "$LAB_PKGS#grim" "$LAB_PKGS#wayland-utils" --command python3 -B - <<'PY'
+          from contextlib import ExitStack
+          import os, sys
+          from pathlib import Path
+          from types import SimpleNamespace
+          sys.path.insert(0,"scripts")
+          import bench_github as bench
+          from bench_classic_parity import packaged_entry_smoke
+          from ui_classic_same_minute import setup, start_proof
+          bench.hosted_only()
+          helpers=Path(os.environ["HELPERS"])
+          location=Path(os.environ["OUT"])/"smoke"
+          args=SimpleNamespace(pointer=helpers/"vpointer", keyboard=helpers/"vkeyboard", tray=helpers/"gridlines_tray", scale=1.)
+          for role in ("base","candidate"):
+              alias=Path(os.environ[role.upper()+"_ALIAS"])
+              args.out=location/role/"entry"
+              args.out.mkdir(parents=True)
+              spec={"launch":[str(alias),"daemon","--classic-lab"]}
+              packaged_entry_smoke(args,spec)
+              for scale in (1.,1.25):
+                  path=location/role/("start-"+str(scale))
+                  with ExitStack() as stack:
+                      lab=setup(stack,args,alias,scale,path)
+                      result=start_proof(lab,alias,scale)
+                  bench.write_json(path/"result.json",result)
+          PY
+      - name: Preserve installed checksums, derivation proofs, timing and Wayland receipts
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-classic-nix-input-scope
+          path: .native-nix-input-scope/
+          include-hidden-files: true
+          retention-days: 30
