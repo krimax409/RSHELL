@@ -1,0 +1,87 @@
+name: Native Classic with the real Noctalia notification provider
+on:
+  push:
+    branches:
+      - research/native-noctalia-notification-proof
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      NATIVE_TREE: 95b0bf4ed07ef54398871796d154f75c35795397
+      NATIVE_ELF: b87afc0515c2352989ca8adaf930ab22f59d418a2e9adde05d689bbe85776be8
+      NOCTALIA_NIXPKGS: github:NixOS/nixpkgs/23bf3288d87fd6d46b0f2ef6e7050b770839f5d6
+      NOCTALIA_SOURCE: 102ad37c506cfa11607b041bb1f32e9c1cac1b36
+      OUT: .native-noctalia-notifications
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Pin unchanged app and install private test prerequisites
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD:crates)" = "$NATIVE_TREE"
+          mkdir -p "$OUT"
+          printf 'rshell=%s\nrshell_crates=%s\nnoctalia_source=%s\nnoctalia_nixpkgs=%s\n' \
+              "$GITHUB_SHA" "$NATIVE_TREE" "$NOCTALIA_SOURCE" "$NOCTALIA_NIXPKGS" > "$OUT/sources.txt"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev dbus-daemon             fonts-dejavu-core mesa-vulkan-drivers
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Verify the exact Native package and the cache-only provider
+        run: |
+          set -euo pipefail
+          helpers="$RUNNER_TEMP/real-noctalia-helpers"
+          jobs=()
+          (
+            cargo build --jobs 2 --locked --release --example vpointer --example vkeyboard \
+              --manifest-path scripts/fixtures/classic-rust/Cargo.toml --target-dir "$helpers"
+          ) > "$OUT/helper-build.log" 2>&1 &
+          jobs+=("$!")
+          (
+            native="$(nix build --no-link --no-write-lock-file --cores 2 --max-jobs 2 --print-out-paths .#default)/bin/start-menu"
+            test -x "$native"
+            actual="$(sha256sum "$(readlink -f "$native")" | cut -d' ' -f1)"
+            test "$actual" = "$NATIVE_ELF"
+            printf 'NATIVE_ALIAS=%s\n' "$native" > "$OUT/rshell.env"
+            printf '%s\n' "$actual" > "$OUT/rshell-elf.sha256"
+          ) > "$OUT/native-build.log" 2>&1 &
+          jobs+=("$!")
+          (
+            noctalia="$(nix build --no-link --no-write-lock-file --max-jobs 0 --option builders "" --print-out-paths "$NOCTALIA_NIXPKGS#noctalia")"
+            mesa="$(nix build --no-link --no-write-lock-file --max-jobs 0 --option builders "" --print-out-paths "$NOCTALIA_NIXPKGS#mesa")"
+            "$noctalia/bin/noctalia" --version | tee "$OUT/noctalia-version.txt"
+            grep -F '5.8.0' "$OUT/noctalia-version.txt"
+            egl="$(find -L "$mesa/share/glvnd/egl_vendor.d" -type f -name '*mesa*.json' -print -quit)"
+            test -f "$egl"; test -d "$mesa/lib/dri"
+            printf 'NOCTALIA=%s\nPROVIDER_EGL=%s\nPROVIDER_DRI=%s\n' "$noctalia/bin/noctalia" "$egl" "$mesa/lib/dri" > "$OUT/noctalia.env"
+            sha256sum "$(readlink -f "$noctalia/bin/noctalia")" > "$OUT/noctalia-elf.sha256"
+          ) > "$OUT/provider-build.log" 2>&1 &
+          jobs+=("$!")
+          rc=0
+          for job in "${jobs[@]}"; do wait "$job" || rc=1; done
+          if [[ "$rc" != 0 ]]; then
+            tail -80 "$OUT/helper-build.log" "$OUT/native-build.log" "$OUT/provider-build.log"
+            exit 1
+          fi
+          cat "$OUT/rshell.env" "$OUT/noctalia.env" >> "$GITHUB_ENV"
+          printf 'HELPERS=%s\n' "$helpers/release/examples" >> "$GITHUB_ENV"
+          p="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          printf 'LAB_PKGS=github:NixOS/nixpkgs/%s\n' "$p" >> "$GITHUB_ENV"
+      - name: Check real D-Bus, provider IPC, Wayland frames and the native notification button
+        run: |
+          set -euo pipefail
+          nix shell --max-jobs 0 "$LAB_PKGS#sway" "$LAB_PKGS#grim" "$LAB_PKGS#wayland-utils" --command bash -euc '
+            sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT unshare --net --               setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups --               env PATH="$PATH" python3 -B scripts/ui_classic_noctalia_notifications.py                 --native "$NATIVE_ALIAS" --noctalia "$NOCTALIA" --pointer "$HELPERS/vpointer"                 --keyboard "$HELPERS/vkeyboard" --egl "$PROVIDER_EGL" --egl-dri "$PROVIDER_DRI"                 --out "$OUT/scenes"
+          '
+      - name: Save actual frames, state receipts and any blockers
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-classic-real-noctalia-notifications
+          path: .native-noctalia-notifications/
+          include-hidden-files: true
+          retention-days: 30

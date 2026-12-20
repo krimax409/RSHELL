@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Real pinned Noctalia provider; translated events are ONLY a private Hyprland lab fixture."""
+import argparse
+from pathlib import Path
+import re
+import shlex
+import socket
+import subprocess
+import time
+
+import bench_github as bench
+from bench_classic_parity import H, W, commit_png, native_lab_env, observed, rectangle, rgb_count
+from gridlines import decode_png
+from ui_lab import is_socket, open_lab, pointer_command, stop_group
+
+CONFIG = """[shell]
+offline_mode = true
+telemetry_enabled = false
+polkit_agent = false
+clipboard_enabled = false
+external_ip_enabled = false
+[plugins]
+source = []
+auto_update = "none"
+[bar.default]
+position = "top"
+start = []
+center = ["clock"]
+end = []
+[wallpaper]
+enabled = false
+[dock]
+enabled = false
+[desktop_widgets]
+enabled = false
+[notification]
+enable_daemon = true
+position = "top_right"
+offset_y = 80
+[calendar.reminders]
+enabled = false
+[osd]
+enabled = false
+[lockscreen]
+enabled = false
+[system.monitor]
+enabled = false
+"""
+FREEDESKTOP = "org.freedesktop.Notifications"
+BELL = re.compile(r"classic-notifications dnd=(\w+) unread=(\d+) bell_x=([\d.]+)"
+                  r" bell_y=([\d.]+) bell_w=([\d.]+) bell_h=([\d.]+) output=(\S+)")
+NOC_SURFACE = re.compile(r"\.get_layer_surface\([^\n]*[\x22]noctalia-([^\x22]+)[\x22]")
+ARD = "RSHELL managed fixture"  # No host user, history or records are read.
+
+
+def changed_pixels(before, after):
+    return sum(max(abs(p[i]-q[i]) for i in range(3)) >= 8
+               for left,right in zip(before, after) for p,q in zip(left,right))
+
+
+def run(args, scale, out):
+    out.mkdir(parents=True, exist_ok=False)
+    result = {"scale": scale, "backend": "real pinned Noctalia v5.8.0",
+              "transport": "real Wayland/D-Bus/Noctalia IPC; Hyprland layer event bridge is synthetic",
+              "passed": False}
+    with bench.daemon_group() as (group, membership), open_lab(
+        args.native, size=(W, H), pointer=args.pointer, keyboard=args.keyboard, artifacts=out,
+        fixture="bar-worst", bar={"autohide": False, "seconds": False}, defer_daemon=True,
+        output_scale=scale,
+    ) as lab:
+        lab.env.update(native_lab_env(lab))
+        lab.env["RSHELL_CLASSIC_LAB_TRACE"] = "1"
+        lab.env["PIPEWIRE_RUNTIME_DIR"] = lab.env["XDG_RUNTIME_DIR"]
+        lab.env["PULSE_SERVER"] = "unix:" + lab.env["XDG_RUNTIME_DIR"] + "/unavailable-pulse"
+        lab.env["FORCE_COLOR"] = "0"
+        config = lab.directory/"config/noctalia"
+        config.mkdir()
+        (config/"config.toml").write_text(CONFIG)
+        state = lab.directory/"state/noctalia"
+        state.mkdir()
+        (state/".setup-complete").touch()
+        driver_paths = {
+            "__EGL_VENDOR_LIBRARY_FILENAMES": str(args.egl),
+            "LIBGL_DRIVERS_PATH": str(args.egl_dri),
+            "LD_LIBRARY_PATH": str(args.egl_dri.parent),
+        }
+        # The same real Noctalia CLI/daemon under a private per-arm runtime.
+        # Reject any accidental path to the host bus or compositor environment.
+        wrapper = lab.directory/"notification-noctalia"
+        launch = ["#!/bin/sh", "set -eu", "unset HYPRLAND_INSTANCE_SIGNATURE",
+                  "export XDG_CURRENT_DESKTOP=sway"] + [
+                      f"export {key}={shlex.quote(value)}" for key,value in driver_paths.items()]
+        launch.append(f"exec {shlex.quote(str(args.noctalia))} \"$@\"")
+        wrapper.write_text("\n".join(launch) + "\n")
+        wrapper.chmod(0o700)
+        validation = lab.run(wrapper, "config", "validate", config/"config.toml",
+                             capture_output=True, text=True)
+        if "error:" in validation.stdout.lower():
+            raise RuntimeError("actual Noctalia rejected notification fixture")
+        lab.env["WAYLAND_DEBUG"] = "client"
+        try:
+            provider = lab.spawn("noctalia", wrapper)
+        finally:
+            lab.env.pop("WAYLAND_DEBUG", None)
+        noclog = lab.directory/"noctalia.log"
+        def noc(*argv):
+            return lab.run(wrapper, "msg", *argv, capture_output=True, text=True).stdout.strip()
+
+        def dbus(*argv):
+            return lab.run("busctl", f"--address={lab.env['DBUS_SESSION_BUS_ADDRESS']}", "--timeout=2s",
+                           "call", *argv, capture_output=True, text=True).stdout.strip()
+
+        def provider_ready():
+            try:
+                status = noc("notification-dnd-status")
+                reply = dbus("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                             "org.freedesktop.DBus", "GetConnectionUnixProcessID", "s", FREEDESKTOP)
+                return status in ("on","off") and reply == f"u {provider.pid}"
+            except (OSError, subprocess.SubprocessError):
+                return False
+        lab.wait("DND and actual private Noctalia D-Bus service owner", provider_ready, timeout=16)
+        result["provider_pid_matches_private_owner"] = True
+        noc("notification-dnd-set", "off")
+        if noc("notification-dnd-status") != "off":
+            raise RuntimeError("DND initial state is not confirmed")
+        alias = str(args.native.absolute())
+        lab.shutdown_argv = (alias, "quit", "--classic-lab")
+        bench.gated_launch(lab, group, membership, command=(alias,"daemon","--classic-lab"))
+        lab.wait("native IPC", lambda: is_socket(lab.ipc))
+        log = lab.directory/"daemon.log"
+        fifo = lab.directory/"pointer.pipe"
+        def current():
+            rows = BELL.findall(log.read_text())
+            return rows[-1] if rows else None
+
+        def bell(expect, unread):
+            return lab.wait(f"real RSHELL update: {expect}, {unread}",
+                            lambda: (row if (row := current()) and row[:2] == (expect,str(unread))
+                                     else None))
+
+        def surface_count(name):
+            return NOC_SURFACE.findall(noclog.read_text()).count(name)
+
+        def notify(label):
+            row = dbus(FREEDESKTOP, "/org/freedesktop/Notifications", FREEDESKTOP, "Notify",
+                       "susssasa{sv}i", ARD, "0", "", label, "Private fixture data",
+                       "0", "0", "9000")
+            if not (match := re.fullmatch(r"u ([1-9]\d*)",row)):
+                raise RuntimeError(f"Noctalia did not return a genuine D-Bus id: {row}")
+            return int(match[1])
+
+        def layer_receipt():
+            # Sway does not expose a Hyprland layer event socket. Translate only
+            # after seeing the provider perform its actual Wayland layer request.
+            peer = Path(lab.env["XDG_RUNTIME_DIR"])/"hypr"/lab.env["HYPRLAND_INSTANCE_SIGNATURE"]/".socket.sock"
+            with socket.socket(socket.AF_UNIX) as conn:
+                conn.settimeout(2)
+                conn.connect(str(peer))
+                conn.sendall(b"bench/notification/open")
+                conn.shutdown(socket.SHUT_WR)
+                if conn.recv(32).strip() != b"ok":
+                    raise RuntimeError("isolated Hyprland event fixture rejected the receipt")
+
+        row = bell("off",0)
+        if row[-1] != "HEADLESS-1":
+            raise RuntimeError(f"unexpected output: {row[-1]}")
+        x,y,w,h = map(float,row[2:6])
+        p = (round(x+w/2), H-40+round(y+h/2))
+        zone = rectangle((round(x),H-40,round(w),40))
+        badge = lambda pixels: rgb_count(pixels, (255,107,26)) >= 40
+        commit_png(lab,"native-bell-before",observed(lab,zone,lambda px:not badge(px)))
+        # Cover the full horizontal to fit the application's actual default
+        # toast anchor, but not the Noctalia bar or RSHELL/HUD at the bottom.
+        toast_zone = rectangle((0,60,W,360))
+        def raw():
+            return lab.run("grim", "-g", toast_zone, "-", capture_output=True).stdout
+        original = decode_png(raw())
+        initial = surface_count("notification")
+        first = notify("RSHELL notification proof 01")
+        lab.wait("actual Noctalia toast layer", lambda:surface_count("notification") > initial)
+        toast1 = observed(lab,toast_zone,lambda px:changed_pixels(original,px)>100)
+        commit_png(lab,"noctalia-toast-real",toast1)
+        layer_delta_first = surface_count("notification")-initial
+        for _ in range(layer_delta_first):
+            layer_receipt()
+        first_badge = bell("off",layer_delta_first)
+        assert int(first_badge[1]) >= 1
+        commit_png(lab,"native-bell-observed",observed(lab,zone,badge))
+
+        count_before = surface_count("notification")
+        before2 = decode_png(toast1[1])
+        second = notify("RSHELL notification proof 02")
+        if second == first:
+            raise RuntimeError("two different synthetic messages were folded into one notification id")
+        toast2 = observed(lab,toast_zone,lambda px:changed_pixels(before2,px)>180)
+        commit_png(lab,"noctalia-toast-overlap",toast2)
+        time.sleep(.20)
+        overlap_layers = surface_count("notification")-count_before
+        for _ in range(overlap_layers):
+            layer_receipt()
+        row2 = bell("off",layer_delta_first+overlap_layers)
+        result["overlap"] = {"true_notification_ids":[first,second],
+                             "first_new_layers":layer_delta_first,"second_new_layers":overlap_layers,
+                             "rshell_observed_count":int(row2[1]),
+                             "authoritative_unread_verified":False,
+                             "under_count_observed":int(row2[1]) < 2}
+        bench.write_json(out/"partial.json",result)
+
+        n = surface_count("panel")
+        pointer_command(fifo,("abs",*map(str,p)))
+        pointer_command(fifo,("click","left"))
+        # RSHELL outgoing command and actual compositor panel from the real
+        # provider; the incoming Hyprland route isn't claimed as real here.
+        bell("off",0)
+        lab.wait("real provider control center opened",lambda:surface_count("panel")>n)
+        lab.capture(lab.directory/"noctalia-open-notification-panel.png")
+        result["bell_opened_real_panel"] = True
+        noc("panel-close","control-center")
+        # Let the real provider's close animation finish before clicking the bar.
+        time.sleep(.35)
+        pointer_command(fifo,("abs",*map(str,p)))
+        t = bench.monotonic()
+        pointer_command(fifo,("click","right"))
+        bell("on",0)
+        if noc("notification-dnd-status")!="on":
+            raise RuntimeError("RSHELL right click did not change actual Noctalia DND state")
+        result["visible_dnd_confirmation_ms_observer_bound"]=(bench.monotonic()-t)/1e6
+        gone=observed(lab,toast_zone,lambda pixels:changed_pixels(original,pixels)<100)
+        commit_png(lab,"noctalia-dnd-pre-notify",gone)
+        ready=decode_png(gone[1])
+        before_dnd=surface_count("notification")
+        third=notify("RSHELL notification suppression proof 03")
+        deadline=time.monotonic()+.6
+        negatives=0
+        while time.monotonic()<deadline or negatives<3:
+            if changed_pixels(ready,decode_png(raw()))>=100:
+                raise RuntimeError("a DND-suppressed message painted new toast pixels")
+            negatives+=1
+        if third in (first,second) or surface_count("notification")!=before_dnd:
+            raise RuntimeError("a DND-suppressed notification opened a real toast layer")
+        bell("on",0)
+        result["third_accepted_without_new_toast_layer"]=True
+        result["third_no_toast_samples"]=negatives
+
+        # Stop only the privately spawned fixture service to exercise loss of
+        # provider without installing, reading, or touching a live desktop.
+        stop_group(lab.services.pop("noctalia"))
+        pointer_command(fifo,("click","right"))
+        bell("unknown",0)
+        result["provider_absence_is_unknown"] = True
+        result["passed"]=True
+        bench.write_json(out/"result.json",result)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("native","noctalia","pointer","keyboard","egl","egl-dri","out"):
+        parser.add_argument("--"+name,type=Path,required=True)
+    args = parser.parse_args()
+    bench.hosted_only()
+    args.out.mkdir(parents=True, exist_ok=True)
+    failures=[]
+    for scale in (1.0,1.25):
+        try:
+            run(args,scale,args.out/str(scale))
+        except (OSError, RuntimeError, TimeoutError, ValueError, subprocess.SubprocessError) as err:
+            failures.append({"scale":scale,"error":str(err)})
+    bench.write_json(args.out/"verdict.json",{"pass":not failures,"failures":failures})
+    if failures:
+        raise RuntimeError(failures)
+
+
+if __name__=="__main__":
+    main()
