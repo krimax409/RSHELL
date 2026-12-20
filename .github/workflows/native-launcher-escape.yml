@@ -1,0 +1,110 @@
+name: Native Escape with a held launcher click
+on:
+  push:
+    branches: ['ci-lab/native-launcher-escape-v1']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CARGO_INCREMENTAL: "0"
+      BASE: cc18872e51ac93cea812e3e10d0169af4c19856b
+      BASE_TREE: e522f6a4f6da2cb5d97a293f83c48ab35a4cb2ee
+      CANDIDATE: 21e384084a2db3c88dc41f40f09c9e6fb67d1592
+      CANDIDATE_TREE: 19bde4f83423c02aee4d430f64df97165209a809
+      OUT: .native-escape-receipts
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: cc18872e51ac93cea812e3e10d0169af4c19856b
+          path: .product-baseline
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 21e384084a2db3c88dc41f40f09c9e6fb67d1592
+          path: .product-candidate
+          persist-credentials: false
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Pin both package trees and build fixture tools
+        run: |
+          set -euo pipefail
+          test "$(git -C .product-baseline rev-parse HEAD)" = "$BASE"
+          test "$(git -C .product-baseline rev-parse HEAD^{tree})" = "$BASE_TREE"
+          test "$(git -C .product-candidate rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git -C .product-candidate rev-parse HEAD^{tree})" = "$CANDIDATE_TREE"
+          mkdir -p "$OUT"
+          printf '%s\n' "qa=$GITHUB_SHA" "baseline=$BASE" "baseline_tree=$BASE_TREE" \
+            "candidate=$CANDIDATE" "candidate_tree=$CANDIDATE_TREE" > "$OUT/sources.txt"
+          lscpu > "$OUT/lscpu.txt"; uname -a > "$OUT/uname.txt"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev \
+            pkg-config dbus-daemon fonts-dejavu-core
+          helpers="$RUNNER_TEMP/native-interaction-helpers"
+          (
+            cargo build --jobs 2 --locked --release --examples \
+              --manifest-path scripts/fixtures/classic-rust/Cargo.toml --target-dir "$helpers"
+          ) > "$OUT/helpers.log" 2>&1 &
+          helpers_pid=$!
+          scripts/build_native_release_pair.sh "path:$GITHUB_WORKSPACE/.product-baseline" \
+            "path:$GITHUB_WORKSPACE/.product-candidate" "$RUNNER_TEMP/native-ui" "$OUT" > "$OUT/packages.log" 2>&1 &
+          packs_pid=$!
+          failed=0
+          wait "$helpers_pid" || failed=1
+          wait "$packs_pid" || failed=1
+          if ((failed)); then tail -85 "$OUT"/{helpers,packages}.log; exit 1; fi
+          for role in base candidate; do
+            cli="$(readlink -f "$RUNNER_TEMP/native-ui-$role")/bin/start-menu"
+            test -x "$cli"
+            if timeout 4 "$cli" daemon --classic-lab > "$OUT/$role-unguarded.log" 2>&1; then
+              echo "unverified Classic lab accepted" >&2; exit 1
+            else
+              test "$?" -ne 124
+            fi
+            exe="$(readlink -f "$cli")"
+            sha256sum "$exe" > "$OUT/$role-elf.sha256"
+            readelf -W -d "$exe" | grep '(NEEDED)' | sort > "$OUT/$role-needed.txt"
+            printf '%s_ALIAS=%s\n' "${role^^}" "$cli" >> "$GITHUB_ENV"
+          done
+          cmp "$OUT/base-needed.txt" "$OUT/candidate-needed.txt"
+          test "$(cut -d' ' -f1 "$OUT/candidate-elf.sha256")" != "$(cut -d' ' -f1 "$OUT/base-elf.sha256")"
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          printf 'HELPERS=%s/release/examples\nLAB_PKGS=github:NixOS/nixpkgs/%s\n' "$helpers" "$rev" >> "$GITHUB_ENV"
+      - name: Reproduce old click-through and verify the exact fix at both scales
+        run: |
+          set -o pipefail
+          result=0
+          for item in "base repro 1.0" "candidate verify 1.0" "candidate verify 1.25" "base repro 1.25"; do
+            read -r role expected scale <<< "$item"
+            var="${role^^}_ALIAS"
+            nix shell --max-jobs 0 "$LAB_PKGS#sway" "$LAB_PKGS#grim" "$LAB_PKGS#wayland-utils" --command \
+              python3 -B scripts/ui_classic_launcher_escape.py --cli "${!var}" \
+                --pointer "$HELPERS/vpointer" --keyboard "$HELPERS/vkeyboard" \
+                --out "$OUT/$scale/$role-escape" --scale "$scale" --expect "$expected" || result=1
+          done
+          exit "$result"
+      - name: Fixed candidate launcher full interactions on both scales
+        if: ${{ !cancelled() && env.CANDIDATE_ALIAS != '' }}
+        run: |
+          set -o pipefail
+          result=0
+          for scale in 1.0 1.25; do
+            nix shell --max-jobs 0 "$LAB_PKGS#sway" "$LAB_PKGS#grim" "$LAB_PKGS#wayland-utils" --command \
+              python3 -B scripts/ui_classic_launcher_interactions.py --cli "$CANDIDATE_ALIAS" \
+                --pointer "$HELPERS/vpointer" --keyboard "$HELPERS/vkeyboard" \
+                --out "$OUT/$scale/candidate-interactions" --scale "$scale" || result=1
+          done
+          exit "$result"
+      - name: Preserve snapshots and input receipts
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-launcher-escape
+          path: .native-escape-receipts/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30
