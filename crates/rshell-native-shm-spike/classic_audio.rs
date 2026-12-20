@@ -586,6 +586,41 @@ impl Drop for Model {
 #[cfg(test)]
 mod tests {
 
+    fn fixture_index(value: &Value) -> Option<u32> {
+        let index = if let Some(number) = value.as_u64() {
+            u32::try_from(number).ok()?
+        } else {
+            let digits = value.as_str()?;
+            if digits.is_empty() || digits.len() > 10 || !digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            digits.parse::<u32>().ok()?
+        };
+        (index != u32::MAX).then_some(index)
+    }
+
+    #[test]
+    fn private_pactl_fixture_accepts_only_bounded_non_sentinel_module_indices() {
+        for value in [serde_json::json!(42), serde_json::json!("42")] {
+            assert_eq!(fixture_index(&value), Some(42));
+        }
+        for value in [
+            serde_json::json!(u32::MAX),
+            serde_json::json!("4294967295"),
+            serde_json::json!("4294967296"),
+            serde_json::json!(-1),
+            serde_json::json!(1.25),
+            serde_json::json!("+1"),
+            serde_json::json!(" 1"),
+            serde_json::json!("1x"),
+            serde_json::json!("00000000001"),
+            Value::Null,
+        ] {
+            assert_eq!(fixture_index(&value), None, "{value}");
+        }
+    }
+
     #[test]
     #[ignore = "requires scripts/test_classic_pactl.py and an owned private PulseAudio fixture"]
     fn real_pactl_private_null_audio() {
@@ -682,9 +717,11 @@ mod tests {
         let stream = &current.playback[0];
         assert_eq!(stream.label, "RSHELL-Pulse-QA");
         assert_eq!(stream.routed_output, Some(a.target.index));
-        assert!(stream.target.identity[0].as_deref().is_some_and(|id| {
-            id.parse::<u32>().is_ok_and(|index| index < u32::MAX)
-        }));
+        assert!(
+            stream.target.identity[0]
+                .as_deref()
+                .is_some_and(|id| { id.parse::<u32>().is_ok_and(|index| index < u32::MAX) })
+        );
         assert!(stream.allows(Action::SetMute(true)));
         assert!(!stream.allows(Action::Default));
 
@@ -748,26 +785,60 @@ mod tests {
             Err(Error::Stale)
         );
 
-        // Remove only the fixture's own null-sink module, then reject the
-        // actual stale device without affecting the other null sink.
-        let modules = json(&mut ex, &["list", "modules"], now(), &cancelled).unwrap();
-        let a_module = modules
+        // PulseAudio v17 does not emit an index in JSON list modules.
+        // Confirm the exact private null module there, and take its ID from
+        // the live fixture sink's owner_module field instead.
+        let modules = json(&mut ex, &["list", "modules"], now(), &cancelled)
+            .expect("list the private Pulse modules");
+        let mut null_a = modules
             .as_array()
-            .unwrap()
+            .expect("private module list should be a JSON array")
             .iter()
-            .find(|m| {
+            .filter(|m| {
                 m["name"] == "module-null-sink"
                     && m["argument"].as_str().is_some_and(|s| {
                         s.split_ascii_whitespace()
                             .any(|token| token == "sink_name=rshell_qa_a")
                     })
-            })
-            .unwrap()["index"]
-            .as_u64()
-            .unwrap()
-            .to_string();
-        ex.run(&["unload-module", &a_module], now(), &cancelled)
-            .unwrap();
+            });
+        let module = null_a
+            .next()
+            .expect("private rshell_qa_a null-sink module missing");
+        assert!(
+            null_a.next().is_none(),
+            "multiple rshell_qa_a null-sink modules"
+        );
+
+        let sinks = json(&mut ex, &["list", "sinks"], now(), &cancelled)
+            .expect("list the private Pulse sinks");
+        let mut sinks_a = sinks
+            .as_array()
+            .expect("private sink list should be a JSON array")
+            .iter()
+            .filter(|sink| sink["name"] == "rshell_qa_a");
+        let sink = sinks_a.next().expect("private rshell_qa_a sink missing");
+        assert!(sinks_a.next().is_none(), "multiple rshell_qa_a sinks");
+        assert_eq!(
+            fixture_index(&sink["index"]),
+            Some(a.target.index),
+            "private rshell_qa_a sink identity changed before unload"
+        );
+        let owner = fixture_index(&sink["owner_module"])
+            .expect("private rshell_qa_a owner_module must be a non-sentinel u32");
+        if let Some(index) = module.get("index") {
+            assert_eq!(
+                fixture_index(index),
+                Some(owner),
+                "private null module index disagrees with sink owner_module"
+            );
+        }
+        let peer = crate::live_native::peer_credentials(
+            &UnixStream::connect(&sock).expect("reconnect to owned Pulse fixture before unload"),
+        )
+        .expect("read Pulse fixture peer before unload");
+        assert_eq!((peer.pid, peer.uid), (expected_pid, uid));
+        ex.run(&["unload-module", &owner.to_string()], now(), &cancelled)
+            .expect("unload only the owned rshell_qa_a null module");
         assert_eq!(
             mutate(
                 &mut ex,
