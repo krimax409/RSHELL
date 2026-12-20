@@ -31,10 +31,10 @@ IDS = {color: i for i, color in enumerate(PALETTE)}
 
 def fixture(lab, _mock):
     root = Path(lab.env["XDG_DATA_HOME"])
-    icons = root / "fill-icons"
-    icons.mkdir(mode=0o700)
+    # The guarded Classic catalogue accepts only flat fixture SVGs
+    # directly under the authenticated private lab directory.
     for i, (red, green_, blue) in enumerate(PALETTE):
-        icon = icons / f"{i:04}.svg"
+        icon = lab.directory / f"fill-icon-{i:04}.svg"
         icon.write_text(f'<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">'
                         f'<rect width="32" height="32" fill="#{red:02x}{green_:02x}{blue:02x}"/></svg>')
         (root / "applications" / f"fill-{i:04}.desktop").write_text(
@@ -59,6 +59,8 @@ def pixel_ids(rows):
 
 
 def run(cli, pointer, keyboard, output, scale):
+    # The lab copies frame/log leaves on close, not nested diagnostic data.
+    output.mkdir(parents=True, exist_ok=True)
     receipts = {"scale": scale, "fixture_entries": COUNT, "passes": [], "samples": {},
                 "scope": "single exact native package, no large SNI; observer-sampled peak"}
     with bench.daemon_group() as (group, membership), open_lab(
@@ -85,8 +87,8 @@ def run(cli, pointer, keyboard, output, scale):
                 raise RuntimeError(f"incomplete whole-tree RSS/PSS: {label}: {row}")
             receipts["samples"][label] = row
             if maps:
-                item = bench_maps.sample(group, daemon.pid, raw=lab.directory / "maps" / label)
-                bench.write_json(lab.directory / f"maps-{label}.json", item)
+                item = bench_maps.sample(group, daemon.pid, raw=output / "maps" / label)
+                bench.write_json(output / f"maps-{label}.json", item)
                 if not item["available"]:
                     raise RuntimeError(f"unavailable resident mappings: {label}: {item}")
             return row
@@ -141,6 +143,8 @@ def run(cli, pointer, keyboard, output, scale):
                 deadline = time.monotonic() + 0.6
                 while True:
                     meta, png = observed(lab, HOME, lambda rows: bool(rows))
+                    if step in (0, 47):
+                        (lab.directory / f"observed-{turn}-step-{step:02}.png").write_bytes(png)
                     on_frame = pixel_ids(bench.decode_png(png))
                     if len(on_frame - prior) >= 4 or time.monotonic() >= deadline:
                         seen.update(on_frame)
@@ -177,6 +181,18 @@ def run(cli, pointer, keyboard, output, scale):
                     raise RuntimeError(f"target was not hidden after {age}s")
                 snap(f"pass-3-closed-{age}s", maps=True)
                 receipts["samples"][f"pass-3-closed-{age}s"]["actual_age_s"] = time.monotonic() - closed
+            t0 = receipts["samples"]["pass-3-closed-2s"]
+            t1 = receipts["samples"]["pass-3-closed-120s"]
+            usec = None
+            if t0.get("cpu_usage_usec") is not None and t1.get("cpu_usage_usec") is not None:
+                usec = t1["cpu_usage_usec"] - t0["cpu_usage_usec"]
+            traces = re.findall(r"^classic-motion-frame t_ns=(\d+) surface=\S+ ", log.read_text(), re.M)
+            ticks_ns = t1["t_ns"] - t0["t_ns"]
+            receipts["hidden_observed"] = {
+                "seconds": ticks_ns/1e9, "cpu_usec": usec,
+                "cpu_percent_of_one_core": None if usec is None or usec < 0 else usec*1e5/ticks_ns,
+                "native_commits": sum(t0["t_ns"] <= int(t) <= t1["t_ns"] for t in traces),
+            }
             # A real first character after the full dwell. The rest of the
             # key sequence cannot rescue a dropped 't': exact fixture hit.
             launch()

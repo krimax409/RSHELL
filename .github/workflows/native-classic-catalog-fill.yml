@@ -1,4 +1,4 @@
-name: Native Classic catalogue residency after fill
+name: Native Classic catalogue and SNI residency under realistic pressure
 on:
   push:
     branches: [ci-lab/native-catalog-fill-v1]
@@ -7,7 +7,7 @@ permissions:
 jobs:
   catalog_fill:
     runs-on: ubuntu-24.04
-    timeout-minutes: 32
+    timeout-minutes: 38
     env:
       CARGO_INCREMENTAL: "0"
       EXPECTED_CRATES: 95b0bf4ed07ef54398871796d154f75c35795397
@@ -27,6 +27,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev dbus-daemon fonts-dejavu-core
       - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
       - name: Build installed native alias and standalone Wayland inputs
+        id: build
         run: |
           set -euo pipefail
           nix build --no-write-lock-file --max-jobs 2 --cores 2 --out-link "$RUNNER_TEMP/catalog-package" .#default
@@ -42,6 +43,28 @@ jobs:
           nix shell --max-jobs 0 "$pkgs#sway" "$pkgs#grim" "$pkgs#wayland-utils" --command \
             python3 -B scripts/ui_classic_catalog_fill.py --cli "$RUNNER_TEMP/catalog-package/bin/start-menu" \
               --pointer "$tools/vpointer" --keyboard "$tools/vkeyboard" --out "$OUT/scales"
+      - name: Validate SNI residency with the same installed package
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          fixture="$RUNNER_TEMP/sni-fixture-source"
+          mkdir -p "$fixture"
+          git archive HEAD | tar -xf - -C "$fixture"
+          patch="$GITHUB_WORKSPACE/scripts/fixtures/classic-sni-pressure-fixture.patch"
+          git -C "$fixture" apply --check "$patch"
+          git -C "$fixture" apply "$patch"
+          cp "$fixture/crates/rshell-tray-core/examples/gridlines_tray.rs" \
+             "$fixture/crates/start-menu/examples/gridlines_tray.rs"
+          git diff --exit-code HEAD -- crates
+          tools="$RUNNER_TEMP/catalog-fixtures/release/examples"
+          cargo build --jobs 2 --locked --release --example gridlines_tray \
+            --manifest-path "$fixture/scripts/fixtures/classic-rust/Cargo.toml" --target-dir "$RUNNER_TEMP/catalog-fixtures"
+          sha256sum "$tools/gridlines_tray" >> "$OUT/elf.sha256"
+          nixpkgs="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          pkgs="github:NixOS/nixpkgs/$nixpkgs"
+          nix shell --max-jobs 0 "$pkgs#sway" "$pkgs#grim" "$pkgs#wayland-utils" --command \
+            python3 -B scripts/ui_classic_sni_pressure.py --cli "$RUNNER_TEMP/catalog-package/bin/start-menu" \
+              --pointer "$tools/vpointer" --keyboard "$tools/vkeyboard" --tray "$tools/gridlines_tray" --out "$OUT/sni"
       - name: Save Sway samples, raw smaps, RGB receipts and timings
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
