@@ -25,6 +25,12 @@ use crate::{
 };
 #[path = "classic_ime.rs"]
 mod ime;
+use crate::{
+    classic_center_pages::{Pages, Receipt},
+    classic_center_scene as center,
+    classic_center_worker::SystemWorker,
+    classic_system as system,
+};
 use ime::Ime;
 use rshell_tray_core::tray::{MenuNode, Status, TrayIcon};
 use std::{
@@ -475,6 +481,7 @@ impl Menu {
 
 #[derive(Clone)]
 enum BarPopupAction {
+    Center(center::Target, Option<Receipt>),
     Task(TaskAction),
     Tray(PopupAction),
     Settings(SettingsAction),
@@ -552,7 +559,48 @@ struct PreviewCard {
     title: String,
 }
 
+#[derive(Default)]
+struct CenterPopup {
+    view: center::View,
+    metrics: system::Model,
+    worker: Option<SystemWorker>,
+    system_attempted: bool,
+    pages: Pages,
+    max_scroll: f32,
+    power_key: crate::classic_center_power::ActivationKey,
+}
+
+impl CenterPopup {
+    fn set_target(&mut self, target: center::Target, now: Instant) -> bool {
+        self.view.focus = Some(target);
+        match target {
+            center::Target::Tab(tab) if self.view.tab != tab => {
+                self.view.tab = tab;
+                self.view.selected = None;
+                self.metrics.set_visible_tab(None, now);
+                self.worker = None;
+                self.system_attempted = false;
+                self.pages.leave();
+                self.max_scroll = 0.;
+                true
+            }
+            center::Target::Sort(sort) => {
+                self.view.descending = self.view.sort != sort || !self.view.descending;
+                self.view.sort = sort;
+                self.view.selected = None;
+                true
+            }
+            center::Target::Task(task) => {
+                self.view.selected = Some(task);
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
 enum PopupView {
+    Center(Box<CenterPopup>),
     Preview(PreviewCard),
     Tasks(TaskPopup),
     Tray(PopupModel),
@@ -568,6 +616,7 @@ enum PopupView {
 impl PopupView {
     fn size(&self) -> (u32, u32) {
         match self {
+            Self::Center(_) => center::preferred_size(),
             Self::Preview(_) => (360, 230),
             Self::Tasks(m) => m.with_menu(classic_bar_popup_scene::preferred_size),
             Self::Settings(m) => m.with_menu(classic_bar_popup_scene::preferred_size),
@@ -582,6 +631,10 @@ impl PopupView {
             Self::Context { request, .. } => Some(request),
             _ => None,
         }
+    }
+
+    fn scoped_keyboard(&self) -> bool {
+        self.request().is_some() || matches!(self, Self::Center(_))
     }
 
     fn path(&self) -> Option<&[usize]> {
@@ -1710,7 +1763,15 @@ impl Classic {
         match id {
             SurfaceId::Bar(i) => {
                 let hit = self.bar_hit(i, x, y);
+                let close_center = matches!(hit.as_ref(), Some((_, BarHit::Panel)))
+                    && self
+                        .popup
+                        .as_ref()
+                        .is_some_and(|p| p.output == i && matches!(p.view, PopupView::Center(_)));
                 self.close_popup();
+                if close_center {
+                    return;
+                }
                 let anchor = hit.as_ref().map(|(r, _)| *r);
                 match hit.map(|(_, hit)| hit) {
                     Some(BarHit::Start) => {
@@ -1773,11 +1834,16 @@ impl Classic {
                         let _ = self.data.action(BarAction::OpenNotifications);
                     }
                     Some(BarHit::Clock) if !self.lab => external_panel("calendar"),
+                    Some(BarHit::Panel) if self.center_enabled() => {
+                        if let Some(anchor) = anchor {
+                            self.show_popup(i, anchor, PopupView::Center(Box::default()), qh);
+                        }
+                    }
                     Some(BarHit::Panel) if !self.lab => external_panel("home"),
                     _ => {}
                 }
             }
-            SurfaceId::Popup(id) => self.popup_click(id, x, y, false),
+            SurfaceId::Popup(id) => self.popup_click(id, x, y, false, qh),
             SurfaceId::Menu(g) => {
                 let Some(m) = self.menu.as_mut().filter(|m| m.generation == g) else {
                     return;
@@ -1863,6 +1929,292 @@ impl Classic {
         }
     }
 
+    fn center_enabled(&self) -> bool {
+        let key = if self.lab {
+            "RSHELL_CLASSIC_LAB_CENTER"
+        } else {
+            "RSHELL_NATIVE_CENTER"
+        };
+        std::env::var_os(key).is_some_and(|value| value == "1")
+    }
+
+    fn center_wake_fd(&self) -> RawFd {
+        self.popup
+            .as_ref()
+            .and_then(|p| {
+                let PopupView::Center(center) = &p.view else {
+                    return None;
+                };
+                Some(
+                    center
+                        .worker
+                        .as_ref()
+                        .map_or_else(|| center.pages.wake_fd(), SystemWorker::wake_fd),
+                )
+            })
+            .unwrap_or(-1)
+    }
+
+    fn center_drain(&mut self, now: Instant) {
+        let Some(p) = self.popup.as_mut() else { return };
+        let PopupView::Center(center) = &mut p.view else {
+            return;
+        };
+        if let Some(worker) = &center.worker {
+            for sample in worker.drain() {
+                if center.metrics.accept(sample, now) {
+                    if self.lab {
+                        let m = &center.metrics;
+                        let cpu = m
+                            .cpu_percent
+                            .map_or_else(|| "none".into(), |v| format!("{v:.0}"));
+                        println!(
+                            "classic-center-sample tab={:?} cpu={cpu} ram={} temp={} rows={} pid={}",
+                            center.view.tab,
+                            m.memory.map_or(0, |v| v.used_bytes),
+                            m.temperatures.first().map_or(0, |v| v.milli_c),
+                            m.tasks.len(),
+                            m.tasks.first().map_or(0, |v| v.id.pid),
+                        );
+                        for gpu in &m.gpus {
+                            println!(
+                                "classic-center-gpu card={} load={:?} used={:?} total={:?} temp={:?}",
+                                gpu.card,
+                                gpu.load_percent,
+                                gpu.vram_used_bytes,
+                                gpu.vram_total_bytes,
+                                gpu.temp_milli_c,
+                            );
+                        }
+                    }
+                    center.view.loading = false;
+                    p.dirty = true;
+                }
+            }
+        }
+        p.dirty |= center.pages.drain();
+    }
+
+    fn center_after_submit(&mut self, now: Instant) -> bool {
+        let Some(p) = self.popup.as_mut().filter(|p| p.opened && !p.dirty) else {
+            return false;
+        };
+        let PopupView::Center(center) = &mut p.view else {
+            return false;
+        };
+        let Some(tab) = center.view.tab.sampler() else {
+            p.dirty = center.pages.after_submit(center.view.tab, self.lab);
+            return p.dirty;
+        };
+        if !center.system_attempted {
+            center.system_attempted = true;
+            let worker = if self.lab {
+                // A verified lab never samples the runner's /proc.
+                let worker = std::env::var_os("RSHELL_LAB_DIR")
+                    .map(std::path::PathBuf::from)
+                    .map(|lab| {
+                        SystemWorker::for_sampler(system::Sampler::new(
+                            lab.join("center-proc"),
+                            lab.join("center-hwmon"),
+                            lab.join("center-drm"),
+                            4096,
+                        ))
+                    });
+                worker.transpose().and_then(|worker| {
+                    worker.ok_or_else(|| io::Error::other("missing center lab fixture"))
+                })
+            } else {
+                SystemWorker::new()
+            };
+            match worker {
+                Ok(worker) => {
+                    center.metrics.set_visible_tab(Some(tab), now);
+                    center.worker = Some(worker);
+                }
+                Err(_) => {
+                    center.view.loading = false;
+                    p.dirty = true;
+                    return true;
+                }
+            }
+        }
+        if let Some(ticket) = center.metrics.take_due(now) {
+            if center
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.request(ticket))
+            {
+                if self.lab {
+                    println!("classic-center-request tab={:?}", center.view.tab);
+                }
+            } else {
+                center.metrics.set_visible_tab(None, now);
+            }
+        }
+        false
+    }
+
+    fn center_activate(&mut self, id: PopupId, target: center::Target, receipt: Option<Receipt>) {
+        let Some(p) = self.popup.as_mut().filter(|p| p.id == id) else {
+            return;
+        };
+        let PopupView::Center(center) = &mut p.view else {
+            return;
+        };
+        if let Some(receipt) = receipt {
+            if center.pages.activate(center.view.tab, receipt, self.lab) {
+                center.view.focus = match target {
+                    // A second key press or click on the same spot cannot
+                    // endorse a new power prompt. Start on its Cancel choice.
+                    center::Target::PowerChoose(_) => Some(center::Target::PowerCancel),
+                    center::Target::PowerCancel | center::Target::PowerConfirm(_) => None,
+                    _ => Some(target),
+                };
+                p.dirty = true;
+            }
+        } else if matches!(
+            target,
+            center::Target::Tab(_) | center::Target::Sort(_) | center::Target::Task(_)
+        ) {
+            if center.set_target(target, Instant::now()) {
+                p.scroll = 0.;
+                p.hover = None;
+            }
+            p.dirty = true;
+        }
+    }
+
+    fn center_key(&mut self, key: &Key, raw: u32) -> bool {
+        let Some(p) = self.popup.as_mut().filter(|p| p.keyboard_focused) else {
+            return false;
+        };
+        let PopupView::Center(center) = &mut p.view else {
+            return false;
+        };
+        let current_tab = center.view.tab;
+        if matches!(key, Key::Escape) {
+            if current_tab == center::Tab::Power && center.pages.cancel_power_question() {
+                center.view.focus = None;
+                p.hover = None;
+                p.dirty = true;
+            } else {
+                self.close_popup();
+            }
+            return true;
+        }
+        if current_tab == center::Tab::Power
+            && (matches!(key, Key::Enter) || matches!(key, Key::Text(t) if t == " "))
+            && !center.power_key.press(raw)
+        {
+            return true;
+        }
+        let id = p.id;
+        let target = match key {
+            Key::Tab | Key::Left | Key::Right => {
+                let current = center::Tab::ALL.iter().position(|tab| *tab == current_tab);
+                rotate(
+                    center::Tab::ALL.len(),
+                    current,
+                    if matches!(key, Key::Left) { -1 } else { 1 },
+                )
+                .map(|i| center::Target::Tab(center::Tab::ALL[i]))
+            }
+            Key::Up | Key::Down if current_tab == center::Tab::Tasks => {
+                let rows = p
+                    .hits
+                    .iter()
+                    .filter_map(|row| match row.primary.as_ref()? {
+                        BarPopupAction::Center(center::Target::Task(id), _) => Some(*id),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let current = rows
+                    .iter()
+                    .position(|row| Some(*row) == center.view.selected);
+                let next = if matches!(key, Key::Up) {
+                    current.and_then(|i| i.checked_sub(1)).or_else(|| {
+                        if current.is_none() {
+                            rows.len().checked_sub(1)
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    current
+                        .map_or(Some(0), |i| i.checked_add(1))
+                        .filter(|&i| i < rows.len())
+                };
+                if next.is_none() {
+                    p.scroll = center::tasks_keyboard_scroll(
+                        p.scroll,
+                        matches!(key, Key::Up),
+                        center.max_scroll,
+                    );
+                    p.dirty = true;
+                }
+                next.and_then(|i| rows.get(i))
+                    .map(|&id| center::Target::Task(id))
+            }
+            Key::Up | Key::Down => {
+                let rows = p
+                    .hits
+                    .iter()
+                    .filter_map(|row| match row.primary.as_ref()? {
+                        BarPopupAction::Center(target, Some(_)) => Some(*target),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                if current_tab == center::Tab::Media
+                    && let Some(next) = center::media_keyboard_scroll(
+                        &rows,
+                        center.view.focus,
+                        matches!(key, Key::Up),
+                        p.scroll,
+                        center.max_scroll,
+                    )
+                {
+                    p.scroll = next;
+                    p.dirty = true;
+                    return true;
+                }
+                let current = rows
+                    .iter()
+                    .position(|target| Some(*target) == center.view.focus);
+                if let Some(i) = rotate(
+                    rows.len(),
+                    current,
+                    if matches!(key, Key::Up) { -1 } else { 1 },
+                ) {
+                    center.view.focus = rows.get(i).copied();
+                    p.dirty = true;
+                }
+                None
+            }
+            Key::Enter | Key::Text(_) => {
+                if matches!(key, Key::Enter) || matches!(key, Key::Text(t) if t == " ") {
+                    let chosen = p.hits.iter().find_map(|row| match row.primary.as_ref()? {
+                        BarPopupAction::Center(target, receipt)
+                            if Some(*target) == center.view.focus
+                                && !matches!(target, center::Target::Tab(_)) =>
+                        {
+                            Some((*target, receipt.clone()))
+                        }
+                        _ => None,
+                    });
+                    if let Some((target, receipt)) = chosen {
+                        self.center_activate(id, target, receipt);
+                    }
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some(target) = target {
+            self.center_activate(id, target, None);
+        }
+        true
+    }
+
     fn close_popup(&mut self) {
         if self
             .popup
@@ -1878,8 +2230,11 @@ impl Classic {
         self.pending_popup = None;
         self.tray.cancel_pending();
         if let Some(p) = self.popup.take() {
+            if self.lab && matches!(p.view, PopupView::Center(_)) {
+                println!("classic-center-close id={}", p.id.0);
+            }
             if p.opened
-                && p.view.request().is_some()
+                && p.view.scoped_keyboard()
                 && let Some(o) = self.outputs.get(&p.output)
             {
                 o.layer
@@ -2051,7 +2406,7 @@ impl Classic {
     fn tray_focus_surface(&self, surface: &wl_surface::WlSurface) -> bool {
         self.popup.as_ref().is_some_and(|p| {
             p.opened
-                && p.view.request().is_some()
+                && p.view.scoped_keyboard()
                 && (&p.transport.surface == surface
                     || self
                         .outputs
@@ -2171,7 +2526,14 @@ impl Classic {
         true
     }
 
-    fn popup_click(&mut self, id: PopupId, x: f64, y: f64, secondary: bool) {
+    fn popup_click(
+        &mut self,
+        id: PopupId,
+        x: f64,
+        y: f64,
+        secondary: bool,
+        qh: &QueueHandle<Self>,
+    ) {
         let Some(p) = self.popup.as_ref().filter(|p| p.id == id) else {
             return;
         };
@@ -2195,6 +2557,9 @@ impl Classic {
             })
             .cloned();
         match action {
+            Some(BarPopupAction::Center(target, receipt)) => {
+                self.center_activate(id, target, receipt)
+            }
             Some(BarPopupAction::Tray(action))
                 if action.is_current(&self.tray, p.view.request()) =>
             {
@@ -2227,6 +2592,7 @@ impl Classic {
                 }
             }
             Some(BarPopupAction::Settings(action)) => {
+                let (output, anchor) = (p.output, p.anchor);
                 self.close_popup();
                 // Trial settings are session-local, not written to the GPUI config.
                 match action {
@@ -2240,6 +2606,9 @@ impl Classic {
                     }
                     SettingsAction::Layout => {
                         let _ = self.data.action(BarAction::NextLayout);
+                    }
+                    SettingsAction::Panel if self.center_enabled() => {
+                        self.show_popup(output, anchor, PopupView::Center(Box::default()), qh);
                     }
                     SettingsAction::Panel if !self.lab => external_panel("home"),
                     SettingsAction::Notifications => {
@@ -2278,7 +2647,7 @@ impl Classic {
 
     fn secondary_click(&mut self, at: SurfaceId, x: f64, y: f64, qh: &QueueHandle<Self>) {
         if let SurfaceId::Popup(id) = at {
-            self.popup_click(id, x, y, true);
+            self.popup_click(id, x, y, true, qh);
             return;
         }
         let SurfaceId::Bar(id) = at else { return };
@@ -2552,7 +2921,50 @@ impl Classic {
                 })
                 .collect()
         }
-        p.hits = match &p.view {
+        p.hits = match &mut p.view {
+            PopupView::Center(panel) => {
+                panel.view.loading = panel.view.tab.sampler().is_some() && !panel.system_attempted;
+                let mut view = panel.view;
+                view.scroll = p.scroll;
+                view.hover = p
+                    .hover
+                    .and_then(|idx| p.hits.iter().find(|row| row.index == idx))
+                    .and_then(|row| match row.primary.as_ref()? {
+                        BarPopupAction::Center(target, _) => Some(*target),
+                        _ => None,
+                    });
+                let layout = center::paint_with_extras(
+                    &mut self.painter,
+                    &mut canvas,
+                    bounds,
+                    &panel.metrics,
+                    view,
+                    panel.pages.extras(view.tab),
+                );
+                panel.max_scroll = layout.max_scroll;
+                p.scroll = p.scroll.min(panel.max_scroll);
+                layout
+                    .hits
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (rect, target))| PopupRow {
+                        index,
+                        rect,
+                        primary: {
+                            let receipt = panel.pages.receipt(view.tab, target);
+                            (receipt.is_some()
+                                || matches!(
+                                    target,
+                                    center::Target::Tab(_)
+                                        | center::Target::Sort(_)
+                                        | center::Target::Task(_)
+                                ))
+                            .then_some(BarPopupAction::Center(target, receipt))
+                        },
+                        secondary: None,
+                    })
+                    .collect()
+            }
             PopupView::Preview(card) => {
                 use crate::{classic_painter::Align, classic_text::Weight};
                 let thumb = &card.frame;
@@ -2717,7 +3129,7 @@ impl Classic {
         if !p.opened {
             // Context requests originate from a direct click in this process.
             // Use the owning layer's scoped focus; no async reuse of a grab serial.
-            if p.view.request().is_some() {
+            if p.view.scoped_keyboard() {
                 out.layer
                     .role
                     .set_keyboard_interactivity(layer::KeyboardInteractivity::Exclusive);
@@ -2732,6 +3144,39 @@ impl Classic {
         p.dirty = false;
         if self.lab {
             trace_frame("popup", &out.name, seq, "settled", "state", (bw, bh), None);
+            if let PopupView::Center(center) = &p.view {
+                let tab = center.view.tab;
+                if tab == center::Tab::Media {
+                    let page = center.pages.extras(tab);
+                    if !page.media_loading {
+                        let ready = page.media.map_or("Unavailable", |m| match m.status {
+                            rshell_tray_core::media::Status::Ready => "Ready",
+                            rshell_tray_core::media::Status::Unavailable => "Unavailable",
+                            rshell_tray_core::media::Status::Loading => "Loading",
+                        });
+                        println!(
+                            "classic-center-media-state id={} seq={seq} status={ready}",
+                            p.id.0
+                        );
+                    }
+                }
+                println!(
+                    "classic-center-frame id={} seq={seq} tab={tab:?} selected={}",
+                    p.id.0,
+                    center.view.selected.map_or(0, |task| task.pid)
+                );
+                for row in &p.hits {
+                    if let Some(BarPopupAction::Center(target, _)) = row.primary.as_ref()
+                        && let Some(action) = target.lab_action()
+                    {
+                        let Rect { x, y, w, h } = row.rect;
+                        println!(
+                            "classic-center-hit id={} seq={seq} tab={tab:?} action={action} x={x} y={y} w={w} h={h}",
+                            p.id.0
+                        );
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -2901,6 +3346,10 @@ impl Classic {
             .filter_map(|o| o.visibility.deadline)
             .chain(self.peek_until)
             .chain(self.preview_deadline)
+            .chain(self.popup.as_ref().and_then(|p| match &p.view {
+                PopupView::Center(center) => center.metrics.next_deadline(),
+                _ => None,
+            }))
             .chain(self.clock.as_ref().map(|(_, d)| *d))
             .chain(self.menu.as_ref().and_then(|m| m.focus_loss))
             .chain(self.repeat.map(|(_, at, _)| at))
@@ -3117,6 +3566,21 @@ impl Classic {
                     );
                 }
                 trace_frame("bar", &o.name, seq, phase, reason, size, damage);
+                if o.visibility.shown
+                    && std::env::var_os("RSHELL_CLASSIC_LAB_CENTER").is_some_and(|v| v == "1")
+                {
+                    for (rect, hit) in &o.hits {
+                        let kind = match hit {
+                            BarHit::Panel => "panel",
+                            BarHit::Start => "start",
+                            _ => continue,
+                        };
+                        println!(
+                            "classic-center-button {kind} x={} y={} w={} h={}",
+                            rect.x, rect.y, rect.w, rect.h
+                        );
+                    }
+                }
                 for (rect, hit) in &o.hits {
                     if let BarHit::Task(address) = hit
                         && source
@@ -3458,14 +3922,28 @@ impl Dispatch<xdg_surface::XdgSurface, PopupId> for Classic {
         if let xdg_surface::Event::Configure { serial } = event {
             match p.transport.on_surface_configure(serial) {
                 Ok(Some(placement)) => {
-                    p.size = p
-                        .transport
-                        .prepare_viewport()
-                        .filter(|s| s.width <= 460 && s.height <= 720);
+                    p.size = p.transport.prepare_viewport().filter(|s| {
+                        let width = if matches!(p.view, PopupView::Center(_)) {
+                            640
+                        } else {
+                            460
+                        };
+                        s.width <= width && s.height <= 720
+                    });
                     if p.size.is_none() {
                         st.close_popup();
                     } else {
                         p.dirty = true;
+                        if st.lab && matches!(p.view, PopupView::Center(_)) {
+                            println!(
+                                "classic-center-placement id={} x={} y={} w={} h={}",
+                                id.0,
+                                placement.x,
+                                placement.y,
+                                placement.size.width,
+                                placement.size.height
+                            );
+                        }
                         if st.lab && matches!(p.view, PopupView::Preview(_)) {
                             println!(
                                 "classic-preview-placement x={} y={} w={} h={}",
@@ -3770,11 +4248,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for Classic {
             if cap.contains(wl_seat::Capability::Keyboard) {
                 st.keyboard.get_or_insert_with(|| seat.get_keyboard(qh, ()));
             } else if let Some(k) = st.keyboard.take() {
-                if st
-                    .popup
-                    .as_ref()
-                    .is_some_and(|p| p.view.request().is_some())
-                {
+                if st.popup.as_ref().is_some_and(|p| p.view.scoped_keyboard()) {
                     st.close_popup();
                 }
                 if k.version() >= 3 {
@@ -4085,12 +4559,26 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Classic {
                     map.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
                 }
             }
-            wl_keyboard::Event::Enter { surface, .. } => {
+            wl_keyboard::Event::Enter { surface, keys, .. } => {
                 if st.tray_focus_surface(&surface)
                     && let Some(p) = st.popup.as_mut()
                 {
                     p.keyboard_focused = true;
                     p.keyboard_lost = false;
+                    if let PopupView::Center(center) = &mut p.view {
+                        let pressed = st.xkb.as_ref().and_then(|keyboard| {
+                            keys.as_chunks::<4>().0.iter().find_map(|&bytes| {
+                                let key = u32::from_ne_bytes(bytes);
+                                classic_key(keyboard, key)
+                                    .filter(|k| {
+                                        matches!(k, Key::Enter)
+                                            || matches!(k, Key::Text(t) if t == " ")
+                                    })
+                                    .map(|_| key)
+                            })
+                        });
+                        center.power_key.sync_focus(pressed);
+                    }
                     if st.lab {
                         println!("classic-tray-keyboard focused=true");
                     }
@@ -4117,6 +4605,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Classic {
                 {
                     p.keyboard_lost |= p.keyboard_focused;
                     p.keyboard_focused = false;
+                    if let PopupView::Center(center) = &mut p.view {
+                        center.power_key.sync_focus(None);
+                    }
                 }
                 if st.menu.as_ref().is_some_and(|m| m.layer.surface == surface) {
                     st.keyboard_departed();
@@ -4142,7 +4633,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Classic {
                 // A tray that actually owns Wayland keyboard focus must
                 // handle its navigation before any launcher/IME fallback.
                 let direct = st.xkb.as_ref().and_then(|map| classic_key(map, key));
-                if direct.as_ref().is_some_and(|decoded| st.tray_key(decoded)) {
+                if direct
+                    .as_ref()
+                    .is_some_and(|decoded| st.center_key(decoded, key) || st.tray_key(decoded))
+                {
                     return;
                 }
                 let mut composed = None;
@@ -4190,6 +4684,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Classic {
                 state: WEnum::Value(wl_keyboard::KeyState::Released),
                 ..
             } => {
+                if let Some(p) = st.popup.as_mut()
+                    && let PopupView::Center(center) = &mut p.view
+                {
+                    center.power_key.release(key);
+                }
                 if st.repeat.is_some_and(|(active, _, _)| active == key) {
                     st.repeat = None;
                 }
@@ -4202,7 +4701,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Classic {
 /// Preserve the nonblocking read semantics from the fixed prototype. Notifications
 /// share the blocking poll; no interval timer runs while every bar is hidden.
 fn poll(conn: &Connection, deadline: Option<Instant>, notifications: &[RawFd]) -> Result<()> {
-    const MAX_NOTIFY_FDS: usize = 5;
+    const MAX_NOTIFY_FDS: usize = 6;
     if notifications.len() > MAX_NOTIFY_FDS {
         return Err("too many Classic notification descriptors".into());
     }
@@ -4423,11 +4922,13 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
         }
         st.update(Instant::now());
         st.update_preview(&qh);
+        st.center_drain(Instant::now());
         st.draw(&qh)?;
         st.ime.sync(st.menu.as_mut());
         // Do not start filesystem icon work ahead of the submitted first frame.
         match conn.flush() {
             Ok(()) => {
+                let center_followup = st.center_after_submit(Instant::now());
                 let needs = st.painter.take_requests();
                 let after_frame = st.outputs.values().any(|o| o.visibility.shown && !o.dirty)
                     || st
@@ -4446,6 +4947,11 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
                         worker.send(needs);
                     }
                 }
+                // A synchronous page status change may have no FD or timer to
+                // wake us. Paint it once, then return to event-driven waiting.
+                if center_followup {
+                    continue;
+                }
             }
             Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(e.into()),
@@ -4459,6 +4965,7 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
                 st.data.wake_fd(),
                 st.icons.as_ref().map_or(-1, |w| w.wake.as_raw_fd()),
                 st.preview.fd(),
+                st.center_wake_fd(),
             ],
         )?;
     }

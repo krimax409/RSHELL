@@ -27,6 +27,9 @@ mod capture;
 mod preview_power;
 mod classic_preview;
 mod classic_alpha;
+mod classic_audio;
+mod classic_audio_page;
+mod classic_center_pages;
 mod classic_bar_data;
 mod classic_bar_popup_scene;
 mod classic_bar_scene;
@@ -44,6 +47,14 @@ mod classic_popup_timing;
 mod classic_popup_transport;
 mod classic_power;
 mod classic_raster_pages;
+#[allow(dead_code)] // Control-center renderer is a separate, optional integration.
+mod classic_system;
+#[allow(dead_code)]
+mod classic_center_worker;
+#[allow(dead_code)]
+mod classic_center_scene;
+#[allow(dead_code)]
+mod classic_center_power;
 mod classic_task_popup;
 mod classic_text;
 mod classic_tray;
