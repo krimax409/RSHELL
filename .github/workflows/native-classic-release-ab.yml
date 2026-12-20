@@ -52,12 +52,9 @@ jobs:
               "$helpers/input-method-v2.c" $(pkg-config --cflags --libs wayland-client) -o "$helpers/ime-peer"
           ) > "$OUT/helpers-build.log" 2>&1 &
           fixtures=$!
-          (
-            nix build --no-write-lock-file --max-jobs 2 --cores 2 \
-              --out-link "$RUNNER_TEMP/native-release-base" "path:$GITHUB_WORKSPACE/.native-release-control#default"
-            nix build --no-write-lock-file --max-jobs 2 --cores 2 \
-              --out-link "$RUNNER_TEMP/native-release-candidate" .#default
-          ) > "$OUT/packages-build.log" 2>&1 &
+          scripts/build_native_release_pair.sh \
+            "path:$GITHUB_WORKSPACE/.native-release-control" . "$RUNNER_TEMP/native-release" "$OUT" \
+            > "$OUT/packages-build.log" 2>&1 &
           packages=$!
           ok=0
           wait "$fixtures" || ok=1

@@ -1,0 +1,138 @@
+name: Native release package scheduling preflight
+on:
+  push:
+    branches:
+      - 'ci-lab/native-release-build-dag-*'
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: "0"
+      BASE_SHA: a3adc77cc0cc66a6ffb15cb73ee8c6c89a0bcbfb
+      BASE_TREE: 97a52d3fafc684559fa53b065f832f6788214f49
+      CANDIDATE_TREE: 95b0bf4ed07ef54398871796d154f75c35795397
+      OUT: .native-release-dag-preflight
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: a3adc77cc0cc66a6ffb15cb73ee8c6c89a0bcbfb
+          path: .native-release-control
+          persist-credentials: false
+      - name: Pin both app trees and prepare private lab dependencies
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD:crates)" = "$CANDIDATE_TREE"
+          test "$(git -C .native-release-control rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C .native-release-control rev-parse HEAD:crates)" = "$BASE_TREE"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev \
+            libwayland-bin pkg-config dbus-daemon fonts-dejavu-core mesa-vulkan-drivers
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Exact packaged aliases and small standalone input/fixture clients
+        id: build
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT"
+          helpers="$RUNNER_TEMP/native-release-helpers"
+          mkdir -p "$helpers"
+          (
+            cargo build --jobs 2 --locked --release --examples \
+              --manifest-path scripts/fixtures/classic-rust/Cargo.toml --target-dir "$helpers"
+            xml=scripts/fixtures/input-method-unstable-v2.xml
+            wayland-scanner client-header "$xml" "$helpers/input-method-v2.h"
+            wayland-scanner private-code "$xml" "$helpers/input-method-v2.c"
+            cc -Wall -Wextra -Werror -I"$helpers" scripts/fixtures/classic-ime-peer.c \
+              "$helpers/input-method-v2.c" $(pkg-config --cflags --libs wayland-client) -o "$helpers/ime-peer"
+          ) > "$OUT/helpers-build.log" 2>&1 &
+          fixtures=$!
+          scripts/build_native_release_pair.sh \
+            "path:$GITHUB_WORKSPACE/.native-release-control" . "$RUNNER_TEMP/native-release" "$OUT" \
+            > "$OUT/packages-build.log" 2>&1 &
+          packages=$!
+          ok=0
+          wait "$fixtures" || ok=1
+          wait "$packages" || ok=1
+          if [[ "$ok" != 0 ]]; then
+            tail -80 "$OUT/helpers-build.log" "$OUT/packages-build.log"
+            exit 1
+          fi
+          base="$(readlink -f "$RUNNER_TEMP/native-release-base")/bin/start-menu"
+          candidate="$(readlink -f "$RUNNER_TEMP/native-release-candidate")/bin/start-menu"
+          test -x "$base"
+          test -x "$candidate"
+          test "$(readlink -f "$base")" != "$(readlink -f "$candidate")"
+          for role in base candidate; do
+            cli="${!role}"
+            if timeout 4 "$cli" daemon --classic-lab > "$OUT/$role-rejected-unguarded.log" 2>&1; then
+              echo "unguarded CLI accepted" >&2; exit 1
+            else
+              test "$?" -ne 124
+            fi
+            nix path-info -rS "${cli%/bin/start-menu}" > "$OUT/$role-nix-closure.txt"
+            executable="$(readlink -f "$cli")"
+            sha256sum "$executable" > "$OUT/$role-elf.sha256"
+            readelf -W -l -h -d -V "$executable" > "$OUT/$role-elf.txt"
+            stat -c '%s %n' "$executable" > "$OUT/$role-elf-bytes.txt"
+            if grep -E 'NEEDED.*(gpui|wgpu|lib(GL|EGL|GLES|vulkan|LLVM|gallium|gbm))' "$OUT/$role-elf.txt" ||
+               grep -Ei '(^|[- /])(gpui|wgpu|mesa|libglvnd|vulkan-loader|llvm)([- ./]|$)' "$OUT/$role-nix-closure.txt"; then
+              echo "unexpected GPUI/GPU runtime dependency: $role" >&2
+              exit 1
+            fi
+            grep -F 'Requesting program interpreter' "$OUT/$role-elf.txt" > "$OUT/$role-interpreter.txt"
+            grep -F '(NEEDED)' "$OUT/$role-elf.txt" | sed 's/^[[:space:]]*//' | sort > "$OUT/$role-needed.txt"
+            ldd "$executable" > "$OUT/$role-shared-libs.txt"
+          done
+          cmp "$OUT/base-interpreter.txt" "$OUT/candidate-interpreter.txt"
+          comm -13 "$OUT/base-needed.txt" "$OUT/candidate-needed.txt" > "$OUT/new-needed.txt"
+          test ! -s "$OUT/new-needed.txt"
+          if cmp -s "$(readlink -f "$base")" "$(readlink -f "$candidate")"; then
+            echo "baseline and candidate ELF bytes are identical" >&2; exit 1
+          fi
+          printf 'base=%s\nbase_crates=%s\ncandidate=%s\ncandidate_crates=%s\n' \
+              "$BASE_SHA" "$BASE_TREE" "$GITHUB_SHA" "$CANDIDATE_TREE" > "$OUT/source.txt"
+          sha256sum "$helpers"/ime-peer "$helpers/release/examples/"{vpointer,vkeyboard,gridlines_tray,live-preview-target} > "$OUT/fixture-elf.sha256"
+          lscpu > "$OUT/lscpu.txt"
+          uname -a > "$OUT/uname.txt"
+          printf 'HELPERS=%s\nBASE_ALIAS=%s\nCANDIDATE_ALIAS=%s\n' "$helpers" "$base" "$candidate" >> "$GITHUB_ENV"
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          printf 'CENTER_SWAY=github:NixOS/nixpkgs/%s\n' "$rev" >> "$GITHUB_ENV"
+          python3 - "$OUT" "$base" "$candidate" <<'PY'
+          import json, sys
+          from pathlib import Path
+          out, base, candidate = sys.argv[1:]
+          def arm(path):
+              return dict(launch=[path,"daemon","--classic-lab"],
+                          toggle=[path,"toggle","--classic-lab"],
+                          quit=[path,"quit","--classic-lab"],
+                          expected_edge_dwell_ms=0, env={"RSHELL_CLASSIC_LAB_TRACE":"1"})
+          Path(out,"arms.json").write_text(json.dumps({"native_control":arm(base),"native_candidate":arm(candidate)}))
+          Path(out,"features.json").write_text(json.dumps({"native":arm(candidate)}))
+          PY
+      - name: Verify the exact bytes produced by the production build step
+        run: |
+          set -euo pipefail
+          test "$(cut -d' ' -f1 "$OUT/base-elf.sha256")" = 856bf63db83bbc72edc562f8a2382c4c3076f9ec4e2c332d564807e5ab66a0e7
+          test "$(cut -d' ' -f1 "$OUT/candidate-elf.sha256")" = b87afc0515c2352989ca8adaf930ab22f59d418a2e9adde05d689bbe85776be8
+          for role in base candidate; do
+            grep -q 'GNU_RELRO' "$OUT/$role-elf.txt"
+            grep -Eq 'BIND_NOW|Flags: NOW' "$OUT/$role-elf.txt"
+          done
+          "$BASE_ALIAS" --help > "$OUT/base-help.txt"
+          "$CANDIDATE_ALIAS" --help > "$OUT/candidate-help.txt"
+          printf '%s\n' 'Identical release packages from the changed build step. This is not a replacement for the full interactive A/B.' > "$OUT/result.txt"
+      - name: Publish all raw and strict output
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-classic-release-dag-preflight
+          path: .native-release-dag-preflight/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30
