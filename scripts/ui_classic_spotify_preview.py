@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import re
+import subprocess
 import time
 
 import bench_github as bench
@@ -52,9 +53,6 @@ def run(args, scale, name, spotify, enabled, binary, with_peer=True):
         hypr=lab.directory/"hypr.log"
         def move(x,y):
             pointer_command(pointer,("abs",str(round(x)),str(round(y))))
-        def click(x,y):
-            move(x,y)
-            pointer_command(pointer,("click","left"))
         def actions():
             return re.findall(r"^spotify-peer action=(\w+)$",peer.read_text(),re.M) if with_peer else []
         def reads():
@@ -135,19 +133,51 @@ def run(args, scale, name, spotify, enabled, binary, with_peer=True):
                              if controls==control_mask
                              and re.search(rf"^classic-motion-present seq={seq} ",s,re.M)),None)
             return lab.wait("real presented live media controls",match)
+        pointer_receipts=[]
+        focus_issues=[]
+        def record_focus(label):
+            node=target_node(lab)
+            focus=bool(node and node.get("focused"))
+            pointer_receipts.append({"label":label,"source_focused":focus,
+                                     "focus_dispatches":focuses(),"actions":actions()})
+            bench.write_json(out/"pointer-focus-receipts.json",pointer_receipts)
+            if not focus:
+                focus_issues.append(label)
+            return focus
+        def exact_pointer(mark,phases,local_x,local_y):
+            rx=re.compile(r"^classic-preview-media-pointer phase=(\w+) popup=(\d+) x=(-?[\d.]+) y=(-?[\d.]+)$",re.M)
+            return next((m.groups() for m in rx.finditer(log.read_text()[mark:])
+                         if m[1] in phases and abs(float(m[3])-local_x)<=2
+                         and abs(float(m[4])-local_y)<=2),None)
+        def click(x,y,label):
+            lx,ly=x-px,y-py
+            record_focus(label+"-before-motion")
+            mark=len(log.read_text())
+            move(x,y)
+            motion=lab.wait("actual preview pointer enter/move",lambda:exact_pointer(mark,("enter","move"),lx,ly))
+            record_focus(label+"-after-motion")
+            before_click=len(log.read_text())
+            pointer_command(pointer,("click","left"))
+            delivered=lab.wait("actual preview pointer release",lambda:exact_pointer(before_click,("click",),lx,ly))
+            if delivered[1]!=motion[1]:
+                raise RuntimeError(f"popup changed before release: {label}: {delivered}")
+            record_focus(label+"-after-click")
         if not with_peer:
             absent=ready_receipt("000",state="unavailable")
             snap("no-mpris")
             before=focuses()
-            click(px+300,py+262)
+            click(px+300,py+262,"unavailable")
             time.sleep(.25)
+            record_focus("unavailable-settled")
             if focuses()!=before:
                 raise RuntimeError("unavailable MPRIS control focused the underlying task")
             move(10,10)
             lab.wait("unavailable preview canceled",lambda:"classic-preview-stop" in log.read_text())
             idle_after=idle_window()
             bench.write_json(out/"result.json",{"geometry":[w,h],"unavailable_present":absent,
-                "idle_before":idle_before,"idle_after":idle_after})
+                "idle_before":idle_before,"idle_after":idle_after,"focus_issues":focus_issues})
+            if focus_issues:
+                raise RuntimeError(f"source focus not preserved: {focus_issues}")
             return
         initial=ready_receipt("011")
         if not worker_alive():
@@ -155,24 +185,25 @@ def run(args, scale, name, spotify, enabled, binary, with_peer=True):
         visible=sample()
         snap("controls-ready")
         before=focuses()
-        click(px+266,py+262)  # Previous disabled until the real Next receipt
-        click(px+283,py+262)  # gap, no playback and no underlying task activation
+        click(px+266,py+262,"disabled")  # Previous disabled until the real Next receipt
+        click(px+283,py+262,"gap")  # gap, no playback and no underlying task activation
         time.sleep(.30)
-        if actions() or focuses()!=before or not target_node(lab).get("focused"):
-            raise RuntimeError("disabled/gap hit dispatched a command or focused the source")
+        record_focus("after-disabled-tests")
+        if actions() or focuses()!=before:
+            raise RuntimeError("disabled/gap hit dispatched MPRIS or focused the source via RSHELL")
         footer=spotbox(px+8,py+233,235,54)
         old=decode_png(lab.run("grim","-g",footer,"-",capture_output=True).stdout)
         mark=len(log.read_text())
-        click(px+334,py+262)
+        click(px+334,py+262,"next")
         lab.wait("one true MPRIS Next",lambda:actions()==["Next"])
         updated=ready_receipt("111",mark)
         def metadata_changed(rows):
             return sum(a[:3]!=b[:3] for r,q in zip(rows,old) for a,b in zip(r,q)) > 12
         observed(lab,footer,metadata_changed)
         snap("metadata-tick")
-        click(px+266,py+262)
+        click(px+266,py+262,"previous")
         lab.wait("enabled real MPRIS Previous",lambda:actions()==["Next","Previous"])
-        click(px+300,py+262)
+        click(px+300,py+262,"play-pause")
         lab.wait("one real MPRIS PlayPause",lambda:actions()==["Next","Previous","PlayPause"])
         move(10,10)
         lab.wait("preview canceled",lambda:"classic-preview-stop" in log.read_text())
@@ -189,7 +220,10 @@ def run(args, scale, name, spotify, enabled, binary, with_peer=True):
         bench.write_json(out/"result.json",{"geometry":[w,h],"initial_present":initial,
             "metadata_present":updated,"actions":actions(),"cancelled":True,
             "idle_before":idle_before,"visible_preview":visible,"idle_after":idle_after,
-            "idle_scope":"no observed property reads/actions; dedicated MPRIS worker exited"})
+            "idle_scope":"no observed property reads/actions; dedicated MPRIS worker exited",
+            "focus_issues":focus_issues})
+        if focus_issues:
+            raise RuntimeError(f"source focus not preserved: {focus_issues}")
 
 
 def main():
@@ -198,16 +232,26 @@ def main():
         parser.add_argument("--"+name,type=Path,required=True)
     args=parser.parse_args()
     bench.hosted_only()
+    args.out.mkdir(parents=True,exist_ok=True)
+    failures=[]
+    def check(scale,name,spotify,enabled,binary,**extra):
+        try:
+            run(args,scale,name,spotify,enabled,binary,**extra)
+        except (RuntimeError,TimeoutError,OSError,AssertionError,subprocess.CalledProcessError) as err:
+            failures.append({"scale":scale,"case":name,"error":str(err)})
     for scale in (1.,1.25):
         # Independent actual installed aliases, exact same otherwise ordinary
         # preview workload, each runner order once. Small sample, no p95.
         for n,roles in enumerate(((("base",args.baseline),("candidate",args.cli)),
                                    (("candidate",args.cli),("base",args.baseline))), 1):
             for role,binary in roles:
-                run(args,scale,f"ordinary-ab/{n}/{role}",True,False,binary)
+                check(scale,f"ordinary-ab/{n}/{role}",True,False,binary)
         for name,spotify in (("ordinary-opt-in",False),("spotify-opt-in",True)):
-            run(args,scale,name,spotify,True,args.cli)
-        run(args,scale,"spotify-absent",True,True,args.cli,with_peer=False)
+            check(scale,name,spotify,True,args.cli)
+        check(scale,"spotify-absent",True,True,args.cli,with_peer=False)
+    bench.write_json(args.out/"verdict.json",{"passed":not failures,"failures":failures})
+    if failures:
+        raise RuntimeError(f"Spotify Wayland gates failed: {failures}")
 
 
 if __name__=="__main__":

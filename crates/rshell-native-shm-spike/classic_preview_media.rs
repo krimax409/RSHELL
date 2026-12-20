@@ -141,11 +141,15 @@ impl Strip {
         match MediaPage::open_spotify_async(id, bus.clone().connect()) {
             Ok(page) => {
                 let snapshot = page.snapshot();
+                let changed = snapshot.status != Status::Loading;
                 self.replace_key(&snapshot);
                 self.active = Some((page, snapshot));
-                // If state completed before the first drain, paint it now.
-                self.invalidate();
-                true
+                // Connecting is already on the submitted frame. Only paint
+                // immediately if the asynchronous state actually changed.
+                if changed {
+                    self.invalidate();
+                }
+                changed
             }
             Err(_) => {
                 self.invalidate();

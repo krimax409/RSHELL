@@ -2084,6 +2084,15 @@ impl Classic {
         true
     }
 
+    fn trace_media_pointer(&self, id: SurfaceId, x: f64, y: f64, phase: &'static str) {
+        if self.lab && let SurfaceId::Popup(id) = id
+            && let Some(p) = self.popup.as_ref().filter(|p| p.id == id)
+            && matches!(&p.view, PopupView::Preview(card) if card.media.is_some())
+        {
+            println!("classic-preview-media-pointer phase={phase} popup={} x={x:.3} y={y:.3}", id.0);
+        }
+    }
+
     fn media_hit(&self, id: SurfaceId, x: f64, y: f64) -> Option<(PopupId, preview_media::Hit)> {
         let SurfaceId::Popup(id) = id else { return None };
         let popup = self.popup.as_ref().filter(|p| p.id == id)?;
@@ -3798,6 +3807,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
             } => {
                 if let Some(id) = st.pointer_id(&surface) {
                     st.pointer_at = Some((id, x, y));
+                    st.trace_media_pointer(id, x, y, "enter");
                     if let SurfaceId::Bar(i) = id {
                         st.last_bar = Some(i);
                         if let Some(o) = st.outputs.get_mut(&i) {
@@ -3827,6 +3837,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
             } => {
                 if let Some((id, old_x, old_y)) = st.pointer_at {
                     st.pointer_at = Some((id, x, y));
+                    st.trace_media_pointer(id, x, y, "move");
                     match id {
                         SurfaceId::Bar(i) => {
                             if st
@@ -3915,6 +3926,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
                     }
                 }
                 if let Some((id, x, y)) = valid {
+                    st.trace_media_pointer(id, x, y, "click");
                     match armed {
                         Some(player) => st.media_release((id, x, y), player),
                         None => st.click(id, x, y, qh),
