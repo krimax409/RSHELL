@@ -36,14 +36,14 @@ if [[ "$stage" == compare ]]; then
 fi
 rc=0
 PYTHONPATH="$repo/scripts" nix shell --max-jobs 0 \
- "$pkgs#hyprland" "$pkgs#sway" "$pkgs#swaybg" "$pkgs#grim" --command \
+ "$pkgs#hyprland" "$pkgs#sway" "$pkgs#swaybg" "$pkgs#grim" "$pkgs#wayland-utils" --command \
  python3 -B "$qa/probe.py" --pointer "$helper/vpointer" --keyboard "$helper/vkeyboard" \
  --control "$helper/blur-control" --out "$work/private/$stage" --scales 1 1.25 "${args[@]}" \
  > "$work/private/$stage.log" 2>&1 || rc=$?
 for scale in 1.0 1.25; do
  src="$work/private/$stage/$scale"
  mkdir "$work/public/$stage/$scale"
- for name in result.json preflight.json base.png off.png on.png launcher-stock-off.png launcher-stock-on.png launcher-candidate-off.png launcher-candidate-on.png launcher-gpui-off.png launcher-gpui-on.png; do
+ for name in result.json preflight.json startup.json base.png off.png on.png launcher-stock-off.png launcher-stock-on.png launcher-candidate-off.png launcher-candidate-on.png launcher-gpui-off.png launcher-gpui-on.png; do
    if [[ -f "$src/$name" ]]; then cp "$src/$name" "$work/public/$stage/$scale/$name"; fi
  done
 done

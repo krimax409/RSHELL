@@ -1,0 +1,26 @@
+name: Hyprland startup preflight (no app builds)
+on:
+  push:
+    branches:
+      - ci-lab/native-launcher-hypr-backend-v1
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev dbus-daemon
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - run: bash .github/qa/hypr-acrylic/hosted-probe.sh preflight
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always() && !cancelled()
+        with:
+          name: hyprland-acrylic-backend-diagnostic
+          path: ${{ runner.temp }}/rshell-hypr-blur-lab/public/preflight/
+          if-no-files-found: warn

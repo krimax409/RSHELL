@@ -14,6 +14,7 @@ import zlib
 from bench_github import hosted_only
 from gridlines import decode_png
 from ui_lab import open_lab,is_socket
+from startup_diag import parent_capabilities,startup_receipt
 from launcher_ab import run as launcher_run
 
 PIN="11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947"
@@ -81,9 +82,17 @@ def run(args,scale,output,mark):
             env.pop(key,None)
         env.update(WAYLAND_DISPLAY=str(runtime/upstream),GALLIUM_DRIVER="llvmpipe",
                    LIBGL_ALWAYS_SOFTWARE="1",AQ_NO_MODIFIERS="1")
+        mark("verify-lua")
+        outer=parent_capabilities(dict(env,WAYLAND_DISPLAY=upstream))
+        verify=subprocess.run([hypr,"--verify-config","--config",config],env=env,
+                              capture_output=True,timeout=8)
+        outer["lua_config_valid"]=verify.returncode==0
+        (output/"startup.json").write_text(json.dumps(outer,indent=2)+"\n")
+        if not outer["lua_config_valid"]:
+            raise RuntimeError("pinned Hyprland did not validate the synthetic Lua config")
         mark("nested-hyprland-socket")
-        host.spawn("hyprland",hypr,"--config",config)
-        expected=host.services["hyprland"].pid
+        proc=host.spawn("hyprland",hypr,"--config",config)
+        expected=proc.pid
         def peer(path):
             if not is_socket(path):
                 return None
@@ -110,7 +119,11 @@ def run(args,scale,output,mark):
             hits=[(p.name,pid) for p in runtime.glob("wayland-*") if p.name!=upstream
                   and re.fullmatch(r"wayland-\d+",p.name) and (pid:=peer(p))]
             return hits[0] if len(hits)==1 else None
-        env["WAYLAND_DISPLAY"], compositor_pid=host.wait("private Hyprland Wayland socket",nested_socket,timeout=12)
+        try:
+            env["WAYLAND_DISPLAY"], compositor_pid=host.wait("private Hyprland Wayland socket",nested_socket,timeout=12)
+        finally:
+            result=startup_receipt(host,runtime,upstream,fake_signature,proc,outer)
+            (output/"startup.json").write_text(json.dumps(result,indent=2)+"\n")
         def instance():
             matches=[p.name for p in (runtime/"hypr").glob("*")
                      if p.name!=fake_signature and peer(p/".socket.sock")==compositor_pid]
