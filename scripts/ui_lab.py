@@ -206,9 +206,19 @@ class Lab:
 def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=None,
              pointer, keyboard, tray=None, tray_count=4, artifacts=None,
              defer_daemon=False, extra_apps=None, events=None, output_scale=1,
-             second_output=False, prepare_fixture=None):
+             second_output=False, prepare_fixture=None, private_sway_prefix=()):
     if os.getuid() == 0:
         raise RuntimeError("run as a regular user; sway will not run as root")
+    if private_sway_prefix:
+        if (os.environ.get("GITHUB_ACTIONS") != "true" or
+                os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or
+                len(private_sway_prefix) != 3 or private_sway_prefix[0] != "env" or
+                not private_sway_prefix[1].startswith("LD_PRELOAD=") or
+                private_sway_prefix[2] != "RSHELL_QA_ROUTE_TRACE=1"):
+            raise RuntimeError("scoped route observer is restricted to the private hosted lab")
+        observer = Path(private_sway_prefix[1].split("=", 1)[1])
+        if not observer.is_absolute() or not observer.is_file():
+            raise RuntimeError("scoped route observer must be the built fixture")
     for tool in (binary, "sway", "grim", "dbus-daemon", pointer, keyboard, tray):
         if tool is not None and not shutil.which(str(tool)):
             raise RuntimeError(f"not executable or not in PATH: {tool}")
@@ -252,7 +262,7 @@ def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=N
                 lab = Lab(directory, env, stack, binary, size)
                 lab.spawn("dbus", "dbus-daemon", "--nofork", f"--config-file={bus}")
                 lab.wait("private D-Bus", lambda: is_socket(runtime / "bus"))
-                lab.spawn("sway", "sway", "--config", sway)
+                lab.spawn("sway", *private_sway_prefix, "sway", "--config", sway)
                 display = lab.wait("private Wayland", lambda: next(
                     (path.name for path in runtime.glob("wayland-*") if DISPLAY.fullmatch(path.name)
                      and is_socket(path)), None))
