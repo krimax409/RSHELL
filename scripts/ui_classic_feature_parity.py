@@ -144,7 +144,8 @@ def notifications(lab, pointer, move):
             "successful_open_clears": True, "dnd_toggle_and_suppression": True, "backend_error": True}
 
 
-def preview(lab, group, daemon, source, move, *, scale, one_shot=False, profile_threads=False):
+def preview(lab, group, daemon, source, move, *, scale, one_shot=False, profile_threads=False,
+            expect_chrome=False):
     log = lab.directory / "daemon.log"
     pattern = re.compile(rf"classic-preview-target x={COORD} y={COORD} w={COORD} h={COORD}")
     coords = lab.wait("real preview target on visible bar", lambda: pattern.search(log.read_text()))
@@ -181,6 +182,29 @@ def preview(lab, group, daemon, source, move, *, scale, one_shot=False, profile_
     move(*pos)
     first = observed(lab, region, lambda rows: colors(rows, A))
     commit_png(lab, "preview-color-a", first)
+    placement = re.compile(r"classic-preview-placement x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)")
+    configured = placement.findall(log.read_text())
+    if not configured:
+        raise RuntimeError("live pixels arrived without an xdg_popup placement")
+    px, py, pw, ph = map(int, configured[-1])
+    top = H - 40 + py
+    frame = rectangle((px, top, pw, ph))
+    chrome_path = lab.directory / "preview-chrome-a.png"
+    lab.capture(chrome_path, frame)
+    if expect_chrome:
+        if (pw, ph) != (360, 262):
+            raise RuntimeError(f"expected a 360×262 preview, got {pw}×{ph}")
+        rows = decode_png(chrome_path.read_bytes())
+        device_h, device_w = len(rows), len(rows[0])
+        at = lambda x, y: tuple(rows[int(y*device_h/ph)][int(x*device_w/pw)][:3])
+        if at(180, 12) != (236, 235, 230) or at(180, 128) != A:
+            raise RuntimeError("the preview did not paint its paper header and actual capture")
+        # Sample near the top only: its square frame is darker than paper
+        # and lighter than the sheet on the same captured Sway backdrop.
+        edge = at(.25, 12)
+        footer = at(180, 254)
+        if not footer[0] < edge[0] < 236 or max(edge) - min(edge) > 3:
+            raise RuntimeError(f"expected a neutral one-pixel frame, got {edge=}, {footer=}")
     ident, control = source["window"]
     static_live = None
     if "damage-on-change" not in (lab.directory / "preview-target.log").read_text():
@@ -210,8 +234,7 @@ def preview(lab, group, daemon, source, move, *, scale, one_shot=False, profile_
                 "first_color_ms": (first[0]["capture_end_ns"]-started)/1e6}
     second = observed(lab, region, lambda rows: colors(rows, B))
     commit_png(lab, "preview-color-b", second)
-    placement = re.compile(r"classic-preview-placement x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)")
-    px, py, pw, ph = map(int, placement.findall(log.read_text())[-1])
+    lab.capture(lab.directory / "preview-chrome-b.png", frame)
     # The compositor's configured popup gives a precise crop well inside the
     # image, not the title, letterbox, original source, or surrounding desktop.
     spot = rectangle((px + pw//2 - 16, H-40 + py + 26 + (ph-26)//2 - 16, 32, 32))
@@ -295,7 +318,18 @@ def preview(lab, group, daemon, source, move, *, scale, one_shot=False, profile_
         if not placements:
             raise RuntimeError("preview did not get xdg_popup placement")
         px, py, w, h = map(int, placements[-1])
-        pt = (px+w-15, H-40+py+12) if kind == "window.close" else (px+w//2, H-40+py+h//2)
+        top = H - 40 + py
+        if kind == "window.close":
+            # 262 px cards use the GPUI-style 32 px footer inside a 1 px
+            # outline. Keep the legacy 230 px arm testable in preview A/B.
+            if (w, h) == (360, 262):
+                pt = (px + w - 25, top + h - 17)
+            elif (w, h) == (360, 230):
+                pt = (px + w - 15, top + 12)
+            else:
+                raise RuntimeError(f"unexpected preview geometry {w}x{h}")
+        else:
+            pt = (px + w//2, top + h//2)
         move(*pt)
         # The card must remain visible as the pointer crosses from its bar icon.
         observe_card(f"pointer-on-{kind}")
@@ -371,7 +405,8 @@ def run(args, cfg, case, scale):
                 result = tray_menu_action(lab, pointer, move, 0, 0, scale, region, keyboard=True)
             else:
                 result = preview(lab, group, daemon, source, move, scale=scale, one_shot=case == "preview-static",
-                             profile_threads=getattr(args, "profile_threads", False))
+                             profile_threads=getattr(args, "profile_threads", False),
+                             expect_chrome=getattr(args, "expect_preview_chrome", False))
     # `open_lab` creates the artifact directory and copies observations
     # at exit. Only publish success after its orderly daemon shutdown.
     bench.write_json(output / "result.json", {"case": case, "scale": scale, **result})
@@ -382,6 +417,8 @@ def main():
     for name in ("config", "out", "pointer", "keyboard", "tray", "ime-peer", "preview-target"):
         p.add_argument("--"+name, type=Path, required=True)
     p.add_argument("--cases", nargs="+", choices=("ime", "notifications", "tray", "preview", "preview-static"), required=True)
+    p.add_argument("--expect-preview-chrome", action="store_true",
+                   help="require the GPUI-style Native frame and capture its pixels")
     args = p.parse_args()
     bench.hosted_only()
     cfg = json.loads(args.config.read_text())["native"]
