@@ -1,0 +1,5225 @@
+{
+  "source": {
+    "base": "a3adc77cc0cc66a6ffb15cb73ee8c6c89a0bcbfb",
+    "base_crates": "97a52d3fafc684559fa53b065f832f6788214f49",
+    "candidate": "1a3df92f4e0f2164b8225fed3470d2585611c940",
+    "candidate_crates": "95b0bf4ed07ef54398871796d154f75c35795397"
+  },
+  "provenance": {
+    "run": 50563489416,
+    "artifact": 17341104571,
+    "artifact_sha256": "4cf10e8ef697d93f638247ef894456b4e8daf0f67832d20fa158ecc28403464d"
+  },
+  "machine": {
+    "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+    "logical_cpus": 4,
+    "compositor": "Sway 1.9/Pixman (software)",
+    "app_rendering": "Native CPU/wl_shm"
+  },
+  "fixture": {
+    "desktop_entries": 243,
+    "sni_icons": 8,
+    "edge_dwell_ms": 0,
+    "window_duration_s": 10
+  },
+  "scenarios": {
+    "scale-1.0": {
+      "native_candidate": {
+        "n": 4,
+        "true_present": {
+          "n": 20,
+          "p50": 18.3213815,
+          "p95": 18.383821
+        },
+        "routes": {
+          "START": {
+            "n": 20,
+            "p50_p95_first_key": {
+              "n": 20,
+              "p50": 16.3453435,
+              "p95": 18.344541
+            }
+          },
+          "F10": {
+            "n": 20,
+            "p50_p95_first_key": {
+              "n": 20,
+              "p50": 24.745793,
+              "p95": 25.406093
+            }
+          },
+          "toggle": {
+            "n": 20,
+            "p50_p95_first_key": {
+              "n": 20,
+              "p50": 22.048344,
+              "p95": 22.8567
+            }
+          }
+        },
+        "blocks": [
+          {
+            "block": 1,
+            "maps": {
+              "cold-hidden": {
+                "rollup_kib": {
+                  "pss": 6153,
+                  "rss": 7920
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4188,
+                    "pss_kib": 4188
+                  },
+                  "brk_heap": {
+                    "rss_kib": 264,
+                    "pss_kib": 264
+                  },
+                  "anonymous": {
+                    "rss_kib": 616,
+                    "pss_kib": 616
+                  },
+                  "other_libraries": {
+                    "rss_kib": 2800,
+                    "pss_kib": 1035
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 44,
+                    "pss_kib": 44
+                  }
+                }
+              },
+              "warm-hidden": {
+                "rollup_kib": {
+                  "pss": 7718,
+                  "rss": 9604
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4800,
+                    "pss_kib": 4800
+                  },
+                  "brk_heap": {
+                    "rss_kib": 748,
+                    "pss_kib": 748
+                  },
+                  "anonymous": {
+                    "rss_kib": 704,
+                    "pss_kib": 704
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3264,
+                    "pss_kib": 1380
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              },
+              "visible-bar": {
+                "rollup_kib": {
+                  "pss": 7346,
+                  "rss": 9224
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4744,
+                    "pss_kib": 4744
+                  },
+                  "brk_heap": {
+                    "rss_kib": 404,
+                    "pss_kib": 404
+                  },
+                  "anonymous": {
+                    "rss_kib": 796,
+                    "pss_kib": 796
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3192,
+                    "pss_kib": 1316
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              },
+              "launcher-home": {
+                "rollup_kib": {
+                  "pss": 9406,
+                  "rss": 11284
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4800,
+                    "pss_kib": 4800
+                  },
+                  "brk_heap": {
+                    "rss_kib": 504,
+                    "pss_kib": 504
+                  },
+                  "anonymous": {
+                    "rss_kib": 2644,
+                    "pss_kib": 2644
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3248,
+                    "pss_kib": 1372
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              },
+              "launcher-search": {
+                "rollup_kib": {
+                  "pss": 9686,
+                  "rss": 11572
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4800,
+                    "pss_kib": 4800
+                  },
+                  "brk_heap": {
+                    "rss_kib": 624,
+                    "pss_kib": 624
+                  },
+                  "anonymous": {
+                    "rss_kib": 2796,
+                    "pss_kib": 2796
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3264,
+                    "pss_kib": 1380
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              }
+            },
+            "hidden_commits": 0,
+            "warm_hidden": {
+              "elapsed_ms": 10001.002646,
+              "cpu_tree_cores": 5.2994686508955055e-06,
+              "pss_kib_median_sampled": 7718.0,
+              "rss_kib_median_sampled": 9604.0
+            },
+            "visible_idle": {
+              "elapsed_ms": 10000.837628,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 7346.0,
+              "rss_kib_median_sampled": 9224.0
+            },
+            "valid_inputs": [
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 18.649312,
+                "actual_enter_to_presentation_ms": 18.338892
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.121666
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.478658
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.142881
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 24.875461
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 16.13109,
+                "actual_enter_to_presentation_ms": 18.368722
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 16.257908,
+                "actual_enter_to_presentation_ms": 18.265109
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 24.910433
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.493611
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 21.693755
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.424255
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 17.95912,
+                "actual_enter_to_presentation_ms": 18.282634
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 18.344541,
+                "actual_enter_to_presentation_ms": 18.345517
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 24.822959
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 21.98364
+              }
+            ]
+          },
+          {
+            "block": 2,
+            "maps": {
+              "cold-hidden": {
+                "rollup_kib": {
+                  "pss": 5905,
+                  "rss": 7672
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 3944,
+                    "pss_kib": 3944
+                  },
+                  "brk_heap": {
+                    "rss_kib": 264,
+                    "pss_kib": 264
+                  },
+                  "anonymous": {
+                    "rss_kib": 616,
+                    "pss_kib": 616
+                  },
+                  "other_libraries": {
+                    "rss_kib": 2800,
+                    "pss_kib": 1035
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 40,
+                    "pss_kib": 40
+                  }
+                }
+              },
+              "warm-hidden": {
+                "rollup_kib": {
+                  "pss": 7722,
+                  "rss": 9604
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4808,
+                    "pss_kib": 4808
+                  },
+                  "brk_heap": {
+                    "rss_kib": 744,
+                    "pss_kib": 744
+                  },
+                  "anonymous": {
+                    "rss_kib": 704,
+                    "pss_kib": 704
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3260,
+                    "pss_kib": 1380
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              },
+              "visible-bar": {
+                "rollup_kib": {
+                  "pss": 7350,
+                  "rss": 9224
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4744,
+                    "pss_kib": 4744
+                  },
+                  "brk_heap": {
+                    "rss_kib": 408,
+                    "pss_kib": 408
+                  },
+                  "anonymous": {
+                    "rss_kib": 796,
+                    "pss_kib": 796
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3188,
+                    "pss_kib": 1316
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              },
+              "launcher-home": {
+                "rollup_kib": {
+                  "pss": 9414,
+                  "rss": 11288
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4808,
+                    "pss_kib": 4808
+                  },
+                  "brk_heap": {
+                    "rss_kib": 504,
+                    "pss_kib": 504
+                  },
+                  "anonymous": {
+                    "rss_kib": 2644,
+                    "pss_kib": 2644
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3244,
+                    "pss_kib": 1372
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              },
+              "launcher-search": {
+                "rollup_kib": {
+                  "pss": 9690,
+                  "rss": 11572
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4808,
+                    "pss_kib": 4808
+                  },
+                  "brk_heap": {
+                    "rss_kib": 620,
+                    "pss_kib": 620
+                  },
+                  "anonymous": {
+                    "rss_kib": 2796,
+                    "pss_kib": 2796
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3260,
+                    "pss_kib": 1380
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              }
+            },
+            "hidden_commits": 0,
+            "warm_hidden": {
+              "elapsed_ms": 10001.022972,
+              "cpu_tree_cores": 5.599427194276422e-06,
+              "pss_kib_median_sampled": 7722.0,
+              "rss_kib_median_sampled": 9604.0
+            },
+            "visible_idle": {
+              "elapsed_ms": 10000.866485,
+              "cpu_tree_cores": 9.519175177749611e-05,
+              "pss_kib_median_sampled": 7348.0,
+              "rss_kib_median_sampled": 9222.0
+            },
+            "valid_inputs": [
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 16.200177,
+                "actual_enter_to_presentation_ms": 18.307332
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 24.46879
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.754218
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 21.870764
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 24.318096
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 17.291311,
+                "actual_enter_to_presentation_ms": 18.310701
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 16.181589,
+                "actual_enter_to_presentation_ms": 18.313916
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 24.364946
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.351521
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.019699
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.230314
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 16.329595,
+                "actual_enter_to_presentation_ms": 18.321803
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 16.716088,
+                "actual_enter_to_presentation_ms": 18.370495
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 24.275843
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.8567
+              }
+            ]
+          },
+          {
+            "block": 3,
+            "maps": {
+              "cold-hidden": {
+                "rollup_kib": {
+                  "pss": 6068,
+                  "rss": 7808
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4124,
+                    "pss_kib": 4124
+                  },
+                  "brk_heap": {
+                    "rss_kib": 264,
+                    "pss_kib": 264
+                  },
+                  "anonymous": {
+                    "rss_kib": 616,
+                    "pss_kib": 616
+                  },
+                  "other_libraries": {
+                    "rss_kib": 2756,
+                    "pss_kib": 1018
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 40,
+                    "pss_kib": 40
+                  }
+                }
+              },
+              "warm-hidden": {
+                "rollup_kib": {
+                  "pss": 7688,
+                  "rss": 9552
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4792,
+                    "pss_kib": 4792
+                  },
+                  "brk_heap": {
+                    "rss_kib": 736,
+                    "pss_kib": 736
+                  },
+                  "anonymous": {
+                    "rss_kib": 704,
+                    "pss_kib": 704
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3232,
+                    "pss_kib": 1370
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              },
+              "visible-bar": {
+                "rollup_kib": {
+                  "pss": 7250,
+                  "rss": 9096
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4736,
+                    "pss_kib": 4736
+                  },
+                  "brk_heap": {
+                    "rss_kib": 408,
+                    "pss_kib": 408
+                  },
+                  "anonymous": {
+                    "rss_kib": 796,
+                    "pss_kib": 796
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3068,
+                    "pss_kib": 1224
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              },
+              "launcher-home": {
+                "rollup_kib": {
+                  "pss": 9378,
+                  "rss": 11224
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4792,
+                    "pss_kib": 4792
+                  },
+                  "brk_heap": {
+                    "rss_kib": 504,
+                    "pss_kib": 504
+                  },
+                  "anonymous": {
+                    "rss_kib": 2644,
+                    "pss_kib": 2644
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3196,
+                    "pss_kib": 1352
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              },
+              "launcher-search": {
+                "rollup_kib": {
+                  "pss": 9664,
+                  "rss": 11528
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4792,
+                    "pss_kib": 4792
+                  },
+                  "brk_heap": {
+                    "rss_kib": 620,
+                    "pss_kib": 620
+                  },
+                  "anonymous": {
+                    "rss_kib": 2796,
+                    "pss_kib": 2796
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3232,
+                    "pss_kib": 1370
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              }
+            },
+            "hidden_commits": 0,
+            "warm_hidden": {
+              "elapsed_ms": 10001.010673,
+              "cpu_tree_cores": 6.599333023229541e-06,
+              "pss_kib_median_sampled": 7688.0,
+              "rss_kib_median_sampled": 9552.0
+            },
+            "visible_idle": {
+              "elapsed_ms": 10000.854198,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 7250.0,
+              "rss_kib_median_sampled": 9096.0
+            },
+            "valid_inputs": [
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 16.029242,
+                "actual_enter_to_presentation_ms": 18.316595
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.33631
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.101837
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.036339
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 24.668627
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 17.708569,
+                "actual_enter_to_presentation_ms": 18.297652
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 16.229742,
+                "actual_enter_to_presentation_ms": 18.363009
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 24.340571
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 21.806765
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.143889
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 24.901402
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 16.033867,
+                "actual_enter_to_presentation_ms": 18.383821
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 16.361092,
+                "actual_enter_to_presentation_ms": 18.313746
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 24.37403
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 21.745293
+              }
+            ]
+          },
+          {
+            "block": 4,
+            "maps": {
+              "cold-hidden": {
+                "rollup_kib": {
+                  "pss": 5881,
+                  "rss": 7616
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 3944,
+                    "pss_kib": 3944
+                  },
+                  "brk_heap": {
+                    "rss_kib": 264,
+                    "pss_kib": 264
+                  },
+                  "anonymous": {
+                    "rss_kib": 616,
+                    "pss_kib": 616
+                  },
+                  "other_libraries": {
+                    "rss_kib": 2740,
+                    "pss_kib": 1006
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 44,
+                    "pss_kib": 44
+                  }
+                }
+              },
+              "warm-hidden": {
+                "rollup_kib": {
+                  "pss": 7611,
+                  "rss": 9488
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4808,
+                    "pss_kib": 4808
+                  },
+                  "brk_heap": {
+                    "rss_kib": 740,
+                    "pss_kib": 740
+                  },
+                  "anonymous": {
+                    "rss_kib": 680,
+                    "pss_kib": 680
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3168,
+                    "pss_kib": 1292
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 84,
+                    "pss_kib": 84
+                  }
+                }
+              },
+              "visible-bar": {
+                "rollup_kib": {
+                  "pss": 7241,
+                  "rss": 9096
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4744,
+                    "pss_kib": 4744
+                  },
+                  "brk_heap": {
+                    "rss_kib": 404,
+                    "pss_kib": 404
+                  },
+                  "anonymous": {
+                    "rss_kib": 796,
+                    "pss_kib": 796
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3060,
+                    "pss_kib": 1206
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 84,
+                    "pss_kib": 84
+                  }
+                }
+              },
+              "launcher-home": {
+                "rollup_kib": {
+                  "pss": 9317,
+                  "rss": 11172
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4808,
+                    "pss_kib": 4808
+                  },
+                  "brk_heap": {
+                    "rss_kib": 504,
+                    "pss_kib": 504
+                  },
+                  "anonymous": {
+                    "rss_kib": 2644,
+                    "pss_kib": 2644
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3124,
+                    "pss_kib": 1270
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 84,
+                    "pss_kib": 84
+                  }
+                }
+              },
+              "launcher-search": {
+                "rollup_kib": {
+                  "pss": 9607,
+                  "rss": 11484
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4808,
+                    "pss_kib": 4808
+                  },
+                  "brk_heap": {
+                    "rss_kib": 620,
+                    "pss_kib": 620
+                  },
+                  "anonymous": {
+                    "rss_kib": 2796,
+                    "pss_kib": 2796
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3168,
+                    "pss_kib": 1292
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 84,
+                    "pss_kib": 84
+                  }
+                }
+              }
+            },
+            "hidden_commits": 0,
+            "warm_hidden": {
+              "elapsed_ms": 10000.966442,
+              "cpu_tree_cores": 6.299391200376952e-06,
+              "pss_kib_median_sampled": 7611.0,
+              "rss_kib_median_sampled": 9488.0
+            },
+            "visible_idle": {
+              "elapsed_ms": 10000.868658,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 7241.0,
+              "rss_kib_median_sampled": 9096.0
+            },
+            "valid_inputs": [
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 16.299824,
+                "actual_enter_to_presentation_ms": 18.323428
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 24.562122
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.860879
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.060349
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 24.260765
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 15.772898,
+                "actual_enter_to_presentation_ms": 18.217346
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 16.704684,
+                "actual_enter_to_presentation_ms": 18.444152
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.1313
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 21.893331
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 21.979674
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.406093
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 16.511427,
+                "actual_enter_to_presentation_ms": 18.32096
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 16.885962,
+                "actual_enter_to_presentation_ms": 18.323263
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 24.370998
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.005988
+              }
+            ]
+          }
+        ]
+      },
+      "native_control": {
+        "n": 4,
+        "true_present": {
+          "n": 20,
+          "p50": 18.305629,
+          "p95": 18.36801
+        },
+        "routes": {
+          "START": {
+            "n": 20,
+            "p50_p95_first_key": {
+              "n": 20,
+              "p50": 16.39039,
+              "p95": 20.395715
+            }
+          },
+          "F10": {
+            "n": 20,
+            "p50_p95_first_key": {
+              "n": 20,
+              "p50": 24.8791725,
+              "p95": 25.581359
+            }
+          },
+          "toggle": {
+            "n": 20,
+            "p50_p95_first_key": {
+              "n": 20,
+              "p50": 22.2923765,
+              "p95": 23.301333
+            }
+          }
+        },
+        "blocks": [
+          {
+            "block": 1,
+            "maps": {
+              "cold-hidden": {
+                "rollup_kib": {
+                  "pss": 6787,
+                  "rss": 8528
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4836,
+                    "pss_kib": 4836
+                  },
+                  "brk_heap": {
+                    "rss_kib": 264,
+                    "pss_kib": 264
+                  },
+                  "anonymous": {
+                    "rss_kib": 620,
+                    "pss_kib": 620
+                  },
+                  "other_libraries": {
+                    "rss_kib": 2756,
+                    "pss_kib": 1016
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 44,
+                    "pss_kib": 44
+                  }
+                }
+              },
+              "warm-hidden": {
+                "rollup_kib": {
+                  "pss": 8603,
+                  "rss": 10472
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5748,
+                    "pss_kib": 5748
+                  },
+                  "brk_heap": {
+                    "rss_kib": 728,
+                    "pss_kib": 728
+                  },
+                  "anonymous": {
+                    "rss_kib": 692,
+                    "pss_kib": 692
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3232,
+                    "pss_kib": 1364
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              },
+              "visible-bar": {
+                "rollup_kib": {
+                  "pss": 8181,
+                  "rss": 10032
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5684,
+                    "pss_kib": 5684
+                  },
+                  "brk_heap": {
+                    "rss_kib": 408,
+                    "pss_kib": 408
+                  },
+                  "anonymous": {
+                    "rss_kib": 800,
+                    "pss_kib": 800
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3068,
+                    "pss_kib": 1218
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              },
+              "launcher-home": {
+                "rollup_kib": {
+                  "pss": 10309,
+                  "rss": 12160
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5748,
+                    "pss_kib": 5748
+                  },
+                  "brk_heap": {
+                    "rss_kib": 504,
+                    "pss_kib": 504
+                  },
+                  "anonymous": {
+                    "rss_kib": 2640,
+                    "pss_kib": 2640
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3196,
+                    "pss_kib": 1346
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              },
+              "launcher-search": {
+                "rollup_kib": {
+                  "pss": 10591,
+                  "rss": 12460
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5748,
+                    "pss_kib": 5748
+                  },
+                  "brk_heap": {
+                    "rss_kib": 616,
+                    "pss_kib": 616
+                  },
+                  "anonymous": {
+                    "rss_kib": 2792,
+                    "pss_kib": 2792
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3232,
+                    "pss_kib": 1364
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              }
+            },
+            "hidden_commits": 0,
+            "warm_hidden": {
+              "elapsed_ms": 10001.02798,
+              "cpu_tree_cores": 6.899290766707764e-06,
+              "pss_kib_median_sampled": 8603.0,
+              "rss_kib_median_sampled": 10472.0
+            },
+            "visible_idle": {
+              "elapsed_ms": 10000.908426,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 8181.0,
+              "rss_kib_median_sampled": 10032.0
+            },
+            "valid_inputs": [
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 16.815603,
+                "actual_enter_to_presentation_ms": 18.326277
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.209564
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.026135
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.043312
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 24.620205
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 16.190347,
+                "actual_enter_to_presentation_ms": 18.25331
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 17.089804,
+                "actual_enter_to_presentation_ms": 18.298136
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 24.465762
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.528725
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.358748
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 24.796202
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 18.489133,
+                "actual_enter_to_presentation_ms": 18.279286
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 16.434843,
+                "actual_enter_to_presentation_ms": 18.305281
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.643316
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.126825
+              }
+            ]
+          },
+          {
+            "block": 2,
+            "maps": {
+              "cold-hidden": {
+                "rollup_kib": {
+                  "pss": 6788,
+                  "rss": 8488
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4912,
+                    "pss_kib": 4912
+                  },
+                  "brk_heap": {
+                    "rss_kib": 264,
+                    "pss_kib": 264
+                  },
+                  "anonymous": {
+                    "rss_kib": 564,
+                    "pss_kib": 564
+                  },
+                  "other_libraries": {
+                    "rss_kib": 2696,
+                    "pss_kib": 997
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 44,
+                    "pss_kib": 44
+                  }
+                }
+              },
+              "warm-hidden": {
+                "rollup_kib": {
+                  "pss": 8546,
+                  "rss": 10428
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5716,
+                    "pss_kib": 5716
+                  },
+                  "brk_heap": {
+                    "rss_kib": 736,
+                    "pss_kib": 736
+                  },
+                  "anonymous": {
+                    "rss_kib": 664,
+                    "pss_kib": 664
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3240,
+                    "pss_kib": 1359
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              },
+              "visible-bar": {
+                "rollup_kib": {
+                  "pss": 8290,
+                  "rss": 10164
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5716,
+                    "pss_kib": 5716
+                  },
+                  "brk_heap": {
+                    "rss_kib": 408,
+                    "pss_kib": 408
+                  },
+                  "anonymous": {
+                    "rss_kib": 744,
+                    "pss_kib": 744
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3224,
+                    "pss_kib": 1351
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              },
+              "launcher-home": {
+                "rollup_kib": {
+                  "pss": 10226,
+                  "rss": 12100
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5716,
+                    "pss_kib": 5716
+                  },
+                  "brk_heap": {
+                    "rss_kib": 504,
+                    "pss_kib": 504
+                  },
+                  "anonymous": {
+                    "rss_kib": 2584,
+                    "pss_kib": 2584
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3224,
+                    "pss_kib": 1351
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              },
+              "launcher-search": {
+                "rollup_kib": {
+                  "pss": 10502,
+                  "rss": 12384
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5716,
+                    "pss_kib": 5716
+                  },
+                  "brk_heap": {
+                    "rss_kib": 620,
+                    "pss_kib": 620
+                  },
+                  "anonymous": {
+                    "rss_kib": 2736,
+                    "pss_kib": 2736
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3240,
+                    "pss_kib": 1359
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              }
+            },
+            "hidden_commits": 0,
+            "warm_hidden": {
+              "elapsed_ms": 10001.00768,
+              "cpu_tree_cores": 5.799415604488367e-06,
+              "pss_kib_median_sampled": 8546.0,
+              "rss_kib_median_sampled": 10428.0
+            },
+            "visible_idle": {
+              "elapsed_ms": 10000.858697,
+              "cpu_tree_cores": 0.00011259033190197668,
+              "pss_kib_median_sampled": 8290.0,
+              "rss_kib_median_sampled": 10164.0
+            },
+            "valid_inputs": [
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 17.256489,
+                "actual_enter_to_presentation_ms": 18.350991
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 24.997533
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.146321
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.162059
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 24.474037
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 17.380332,
+                "actual_enter_to_presentation_ms": 18.333344
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 16.92708,
+                "actual_enter_to_presentation_ms": 18.284732
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.324037
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.227847
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.042938
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.408282
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 15.90431,
+                "actual_enter_to_presentation_ms": 18.379553
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 16.19845,
+                "actual_enter_to_presentation_ms": 18.315574
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 24.904176
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.14431
+              }
+            ]
+          },
+          {
+            "block": 3,
+            "maps": {
+              "cold-hidden": {
+                "rollup_kib": {
+                  "pss": 6851,
+                  "rss": 8576
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4956,
+                    "pss_kib": 4956
+                  },
+                  "brk_heap": {
+                    "rss_kib": 264,
+                    "pss_kib": 264
+                  },
+                  "anonymous": {
+                    "rss_kib": 564,
+                    "pss_kib": 564
+                  },
+                  "other_libraries": {
+                    "rss_kib": 2740,
+                    "pss_kib": 1016
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 44,
+                    "pss_kib": 44
+                  }
+                }
+              },
+              "warm-hidden": {
+                "rollup_kib": {
+                  "pss": 8491,
+                  "rss": 10372
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5708,
+                    "pss_kib": 5708
+                  },
+                  "brk_heap": {
+                    "rss_kib": 724,
+                    "pss_kib": 724
+                  },
+                  "anonymous": {
+                    "rss_kib": 664,
+                    "pss_kib": 664
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3204,
+                    "pss_kib": 1324
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              },
+              "visible-bar": {
+                "rollup_kib": {
+                  "pss": 8189,
+                  "rss": 10064
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5652,
+                    "pss_kib": 5652
+                  },
+                  "brk_heap": {
+                    "rss_kib": 404,
+                    "pss_kib": 404
+                  },
+                  "anonymous": {
+                    "rss_kib": 744,
+                    "pss_kib": 744
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3192,
+                    "pss_kib": 1318
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              },
+              "launcher-home": {
+                "rollup_kib": {
+                  "pss": 10185,
+                  "rss": 12060
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5708,
+                    "pss_kib": 5708
+                  },
+                  "brk_heap": {
+                    "rss_kib": 504,
+                    "pss_kib": 504
+                  },
+                  "anonymous": {
+                    "rss_kib": 2584,
+                    "pss_kib": 2584
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3192,
+                    "pss_kib": 1318
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              },
+              "launcher-search": {
+                "rollup_kib": {
+                  "pss": 10459,
+                  "rss": 12340
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5708,
+                    "pss_kib": 5708
+                  },
+                  "brk_heap": {
+                    "rss_kib": 620,
+                    "pss_kib": 620
+                  },
+                  "anonymous": {
+                    "rss_kib": 2736,
+                    "pss_kib": 2736
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3204,
+                    "pss_kib": 1324
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              }
+            },
+            "hidden_commits": 0,
+            "warm_hidden": {
+              "elapsed_ms": 10001.031009,
+              "cpu_tree_cores": 6.199360840317939e-06,
+              "pss_kib_median_sampled": 8491.0,
+              "rss_kib_median_sampled": 10372.0
+            },
+            "visible_idle": {
+              "elapsed_ms": 10000.899573,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 8189.0,
+              "rss_kib_median_sampled": 10064.0
+            },
+            "valid_inputs": [
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 15.003986,
+                "actual_enter_to_presentation_ms": 18.233454
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 24.656458
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.070857
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.971909
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.581359
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 17.11768,
+                "actual_enter_to_presentation_ms": 18.303218
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 21.94703,
+                "actual_enter_to_presentation_ms": 18.326948
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 24.594531
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.371232
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.47587
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 24.61035
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 12.762944,
+                "actual_enter_to_presentation_ms": 18.346809
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 14.938669,
+                "actual_enter_to_presentation_ms": 18.299949
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.396205
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.301333
+              }
+            ]
+          },
+          {
+            "block": 4,
+            "maps": {
+              "cold-hidden": {
+                "rollup_kib": {
+                  "pss": 6771,
+                  "rss": 8504
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4820,
+                    "pss_kib": 4820
+                  },
+                  "brk_heap": {
+                    "rss_kib": 264,
+                    "pss_kib": 264
+                  },
+                  "anonymous": {
+                    "rss_kib": 624,
+                    "pss_kib": 624
+                  },
+                  "other_libraries": {
+                    "rss_kib": 2748,
+                    "pss_kib": 1017
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 40,
+                    "pss_kib": 40
+                  }
+                }
+              },
+              "warm-hidden": {
+                "rollup_kib": {
+                  "pss": 8518,
+                  "rss": 10372
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5740,
+                    "pss_kib": 5740
+                  },
+                  "brk_heap": {
+                    "rss_kib": 708,
+                    "pss_kib": 708
+                  },
+                  "anonymous": {
+                    "rss_kib": 696,
+                    "pss_kib": 696
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3160,
+                    "pss_kib": 1308
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 60,
+                    "pss_kib": 60
+                  }
+                }
+              },
+              "visible-bar": {
+                "rollup_kib": {
+                  "pss": 8186,
+                  "rss": 10020
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5684,
+                    "pss_kib": 5684
+                  },
+                  "brk_heap": {
+                    "rss_kib": 408,
+                    "pss_kib": 408
+                  },
+                  "anonymous": {
+                    "rss_kib": 804,
+                    "pss_kib": 804
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3056,
+                    "pss_kib": 1224
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 60,
+                    "pss_kib": 60
+                  }
+                }
+              },
+              "launcher-home": {
+                "rollup_kib": {
+                  "pss": 10242,
+                  "rss": 12076
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5740,
+                    "pss_kib": 5740
+                  },
+                  "brk_heap": {
+                    "rss_kib": 504,
+                    "pss_kib": 504
+                  },
+                  "anonymous": {
+                    "rss_kib": 2644,
+                    "pss_kib": 2644
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3120,
+                    "pss_kib": 1288
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 60,
+                    "pss_kib": 60
+                  }
+                }
+              },
+              "launcher-search": {
+                "rollup_kib": {
+                  "pss": 10530,
+                  "rss": 12384
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5740,
+                    "pss_kib": 5740
+                  },
+                  "brk_heap": {
+                    "rss_kib": 620,
+                    "pss_kib": 620
+                  },
+                  "anonymous": {
+                    "rss_kib": 2796,
+                    "pss_kib": 2796
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3160,
+                    "pss_kib": 1308
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 60,
+                    "pss_kib": 60
+                  }
+                }
+              }
+            },
+            "hidden_commits": 0,
+            "warm_hidden": {
+              "elapsed_ms": 10001.017478,
+              "cpu_tree_cores": 6.399348880329994e-06,
+              "pss_kib_median_sampled": 8518.0,
+              "rss_kib_median_sampled": 10372.0
+            },
+            "visible_idle": {
+              "elapsed_ms": 10000.804309,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 8186.0,
+              "rss_kib_median_sampled": 10020.0
+            },
+            "valid_inputs": [
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 14.973878,
+                "actual_enter_to_presentation_ms": 18.342461
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 24.854169
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.304955
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.149454
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 24.763991
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 20.395715,
+                "actual_enter_to_presentation_ms": 18.262984
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 15.305489,
+                "actual_enter_to_presentation_ms": 18.36801
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.349478
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.279798
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 22.450841
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 24.828547
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 16.345937,
+                "actual_enter_to_presentation_ms": 18.258091
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 13.403336,
+                "actual_enter_to_presentation_ms": 18.305977
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.38207
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.038216
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "scale-1.25": {
+      "native_candidate": {
+        "n": 4,
+        "true_present": {
+          "n": 20,
+          "p50": 19.630778499999998,
+          "p95": 19.697723
+        },
+        "routes": {
+          "START": {
+            "n": 20,
+            "p50_p95_first_key": {
+              "n": 20,
+              "p50": 18.158034,
+              "p95": 20.187534
+            }
+          },
+          "F10": {
+            "n": 20,
+            "p50_p95_first_key": {
+              "n": 20,
+              "p50": 25.909568,
+              "p95": 26.671668
+            }
+          },
+          "toggle": {
+            "n": 20,
+            "p50_p95_first_key": {
+              "n": 20,
+              "p50": 23.368336,
+              "p95": 23.786918
+            }
+          }
+        },
+        "blocks": [
+          {
+            "block": 1,
+            "maps": {
+              "cold-hidden": {
+                "rollup_kib": {
+                  "pss": 5994,
+                  "rss": 7728
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4048,
+                    "pss_kib": 4048
+                  },
+                  "brk_heap": {
+                    "rss_kib": 264,
+                    "pss_kib": 264
+                  },
+                  "anonymous": {
+                    "rss_kib": 616,
+                    "pss_kib": 616
+                  },
+                  "other_libraries": {
+                    "rss_kib": 2748,
+                    "pss_kib": 1016
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 44,
+                    "pss_kib": 44
+                  }
+                }
+              },
+              "warm-hidden": {
+                "rollup_kib": {
+                  "pss": 7638,
+                  "rss": 9472
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4776,
+                    "pss_kib": 4776
+                  },
+                  "brk_heap": {
+                    "rss_kib": 764,
+                    "pss_kib": 764
+                  },
+                  "anonymous": {
+                    "rss_kib": 696,
+                    "pss_kib": 696
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3144,
+                    "pss_kib": 1312
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 84,
+                    "pss_kib": 84
+                  }
+                }
+              },
+              "visible-bar": {
+                "rollup_kib": {
+                  "pss": 7402,
+                  "rss": 9200
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4720,
+                    "pss_kib": 4720
+                  },
+                  "brk_heap": {
+                    "rss_kib": 416,
+                    "pss_kib": 416
+                  },
+                  "anonymous": {
+                    "rss_kib": 900,
+                    "pss_kib": 900
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3072,
+                    "pss_kib": 1276
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 84,
+                    "pss_kib": 84
+                  }
+                }
+              },
+              "launcher-home": {
+                "rollup_kib": {
+                  "pss": 10438,
+                  "rss": 12236
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4776,
+                    "pss_kib": 4776
+                  },
+                  "brk_heap": {
+                    "rss_kib": 520,
+                    "pss_kib": 520
+                  },
+                  "anonymous": {
+                    "rss_kib": 3776,
+                    "pss_kib": 3776
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3072,
+                    "pss_kib": 1276
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 84,
+                    "pss_kib": 84
+                  }
+                }
+              },
+              "launcher-search": {
+                "rollup_kib": {
+                  "pss": 10754,
+                  "rss": 12588
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4776,
+                    "pss_kib": 4776
+                  },
+                  "brk_heap": {
+                    "rss_kib": 644,
+                    "pss_kib": 644
+                  },
+                  "anonymous": {
+                    "rss_kib": 3932,
+                    "pss_kib": 3932
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3144,
+                    "pss_kib": 1312
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 84,
+                    "pss_kib": 84
+                  }
+                }
+              }
+            },
+            "hidden_commits": 0,
+            "warm_hidden": {
+              "elapsed_ms": 10000.99908,
+              "cpu_tree_cores": 5.799420591487546e-06,
+              "pss_kib_median_sampled": 7638.0,
+              "rss_kib_median_sampled": 9472.0
+            },
+            "visible_idle": {
+              "elapsed_ms": 10000.849234,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 7402.0,
+              "rss_kib_median_sampled": 9200.0
+            },
+            "valid_inputs": [
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 17.569745,
+                "actual_enter_to_presentation_ms": 19.653564
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 26.177021
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.177594
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.236165
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.70861
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 19.074827,
+                "actual_enter_to_presentation_ms": 19.603411
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 18.32494,
+                "actual_enter_to_presentation_ms": 19.678336
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 26.09996
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.359218
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.340349
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.929633
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 19.955242,
+                "actual_enter_to_presentation_ms": 19.618589
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 19.536801,
+                "actual_enter_to_presentation_ms": 20.339076
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.703353
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.310786
+              }
+            ]
+          },
+          {
+            "block": 2,
+            "maps": {
+              "cold-hidden": {
+                "rollup_kib": {
+                  "pss": 6094,
+                  "rss": 7836
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4152,
+                    "pss_kib": 4152
+                  },
+                  "brk_heap": {
+                    "rss_kib": 264,
+                    "pss_kib": 264
+                  },
+                  "anonymous": {
+                    "rss_kib": 616,
+                    "pss_kib": 616
+                  },
+                  "other_libraries": {
+                    "rss_kib": 2756,
+                    "pss_kib": 1016
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 40,
+                    "pss_kib": 40
+                  }
+                }
+              },
+              "warm-hidden": {
+                "rollup_kib": {
+                  "pss": 7870,
+                  "rss": 9744
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4832,
+                    "pss_kib": 4832
+                  },
+                  "brk_heap": {
+                    "rss_kib": 868,
+                    "pss_kib": 868
+                  },
+                  "anonymous": {
+                    "rss_kib": 724,
+                    "pss_kib": 724
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3232,
+                    "pss_kib": 1360
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              },
+              "visible-bar": {
+                "rollup_kib": {
+                  "pss": 7512,
+                  "rss": 9368
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4832,
+                    "pss_kib": 4832
+                  },
+                  "brk_heap": {
+                    "rss_kib": 416,
+                    "pss_kib": 416
+                  },
+                  "anonymous": {
+                    "rss_kib": 900,
+                    "pss_kib": 900
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3132,
+                    "pss_kib": 1278
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              },
+              "launcher-home": {
+                "rollup_kib": {
+                  "pss": 10556,
+                  "rss": 12412
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4832,
+                    "pss_kib": 4832
+                  },
+                  "brk_heap": {
+                    "rss_kib": 520,
+                    "pss_kib": 520
+                  },
+                  "anonymous": {
+                    "rss_kib": 3776,
+                    "pss_kib": 3776
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3196,
+                    "pss_kib": 1342
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              },
+              "launcher-search": {
+                "rollup_kib": {
+                  "pss": 10846,
+                  "rss": 12720
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4832,
+                    "pss_kib": 4832
+                  },
+                  "brk_heap": {
+                    "rss_kib": 756,
+                    "pss_kib": 756
+                  },
+                  "anonymous": {
+                    "rss_kib": 3812,
+                    "pss_kib": 3812
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3232,
+                    "pss_kib": 1360
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              }
+            },
+            "hidden_commits": 0,
+            "warm_hidden": {
+              "elapsed_ms": 10001.026139,
+              "cpu_tree_cores": 6.199363859096899e-06,
+              "pss_kib_median_sampled": 7870.0,
+              "rss_kib_median_sampled": 9744.0
+            },
+            "visible_idle": {
+              "elapsed_ms": 10000.858027,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 7512.0,
+              "rss_kib_median_sampled": 9368.0
+            },
+            "valid_inputs": [
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 20.187534,
+                "actual_enter_to_presentation_ms": 19.697723
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.896046
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.138479
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.503684
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.908639
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 19.311515,
+                "actual_enter_to_presentation_ms": 19.621245
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 19.063037,
+                "actual_enter_to_presentation_ms": 19.623748
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.632111
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.377454
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.072773
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.753352
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 19.617741,
+                "actual_enter_to_presentation_ms": 19.63738
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 19.678751,
+                "actual_enter_to_presentation_ms": 19.641987
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.489509
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.273906
+              }
+            ]
+          },
+          {
+            "block": 3,
+            "maps": {
+              "cold-hidden": {
+                "rollup_kib": {
+                  "pss": 6215,
+                  "rss": 7948
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4208,
+                    "pss_kib": 4208
+                  },
+                  "brk_heap": {
+                    "rss_kib": 264,
+                    "pss_kib": 264
+                  },
+                  "anonymous": {
+                    "rss_kib": 616,
+                    "pss_kib": 616
+                  },
+                  "other_libraries": {
+                    "rss_kib": 2808,
+                    "pss_kib": 1076
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 44,
+                    "pss_kib": 44
+                  }
+                }
+              },
+              "warm-hidden": {
+                "rollup_kib": {
+                  "pss": 7725,
+                  "rss": 9532
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4824,
+                    "pss_kib": 4824
+                  },
+                  "brk_heap": {
+                    "rss_kib": 772,
+                    "pss_kib": 772
+                  },
+                  "anonymous": {
+                    "rss_kib": 724,
+                    "pss_kib": 724
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3124,
+                    "pss_kib": 1318
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              },
+              "visible-bar": {
+                "rollup_kib": {
+                  "pss": 7457,
+                  "rss": 9240
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4824,
+                    "pss_kib": 4824
+                  },
+                  "brk_heap": {
+                    "rss_kib": 416,
+                    "pss_kib": 416
+                  },
+                  "anonymous": {
+                    "rss_kib": 900,
+                    "pss_kib": 900
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3012,
+                    "pss_kib": 1230
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              },
+              "launcher-home": {
+                "rollup_kib": {
+                  "pss": 10501,
+                  "rss": 12284
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4824,
+                    "pss_kib": 4824
+                  },
+                  "brk_heap": {
+                    "rss_kib": 520,
+                    "pss_kib": 520
+                  },
+                  "anonymous": {
+                    "rss_kib": 3776,
+                    "pss_kib": 3776
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3076,
+                    "pss_kib": 1294
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              },
+              "launcher-search": {
+                "rollup_kib": {
+                  "pss": 10801,
+                  "rss": 12608
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4824,
+                    "pss_kib": 4824
+                  },
+                  "brk_heap": {
+                    "rss_kib": 640,
+                    "pss_kib": 640
+                  },
+                  "anonymous": {
+                    "rss_kib": 3932,
+                    "pss_kib": 3932
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3124,
+                    "pss_kib": 1318
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              }
+            },
+            "hidden_commits": 0,
+            "warm_hidden": {
+              "elapsed_ms": 10000.999961,
+              "cpu_tree_cores": 5.5994400778300336e-06,
+              "pss_kib_median_sampled": 7725.0,
+              "rss_kib_median_sampled": 9532.0
+            },
+            "visible_idle": {
+              "elapsed_ms": 10000.853103,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 7457.0,
+              "rss_kib_median_sampled": 9240.0
+            },
+            "valid_inputs": [
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 15.433084,
+                "actual_enter_to_presentation_ms": 19.574423
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.953133
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.2695
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.847146
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 26.671668
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 15.48364,
+                "actual_enter_to_presentation_ms": 19.653406
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 14.710348,
+                "actual_enter_to_presentation_ms": 19.673239
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.836133
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.60667
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.502721
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 26.034513
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 16.371169,
+                "actual_enter_to_presentation_ms": 19.624177
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 16.474709,
+                "actual_enter_to_presentation_ms": 19.577948
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.738559
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.441791
+              }
+            ]
+          },
+          {
+            "block": 4,
+            "maps": {
+              "cold-hidden": {
+                "rollup_kib": {
+                  "pss": 6158,
+                  "rss": 7924
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4192,
+                    "pss_kib": 4192
+                  },
+                  "brk_heap": {
+                    "rss_kib": 264,
+                    "pss_kib": 264
+                  },
+                  "anonymous": {
+                    "rss_kib": 616,
+                    "pss_kib": 616
+                  },
+                  "other_libraries": {
+                    "rss_kib": 2800,
+                    "pss_kib": 1035
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 44,
+                    "pss_kib": 44
+                  }
+                }
+              },
+              "warm-hidden": {
+                "rollup_kib": {
+                  "pss": 7746,
+                  "rss": 9628
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4800,
+                    "pss_kib": 4800
+                  },
+                  "brk_heap": {
+                    "rss_kib": 752,
+                    "pss_kib": 752
+                  },
+                  "anonymous": {
+                    "rss_kib": 724,
+                    "pss_kib": 724
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3264,
+                    "pss_kib": 1383
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              },
+              "visible-bar": {
+                "rollup_kib": {
+                  "pss": 7466,
+                  "rss": 9340
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4744,
+                    "pss_kib": 4744
+                  },
+                  "brk_heap": {
+                    "rss_kib": 416,
+                    "pss_kib": 416
+                  },
+                  "anonymous": {
+                    "rss_kib": 900,
+                    "pss_kib": 900
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3192,
+                    "pss_kib": 1319
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              },
+              "launcher-home": {
+                "rollup_kib": {
+                  "pss": 10558,
+                  "rss": 12432
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4800,
+                    "pss_kib": 4800
+                  },
+                  "brk_heap": {
+                    "rss_kib": 520,
+                    "pss_kib": 520
+                  },
+                  "anonymous": {
+                    "rss_kib": 3776,
+                    "pss_kib": 3776
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3248,
+                    "pss_kib": 1375
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              },
+              "launcher-search": {
+                "rollup_kib": {
+                  "pss": 10842,
+                  "rss": 12724
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4800,
+                    "pss_kib": 4800
+                  },
+                  "brk_heap": {
+                    "rss_kib": 640,
+                    "pss_kib": 640
+                  },
+                  "anonymous": {
+                    "rss_kib": 3932,
+                    "pss_kib": 3932
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3264,
+                    "pss_kib": 1383
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              }
+            },
+            "hidden_commits": 0,
+            "warm_hidden": {
+              "elapsed_ms": 10001.006186,
+              "cpu_tree_cores": 4.199577444396953e-06,
+              "pss_kib_median_sampled": 7746.0,
+              "rss_kib_median_sampled": 9628.0
+            },
+            "visible_idle": {
+              "elapsed_ms": 10000.863746,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 7466.0,
+              "rss_kib_median_sampled": 9340.0
+            },
+            "valid_inputs": [
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 17.683482,
+                "actual_enter_to_presentation_ms": 19.682395
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.910497
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.622064
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.786918
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 26.049247
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 17.991128,
+                "actual_enter_to_presentation_ms": 19.621879
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 28.460886,
+                "actual_enter_to_presentation_ms": 19.609026
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 42.924416
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.633521
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.548535
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 26.072687
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 15.913688,
+                "actual_enter_to_presentation_ms": 19.623878
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 14.765307,
+                "actual_enter_to_presentation_ms": 19.637499
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.888393
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.129965
+              }
+            ]
+          }
+        ]
+      },
+      "native_control": {
+        "n": 4,
+        "true_present": {
+          "n": 20,
+          "p50": 19.643666,
+          "p95": 19.818359
+        },
+        "routes": {
+          "START": {
+            "n": 20,
+            "p50_p95_first_key": {
+              "n": 20,
+              "p50": 17.462334499999997,
+              "p95": 20.514262
+            }
+          },
+          "F10": {
+            "n": 20,
+            "p50_p95_first_key": {
+              "n": 20,
+              "p50": 26.326584500000003,
+              "p95": 27.088651
+            }
+          },
+          "toggle": {
+            "n": 20,
+            "p50_p95_first_key": {
+              "n": 20,
+              "p50": 23.979229500000002,
+              "p95": 24.215736
+            }
+          }
+        },
+        "blocks": [
+          {
+            "block": 1,
+            "maps": {
+              "cold-hidden": {
+                "rollup_kib": {
+                  "pss": 6876,
+                  "rss": 8652
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4916,
+                    "pss_kib": 4916
+                  },
+                  "brk_heap": {
+                    "rss_kib": 264,
+                    "pss_kib": 264
+                  },
+                  "anonymous": {
+                    "rss_kib": 620,
+                    "pss_kib": 620
+                  },
+                  "other_libraries": {
+                    "rss_kib": 2800,
+                    "pss_kib": 1026
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 44,
+                    "pss_kib": 44
+                  }
+                }
+              },
+              "warm-hidden": {
+                "rollup_kib": {
+                  "pss": 8622,
+                  "rss": 10488
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5780,
+                    "pss_kib": 5780
+                  },
+                  "brk_heap": {
+                    "rss_kib": 748,
+                    "pss_kib": 748
+                  },
+                  "anonymous": {
+                    "rss_kib": 708,
+                    "pss_kib": 708
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3180,
+                    "pss_kib": 1316
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              },
+              "visible-bar": {
+                "rollup_kib": {
+                  "pss": 8406,
+                  "rss": 10248
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5724,
+                    "pss_kib": 5724
+                  },
+                  "brk_heap": {
+                    "rss_kib": 416,
+                    "pss_kib": 416
+                  },
+                  "anonymous": {
+                    "rss_kib": 904,
+                    "pss_kib": 904
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3132,
+                    "pss_kib": 1292
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              },
+              "launcher-home": {
+                "rollup_kib": {
+                  "pss": 11434,
+                  "rss": 13276
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5780,
+                    "pss_kib": 5780
+                  },
+                  "brk_heap": {
+                    "rss_kib": 520,
+                    "pss_kib": 520
+                  },
+                  "anonymous": {
+                    "rss_kib": 3772,
+                    "pss_kib": 3772
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3132,
+                    "pss_kib": 1292
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              },
+              "launcher-search": {
+                "rollup_kib": {
+                  "pss": 11730,
+                  "rss": 13596
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5780,
+                    "pss_kib": 5780
+                  },
+                  "brk_heap": {
+                    "rss_kib": 636,
+                    "pss_kib": 636
+                  },
+                  "anonymous": {
+                    "rss_kib": 3928,
+                    "pss_kib": 3928
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3180,
+                    "pss_kib": 1316
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              }
+            },
+            "hidden_commits": 0,
+            "warm_hidden": {
+              "elapsed_ms": 10001.016267,
+              "cpu_tree_cores": 6.099380140124314e-06,
+              "pss_kib_median_sampled": 8622.0,
+              "rss_kib_median_sampled": 10488.0
+            },
+            "visible_idle": {
+              "elapsed_ms": 10000.880229,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 8406.0,
+              "rss_kib_median_sampled": 10248.0
+            },
+            "valid_inputs": [
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 21.009445,
+                "actual_enter_to_presentation_ms": 19.59536
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 26.001501
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 24.054304
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.903099
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 26.350849
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 20.514262,
+                "actual_enter_to_presentation_ms": 19.692488
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 17.993364,
+                "actual_enter_to_presentation_ms": 19.621718
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 26.159691
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 24.04535
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.758055
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 26.512884
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 19.50804,
+                "actual_enter_to_presentation_ms": 19.676599
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 17.898653,
+                "actual_enter_to_presentation_ms": 19.694425
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.729463
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.624623
+              }
+            ]
+          },
+          {
+            "block": 2,
+            "maps": {
+              "cold-hidden": {
+                "rollup_kib": {
+                  "pss": 6818,
+                  "rss": 8552
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4868,
+                    "pss_kib": 4868
+                  },
+                  "brk_heap": {
+                    "rss_kib": 264,
+                    "pss_kib": 264
+                  },
+                  "anonymous": {
+                    "rss_kib": 624,
+                    "pss_kib": 624
+                  },
+                  "other_libraries": {
+                    "rss_kib": 2744,
+                    "pss_kib": 1012
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 44,
+                    "pss_kib": 44
+                  }
+                }
+              },
+              "warm-hidden": {
+                "rollup_kib": {
+                  "pss": 8736,
+                  "rss": 10612
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5852,
+                    "pss_kib": 5852
+                  },
+                  "brk_heap": {
+                    "rss_kib": 756,
+                    "pss_kib": 756
+                  },
+                  "anonymous": {
+                    "rss_kib": 712,
+                    "pss_kib": 712
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3220,
+                    "pss_kib": 1346
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              },
+              "visible-bar": {
+                "rollup_kib": {
+                  "pss": 8532,
+                  "rss": 10400
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5796,
+                    "pss_kib": 5796
+                  },
+                  "brk_heap": {
+                    "rss_kib": 420,
+                    "pss_kib": 420
+                  },
+                  "anonymous": {
+                    "rss_kib": 908,
+                    "pss_kib": 908
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3204,
+                    "pss_kib": 1338
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              },
+              "launcher-home": {
+                "rollup_kib": {
+                  "pss": 11556,
+                  "rss": 13424
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5852,
+                    "pss_kib": 5852
+                  },
+                  "brk_heap": {
+                    "rss_kib": 520,
+                    "pss_kib": 520
+                  },
+                  "anonymous": {
+                    "rss_kib": 3776,
+                    "pss_kib": 3776
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3204,
+                    "pss_kib": 1338
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              },
+              "launcher-search": {
+                "rollup_kib": {
+                  "pss": 11840,
+                  "rss": 13716
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5852,
+                    "pss_kib": 5852
+                  },
+                  "brk_heap": {
+                    "rss_kib": 640,
+                    "pss_kib": 640
+                  },
+                  "anonymous": {
+                    "rss_kib": 3932,
+                    "pss_kib": 3932
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3220,
+                    "pss_kib": 1346
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              }
+            },
+            "hidden_commits": 0,
+            "warm_hidden": {
+              "elapsed_ms": 10001.01803,
+              "cpu_tree_cores": 5.099480857550258e-06,
+              "pss_kib_median_sampled": 8736.0,
+              "rss_kib_median_sampled": 10612.0
+            },
+            "visible_idle": {
+              "elapsed_ms": 10000.856965,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 8532.0,
+              "rss_kib_median_sampled": 10400.0
+            },
+            "valid_inputs": [
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 18.11232,
+                "actual_enter_to_presentation_ms": 19.715034
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 26.050166
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.956592
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 24.076984
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 26.184044
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 16.400791,
+                "actual_enter_to_presentation_ms": 19.610559
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 20.101519,
+                "actual_enter_to_presentation_ms": 19.623865
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 26.30232
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.803401
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.64111
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 26.03602
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 17.026016,
+                "actual_enter_to_presentation_ms": 19.818359
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 19.157391,
+                "actual_enter_to_presentation_ms": 19.64002
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 27.088651
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 24.081459
+              }
+            ]
+          },
+          {
+            "block": 3,
+            "maps": {
+              "cold-hidden": {
+                "rollup_kib": {
+                  "pss": 6848,
+                  "rss": 8620
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4948,
+                    "pss_kib": 4948
+                  },
+                  "brk_heap": {
+                    "rss_kib": 264,
+                    "pss_kib": 264
+                  },
+                  "anonymous": {
+                    "rss_kib": 564,
+                    "pss_kib": 564
+                  },
+                  "other_libraries": {
+                    "rss_kib": 2792,
+                    "pss_kib": 1021
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 44,
+                    "pss_kib": 44
+                  }
+                }
+              },
+              "warm-hidden": {
+                "rollup_kib": {
+                  "pss": 8560,
+                  "rss": 10428
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5764,
+                    "pss_kib": 5764
+                  },
+                  "brk_heap": {
+                    "rss_kib": 744,
+                    "pss_kib": 744
+                  },
+                  "anonymous": {
+                    "rss_kib": 684,
+                    "pss_kib": 684
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3164,
+                    "pss_kib": 1298
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              },
+              "visible-bar": {
+                "rollup_kib": {
+                  "pss": 8376,
+                  "rss": 10220
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5764,
+                    "pss_kib": 5764
+                  },
+                  "brk_heap": {
+                    "rss_kib": 420,
+                    "pss_kib": 420
+                  },
+                  "anonymous": {
+                    "rss_kib": 848,
+                    "pss_kib": 848
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3116,
+                    "pss_kib": 1274
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              },
+              "launcher-home": {
+                "rollup_kib": {
+                  "pss": 11344,
+                  "rss": 13188
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5764,
+                    "pss_kib": 5764
+                  },
+                  "brk_heap": {
+                    "rss_kib": 520,
+                    "pss_kib": 520
+                  },
+                  "anonymous": {
+                    "rss_kib": 3716,
+                    "pss_kib": 3716
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3116,
+                    "pss_kib": 1274
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              },
+              "launcher-search": {
+                "rollup_kib": {
+                  "pss": 11644,
+                  "rss": 13512
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5764,
+                    "pss_kib": 5764
+                  },
+                  "brk_heap": {
+                    "rss_kib": 640,
+                    "pss_kib": 640
+                  },
+                  "anonymous": {
+                    "rss_kib": 3872,
+                    "pss_kib": 3872
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3164,
+                    "pss_kib": 1298
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              }
+            },
+            "hidden_commits": 0,
+            "warm_hidden": {
+              "elapsed_ms": 10001.024258,
+              "cpu_tree_cores": 6.399344542015808e-06,
+              "pss_kib_median_sampled": 8560.0,
+              "rss_kib_median_sampled": 10428.0
+            },
+            "visible_idle": {
+              "elapsed_ms": 10000.863893,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 8376.0,
+              "rss_kib_median_sampled": 10220.0
+            },
+            "valid_inputs": [
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 15.92271,
+                "actual_enter_to_presentation_ms": 19.707269
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 26.18185
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 24.203944
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 24.215736
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 26.449008
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 16.624682,
+                "actual_enter_to_presentation_ms": 19.584429
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 18.717684,
+                "actual_enter_to_presentation_ms": 19.605419
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 26.133926
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.85559
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 24.043297
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 27.11155
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 19.758546,
+                "actual_enter_to_presentation_ms": 19.591004
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 15.886507,
+                "actual_enter_to_presentation_ms": 19.88578
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 26.478747
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 24.187151
+              }
+            ]
+          },
+          {
+            "block": 4,
+            "maps": {
+              "cold-hidden": {
+                "rollup_kib": {
+                  "pss": 6686,
+                  "rss": 8436
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4728,
+                    "pss_kib": 4728
+                  },
+                  "brk_heap": {
+                    "rss_kib": 264,
+                    "pss_kib": 264
+                  },
+                  "anonymous": {
+                    "rss_kib": 620,
+                    "pss_kib": 620
+                  },
+                  "other_libraries": {
+                    "rss_kib": 2772,
+                    "pss_kib": 1024
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 44,
+                    "pss_kib": 44
+                  }
+                }
+              },
+              "warm-hidden": {
+                "rollup_kib": {
+                  "pss": 8724,
+                  "rss": 10596
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5820,
+                    "pss_kib": 5820
+                  },
+                  "brk_heap": {
+                    "rss_kib": 748,
+                    "pss_kib": 748
+                  },
+                  "anonymous": {
+                    "rss_kib": 708,
+                    "pss_kib": 708
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3248,
+                    "pss_kib": 1377
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              },
+              "visible-bar": {
+                "rollup_kib": {
+                  "pss": 8510,
+                  "rss": 10368
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5820,
+                    "pss_kib": 5820
+                  },
+                  "brk_heap": {
+                    "rss_kib": 416,
+                    "pss_kib": 416
+                  },
+                  "anonymous": {
+                    "rss_kib": 904,
+                    "pss_kib": 904
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3156,
+                    "pss_kib": 1299
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              },
+              "launcher-home": {
+                "rollup_kib": {
+                  "pss": 11546,
+                  "rss": 13404
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5820,
+                    "pss_kib": 5820
+                  },
+                  "brk_heap": {
+                    "rss_kib": 520,
+                    "pss_kib": 520
+                  },
+                  "anonymous": {
+                    "rss_kib": 3772,
+                    "pss_kib": 3772
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3220,
+                    "pss_kib": 1363
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              },
+              "launcher-search": {
+                "rollup_kib": {
+                  "pss": 11828,
+                  "rss": 13700
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5820,
+                    "pss_kib": 5820
+                  },
+                  "brk_heap": {
+                    "rss_kib": 632,
+                    "pss_kib": 632
+                  },
+                  "anonymous": {
+                    "rss_kib": 3928,
+                    "pss_kib": 3928
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3248,
+                    "pss_kib": 1377
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              }
+            },
+            "hidden_commits": 0,
+            "warm_hidden": {
+              "elapsed_ms": 10001.039829,
+              "cpu_tree_cores": 6.19935537305018e-06,
+              "pss_kib_median_sampled": 8724.0,
+              "rss_kib_median_sampled": 10596.0
+            },
+            "visible_idle": {
+              "elapsed_ms": 10000.849957,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 8510.0,
+              "rss_kib_median_sampled": 10368.0
+            },
+            "valid_inputs": [
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 16.882684,
+                "actual_enter_to_presentation_ms": 19.655418
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 26.936636
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 24.260019
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 24.001867
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 26.837674
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 15.457897,
+                "actual_enter_to_presentation_ms": 19.631588
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 15.750856,
+                "actual_enter_to_presentation_ms": 19.647312
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 25.720903
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.684641
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.782261
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 26.757747
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 15.512763,
+                "actual_enter_to_presentation_ms": 19.676775
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 15.643397,
+                "actual_enter_to_presentation_ms": 19.56498
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 26.457649
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 23.561372
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "secondary-125": {
+      "native_candidate": {
+        "n": 2,
+        "true_present": {
+          "n": 4,
+          "p50": 19.616413,
+          "p95": 19.651446
+        },
+        "routes": {
+          "START": {
+            "n": 4,
+            "p50_p95_first_key": {
+              "n": 4,
+              "p50": 20.4263555,
+              "p95": 20.998197
+            }
+          },
+          "F10": {
+            "n": 4,
+            "p50_p95_first_key": {
+              "n": 4,
+              "p50": 27.007478499999998,
+              "p95": 27.030339
+            }
+          },
+          "toggle": {
+            "n": 4,
+            "p50_p95_first_key": {
+              "n": 4,
+              "p50": 24.7241285,
+              "p95": 25.773268
+            }
+          }
+        },
+        "blocks": [
+          {
+            "block": 1,
+            "maps": {
+              "cold-hidden": {
+                "rollup_kib": {
+                  "pss": 5894,
+                  "rss": 7620
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 3944,
+                    "pss_kib": 3944
+                  },
+                  "brk_heap": {
+                    "rss_kib": 268,
+                    "pss_kib": 268
+                  },
+                  "anonymous": {
+                    "rss_kib": 616,
+                    "pss_kib": 616
+                  },
+                  "other_libraries": {
+                    "rss_kib": 2740,
+                    "pss_kib": 1016
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 44,
+                    "pss_kib": 44
+                  }
+                }
+              },
+              "warm-hidden": {
+                "rollup_kib": {
+                  "pss": 7723,
+                  "rss": 9596
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4808,
+                    "pss_kib": 4808
+                  },
+                  "brk_heap": {
+                    "rss_kib": 772,
+                    "pss_kib": 772
+                  },
+                  "anonymous": {
+                    "rss_kib": 720,
+                    "pss_kib": 720
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3204,
+                    "pss_kib": 1333
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 84,
+                    "pss_kib": 84
+                  }
+                }
+              },
+              "visible-bar": {
+                "rollup_kib": {
+                  "pss": 7577,
+                  "rss": 9444
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4808,
+                    "pss_kib": 4808
+                  },
+                  "brk_heap": {
+                    "rss_kib": 456,
+                    "pss_kib": 456
+                  },
+                  "anonymous": {
+                    "rss_kib": 900,
+                    "pss_kib": 900
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3192,
+                    "pss_kib": 1327
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              },
+              "launcher-home": {
+                "rollup_kib": {
+                  "pss": 10825,
+                  "rss": 12692
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4808,
+                    "pss_kib": 4808
+                  },
+                  "brk_heap": {
+                    "rss_kib": 544,
+                    "pss_kib": 544
+                  },
+                  "anonymous": {
+                    "rss_kib": 4060,
+                    "pss_kib": 4060
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3192,
+                    "pss_kib": 1327
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              },
+              "launcher-search": {
+                "rollup_kib": {
+                  "pss": 11099,
+                  "rss": 12972
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4808,
+                    "pss_kib": 4808
+                  },
+                  "brk_heap": {
+                    "rss_kib": 656,
+                    "pss_kib": 656
+                  },
+                  "anonymous": {
+                    "rss_kib": 4216,
+                    "pss_kib": 4216
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3204,
+                    "pss_kib": 1333
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              }
+            },
+            "hidden_commits": 0,
+            "warm_hidden": {
+              "elapsed_ms": 10001.008371,
+              "cpu_tree_cores": 8.099183301843474e-06,
+              "pss_kib_median_sampled": 7723.0,
+              "rss_kib_median_sampled": 9596.0
+            },
+            "visible_idle": {
+              "elapsed_ms": 10000.849085,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 7577.0,
+              "rss_kib_median_sampled": 9444.0
+            },
+            "valid_inputs": [
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 20.998197,
+                "actual_enter_to_presentation_ms": 19.633851
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 26.994947
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 24.863908
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 24.584349
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 27.02001
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 20.445299,
+                "actual_enter_to_presentation_ms": 19.589529
+              }
+            ]
+          },
+          {
+            "block": 2,
+            "maps": {
+              "cold-hidden": {
+                "rollup_kib": {
+                  "pss": 6083,
+                  "rss": 7844
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4128,
+                    "pss_kib": 4128
+                  },
+                  "brk_heap": {
+                    "rss_kib": 268,
+                    "pss_kib": 268
+                  },
+                  "anonymous": {
+                    "rss_kib": 616,
+                    "pss_kib": 616
+                  },
+                  "other_libraries": {
+                    "rss_kib": 2784,
+                    "pss_kib": 1025
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 40,
+                    "pss_kib": 40
+                  }
+                }
+              },
+              "warm-hidden": {
+                "rollup_kib": {
+                  "pss": 7705,
+                  "rss": 9560
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4792,
+                    "pss_kib": 4792
+                  },
+                  "brk_heap": {
+                    "rss_kib": 800,
+                    "pss_kib": 800
+                  },
+                  "anonymous": {
+                    "rss_kib": 724,
+                    "pss_kib": 724
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3156,
+                    "pss_kib": 1303
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              },
+              "visible-bar": {
+                "rollup_kib": {
+                  "pss": 7517,
+                  "rss": 9348
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4792,
+                    "pss_kib": 4792
+                  },
+                  "brk_heap": {
+                    "rss_kib": 460,
+                    "pss_kib": 460
+                  },
+                  "anonymous": {
+                    "rss_kib": 900,
+                    "pss_kib": 900
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3108,
+                    "pss_kib": 1279
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              },
+              "launcher-home": {
+                "rollup_kib": {
+                  "pss": 10769,
+                  "rss": 12600
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4792,
+                    "pss_kib": 4792
+                  },
+                  "brk_heap": {
+                    "rss_kib": 552,
+                    "pss_kib": 552
+                  },
+                  "anonymous": {
+                    "rss_kib": 4060,
+                    "pss_kib": 4060
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3108,
+                    "pss_kib": 1279
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              },
+              "launcher-search": {
+                "rollup_kib": {
+                  "pss": 11069,
+                  "rss": 12924
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4792,
+                    "pss_kib": 4792
+                  },
+                  "brk_heap": {
+                    "rss_kib": 672,
+                    "pss_kib": 672
+                  },
+                  "anonymous": {
+                    "rss_kib": 4216,
+                    "pss_kib": 4216
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3156,
+                    "pss_kib": 1303
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 80,
+                    "pss_kib": 80
+                  }
+                }
+              }
+            },
+            "hidden_commits": 0,
+            "warm_hidden": {
+              "elapsed_ms": 10000.982768,
+              "cpu_tree_cores": 6.5993514368587105e-06,
+              "pss_kib_median_sampled": 7705.0,
+              "rss_kib_median_sampled": 9560.0
+            },
+            "visible_idle": {
+              "elapsed_ms": 10000.854959,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 7517.0,
+              "rss_kib_median_sampled": 9348.0
+            },
+            "valid_inputs": [
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 19.257758,
+                "actual_enter_to_presentation_ms": 19.598975
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 26.938386
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 24.23985
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 25.773268
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 27.030339
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 20.407412,
+                "actual_enter_to_presentation_ms": 19.651446
+              }
+            ]
+          }
+        ]
+      },
+      "native_control": {
+        "n": 2,
+        "true_present": {
+          "n": 4,
+          "p50": 19.640932499999998,
+          "p95": 19.673495
+        },
+        "routes": {
+          "START": {
+            "n": 4,
+            "p50_p95_first_key": {
+              "n": 4,
+              "p50": 19.5682805,
+              "p95": 21.720458
+            }
+          },
+          "F10": {
+            "n": 4,
+            "p50_p95_first_key": {
+              "n": 4,
+              "p50": 27.343212,
+              "p95": 27.692451
+            }
+          },
+          "toggle": {
+            "n": 4,
+            "p50_p95_first_key": {
+              "n": 4,
+              "p50": 24.598052,
+              "p95": 24.774167
+            }
+          }
+        },
+        "blocks": [
+          {
+            "block": 1,
+            "maps": {
+              "cold-hidden": {
+                "rollup_kib": {
+                  "pss": 6720,
+                  "rss": 8460
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4764,
+                    "pss_kib": 4764
+                  },
+                  "brk_heap": {
+                    "rss_kib": 268,
+                    "pss_kib": 268
+                  },
+                  "anonymous": {
+                    "rss_kib": 624,
+                    "pss_kib": 624
+                  },
+                  "other_libraries": {
+                    "rss_kib": 2756,
+                    "pss_kib": 1017
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 40,
+                    "pss_kib": 40
+                  }
+                }
+              },
+              "warm-hidden": {
+                "rollup_kib": {
+                  "pss": 8738,
+                  "rss": 10616
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5820,
+                    "pss_kib": 5820
+                  },
+                  "brk_heap": {
+                    "rss_kib": 780,
+                    "pss_kib": 780
+                  },
+                  "anonymous": {
+                    "rss_kib": 712,
+                    "pss_kib": 712
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3232,
+                    "pss_kib": 1355
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              },
+              "visible-bar": {
+                "rollup_kib": {
+                  "pss": 8532,
+                  "rss": 10392
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5820,
+                    "pss_kib": 5820
+                  },
+                  "brk_heap": {
+                    "rss_kib": 460,
+                    "pss_kib": 460
+                  },
+                  "anonymous": {
+                    "rss_kib": 908,
+                    "pss_kib": 908
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3132,
+                    "pss_kib": 1273
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              },
+              "launcher-home": {
+                "rollup_kib": {
+                  "pss": 11832,
+                  "rss": 13692
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5820,
+                    "pss_kib": 5820
+                  },
+                  "brk_heap": {
+                    "rss_kib": 544,
+                    "pss_kib": 544
+                  },
+                  "anonymous": {
+                    "rss_kib": 4060,
+                    "pss_kib": 4060
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3196,
+                    "pss_kib": 1337
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              },
+              "launcher-search": {
+                "rollup_kib": {
+                  "pss": 12118,
+                  "rss": 13996
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5820,
+                    "pss_kib": 5820
+                  },
+                  "brk_heap": {
+                    "rss_kib": 656,
+                    "pss_kib": 656
+                  },
+                  "anonymous": {
+                    "rss_kib": 4216,
+                    "pss_kib": 4216
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3232,
+                    "pss_kib": 1355
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              }
+            },
+            "hidden_commits": 0,
+            "warm_hidden": {
+              "elapsed_ms": 10001.020264,
+              "cpu_tree_cores": 6.899296089657438e-06,
+              "pss_kib_median_sampled": 8738.0,
+              "rss_kib_median_sampled": 10616.0
+            },
+            "visible_idle": {
+              "elapsed_ms": 10000.873001,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 8532.0,
+              "rss_kib_median_sampled": 10392.0
+            },
+            "valid_inputs": [
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 19.054223,
+                "actual_enter_to_presentation_ms": 19.569593
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 27.230888
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 24.456621
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 24.774167
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 27.440044
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 20.082338,
+                "actual_enter_to_presentation_ms": 19.628515
+              }
+            ]
+          },
+          {
+            "block": 2,
+            "maps": {
+              "cold-hidden": {
+                "rollup_kib": {
+                  "pss": 6708,
+                  "rss": 8444
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 4764,
+                    "pss_kib": 4764
+                  },
+                  "brk_heap": {
+                    "rss_kib": 268,
+                    "pss_kib": 268
+                  },
+                  "anonymous": {
+                    "rss_kib": 620,
+                    "pss_kib": 620
+                  },
+                  "other_libraries": {
+                    "rss_kib": 2740,
+                    "pss_kib": 1006
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 44,
+                    "pss_kib": 44
+                  }
+                }
+              },
+              "warm-hidden": {
+                "rollup_kib": {
+                  "pss": 8762,
+                  "rss": 10636
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5820,
+                    "pss_kib": 5820
+                  },
+                  "brk_heap": {
+                    "rss_kib": 884,
+                    "pss_kib": 884
+                  },
+                  "anonymous": {
+                    "rss_kib": 708,
+                    "pss_kib": 708
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3152,
+                    "pss_kib": 1280
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              },
+              "visible-bar": {
+                "rollup_kib": {
+                  "pss": 8448,
+                  "rss": 10300
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5820,
+                    "pss_kib": 5820
+                  },
+                  "brk_heap": {
+                    "rss_kib": 460,
+                    "pss_kib": 460
+                  },
+                  "anonymous": {
+                    "rss_kib": 904,
+                    "pss_kib": 904
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3044,
+                    "pss_kib": 1194
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              },
+              "launcher-home": {
+                "rollup_kib": {
+                  "pss": 11748,
+                  "rss": 13600
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5820,
+                    "pss_kib": 5820
+                  },
+                  "brk_heap": {
+                    "rss_kib": 544,
+                    "pss_kib": 544
+                  },
+                  "anonymous": {
+                    "rss_kib": 4056,
+                    "pss_kib": 4056
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3108,
+                    "pss_kib": 1258
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              },
+              "launcher-search": {
+                "rollup_kib": {
+                  "pss": 12038,
+                  "rss": 13912
+                },
+                "by_kind": {
+                  "executable": {
+                    "rss_kib": 5820,
+                    "pss_kib": 5820
+                  },
+                  "brk_heap": {
+                    "rss_kib": 776,
+                    "pss_kib": 776
+                  },
+                  "anonymous": {
+                    "rss_kib": 4092,
+                    "pss_kib": 4092
+                  },
+                  "other_libraries": {
+                    "rss_kib": 3152,
+                    "pss_kib": 1280
+                  },
+                  "other": {
+                    "rss_kib": 8,
+                    "pss_kib": 0
+                  },
+                  "main_stack": {
+                    "rss_kib": 64,
+                    "pss_kib": 64
+                  }
+                }
+              }
+            },
+            "hidden_commits": 0,
+            "warm_hidden": {
+              "elapsed_ms": 10001.027717,
+              "cpu_tree_cores": 6.399342328709997e-06,
+              "pss_kib_median_sampled": 8762.0,
+              "rss_kib_median_sampled": 10636.0
+            },
+            "visible_idle": {
+              "elapsed_ms": 10000.858507,
+              "cpu_tree_cores": 0.0,
+              "pss_kib_median_sampled": 8448.0,
+              "rss_kib_median_sampled": 10300.0
+            },
+            "valid_inputs": [
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 21.720458,
+                "actual_enter_to_presentation_ms": 19.673495
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 27.24638
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 24.739483
+              },
+              {
+                "route": "toggle",
+                "first_key_to_readback_ms": 24.36984
+              },
+              {
+                "route": "F10",
+                "first_key_to_readback_ms": 27.692451
+              },
+              {
+                "route": "START",
+                "first_key_to_readback_ms": 17.561412,
+                "actual_enter_to_presentation_ms": 19.65335
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "preview": {
+    "scale-1.0": {
+      "roles": {
+        "baseline": {
+          "first_hover_to_thumbnail_readback_ms": {
+            "n": 4,
+            "p50": 480.914887,
+            "p95": 492.773602
+          },
+          "sampled_change_to_readback_ms": {
+            "n": 16,
+            "p50": 31.582700000000003,
+            "p95": 37.035169
+          },
+          "active_cpu_cores": {
+            "n": 4,
+            "p50": 0.13449430017372505,
+            "p95": 0.13492620904744826
+          },
+          "active_pss_kib": {
+            "n": 4,
+            "p50": 9590.0,
+            "p95": 9605
+          },
+          "active_rss_kib": {
+            "n": 4,
+            "p50": 12124.0,
+            "p95": 12136
+          },
+          "hidden_after_pss_kib": {
+            "n": 4,
+            "p50": 8910.0,
+            "p95": 8925
+          },
+          "observed_to_source_ratio": 1.0,
+          "counts": [
+            [
+              58,
+              59
+            ],
+            [
+              59,
+              59
+            ],
+            [
+              59,
+              59
+            ],
+            [
+              58,
+              59
+            ]
+          ]
+        },
+        "candidate": {
+          "first_hover_to_thumbnail_readback_ms": {
+            "n": 4,
+            "p50": 481.9171695,
+            "p95": 486.131087
+          },
+          "sampled_change_to_readback_ms": {
+            "n": 16,
+            "p50": 31.5052735,
+            "p95": 47.886506
+          },
+          "active_cpu_cores": {
+            "n": 4,
+            "p50": 0.05492397884226185,
+            "p95": 0.05566093288113741
+          },
+          "active_pss_kib": {
+            "n": 4,
+            "p50": 8615.0,
+            "p95": 8675
+          },
+          "active_rss_kib": {
+            "n": 4,
+            "p50": 11120.0,
+            "p95": 11224
+          },
+          "hidden_after_pss_kib": {
+            "n": 4,
+            "p50": 7323.0,
+            "p95": 7379
+          },
+          "observed_to_source_ratio": 1.0,
+          "counts": [
+            [
+              58,
+              59
+            ],
+            [
+              58,
+              59
+            ],
+            [
+              58,
+              59
+            ],
+            [
+              58,
+              59
+            ]
+          ]
+        }
+      },
+      "stable_preview_pair_rgb_exact": [
+        true,
+        true,
+        true,
+        true
+      ],
+      "latency_basis": "real changed preview pixels via screenshot upper bound, not scanout or GPU timing",
+      "paired_delta_candidate_minus_baseline_one_core_percent_points": -7.937717124528742,
+      "static_rules_pass": true
+    },
+    "scale-1.25": {
+      "roles": {
+        "baseline": {
+          "first_hover_to_thumbnail_readback_ms": {
+            "n": 4,
+            "p50": 746.2351504999999,
+            "p95": 751.655708
+          },
+          "sampled_change_to_readback_ms": {
+            "n": 16,
+            "p50": 31.7870125,
+            "p95": 48.04279
+          },
+          "active_cpu_cores": {
+            "n": 4,
+            "p50": 0.14531546151857663,
+            "p95": 0.14598044358771875
+          },
+          "active_pss_kib": {
+            "n": 4,
+            "p50": 9844.5,
+            "p95": 9948
+          },
+          "active_rss_kib": {
+            "n": 4,
+            "p50": 12388.0,
+            "p95": 12444
+          },
+          "hidden_after_pss_kib": {
+            "n": 4,
+            "p50": 9060.5,
+            "p95": 9164
+          },
+          "observed_to_source_ratio": 1.0,
+          "counts": [
+            [
+              58,
+              59
+            ],
+            [
+              58,
+              59
+            ],
+            [
+              58,
+              59
+            ],
+            [
+              58,
+              59
+            ]
+          ]
+        },
+        "candidate": {
+          "first_hover_to_thumbnail_readback_ms": {
+            "n": 4,
+            "p50": 743.5037125,
+            "p95": 748.662798
+          },
+          "sampled_change_to_readback_ms": {
+            "n": 16,
+            "p50": 31.484645,
+            "p95": 38.883063
+          },
+          "active_cpu_cores": {
+            "n": 4,
+            "p50": 0.062145229017069745,
+            "p95": 0.06286905063442769
+          },
+          "active_pss_kib": {
+            "n": 4,
+            "p50": 8877.5,
+            "p95": 8978
+          },
+          "active_rss_kib": {
+            "n": 4,
+            "p50": 11378.0,
+            "p95": 11536
+          },
+          "hidden_after_pss_kib": {
+            "n": 4,
+            "p50": 7297.5,
+            "p95": 7398
+          },
+          "observed_to_source_ratio": 1.0,
+          "counts": [
+            [
+              58,
+              59
+            ],
+            [
+              58,
+              59
+            ],
+            [
+              58,
+              59
+            ],
+            [
+              58,
+              59
+            ]
+          ]
+        }
+      },
+      "stable_preview_pair_rgb_exact": [
+        true,
+        true,
+        true,
+        true
+      ],
+      "latency_basis": "real changed preview pixels via screenshot upper bound, not scanout or GPU timing",
+      "paired_delta_candidate_minus_baseline_one_core_percent_points": -8.305348273944194,
+      "static_rules_pass": true
+    }
+  }
+}
