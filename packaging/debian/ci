@@ -9,7 +9,18 @@ echo 'c683bfbcc7e087f5d37a54ef628f10387c451a83ddc459b151403a164ac46c90  /recipe/
 # A stale immutable snapshot has an expired freshness timestamp; signatures
 # and package hashes are still verified against the image's Debian keyring.
 rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list
-printf '%s\n' 'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/20261219T000000Z/ trixie main' > /etc/apt/sources.list
+if [[ "$1" == test-ubuntu ]]; then
+    . /etc/os-release
+    [[ "$ID" == ubuntu && "$VERSION_ID" == 24.04 ]]
+    keyring=/usr/share/keyrings/ubuntu-archive-keyring.gpg
+    test -r "$keyring"
+    printf 'deb [signed-by=%s] %s %s main universe\n' \
+        "$keyring" https://archive.ubuntu.com/ubuntu noble \
+        "$keyring" https://archive.ubuntu.com/ubuntu noble-updates \
+        "$keyring" https://security.ubuntu.com/ubuntu noble-security > /etc/apt/sources.list
+else
+    printf '%s\n' 'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/20261219T000000Z/ trixie main' > /etc/apt/sources.list
+fi
 test -r /rshell-ci-ca.pem
 cat > /etc/apt/apt.conf.d/10rshell-ci-ca <<'APT'
 Acquire::https::CaInfo "/rshell-ci-ca.pem";
@@ -47,7 +58,7 @@ build)
     grep -F 'Requesting program interpreter: /lib64/ld-linux-x86-64.so.2' /evidence/elf.txt
     sha256sum /recipe/Geist-OFL.txt > /evidence/font-notice.sha256
     ;;
-test)
+test|test-ubuntu)
     apt_get binutils
     useradd --create-home builder
     # The official container's distro-wide filter omits man pages and most
@@ -66,6 +77,11 @@ path-include=/usr/share/man/man1/start-menu.1.gz
 DPKG
     apt-get install -y --no-install-recommends "${packs[0]}"
     dpkg-query -L rshell > /evidence/installed-files.txt
+    if [[ "$1" == test-ubuntu ]]; then
+        ldd /usr/bin/start-menu > /evidence/ldd.txt
+        if grep -F 'not found' /evidence/ldd.txt; then exit 1; fi
+        dpkg-query -W libc6 libgcc-s1 libxkbcommon0 > /evidence/runtime-packages.txt
+    fi
     runuser -u builder -- /recipe/check-installed /usr/bin/start-menu /tmp/rshell-cli
     cp -r /tmp/rshell-cli /evidence/cli
     grep -Fx 'Exec=start-menu show' /usr/share/applications/rshell-start-menu.desktop

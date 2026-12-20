@@ -1,0 +1,59 @@
+name: Ubuntu 24.04 compatibility of the verified Debian package
+on:
+  push:
+    branches: ['packaging/ubuntu-ci-*']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  ubuntu-deb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      APP_SHA: a3adc77cc0cc66a6ffb15cb73ee8c6c89a0bcbfb
+      PKG_SHA: 197457c53ed6b139022fcebaf3b305344313ed838ac38510ca9874de33c45379
+      IMAGE: docker.io/library/ubuntu@sha256:2cdbdced2e493da98397988c0b9d4da21e8d4e4294a9bda51ee17d2df95e246a
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ env.APP_SHA }}
+          path: application
+          persist-credentials: false
+      - name: Install only the matching cross-run artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = krimax409/RSHELL
+          test "$(git -C application rev-parse HEAD:crates)" = 97a52d3fafc684559fa53b065f832f6788214f49
+          test "$(git -C application rev-parse HEAD)" = "$APP_SHA"
+          export SOURCE_DATE_EPOCH="$(git -C application show -s --format=%ct HEAD)"
+          tmp="$(mktemp -d)"
+          mkdir -p "$tmp/source" ubuntu-evidence
+          git -C application archive HEAD | tar -xf - -C "$tmp/source"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17340096638" --jq .workflow_run.id > "$tmp/run-id"
+          grep -Fx 50562773109 "$tmp/run-id"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17340096638/zip" > "$tmp/artifact.zip"
+          pkg=rshell_0.1.0-1_amd64.deb
+          unzip -p "$tmp/artifact.zip" "$pkg" > "ubuntu-evidence/$pkg"
+          test "$(stat -c %s "ubuntu-evidence/$pkg")" = 1933032
+          echo "$PKG_SHA  ubuntu-evidence/$pkg" | sha256sum --check
+          sha256sum /etc/ssl/certs/ca-certificates.crt > ubuntu-evidence/runner-ca.sha256
+          printf 'run=50562773109\nartifact=17340096638\napp=%s\nimage=%s\ndeb=%s\n' \
+            "$APP_SHA" "$IMAGE" "$PKG_SHA" > ubuntu-evidence/SOURCE
+          docker run --rm --platform linux/amd64 --env GITHUB_ACTIONS --env RUNNER_ENVIRONMENT \
+            --env SOURCE_DATE_EPOCH -v "$tmp/source:/source:ro" -v "$PWD/packaging/debian:/recipe:ro" \
+            -v "$PWD/ubuntu-evidence:/evidence:rw" -v /etc/ssl/certs/ca-certificates.crt:/rshell-ci-ca.pem:ro \
+            "$IMAGE" /recipe/ci test-ubuntu
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: ubuntu-deb-compat-evidence
+          path: |
+            ubuntu-evidence/
+            !ubuntu-evidence/*.deb
