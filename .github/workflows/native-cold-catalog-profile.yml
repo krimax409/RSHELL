@@ -1,0 +1,105 @@
+name: Native Classic true cold show and catalog-scale profile
+on:
+  push:
+    branches:
+      - 'ci-lab/native-cold-catalog-profile-v1'
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    env:
+      CARGO_INCREMENTAL: "0"
+      BASE_SHA: 7dc74d76b138cf703ca1dfffd71fd1031e633bbd
+      BASE_TREE: 430b8d2382c14cc4a8a7a5aebecbe43027973b21
+      CANDIDATE_TREE: bb80d14d9429acd3df54bcdffd9f81aa6f511c3e
+      OUT: .native-cold-catalog
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 7dc74d76b138cf703ca1dfffd71fd1031e633bbd
+          path: .native-cold-control
+          persist-credentials: false
+      - name: Pin both app trees and prepare private Wayland
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD:crates)" = "$CANDIDATE_TREE"
+          test "$(git -C .native-cold-control rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C .native-cold-control rev-parse HEAD:crates)" = "$BASE_TREE"
+          git fetch --no-tags --depth=1 ./.native-cold-control "$BASE_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$BASE_SHA"
+          test "$(git diff --name-only "$BASE_SHA" HEAD -- crates)" = crates/rshell-native-shm-spike/native_catalog.rs
+          git diff --exit-code "$BASE_SHA" HEAD -- flake.nix flake.lock rust-toolchain.toml
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev \
+            pkg-config wayland-utils libwayland-bin dbus-daemon
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build exact installed Native aliases and small Wayland input peers
+        id: build
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT"
+          helpers="$RUNNER_TEMP/cold-catalog-input"
+          (
+            cargo build --jobs 2 --locked --release --example vpointer --example vkeyboard \
+              --manifest-path scripts/fixtures/classic-rust/Cargo.toml --target-dir "$helpers"
+          ) > "$OUT/fixture-build.log" 2>&1 &
+          fixture_pid=$!
+          scripts/build_native_release_pair.sh "path:$GITHUB_WORKSPACE/.native-cold-control" \
+              . "$RUNNER_TEMP/cold-catalog-release" "$OUT" > "$OUT/packages-build.log" 2>&1 &
+          packages_pid=$!
+          ok=0
+          wait "$fixture_pid" || ok=1
+          wait "$packages_pid" || ok=1
+          if [[ "$ok" != 0 ]]; then
+            tail -100 "$OUT/fixture-build.log" "$OUT/packages-build.log"
+            exit 1
+          fi
+          base="$(readlink -f "$RUNNER_TEMP/cold-catalog-release-base")/bin/start-menu"
+          candidate="$(readlink -f "$RUNNER_TEMP/cold-catalog-release-candidate")/bin/start-menu"
+          for role in base candidate; do
+            cli="${!role}"
+            test -x "$cli"
+            "$cli" --help > "$OUT/$role-cli.txt"
+            executable="$(readlink -f "$cli")"
+            sha256sum "$executable" > "$OUT/$role-elf.sha256"
+            readelf -W -h -l -d -V "$executable" > "$OUT/$role-elf.txt"
+          done
+          test "$(cut -d' ' -f1 "$OUT/base-elf.sha256")" = ff47a19697dfb7d80b41a678cb88688b6ff54eead83aa0f8cc561e1ae63742ec
+          test "$(cut -d' ' -f1 "$OUT/candidate-elf.sha256")" != "$(cut -d' ' -f1 "$OUT/base-elf.sha256")"
+          printf 'base=%s\nbase_crates=%s\ncandidate=%s\ncandidate_crates=%s\n' \
+            "$BASE_SHA" "$BASE_TREE" "$GITHUB_SHA" "$CANDIDATE_TREE" > "$OUT/SOURCE"
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          printf 'BASE_ALIAS=%s\nCANDIDATE_ALIAS=%s\nHELPERS=%s\nSWAY_PKGS=github:NixOS/nixpkgs/%s\n' \
+            "$base" "$candidate" "$helpers/release/examples" "$rev" >> "$GITHUB_ENV"
+          sha256sum "$helpers"/release/examples/{vpointer,vkeyboard} > "$OUT/fixture-elf.sha256"
+          lscpu > "$OUT/lscpu.txt"
+          uname -a > "$OUT/uname.txt"
+      - name: Actual installed cold show, presentation and keyboard through 51, 243 and 2048 entries
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          nix shell --max-jobs 0 "$SWAY_PKGS#sway" "$SWAY_PKGS#grim" "$SWAY_PKGS#wayland-utils" --command \
+            python3 -B scripts/bench_classic_cold_catalog.py \
+              --baseline "$BASE_ALIAS" --profiled "$CANDIDATE_ALIAS" --blocks 6 \
+              --pointer "$HELPERS/vpointer" --keyboard "$HELPERS/vkeyboard" --out "$OUT/scenes"
+      - name: Check locked Native catalog correctness
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          cargo test --jobs 2 --locked --manifest-path crates/rshell-native-shm-spike/Cargo.toml \
+            --bin rshell-native-shm-spike native_catalog::tests -- --test-threads=1
+      - name: Keep cold receipt distributions, phase timers and input proof
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-classic-cold-catalog-profile
+          path: .native-cold-catalog/
+          include-hidden-files: true
+          retention-days: 30
+          if-no-files-found: warn

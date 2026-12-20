@@ -182,6 +182,21 @@ impl Catalog {
         if !owned_dir(&applications) || !owned_dir(&state_dir) || !owned_dir(&cfg_dir) {
             return Err("invalid Classic fixture directories".into());
         }
+        // Diagnostic receipts exist only after the actual guarded CI root has
+        // been authenticated. Never emit path/name data or touch the live path.
+        let trace_boot = std::env::var_os("RSHELL_CLASSIC_LAB_BOOT_TRACE").is_some_and(|v| v == "1");
+        let mut started = trace_boot.then(std::time::Instant::now);
+        let mut stamp = |name: &str, entries: usize| {
+            if let Some(before) = started {
+                let now = std::time::Instant::now();
+                eprintln!(
+                    "classic-boot-catalog phase={name} elapsed_ns={} entries={entries}",
+                    now.duration_since(before).as_nanos()
+                );
+                started = Some(std::time::Instant::now());
+            }
+        };
+        let mut validated = 0;
         for (i, entry) in fs::read_dir(applications)?.enumerate() {
             let path = entry?.path();
             if i >= 4096
@@ -197,8 +212,11 @@ impl Catalog {
             {
                 return Err("Classic fixture cannot probe TryExec or activate D-Bus".into());
             }
+            validated = i + 1;
         }
+        stamp("fixture-validation", validated);
         let mut apps = apps::load_apps();
+        stamp("desktop-parse", apps.len());
         apps.retain(classic_fixture_exec);
         for app in &mut apps {
             app.icon_path = app.icon.as_ref().map(PathBuf::from).filter(|path| {
@@ -211,7 +229,9 @@ impl Catalog {
                 app.icon = None;
             }
         }
+        stamp("fixture-app-filter", apps.len());
         let mut catalog = Self::session_catalog(apps)?;
+        stamp("catalog-model", catalog.entries().len());
         let state_path = state_dir.join("start-menu.json");
         if !private_file(&state_path, 1024 * 1024) {
             return Err("invalid Classic fixture state".into());
@@ -222,6 +242,7 @@ impl Catalog {
             root: root.to_owned(),
         };
         catalog.update("");
+        stamp("state-and-initial-query", catalog.entries().len());
         Ok(catalog)
     }
 
