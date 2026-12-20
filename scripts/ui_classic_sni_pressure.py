@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Measure a small, authenticated private StatusNotifier cohort only."""
 import argparse
+
+import hosted_exact_clocks as exact
 import hashlib
 from pathlib import Path
 import re
@@ -46,14 +48,17 @@ def fingerprints(rows,scale,colors=COLORS):
 
 
 
-def capture_marker(lab, out, label, predicate, *, timeout=8):
+def capture_marker(lab, out, label, predicate, *, timeout=8, positive_readback=None):
     """Keep actual positive proof, or bounded first/last negative frames."""
     until = time.monotonic() + timeout
     misses = 0
     last = None
     while time.monotonic() < until:
         png = lab.run("grim", "-g", BAR, "-", capture_output=True).stdout
+        done = bench.monotonic() if positive_readback is not None else None
         if predicate(bench.decode_png(png)):
+            if positive_readback is not None:
+                positive_readback.append(done)
             (out / f"{label}.png").write_bytes(png)
             return png
         if misses == 0:
@@ -64,7 +69,13 @@ def capture_marker(lab, out, label, predicate, *, timeout=8):
         (out / f"{label}-last-miss.png").write_bytes(last)
     raise TimeoutError(f"region {BAR}: predicate absent after {misses} captures")
 
-def run(cli, pointer, keyboard, helper, out, scale, profile, after_exit_seconds):
+def run(cli, pointer, keyboard, helper, out, scale, profile, after_exit_seconds, *, phase_observer=False, registration_probe=None):
+    if registration_probe not in (None, "off", "wall", "cpu"):
+        raise ValueError("invalid initial registration probe mode")
+    if registration_probe is not None:
+        bench.hosted_only()
+        if not phase_observer or scale != 1.0 or profile != "color":
+            raise ValueError("use the dedicated 100% stock dense-colour hosted diagnostic")
     out.mkdir(parents=True, exist_ok=False)
     result = dict(scale=scale, profile=profile, after_exit_seconds=after_exit_seconds,
                   samples={}, pixels={}, post_exit={})
@@ -75,6 +86,8 @@ def run(cli, pointer, keyboard, helper, out, scale, profile, after_exit_seconds)
     ) as lab:
         lab.env.update(native_lab_env(lab))
         lab.env["RSHELL_CLASSIC_LAB_TRACE"] = "1"
+        if registration_probe is not None:
+            lab.env["RSHELL_SNI_REG_PROBE"] = registration_probe
         daemon, _, _ = bench.gated_launch(lab, group, membership,
                                           command=(cli,"daemon","--classic-lab"))
         lab.shutdown_argv = (cli,"quit","--classic-lab")
@@ -102,12 +115,17 @@ def run(cli, pointer, keyboard, helper, out, scale, profile, after_exit_seconds)
             bench.write_json(out/"partial.json", result)
             return row
 
-        def hide():
+        def clocks():
+            return exact.counts(daemon.pid,detailed=True,group=group)
+
+        def hide(*, measure_quiet=False):
             move(10,10)
             lab.wait("native bar hidden", hidden)
+            a=clocks() if measure_quiet else None
             time.sleep(2)
+            return exact.delta(a,clocks()) if measure_quiet else None
 
-        def four(label,colors=COLORS):
+        def four(label,colors=COLORS,*,positive_readback=None):
             move(W-4,H-1)
             prior = None
             def settled(rows):
@@ -116,7 +134,7 @@ def run(cli, pointer, keyboard, helper, out, scale, profile, after_exit_seconds)
                 matched = current is not None and current == prior
                 prior = current
                 return matched
-            png = capture_marker(lab, out, label, settled)
+            png = capture_marker(lab, out, label, settled, positive_readback=positive_readback)
             result["pixels"][label] = fingerprints(bench.decode_png(png),scale,colors)
 
         def call(idx, method, *args):
@@ -143,9 +161,13 @@ def run(cli, pointer, keyboard, helper, out, scale, profile, after_exit_seconds)
         # Child authenticates the socket path, mode, owner and dbus-daemon PID.
         lab.env.update(GRIDLINES_SNI_PRESSURE=profile,
                        GRIDLINES_SNI_PRESSURE_BUS_PID=str(lab.services["dbus"].pid))
+        owner_start=clocks() if phase_observer else None
+        fixture_start = bench.monotonic() if registration_probe is not None else None
         owner = lab.spawn("tray-pressure", helper, "4", "--serve")
-        four("tray-before-newicon")
-        hide()
+        rgb = [] if registration_probe is not None else None
+        four("tray-before-newicon", positive_readback=rgb)
+        owner_ready=clocks() if phase_observer else None
+        quiet=hide(measure_quiet=phase_observer)
         snapshot("hidden-four-icons")
         before = reads()
         before_typed, before_legacy = route_counts()
@@ -153,6 +175,7 @@ def run(cli, pointer, keyboard, helper, out, scale, profile, after_exit_seconds)
         # Short regular samples during the authentic refresh, outside
         # the app cgroup. This is a sampled peak, not an allocator count.
         sampler = bench.Samples(group,daemon.pid,"software")
+        refresh_start=clocks() if phase_observer else None
         cpu_start = sampler.sample("same-data:start")
         sampler.thread.start()
         try:
@@ -160,7 +183,9 @@ def run(cli, pointer, keyboard, helper, out, scale, profile, after_exit_seconds)
                 call(i,"BenchSetIcon","b","false")
             lab.wait("each NewIcon re-reads the same source pixmap",
                      lambda: all(now > old for now,old in zip(reads(),before)))
+            reads_observed=clocks() if phase_observer else None
             time.sleep(2)
+            after_settle=clocks() if phase_observer else None
             cpu_end = snapshot("hidden-after-same-NewIcon")
         finally:
             sampler.close()
@@ -178,6 +203,16 @@ def run(cli, pointer, keyboard, helper, out, scale, profile, after_exit_seconds)
             available=cpu_use is not None and elapsed > 0,
         )
         bench.write_json(out/"partial.json", result)
+        if phase_observer:
+            result['diagnostic_cpu_phases']={
+                'owner_registration':exact.delta(owner_start,owner_ready),
+                'quiet_hidden_2s':quiet,
+                'sending_to_observed_reads':exact.delta(refresh_start,reads_observed),
+                'post_read_settle_2s':exact.delta(reads_observed,after_settle),
+                'refresh_total':exact.delta(refresh_start,after_settle),
+            }
+            result['diagnostic_cpu_phases']['refetch_counts']=[n-o for n,o in zip(reads(),before)]
+            result['diagnostic_cpu_phases']['whole_window_boundary_diff_usec']=cpu_use-result['diagnostic_cpu_phases']['refresh_total']['cpu_ns']/1000
         four("tray-after-newicon")
         if result["pixels"]["tray-before-newicon"] != result["pixels"]["tray-after-newicon"]:
             raise RuntimeError("same-version NewIcon changed tray marker pixels")
@@ -266,6 +301,15 @@ def run(cli, pointer, keyboard, helper, out, scale, profile, after_exit_seconds)
                 and changed[1:] == base[1:])
             if not result["genuine_color_change"]:
                 raise RuntimeError("actual changed icon was lost or replaced a neighbor")
+    if registration_probe is not None:
+        result["registration_probe"] = dict(mode=registration_probe)
+        if registration_probe != "off":
+            from inspect_native_sni_registration import inspect
+            try:
+                result["registration_probe"].update(inspect((out/"daemon.log").read_text(), fixture_start, rgb[0]))
+            except (OSError,ValueError) as exc:
+                # The held-out probe must not shorten the ordinary lifecycle.
+                result["registration_probe"]["incomplete"] = str(exc)
     bench.write_json(out/"result.json",result)
 
 

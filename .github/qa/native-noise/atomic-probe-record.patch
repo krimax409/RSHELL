@@ -1,0 +1,41 @@
+diff --git a/crates/rshell-tray-core/src/registration_probe.rs b/crates/rshell-tray-core/src/registration_probe.rs
+--- a/crates/rshell-tray-core/src/registration_probe.rs
++++ b/crates/rshell-tray-core/src/registration_probe.rs
+@@ -19,6 +19,19 @@
+     (CLOCK.get()?)(cpu)
+ }
+ 
++// Format one bounded trace record before acquiring the stderr lock.
++// Emitting it through a single write prevents a concurrent renderer log
++// from inserting text between fields of a measurement receipt.
++fn emit(args: std::fmt::Arguments<'_>) {
++    use std::io::{Cursor, Write};
++    let mut buffer = [0u8; 256];
++    let mut formatted = Cursor::new(&mut buffer[..]);
++    if formatted.write_fmt(args).is_ok() && formatted.write_all(b"\n").is_ok() {
++        let n = formatted.position() as usize;
++        let _ = std::io::stderr().lock().write_all(&buffer[..n]);
++    }
++}
++
+ fn ticket() -> u8 {
+     let mode = MODE.load(Relaxed);
+     if mode == 0 || BUDGET.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_err() {
+@@ -29,7 +42,7 @@
+ 
+ pub fn mark(label: &'static str, number: u64) {
+     if ticket() != 0 && let Some(t) = ns(false) {
+-        eprintln!("sni-reg marker={label} value={number} monotonic_ns={t}");
++        emit(format_args!("sni-reg marker={label} value={number} monotonic_ns={t}"));
+     }
+ }
+ 
+@@ -44,7 +57,7 @@
+     let result = work();
+     let elapsed_cpu = cpu.zip(ns_if_cpu(mode)).map(|(a, b)| b - a).unwrap_or(-1);
+     if let Some((a, b)) = wall.zip(ns(false)) {
+-        eprintln!("sni-reg phase={label} start_ns={a} end_ns={b} thread_cpu_ns={elapsed_cpu}");
++        emit(format_args!("sni-reg phase={label} start_ns={a} end_ns={b} thread_cpu_ns={elapsed_cpu}"));
+     }
+     result
+ }

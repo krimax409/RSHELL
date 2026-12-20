@@ -1,0 +1,273 @@
+diff --git a/crates/rshell-native-shm-spike/classic_bar_scene.rs b/crates/rshell-native-shm-spike/classic_bar_scene.rs
+index 11999fb..1b54a05 100644
+--- a/crates/rshell-native-shm-spike/classic_bar_scene.rs
++++ b/crates/rshell-native-shm-spike/classic_bar_scene.rs
+@@ -621,7 +621,9 @@ fn paint_right(
+         canvas.fill(cell, f.visual.background(cell.intersection(clip), false));
+         let icon = centered(cell, 16.);
+         if let Some(pixels) = entry.pixels {
+-            painter.tray_icon(canvas, icon, pixels);
++            rshell_tray_core::registration_probe::sync("tray-icon-raster", || {
++                painter.tray_icon(canvas, icon, pixels);
++            });
+         } else if let Some(path) = entry.path {
+             painter.app_icon(canvas, icon, Some(path));
+         } else if !entry.label.is_empty() {
+diff --git a/crates/rshell-native-shm-spike/classic_tray.rs b/crates/rshell-native-shm-spike/classic_tray.rs
+index afddac0..1aafdb0 100644
+--- a/crates/rshell-native-shm-spike/classic_tray.rs
++++ b/crates/rshell-native-shm-spike/classic_tray.rs
+@@ -116,7 +116,10 @@ impl ClassicTray {
+         }
+         let mut result = TrayDrain::default();
+         while let Ok(event) = self.rx.try_recv() {
+-            if let Some(close) = self.model.event(event, &mut result) {
++            let close = rshell_tray_core::registration_probe::sync("ui-event-route", || {
++                self.model.event(event, &mut result)
++            });
++            if let Some(close) = close {
+                 self.send(TrayCmd::MenuClosed {
+                     request_id: close.id,
+                     key: close.target.key,
+diff --git a/crates/rshell-native-shm-spike/classic_wayland.rs b/crates/rshell-native-shm-spike/classic_wayland.rs
+index 3a36e00..f75c892 100644
+--- a/crates/rshell-native-shm-spike/classic_wayland.rs
++++ b/crates/rshell-native-shm-spike/classic_wayland.rs
+@@ -2998,7 +2998,7 @@ impl Classic {
+                 let pointer = pointer
+                     .filter(|(target, _, _)| *target == surface_id)
+                     .map(|(_, x, y)| (x, y));
+-                o.hits = classic_bar_scene::paint_bar(
++                o.hits = rshell_tray_core::registration_probe::sync("whole-bar-paint", || classic_bar_scene::paint_bar(
+                     &mut canvas,
+                     &mut self.painter,
+                     BarFrame {
+@@ -3012,7 +3012,7 @@ impl Classic {
+                         visual: Visual { sample, pointer },
+                         external_actions: true,
+                     },
+-                );
++                ));
+                 if o.dirty
+                     && self.motion_enabled
+                     && let Some((x, y)) = pointer
+@@ -3116,6 +3116,9 @@ impl Classic {
+                         n.unread, bell.x, bell.y, bell.w, bell.h, o.name
+                     );
+                 }
++                if o.visibility.shown && o.tray_targets.len() == 4 {
++                    rshell_tray_core::registration_probe::mark("four-slot-bar-commit", seq);
++                }
+                 trace_frame("bar", &o.name, seq, phase, reason, size, damage);
+                 for (rect, hit) in &o.hits {
+                     if let BarHit::Task(address) = hit
+@@ -4277,6 +4280,17 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
+     let compositor = registry.bind(&qh, 4..=5, ())?;
+     let subcompositor = registry.bind(&qh, 1..=1, ())?;
+     let shm = registry.bind(&qh, 1..=1, ())?;
++    if lab {
++        rshell_tray_core::registration_probe::configure_for_verified_lab(|cpu| {
++            let clock = if cpu { libc::CLOCK_THREAD_CPUTIME_ID } else { libc::CLOCK_MONOTONIC };
++            let mut stamp = libc::timespec { tv_sec: 0, tv_nsec: 0 };
++            // SAFETY: Linux fills this properly aligned timespec synchronously.
++            if unsafe { libc::clock_gettime(clock, &mut stamp) } != 0 {
++                return None;
++            }
++            Some(i128::from(stamp.tv_sec) * 1_000_000_000 + i128::from(stamp.tv_nsec))
++        });
++    }
+     let shell = registry.bind(&qh, 4..=4, ())?;
+     let viewporter = registry.bind(&qh, 1..=1, ()).map(Some)?;
+     let fractions = registry.bind(&qh, 1..=1, ()).ok();
+diff --git a/crates/rshell-tray-core/src/lib.rs b/crates/rshell-tray-core/src/lib.rs
+index d43cd01..89a1e86 100644
+--- a/crates/rshell-tray-core/src/lib.rs
++++ b/crates/rshell-tray-core/src/lib.rs
+@@ -6,3 +6,7 @@ pub mod tray;
+ pub mod xdg;
+ 
+ pub use pixels::TrayPixels;
++
++/// Private diagnostic overlay only. Call configure after authenticating the lab.
++#[doc(hidden)]
++pub mod registration_probe;
+diff --git a/crates/rshell-tray-core/src/registration_probe.rs b/crates/rshell-tray-core/src/registration_probe.rs
+new file mode 100644
+index 0000000..029a110
+--- /dev/null
++++ b/crates/rshell-tray-core/src/registration_probe.rs
+@@ -0,0 +1,54 @@
++use std::sync::{OnceLock, atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed}};
++
++static MODE: AtomicU8 = AtomicU8::new(0);
++static BUDGET: AtomicUsize = AtomicUsize::new(192);
++
++type Clock = fn(bool) -> Option<i128>;
++static CLOCK: OnceLock<Clock> = OnceLock::new();
++
++pub fn configure_for_verified_lab(clock: Clock) {
++    let _ = CLOCK.set(clock);
++    MODE.store(match std::env::var("RSHELL_SNI_REG_PROBE").as_deref() {
++        Ok("wall") => 1,
++        Ok("cpu") => 2,
++        _ => 0,
++    }, Relaxed);
++}
++
++fn ns(cpu: bool) -> Option<i128> {
++    (CLOCK.get()?)(cpu)
++}
++
++fn ticket() -> u8 {
++    let mode = MODE.load(Relaxed);
++    if mode == 0 || BUDGET.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_err() {
++        return 0;
++    }
++    mode
++}
++
++pub fn mark(label: &'static str, number: u64) {
++    if ticket() != 0 && let Some(t) = ns(false) {
++        eprintln!("sni-reg marker={label} value={number} monotonic_ns={t}");
++    }
++}
++
++// Deliberately only for synchronous work. Never retain across an await.
++pub fn sync<T>(label: &'static str, work: impl FnOnce() -> T) -> T {
++    let mode = ticket();
++    if mode == 0 {
++        return work();
++    }
++    let wall = ns(false);
++    let cpu = (mode == 2).then(|| ns(true)).flatten();
++    let result = work();
++    let elapsed_cpu = cpu.zip(ns_if_cpu(mode)).map(|(a, b)| b - a).unwrap_or(-1);
++    if let Some((a, b)) = wall.zip(ns(false)) {
++        eprintln!("sni-reg phase={label} start_ns={a} end_ns={b} thread_cpu_ns={elapsed_cpu}");
++    }
++    result
++}
++
++fn ns_if_cpu(mode: u8) -> Option<i128> {
++    (mode == 2).then(|| ns(true)).flatten()
++}
+diff --git a/crates/rshell-tray-core/src/tray.rs b/crates/rshell-tray-core/src/tray.rs
+index 3243867..39481fc 100644
+--- a/crates/rshell-tray-core/src/tray.rs
++++ b/crates/rshell-tray-core/src/tray.rs
+@@ -745,6 +745,10 @@ impl Backend {
+     }
+ 
+     fn handle_read(&mut self, outcome: ReadOutcome) {
++        crate::registration_probe::sync("publish-to-ui", || self.handle_read_inner(outcome));
++    }
++
++    fn handle_read_inner(&mut self, outcome: ReadOutcome) {
+         if matches!(outcome.kind, ReadKind::Failed | ReadKind::Gone) {
+             self.trace_private(format_args!("item-read-unavailable key={}", outcome.key));
+         }
+@@ -815,6 +819,7 @@ impl Backend {
+                     return;
+                 }
+                 if let Ok(key) = msg.body().deserialize::<String>() {
++                    crate::registration_probe::mark("item-registered-signal", 0);
+                     self.add_key(key);
+                 }
+             }
+@@ -854,6 +859,7 @@ impl Backend {
+ 
+     fn on_name_owner_changed(&mut self, name: String, new_owner: String) {
+         if name == WATCHER_NAME {
++            crate::registration_probe::mark("watcher-owner-changed", u64::from(!new_owner.is_empty()));
+             if new_owner.is_empty() {
+                 self.watcher_owner = None;
+                 // The watcher restarts from an empty registry.
+@@ -1279,6 +1285,7 @@ fn is_known_item_sender(sender: &str, entries: &HashMap<String, Entry>) -> bool
+ }
+ 
+ async fn register_host(conn: &Connection, host: &str, private: bool) -> zbus::Result<Vec<String>> {
++    crate::registration_probe::mark("register-host-send", 0);
+     call(
+         conn,
+         WATCHER_NAME,
+@@ -1289,6 +1296,7 @@ async fn register_host(conn: &Connection, host: &str, private: bool) -> zbus::Re
+     )
+     .await?;
+ 
++    crate::registration_probe::mark("watcher-list-send", 0);
+     let reply = call(
+         conn,
+         WATCHER_NAME,
+@@ -1298,11 +1306,14 @@ async fn register_host(conn: &Connection, host: &str, private: bool) -> zbus::Re
+         &(WATCHER_IFACE,),
+     )
+     .await?;
+-    let properties: HashMap<String, OwnedValue> = reply.body().deserialize()?;
+-    let keys = properties
+-        .get("RegisteredStatusNotifierItems")
+-        .and_then(|value| value.try_clone().ok())
+-        .and_then(|value| Vec::<String>::try_from(value).ok());
++    let keys = crate::registration_probe::sync("watcher-list-decode", || -> zbus::Result<_> {
++        let properties: HashMap<String, OwnedValue> = reply.body().deserialize()?;
++        Ok(properties
++            .get("RegisteredStatusNotifierItems")
++            .and_then(|value| value.try_clone().ok())
++            .and_then(|value| Vec::<String>::try_from(value).ok()))
++    })?;
++    crate::registration_probe::mark("watcher-list-count", keys.as_ref().map_or(0, |keys| keys.len()) as u64);
+     if private && keys.is_none() {
+         return Err(zbus::Error::Failure("watcher GetAll missing or malformed RegisteredStatusNotifierItems".into()));
+     }
+@@ -1347,14 +1358,9 @@ async fn read_item(conn: Connection, key: String, generation: u64, pixmaps_only:
+                 Err(_) => return ReadKind::Failed,
+             },
+         };
+-        ReadKind::Found(Box::new(entry_from_properties(
+-            key.clone(),
+-            bus,
+-            path,
+-            owner,
+-            properties,
+-            pixmaps_only,
+-        )))
++        ReadKind::Found(crate::registration_probe::sync("properties-and-icon-ingest", || {
++            Box::new(entry_from_properties(key.clone(), bus, path, owner, properties, pixmaps_only))
++        }))
+     };
+ 
+     match with_timeout(READ_TIMEOUT, read).await {
+@@ -1377,6 +1383,7 @@ async fn get_all(
+     path: &str,
+     interface: &str,
+ ) -> zbus::Result<Props> {
++    crate::registration_probe::mark("item-getall-send", 0);
+     let reply = call(
+         conn,
+         bus,
+@@ -1386,8 +1393,9 @@ async fn get_all(
+         &(interface,),
+     )
+     .await?;
+-    let properties = reply.body().deserialize::<HashMap<String, OwnedValue>>()?;
+-    Ok(Props(properties))
++    crate::registration_probe::sync("item-getall-decode", || {
++        reply.body().deserialize::<HashMap<String, OwnedValue>>().map(Props)
++    })
+ }
+ 
+ async fn load_menu(
+@@ -1696,8 +1704,12 @@ fn build_icon(
+     if !pixmaps_only && let Some(path) = name.and_then(|name| resolve_icon_name(name, theme_path)) {
+         return TrayIcon::Path(path);
+     }
+-    if let Some((width, height, bgra)) = choose_pixmap(pixmaps()) {
+-        return TrayIcon::Pixmap(Arc::new(crate::TrayPixels::new(width, height, bgra)));
++    if let Some((width, height, bgra)) =
++        crate::registration_probe::sync("pixmap-extract-select", || choose_pixmap(pixmaps()))
++    {
++        return crate::registration_probe::sync("pixmap-compact", || {
++            TrayIcon::Pixmap(Arc::new(crate::TrayPixels::new(width, height, bgra)))
++        });
+     }
+     TrayIcon::None
+ }

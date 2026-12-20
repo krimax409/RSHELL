@@ -1,0 +1,182 @@
+diff --git a/crates/rshell-native-shm-spike/classic_wayland.rs b/crates/rshell-native-shm-spike/classic_wayland.rs
+index 8f1e668..6305c48 100644
+--- a/crates/rshell-native-shm-spike/classic_wayland.rs
++++ b/crates/rshell-native-shm-spike/classic_wayland.rs
+@@ -852,7 +852,7 @@ struct Classic {
+     preview_probe_enabled: bool,
+     preview_probe_id: Option<u64>,
+     preview_probe_sequence: u64,
+-    preview_last_pointer_ns: Option<i128>,
++    preview_pointer_receipt: Option<(u64, u32, String, bool)>,
+     outputs: BTreeMap<u32, Output>,
+     bare_outputs: Option<BTreeMap<u32, BareOutput>>,
+     menu: Option<Menu>,
+@@ -1528,6 +1528,37 @@ impl Classic {
+         true
+     }
+ 
++    fn observe_preview_pointer(&mut self, hit: Option<(u32, f64, f64)>) {
++        if !self.preview_probe_enabled {
++            return;
++        }
++        let target = hit.and_then(|(output, x, y)| {
++            let (_, BarHit::Task(address)) = self.bar_hit(output, x, y)? else {
++                return None;
++            };
++            Some((output, address))
++        });
++        if target.as_ref().is_some_and(|(output, address)| {
++            self.preview_pointer_receipt
++                .as_ref()
++                .is_some_and(|(_, prev, addr, _)| output == prev && address == addr)
++        }) {
++            return;
++        }
++        if let Some((epoch, _, _, _)) = self.preview_pointer_receipt.take() {
++            crate::classic_preview::probe(Some(epoch), "pointer_left");
++        }
++        if let Some((output, address)) = target {
++            let epoch = serial(&mut self.preview_probe_sequence);
++            let name = &self.outputs[&output].name;
++            println!(
++                "classic-first-preview-target id={epoch} output={name} address={address} t_ns={}",
++                monotonic_ns()
++            );
++            self.preview_pointer_receipt = Some((epoch, output, address, false));
++        }
++    }
++
+     fn pointer_departed(&mut self, id: SurfaceId, now: Instant) {
+         self.cancel_pin_drag(id);
+         if let SurfaceId::Bar(i) = id
+@@ -2408,13 +2439,15 @@ impl Classic {
+                 .as_ref()
+                 .map(|(output, _, client)| (*output, client.stable_id.clone()));
+             self.preview_started = false;
+-            self.preview_probe_id = (self.preview_probe_enabled && self.preview_target.is_some())
+-                .then(|| serial(&mut self.preview_probe_sequence));
+-            if let Some(id) = self.preview_probe_id
+-                && let Some(pointer) = self.preview_last_pointer_ns
+-            {
+-                crate::classic_preview::probe_at(id, "pointer_received", pointer);
+-            }
++            self.preview_probe_id = candidate.as_ref().and_then(|(output, _, client)| {
++                let (epoch, hit_output, hit_address, consumed) =
++                    self.preview_pointer_receipt.as_mut()?;
++                if *consumed || *output != *hit_output || client.address != *hit_address {
++                    return None;
++                }
++                *consumed = true;
++                Some(*epoch)
++            });
+             crate::classic_preview::probe(self.preview_probe_id, "dwell_armed");
+             self.preview_deadline = self
+                 .preview_target
+@@ -3833,9 +3866,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
+                 if let Some(id) = st.pointer_id(&surface) {
+                     st.pointer_at = Some((id, x, y));
+                     if let SurfaceId::Bar(i) = id {
+-                        if st.preview_probe_enabled {
+-                            st.preview_last_pointer_ns = Some(monotonic_ns());
+-                        }
++                        st.observe_preview_pointer(Some((i, x, y)));
+                         st.last_bar = Some(i);
+                         if let Some(o) = st.outputs.get_mut(&i) {
+                             if st.lab && !o.visibility.shown && !o.visibility.armed {
+@@ -3854,6 +3885,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
+             }
+             wl_pointer::Event::Leave { surface, .. } => {
+                 if let Some(id) = st.pointer_id(&surface) {
++                    if matches!(id, SurfaceId::Bar(_)) {
++                        st.observe_preview_pointer(None);
++                    }
+                     st.pointer_departed(id, now);
+                 }
+             }
+@@ -3873,10 +3907,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
+                             {
+                                 st.close_popup();
+                             }
++                            st.observe_preview_pointer(Some((i, x, y)));
+                             if st.pointer_target(id, old_x, old_y) != st.pointer_target(id, x, y) {
+-                                if st.preview_probe_enabled {
+-                                    st.preview_last_pointer_ns = Some(monotonic_ns());
+-                                }
+                                 st.update_hover(id, now);
+                             }
+                         }
+@@ -4347,7 +4379,7 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
+             && std::env::var_os("RSHELL_CLASSIC_PREVIEW_STAGE_TRACE").is_some_and(|v| v == "1"),
+         preview_probe_id: None,
+         preview_probe_sequence: 0,
+-        preview_last_pointer_ns: None,
++        preview_pointer_receipt: None,
+         outputs: BTreeMap::new(),
+         bare_outputs: no_bar.then(BTreeMap::new),
+         menu: None,
+diff --git a/crates/start-menu/src/capture.rs b/crates/start-menu/src/capture.rs
+index 13c0d8c..ae626d9 100644
+--- a/crates/start-menu/src/capture.rs
++++ b/crates/start-menu/src/capture.rs
+@@ -148,7 +148,7 @@ impl Latest {
+         self.version.fetch_add(1, Ordering::Release);
+     }
+ 
+-    fn publish_if_changed(&self, frame: Thumbnail) -> bool {
++    fn publish_if_changed(&self, frame: Thumbnail, before_publish: impl FnOnce()) -> bool {
+         let mut current = self.frame.lock().unwrap();
+         if current.as_ref().is_some_and(|prior| {
+             prior.width == frame.width && prior.height == frame.height && prior.bgra == frame.bgra
+@@ -156,6 +156,9 @@ impl Latest {
+             return false;
+         }
+         *current = Some(frame);
++        // Emit the trace before unlocking the frame or advancing its version.
++        // Another event can already have woken the UI before the worker's wake.
++        before_publish();
+         drop(current);
+         *self.error.lock().unwrap() = None;
+         self.version.fetch_add(1, Ordering::Release);
+@@ -825,8 +828,9 @@ fn stream_frames(
+             preview_probe_stage(&mut probe, "thumbnail_scaled");
+             if !stop.load(Ordering::Acquire) {
+                 if wait_for_damage {
+-                    if latest.publish_if_changed(thumbnail) {
++                    if latest.publish_if_changed(thumbnail, || {
+                         preview_probe_stage(&mut probe, "thumbnail_published");
++                    }) {
+                         wake();
+                     }
+                 } else {
+@@ -995,19 +999,26 @@ mod tests {
+         drop(peer);
+         worker.join().unwrap();
+         assert_eq!(stopped, Ok(true));
++
+     }
+ 
+     use super::*;
+ 
+-
+     #[test]
+     fn native_identical_thumbnail_does_not_schedule_a_frame() {
+         let latest = Latest::default();
+-        let frame = |value| Thumbnail { width: 1, height: 1, bgra: Arc::new(vec![value, 4, 8, 255]) };
+-        assert!(latest.publish_if_changed(frame(2)));
+-        assert!(!latest.publish_if_changed(frame(2)));
++        let frame = |value| Thumbnail {
++            width: 1,
++            height: 1,
++            bgra: Arc::new(vec![value, 4, 8, 255]),
++        };
++        assert!(latest.publish_if_changed(frame(2), || {
++            assert!(latest.frame.try_lock().is_err());
++            assert_eq!(latest.version(), 0);
++        }));
++        assert!(!latest.publish_if_changed(frame(2), || panic!("duplicate publication")));
+         assert_eq!(latest.version(), 1);
+-        assert!(latest.publish_if_changed(frame(3)));
++        assert!(latest.publish_if_changed(frame(3), || {}));
+         assert_eq!(latest.version(), 2);
+         assert_eq!(latest.snapshot().unwrap().bgra[0], 3);
+     }

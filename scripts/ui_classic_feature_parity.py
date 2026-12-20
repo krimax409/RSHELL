@@ -144,7 +144,7 @@ def notifications(lab, pointer, move):
             "successful_open_clears": True, "dnd_toggle_and_suppression": True, "backend_error": True}
 
 
-def preview(lab, group, daemon, source, move, *, scale, one_shot=False, profile_threads=False):
+def preview(lab, group, daemon, source, move, *, scale, one_shot=False, profile_threads=False, local_first_probe=None):
     log = lab.directory / "daemon.log"
     pattern = re.compile(rf"classic-preview-target x={COORD} y={COORD} w={COORD} h={COORD}")
     coords = lab.wait("real preview target on visible bar", lambda: pattern.search(log.read_text()))
@@ -181,6 +181,7 @@ def preview(lab, group, daemon, source, move, *, scale, one_shot=False, profile_
     move(*pos)
     first = observed(lab, region, lambda rows: colors(rows, A))
     commit_png(lab, "preview-color-a", first)
+    measured_local_first=local_first_probe(started,first[0],log) if local_first_probe else None
     ident, control = source["window"]
     static_live = None
     if "damage-on-change" not in (lab.directory / "preview-target.log").read_text():
@@ -326,7 +327,8 @@ def preview(lab, group, daemon, source, move, *, scale, one_shot=False, profile_
             "card_focus_and_close_request": True, "short_hover_no_capture": True, "first_color_ms": (first[0]["capture_end_ns"]-started)/1e6,
             "source_update_ns": changes, "rendered_color_observations": frame_colors,
             "paced_proof": paced, "readback_region": spot,
-            "before": before, "static_live": static_live, "active": active, "after": after, "hidden_after": hidden_after}
+            "before": before, "static_live": static_live, "active": active, "after": after, "hidden_after": hidden_after,
+            "diagnostic_first_presented": measured_local_first}
 
 
 def run(args, cfg, case, scale):

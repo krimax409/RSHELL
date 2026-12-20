@@ -1,0 +1,266 @@
+diff --git a/crates/rshell-native-shm-spike/classic_preview.rs b/crates/rshell-native-shm-spike/classic_preview.rs
+index daf033f..383b028 100644
+--- a/crates/rshell-native-shm-spike/classic_preview.rs
++++ b/crates/rshell-native-shm-spike/classic_preview.rs
+@@ -15,6 +15,16 @@ use std::sync::{
+ };
+ use std::thread::{self, JoinHandle};
+ 
++pub(crate) fn probe_at(id: u64, phase: &str, stamp: i128) {
++    println!("classic-first-preview id={id} phase={phase} t_ns={stamp}");
++}
++
++pub(crate) fn probe(id: Option<u64>, phase: &str) {
++    if let Some(id) = id {
++        probe_at(id, phase, crate::monotonic_ns());
++    }
++}
++
+ #[derive(Default)]
+ struct Cancel {
+     live: bool,
+@@ -49,7 +59,14 @@ impl Preview {
+         self.rx.as_raw_fd()
+     }
+ 
+-    pub fn begin(&mut self, stable_id: String, lab: bool, fps: u32) -> io::Result<bool> {
++    pub fn begin(
++        &mut self,
++        stable_id: String,
++        lab: bool,
++        fps: u32,
++        trace_id: Option<u64>,
++    ) -> io::Result<bool> {
++        let trace_id = trace_id.filter(|_| lab);
+         if self
+             .worker
+             .as_ref()
+@@ -63,6 +80,7 @@ impl Preview {
+         });
+         let latest = Arc::new(Latest::default());
+         let (control, output, wake) = (cancel.clone(), latest.clone(), self.tx.try_clone()?);
++        probe(trace_id, "worker_dispatch");
+         self.worker = Some((
+             thread::Builder::new()
+                 .name("classic-preview".into())
+@@ -70,6 +88,7 @@ impl Preview {
+                     // Connect only for this hover. This also rejects lab overrides and
+                     // independently verifies the same user's installed Hyprland.
+                     let run = || -> Result<(), String> {
++                        probe(trace_id, "worker_started");
+                         if control.stop.load(Ordering::Acquire) {
+                             return Ok(());
+                         }
+@@ -87,6 +106,12 @@ impl Preview {
+                             }
+                             *fd = Some(socket.try_clone().map_err(|e| e.to_string())?);
+                         }
++                        let mut mark = |phase: &'static str| probe(trace_id, phase);
++                        let stages = if trace_id.is_some() {
++                            Some(&mut mark as &mut dyn FnMut(&'static str))
++                        } else {
++                            None
++                        };
+                         crate::capture::stream_verified(
+                             socket,
+                             &stable_id,
+@@ -97,6 +122,7 @@ impl Preview {
+                             || {
+                                 let _ = wake.send(&[1]);
+                             },
++                            stages,
+                         )
+                     };
+                     if let Err(err) = run()
+diff --git a/crates/rshell-native-shm-spike/classic_wayland.rs b/crates/rshell-native-shm-spike/classic_wayland.rs
+index 1901a6f..372d0f9 100644
+--- a/crates/rshell-native-shm-spike/classic_wayland.rs
++++ b/crates/rshell-native-shm-spike/classic_wayland.rs
+@@ -546,6 +546,7 @@ impl SettingsPopup {
+ }
+ 
+ struct PreviewCard {
++    first_probe: Option<u64>,
+     live: bool,
+     frame: crate::capture::Thumbnail,
+     address: String,
+@@ -848,6 +849,10 @@ struct Classic {
+     preview_target: Option<(u32, String)>,
+     preview_started: bool,
+     preview_deadline: Option<Instant>,
++    preview_probe_enabled: bool,
++    preview_probe_id: Option<u64>,
++    preview_probe_sequence: u64,
++    preview_last_pointer_ns: Option<i128>,
+     outputs: BTreeMap<u32, Output>,
+     bare_outputs: Option<BTreeMap<u32, BareOutput>>,
+     menu: Option<Menu>,
+@@ -2403,6 +2408,14 @@ impl Classic {
+                 .as_ref()
+                 .map(|(output, _, client)| (*output, client.stable_id.clone()));
+             self.preview_started = false;
++            self.preview_probe_id = (self.preview_probe_enabled && self.preview_target.is_some())
++                .then(|| serial(&mut self.preview_probe_sequence));
++            if let Some(id) = self.preview_probe_id
++                && let Some(pointer) = self.preview_last_pointer_ns
++            {
++                crate::classic_preview::probe_at(id, "pointer_received", pointer);
++            }
++            crate::classic_preview::probe(self.preview_probe_id, "dwell_armed");
+             self.preview_deadline = self
+                 .preview_target
+                 .as_ref()
+@@ -2417,6 +2430,7 @@ impl Classic {
+                 return;
+             }
+             self.preview_deadline = None;
++            crate::classic_preview::probe(self.preview_probe_id, "dwell_elapsed");
+         }
+         if self.preview.live_ended() {
+             if self
+@@ -2441,6 +2455,7 @@ impl Classic {
+                     client.stable_id.clone(),
+                     self.lab,
+                     if static_only { 0 } else { 30 },
++                    self.preview_probe_id,
+                 )
+                 .map(|started| {
+                     if self.lab && started {
+@@ -2473,7 +2488,9 @@ impl Classic {
+                     p.dirty = true;
+                 }
+             } else {
++                crate::classic_preview::probe(self.preview_probe_id, "ui_thumbnail_received");
+                 let view = PopupView::Preview(PreviewCard {
++                    first_probe: self.preview_probe_id,
+                     live: self.preview.is_live(),
+                     frame,
+                     address: client.address.clone(),
+@@ -2731,6 +2748,14 @@ impl Classic {
+         }
+         p.dirty = false;
+         if self.lab {
++            if let PopupView::Preview(card) = &p.view
++                && let Some(id) = card.first_probe
++            {
++                println!(
++                    "classic-first-preview id={id} phase=popup_commit t_ns={} seq={seq}",
++                    monotonic_ns()
++                );
++            }
+             trace_frame("popup", &out.name, seq, "settled", "state", (bw, bh), None);
+         }
+         Ok(())
+@@ -3808,6 +3833,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
+                 if let Some(id) = st.pointer_id(&surface) {
+                     st.pointer_at = Some((id, x, y));
+                     if let SurfaceId::Bar(i) = id {
++                        if st.preview_probe_enabled {
++                            st.preview_last_pointer_ns = Some(monotonic_ns());
++                        }
+                         st.last_bar = Some(i);
+                         if let Some(o) = st.outputs.get_mut(&i) {
+                             if st.lab && !o.visibility.shown && !o.visibility.armed {
+@@ -3846,6 +3874,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
+                                 st.close_popup();
+                             }
+                             if st.pointer_target(id, old_x, old_y) != st.pointer_target(id, x, y) {
++                                if st.preview_probe_enabled {
++                                    st.preview_last_pointer_ns = Some(monotonic_ns());
++                                }
+                                 st.update_hover(id, now);
+                             }
+                         }
+@@ -4312,6 +4343,11 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
+         preview_target: None,
+         preview_started: false,
+         preview_deadline: None,
++        preview_probe_enabled: lab
++            && std::env::var_os("RSHELL_CLASSIC_PREVIEW_STAGE_TRACE").is_some_and(|v| v == "1"),
++        preview_probe_id: None,
++        preview_probe_sequence: 0,
++        preview_last_pointer_ns: None,
+         outputs: BTreeMap::new(),
+         bare_outputs: no_bar.then(BTreeMap::new),
+         menu: None,
+diff --git a/crates/start-menu/src/capture.rs b/crates/start-menu/src/capture.rs
+index 7cff116..13c0d8c 100644
+--- a/crates/start-menu/src/capture.rs
++++ b/crates/start-menu/src/capture.rs
+@@ -718,6 +718,7 @@ fn live_worker(
+             },
+             &stop,
+             false,
++            None,
+         )
+     };
+     match result {
+@@ -748,13 +749,24 @@ pub fn stream_verified(
+     latest: &Latest,
+     stop: &AtomicBool,
+     mut wake: impl FnMut(),
++    mut first_probe: Option<&mut dyn FnMut(&'static str)>,
+ ) -> Result<(), String> {
++    preview_probe_stage(&mut first_probe, "worker_socket_ready");
+     let conn = Connection::from_socket(socket).map_err(|err| err.to_string())?;
+     let mut ctx = Ctx::from_connection(conn)?;
++    preview_probe_stage(&mut first_probe, "registry_ready");
+     if stop.load(Ordering::Acquire) {
+         return Ok(());
+     }
+-    stream_frames(&mut ctx, stable_id, max, fps, latest, &mut wake, stop, true)
++    stream_frames(
++        &mut ctx, stable_id, max, fps, latest, &mut wake, stop, true, first_probe,
++    )
++}
++
++fn preview_probe_stage(probe: &mut Option<&mut dyn FnMut(&'static str)>, stage: &'static str) {
++    if let Some(probe) = probe {
++        probe(stage);
++    }
+ }
+ 
+ /// One session for the whole hover: the compositor keeps sending frames for a window
+@@ -769,8 +781,10 @@ fn stream_frames(
+     wake: &mut dyn FnMut(),
+     stop: &AtomicBool,
+     wait_for_damage: bool,
++    mut first_probe: Option<&mut dyn FnMut(&'static str)>,
+ ) -> Result<(), String> {
+     let handle = ctx.source(stable_id)?;
++    preview_probe_stage(&mut first_probe, "source_selected");
+     let session = match ctx.open(&handle) {
+         Ok(session) => session,
+         Err(err) => {
+@@ -786,6 +800,7 @@ fn stream_frames(
+             return Err(err);
+         }
+     };
++    preview_probe_stage(&mut first_probe, "capture_buffer_ready");
+     let interval = Duration::from_secs_f64(1. / fps.max(1) as f64);
+     let result = (|| -> Result<(), String> {
+         let mut timeout = Some(FRAME_TIMEOUT);
+@@ -794,8 +809,11 @@ fn stream_frames(
+             // The one native buffer is never written by the client. After
+             // its first full capture, the compositor's own damage suffices.
+             let refresh_all = !wait_for_damage || timeout.is_some();
++            let mut probe = first_probe.take();
++            preview_probe_stage(&mut probe, "capture_requested");
+             ctx.capture_frame(&session, &buffer, Some(stop), timeout, refresh_all)?;
+             let captured = if wait_for_damage { Instant::now() } else { started };
++            preview_probe_stage(&mut probe, "capture_ready");
+             let thumbnail = thumbnail_from_bgra(
+                 session.width,
+                 session.height,
+@@ -804,9 +822,11 @@ fn stream_frames(
+                 max,
+             )
+             .ok_or("cannot scale captured frame")?;
++            preview_probe_stage(&mut probe, "thumbnail_scaled");
+             if !stop.load(Ordering::Acquire) {
+                 if wait_for_damage {
+                     if latest.publish_if_changed(thumbnail) {
++                        preview_probe_stage(&mut probe, "thumbnail_published");
+                         wake();
+                     }
+                 } else {

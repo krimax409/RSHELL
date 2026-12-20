@@ -1,0 +1,81 @@
+name: Native title-scope CI noise and first tray owner
+
+on:
+  push:
+    branches:
+      - ci-lab/native-title-noise-v1
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-title-noise-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  diagnose:
+    name: 100% Sway paired diagnostic (not a release gate)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CARGO_INCREMENTAL: "0"
+      OUT: .noise-evidence
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 7dc74d76b138cf703ca1dfffd71fd1031e633bbd
+          path: .noise-control-source
+          persist-credentials: false
+      - name: Pin both sources before patching, verify symmetric instrumentation
+        run: |
+          bash .github/qa/native-noise/run-staged.sh prepare
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev \
+            pkg-config dbus-daemon libwayland-bin fonts-dejavu-core
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build exact diagnostic Nix packages and locked helpers
+        id: build
+        run: bash .github/qa/native-noise/run-staged.sh build
+      - name: Held-out first-owner phase and observer-overhead pilot
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        run: bash .github/qa/native-noise/run-staged.sh registration
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: native-title-first-owner
+          path: .noise-evidence/registration-pilot.json
+          include-hidden-files: true
+          if-no-files-found: warn
+      - name: Fresh preview A/A and A/B, separate Wayland and screenshot timing
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        run: bash .github/qa/native-noise/run-staged.sh preview
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: native-title-cold-preview
+          path: .noise-evidence/native-noise-preview.json
+          include-hidden-files: true
+          if-no-files-found: warn
+      - name: Dense SNI A/A and A/B, original window and exact CPU phase clocks
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        run: bash .github/qa/native-noise/run-staged.sh tray
+      - name: Repeated preview observer on/off control
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        run: bash .github/qa/native-noise/run-staged.sh warm
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: native-title-noise-evidence
+          path: |
+            .noise-evidence/identities.txt
+            .noise-evidence/build-pins.txt
+            .noise-evidence/registration-pilot.json
+            .noise-evidence/native-noise-preview.json
+            .noise-evidence/native-noise-tray.json
+            .noise-evidence/native-noise-warm.json
+          include-hidden-files: true
+          if-no-files-found: warn
