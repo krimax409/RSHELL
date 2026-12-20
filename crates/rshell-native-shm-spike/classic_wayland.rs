@@ -823,6 +823,7 @@ struct Classic {
     compose: Option<Option<xkb::compose::State>>,
     xkb: Option<xkb::State>,
     pointer_at: Option<(SurfaceId, f64, f64)>,
+    lab_bar_pointer_ns: Option<i128>,
     last_bar: Option<u32>,
     left_down: Option<(SurfaceId, f64, f64)>,
     repeat_settings: Option<(Duration, Duration)>,
@@ -2306,6 +2307,13 @@ impl Classic {
                 .preview_target
                 .as_ref()
                 .map(|_| Instant::now() + Duration::from_millis(400));
+            if self.lab && self.preview_deadline.is_some() {
+                let t = monotonic_ns();
+                println!(
+                    "classic-preview-timing stage=intent t_ns={t} pointer_ns={} dwell_ms=400",
+                    self.lab_bar_pointer_ns.unwrap_or(-1)
+                );
+            }
         }
         let thumbnail = self.preview.next_frame();
         let Some((output, anchor, client)) = candidate else {
@@ -2316,6 +2324,12 @@ impl Classic {
                 return;
             }
             self.preview_deadline = None;
+            if self.lab {
+                println!(
+                    "classic-preview-timing stage=deadline-reached t_ns={}",
+                    monotonic_ns()
+                );
+            }
         }
         if self.preview.live_ended() {
             if self
@@ -2334,6 +2348,12 @@ impl Classic {
                 || (!self.lab
                     && self.settings.live_preview == LivePreview::Auto
                     && crate::preview_power::on_battery());
+            if self.lab {
+                println!(
+                    "classic-preview-timing stage=begin-worker t_ns={}",
+                    monotonic_ns()
+                );
+            }
             self.preview_started = self
                 .preview
                 .begin(
@@ -2352,6 +2372,12 @@ impl Classic {
         if let Some(frame) = thumbnail {
             if self.lab {
                 println!("classic-preview-frame");
+                if self.popup.is_none() {
+                    println!(
+                        "classic-preview-timing stage=first-ui-thumbnail t_ns={}",
+                        monotonic_ns()
+                    );
+                }
             }
             let title = if client.title.trim().is_empty() {
                 &client.class
@@ -2614,6 +2640,13 @@ impl Classic {
             integer,
         );
         if !p.opened {
+            if self.lab && matches!(&p.view, PopupView::Preview(_)) {
+                println!(
+                    "classic-preview-timing stage=popup-commit t_ns={} popup={} seq={seq}",
+                    monotonic_ns(),
+                    p.id.0
+                );
+            }
             // Context requests originate from a direct click in this process.
             // Use the owning layer's scoped focus; no async reuse of a grab serial.
             if p.view.request().is_some() {
@@ -3699,6 +3732,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
             } => {
                 if let Some(id) = st.pointer_id(&surface) {
                     st.pointer_at = Some((id, x, y));
+                    if st.lab && matches!(id, SurfaceId::Bar(_)) {
+                        st.lab_bar_pointer_ns = Some(monotonic_ns());
+                    }
                     if let SurfaceId::Bar(i) = id {
                         st.last_bar = Some(i);
                         if let Some(o) = st.outputs.get_mut(&i) {
@@ -3728,6 +3764,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
             } => {
                 if let Some((id, old_x, old_y)) = st.pointer_at {
                     st.pointer_at = Some((id, x, y));
+                    if st.lab && matches!(id, SurfaceId::Bar(_)) {
+                        st.lab_bar_pointer_ns = Some(monotonic_ns());
+                    }
                     match id {
                         SurfaceId::Bar(i) => {
                             if st
@@ -4220,6 +4259,7 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
         compose: None,
         xkb: None,
         pointer_at: None,
+        lab_bar_pointer_ns: None,
         last_bar: None,
         left_down: None,
         repeat_settings: None,

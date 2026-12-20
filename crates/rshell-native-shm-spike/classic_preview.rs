@@ -73,6 +73,9 @@ impl Preview {
                         if control.stop.load(Ordering::Acquire) {
                             return Ok(());
                         }
+                        if lab {
+                            println!("classic-preview-timing stage=connect-start t_ns={}", crate::monotonic_ns());
+                        }
                         let socket = if lab {
                             crate::classic_endpoint::Endpoint::lab_connection()
                                 .map_err(|e| e.to_string())?
@@ -87,6 +90,10 @@ impl Preview {
                             }
                             *fd = Some(socket.try_clone().map_err(|e| e.to_string())?);
                         }
+                        if lab {
+                            println!("classic-preview-timing stage=verified-capture-start t_ns={}", crate::monotonic_ns());
+                        }
+                        let mut first = true;
                         crate::capture::stream_verified(
                             socket,
                             &stable_id,
@@ -95,6 +102,9 @@ impl Preview {
                             &output,
                             &control.stop,
                             || {
+                                if lab && std::mem::take(&mut first) {
+                                    println!("classic-preview-timing stage=first-worker-thumbnail t_ns={}", crate::monotonic_ns());
+                                }
                                 let _ = wake.send(&[1]);
                             },
                         )

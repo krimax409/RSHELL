@@ -144,6 +144,49 @@ def notifications(lab, pointer, move):
             "successful_open_clears": True, "dnd_toggle_and_suppression": True, "backend_error": True}
 
 
+def preview_first_observed(lab, region, predicate):
+    # Identical screenshot oracle; capture and decode are separate receipts.
+    # This still samples pixels and does not become a presentation clock.
+    limit = time.monotonic() + 4
+    attempts = []
+    while time.monotonic() < limit:
+        begin = time.monotonic_ns()
+        png = lab.run("grim", "-g", region, "-", capture_output=True).stdout
+        captured = time.monotonic_ns()
+        rows = decode_png(png)
+        decoded = time.monotonic_ns()
+        yes = predicate(rows)
+        attempts.append({"capture_begin_ns":begin,"capture_end_ns":captured,
+                         "decode_end_ns":decoded,"predicate_end_ns":time.monotonic_ns(),
+                         "capture_pixels":[len(rows[0]),len(rows)],"matched":yes})
+        if yes:
+            return ({"capture_begin_ns":begin,"capture_end_ns":captured,
+                     "missed_frames":len(attempts)-1},png), attempts
+    bench.write_json(lab.directory/"preview-first-observer.log",attempts)
+    raise RuntimeError("no first preview pixels within screenshot observation window")
+
+
+def preview_timing(log, started, attempts):
+    receipts = {}
+    pattern = re.compile(r"^classic-preview-timing stage=(\S+) t_ns=(\d+)(.*)$",re.M)
+    raw = log.read_text()
+    for stage,t,details in pattern.findall(raw):
+        if int(t) >= started:
+            receipts.setdefault(stage,{"t_ns":int(t),"details":details.strip()})
+    commit = receipts.get("popup-commit",{})
+    seq = re.search(r"seq=(\d+)",commit.get("details",""))
+    feedback = re.search(rf"^classic-motion-present seq={seq[1]} t_ns=(\d+)$",raw,re.M) if seq else None
+    stages = ("intent","deadline-reached","begin-worker","connect-start","verified-capture-start",
+              "first-worker-thumbnail","first-ui-thumbnail","popup-commit")
+    times = [receipts[stage]["t_ns"] for stage in stages if stage in receipts]
+    rendered = int(feedback[1]) if feedback else None
+    complete = (len(times)==len(stages) and times==sorted(times) and rendered is not None
+                and times[-1] <= rendered <= attempts[-1]["capture_end_ns"])
+    return {"pointer_fifo_request_ns":started,"trace":receipts,"presentation_ns":rendered,
+            "verified_monotonic_stages":complete,"observer_attempts":attempts,
+            "note":"intent is task resolution after Wayland dispatch; pointer_ns is the last bar event, not hardware input"}
+
+
 def preview(lab, group, daemon, source, move, *, scale, one_shot=False, profile_threads=False):
     log = lab.directory / "daemon.log"
     pattern = re.compile(rf"classic-preview-target x={COORD} y={COORD} w={COORD} h={COORD}")
@@ -179,7 +222,9 @@ def preview(lab, group, daemon, source, move, *, scale, one_shot=False, profile_
         raise RuntimeError("short task hover started capture before the 400 ms dwell")
     started = time.monotonic_ns()
     move(*pos)
-    first = observed(lab, region, lambda rows: colors(rows, A))
+    first, first_observer = preview_first_observed(lab, region, lambda rows: colors(rows, A))
+    timing = preview_timing(log, started, first_observer)
+    bench.write_json(lab.directory / "preview-first-stage-receipts.log", timing)
     commit_png(lab, "preview-color-a", first)
     ident, control = source["window"]
     static_live = None

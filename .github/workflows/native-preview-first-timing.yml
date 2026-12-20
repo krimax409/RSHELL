@@ -1,0 +1,90 @@
+name: Native preview first frame timing attribution
+on:
+  push:
+    branches: ['ci-lab/native-preview-start-timing-*']
+permissions:
+  contents: read
+jobs:
+  receipt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      BASE: 1a3df92f4e0f2164b8225fed3470d2585611c940
+      OUT: .native-preview-first-timing
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git fetch --no-tags --depth=1 origin "$BASE"
+          test "$(git rev-parse "$BASE:crates")" = 95b0bf4ed07ef54398871796d154f75c35795397
+          expected="$(printf '%s\n' crates/rshell-native-shm-spike/{classic_preview,classic_wayland}.rs)"
+          test "$(git diff --name-only "$BASE" HEAD -- crates)" = "$expected"
+          git diff --exit-code "$BASE" HEAD -- Cargo.lock flake.lock flake.nix rust-toolchain.toml
+          mkdir -p "$OUT"
+          git rev-parse "$BASE" HEAD "$BASE:crates" HEAD:crates > "$OUT/sources.txt"
+          git diff "$BASE" HEAD -- crates > "$OUT/lab-source.diff"
+          lscpu > "$OUT/lscpu.txt"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev             libwayland-bin pkg-config dbus-daemon fonts-dejavu-core
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build the instrumented installed package and the real preview target
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/preview-first-tools"
+          (
+            cargo build --jobs 2 --locked --release --example vpointer --example vkeyboard               --example gridlines_tray --example live-preview-target               --manifest-path scripts/fixtures/classic-rust/Cargo.toml --target-dir "$tools"
+            xml=scripts/fixtures/input-method-unstable-v2.xml
+            wayland-scanner client-header "$xml" "$tools/input-method-v2.h"
+            wayland-scanner private-code "$xml" "$tools/input-method-v2.c"
+            cc -Wall -Wextra -Werror -I"$tools" scripts/fixtures/classic-ime-peer.c               "$tools/input-method-v2.c" $(pkg-config --cflags --libs wayland-client) -o "$tools/ime-peer"
+          ) > "$OUT/helpers.log" 2>&1 &
+          helpers=$!
+          nix build --no-write-lock-file --max-jobs 2 --cores 2             --out-link "$RUNNER_TEMP/preview-first-native" .#default > "$OUT/package.log" 2>&1 &
+          package=$!
+          rc=0
+          wait "$helpers" || rc=1
+          wait "$package" || rc=1
+          if [[ "$rc" != 0 ]]; then
+            tail -100 "$OUT/helpers.log" "$OUT/package.log"; exit 1
+          fi
+          cli="$(readlink -f "$RUNNER_TEMP/preview-first-native")/bin/start-menu"
+          test -x "$cli"
+          if timeout 4 "$cli" daemon --classic-lab > "$OUT/unguarded.log" 2>&1; then
+            echo "unguarded invocation was accepted" >&2; exit 1
+          else
+            test "$?" -ne 124
+          fi
+          sha256sum "$(readlink -f "$cli")" > "$OUT/elf.sha256"
+          echo "PREVIEW_TOOLS=$tools" >> "$GITHUB_ENV"
+          python3 - "$OUT" "$cli" <<'PY'
+          import json,sys
+          from pathlib import Path
+          o, p = sys.argv[1:]
+          arm = dict(launch=[p,"daemon","--classic-lab"],toggle=[p,"toggle","--classic-lab"],
+                     quit=[p,"quit","--classic-lab"],expected_edge_dwell_ms=0,
+                     env={"RSHELL_CLASSIC_LAB_TRACE":"1"})
+          Path(o, "arms.json").write_text(json.dumps({"native":arm}))
+          PY
+      - name: Observe actual preview presentation and screenshot observation separately
+        run: |
+          set -euo pipefail
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          p="github:NixOS/nixpkgs/$rev"
+          ex="$PREVIEW_TOOLS/release/examples"
+          rc=0
+          for n in 1 2 3 4; do
+            nix shell --max-jobs 0 "$p#sway" "$p#grim" "$p#wayland-utils" --command               python3 -B scripts/ui_classic_feature_parity.py --config "$OUT/arms.json"                 --pointer "$ex/vpointer" --keyboard "$ex/vkeyboard" --preview-target "$ex/live-preview-target"                 --tray "$ex/gridlines_tray" --ime-peer "$PREVIEW_TOOLS/ime-peer"                 --out "$OUT/block-$n" --cases preview || rc=1
+          done
+          python3 -B scripts/check_preview_first_timing.py "$OUT" || rc=1
+          exit "$rc"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: native-preview-first-stage-timing
+          path: .native-preview-first-timing/
+          include-hidden-files: true
+          retention-days: 30
