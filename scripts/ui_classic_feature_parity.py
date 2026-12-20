@@ -144,7 +144,57 @@ def notifications(lab, pointer, move):
             "successful_open_clears": True, "dnd_toggle_and_suppression": True, "backend_error": True}
 
 
-def preview(lab, group, daemon, source, move, *, scale, one_shot=False, profile_threads=False):
+def paced_presentation(paced, daemon_log, target_log):
+    """Match the solitary popup submit in each positive, alternating RGB probe."""
+    commits = re.findall(r"^live-preview-target: paced tag=(\d+) color=([AB]) "
+                         r"enqueue_ns=(\d+) flushed_ns=(\d+)$", target_log, re.M)
+    submits = [(int(t), int(seq)) for t, seq in re.findall(
+        r"^classic-motion-frame t_ns=(\d+) surface=popup output=HEADLESS-1 seq=(\d+) ",
+        daemon_log, re.M)]
+    presents = [(int(seq), int(t)) for seq, t in re.findall(
+        r"^classic-motion-present seq=(\d+) t_ns=(\d+)$", daemon_log, re.M)]
+    popup_presents = [int(t) for t in re.findall(
+        r"^classic-presentation surface=Popup\(.*\) clock=monotonic ns=(\d+) flags=",
+        daemon_log, re.M)]
+    discards = {int(seq) for seq in re.findall(r"^classic-motion-discard seq=(\d+)$", daemon_log, re.M)}
+    for item in paced:
+        request, end = item["source_request_ns"], item["capture_end_ns"]
+        source = [(int(enqueue), int(flush)) for tag, color, enqueue, flush in commits
+                  if int(tag) == item["source_tag"] and color == item["color"]]
+        result = item["presentation"] = {"status": "missing_or_ambiguous_source", "source_matches":len(source)}
+        if len(source) != 1:
+            continue
+        enqueue, flush = source[0]
+        result.update(source_enqueue_ns=enqueue, source_flushed_ns=flush)
+        if not request <= enqueue <= flush <= end:
+            result["status"] = "source_timestamp_out_of_window"
+            continue
+        candidates = [(t, seq) for t, seq in submits if request <= t <= end]
+        result.update(status="missing_or_ambiguous_popup_submit", popup_matches=len(candidates))
+        if len(candidates) != 1:
+            continue
+        submit, seq = candidates[0]
+        matches = [t for key, t in presents if key == seq]
+        result.update(status="missing_or_ambiguous_presentation", popup_seq=seq, popup_submit_ns=submit,
+                      presentation_matches=len(matches))
+        if seq in discards or len(matches) != 1:
+            continue
+        present = matches[0]
+        if popup_presents.count(present) != 1 or not flush <= submit <= present <= end:
+            result["status"] = "popup_presentation_type_or_timestamps_unproven"
+            continue
+        result.update(status="complete", popup_present_ns=present,
+                      request_to_source_enqueue_ms=(enqueue-request)/1e6,
+                      source_enqueue_to_flush_ms=(flush-enqueue)/1e6,
+                      request_to_source_flush_ms=(flush-request)/1e6,
+                      request_to_present_ms=(present-request)/1e6,
+                      source_flush_to_submit_ms=(submit-flush)/1e6,
+                      submit_to_present_ms=(present-submit)/1e6,
+                      source_flush_to_present_ms=(present-flush)/1e6,
+                      present_to_readback_ms=(end-present)/1e6)
+
+
+def preview(lab, group, daemon, source, move, *, scale, one_shot=False, profile_threads=False, paced_source_commit=False):
     log = lab.directory / "daemon.log"
     pattern = re.compile(rf"classic-preview-target x={COORD} y={COORD} w={COORD} h={COORD}")
     coords = lab.wait("real preview target on visible bar", lambda: pattern.search(log.read_text()))
@@ -228,11 +278,26 @@ def preview(lab, group, daemon, source, move, *, scale, one_shot=False, profile_
     def solid(rows, color):
         return rgb_count(rows, color) >= .9 * sum(map(len, rows))
     paced = []
-    for tag, color in (("A", A), ("B", B), ("A", A), ("B", B)):
+    for i in range(20 if paced_source_commit else 4):
+        tag, color = (("A", A), ("B", B))[i % 2]
         t = bench.monotonic()
-        control.write_text(tag + "\n")
+        if paced_source_commit:
+            tmp = control.with_suffix(".paced")
+            tmp.write_text(f"{tag} {t}\n")
+            tmp.replace(control)
+        else:
+            control.write_text(tag + "\n")
         frame = observed(lab, spot, lambda pixels: solid(pixels, color))
-        paced.append({"color": tag, "source_request_ns": t, **frame[0]})
+        item = {"color": tag, "source_request_ns": t, **frame[0]}
+        if paced_source_commit:
+            item["source_tag"] = t
+        paced.append(item)
+    if paced_source_commit:
+        # Feedback messages can be dispatched after grim returns, but their
+        # compositor timestamps must predate the positive RGB readback.
+        # Settle only in this unmeasured gap, not during any paced observation.
+        time.sleep(.15)
+        paced_presentation(paced, log.read_text(), (lab.directory / "preview-target.log").read_text())
     done = threading.Event()
     changes = []
     def animate():
@@ -402,7 +467,8 @@ def run(args, cfg, case, scale):
                 result = tray_menu_action(lab, pointer, move, 0, 0, scale, region, keyboard=True)
             else:
                 result = preview(lab, group, daemon, source, move, scale=scale, one_shot=case == "preview-static",
-                             profile_threads=getattr(args, "profile_threads", False))
+                             profile_threads=getattr(args, "profile_threads", False),
+                             paced_source_commit=getattr(args, "paced_source_commit", False))
         if attest:
             pattern = r"ext_image_copy_capture_session_v1[@#]\d+\.buffer_size\((\d+),\s*(\d+)\)"
             # New libwayland may put ANSI escapes even between method and arguments.

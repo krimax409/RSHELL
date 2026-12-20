@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compare the same real preview target with two installed native binaries."""
 import argparse
+from collections import Counter
 import hashlib
 import json
 from pathlib import Path
@@ -16,7 +17,8 @@ ROLES=("baseline","candidate")
 
 def summary(items):
     values=sorted(items)
-    return dict(n=len(values),p50=median(values),p95=values[math.ceil(.95*len(values))-1]) if values else dict(n=0)
+    return dict(n=len(values),p50=median(values),p95=values[math.ceil(.95*len(values))-1],
+                p99=values[math.ceil(.99*len(values))-1],max=values[-1]) if values else dict(n=0)
 
 
 def data(path):
@@ -36,6 +38,8 @@ def compact(item):
     result["rendered_observation_count"]=len(item["rendered_color_observations"])
     result["paced_source_to_readback_upper_bound_ms"]=[
         (x["capture_end_ns"]-x["source_request_ns"])/1e6 for x in item["paced_proof"]]
+    if item["paced_proof"] and "presentation" in item["paced_proof"][0]:
+        result["paced_presentation"] = item["paced_proof"]
     result.update({k:{metric:item[k][metric] for metric in (
         "elapsed_ms","cpu_tree_cores","pss_kib_median_sampled","pss_kib_peak_sampled",
         "rss_kib_peak_sampled")} for k in ("before","static_live","active","after","hidden_after")})
@@ -80,8 +84,29 @@ def compare(rows,blocks):
             "observed_to_source_ratio":median(min(1.,r["rendered_observation_count"] /
                                                    max(1,r["source_update_count"])) for r in cohort),
             "counts":[[r["source_update_count"],r["rendered_observation_count"]] for r in cohort]}
+        segmented = [probe["presentation"] for sample in cohort
+                     for probe in sample.get("paced_presentation", ())]
+        if segmented:
+            complete = [p for p in segmented if p["status"] == "complete"]
+            compared[role]["paced_presentation"] = {
+                "counts": dict(Counter(p["status"] for p in segmented)),
+                "expected": len(segmented), "complete": len(complete),
+                "ms": {name:summary(p[name] for p in complete) for name in (
+                    "request_to_source_enqueue_ms", "source_enqueue_to_flush_ms",
+                    "request_to_source_flush_ms", "request_to_present_ms", "source_flush_to_submit_ms",
+                    "submit_to_present_ms", "source_flush_to_present_ms", "present_to_readback_ms")},
+            }
     a,b=(compared[r] for r in ROLES)
     reasons=[]
+    if any(p["complete"] != p["expected"]
+           for role in ROLES if (p := compared[role].get("paced_presentation"))):
+        reasons.append("paced source/popup linkage incomplete; see per-transition rejection receipts")
+    elif all(role.get("paced_presentation", {}).get("expected", 0) > 0 for role in (a,b)):
+        p95 = "p95"
+        for key in ("request_to_present_ms", "source_flush_to_present_ms"):
+            abase, bcand = [role["paced_presentation"]["ms"][key] for role in (a,b)]
+            if bcand[p95] > abase[p95] + 16.7:
+                reasons.append(f"candidate {key} p95 worsened by more than one 60 Hz frame")
     exact_frames = [
         a_row["stable_preview_pixels"] == b_row["stable_preview_pixels"]
         for a_row,b_row in zip(group["baseline"],group["candidate"])
@@ -111,10 +136,13 @@ def main():
         parser.add_argument("--"+n,type=Path,required=True)
     parser.add_argument("--source-4k",action="store_true",
                         help="run the separate 3840x2160 unscaled source lane")
-    parser.add_argument("--blocks",type=int,choices=(2,4,6),default=4)
+    parser.add_argument("--paced-source-commit",action="store_true",
+                        help="join 20 tagged source updates to exact popup presentation per arm/block")
+    parser.add_argument("--blocks",type=int,choices=(2,4,6))
     parser.add_argument("--profile-threads", action="store_true",
                         help="also save stable cgroup thread CPU and scheduling counters around stress")
     args=parser.parse_args()
+    args.blocks=args.blocks or (6 if args.paced_source_commit else 4)
     bench.hosted_only()
     args.out.mkdir(parents=True,exist_ok=False)
     aliases={k:getattr(args,k).absolute() for k in ROLES}
@@ -130,6 +158,7 @@ def main():
         "compositor":bench.command_text("sway", "--version"),
         "renderer":"Sway headless/Pixman",
         "cpu_scope":"RSHELL cgroup, excluding compositor, fixture and readback",
+        "paced_source_commit":args.paced_source_commit,
         "capture_attestation":"separate per-arm/scale one-shot Wayland trace" if args.source_4k else None,
     })
     status={}
@@ -165,7 +194,8 @@ def main():
                 destination=dir/f"block-{block:03}"/role
                 cli=argparse.Namespace(out=destination,pointer=args.pointer,keyboard=args.keyboard,
                                        preview_target=args.preview_target, profile_threads=args.profile_threads,
-                                       source_4k=args.source_4k)
+                                       source_4k=args.source_4k,
+                                       paced_source_commit=args.paced_source_commit)
                 try:
                     if args.source_4k and any("error" in proof for proof in static):
                         raise RuntimeError("4K measurement refused: separate protocol attestation failed")

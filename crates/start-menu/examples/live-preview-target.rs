@@ -89,6 +89,19 @@ delegate_noop!(State: ignore wl_shm::WlShm);
 delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(State: ignore wl_buffer::WlBuffer);
 
+// Host monotonic clock, shared with Python and wp_presentation in the lab.
+fn monotonic_ns() -> std::io::Result<i128> {
+    let mut stamp = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: stamp is an initialized writable timespec with the correct ABI.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut stamp) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(i128::from(stamp.tv_sec) * 1_000_000_000 + i128::from(stamp.tv_nsec))
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = PathBuf::from(
         env::args_os()
@@ -187,7 +200,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if command.trim() == "quit" {
                 break;
             }
-            let color = match command.trim() {
+            let (code, tag) = match command.trim().split_once(' ') {
+                Some((code, tag)) => (code, Some(tag.parse::<u64>()?)),
+                None => (command.trim(), None),
+            };
+            let color = match code {
                 "B" => 1,
                 "A" | "" => 0,
                 _ => {
@@ -210,8 +227,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 (16, 16)
             };
             surface.damage(0, 0, w, h);
+            let enqueue_ns = tag.map(|_| monotonic_ns()).transpose()?;
             surface.commit();
             conn.flush()?;
+            if let Some((tag, enqueue_ns)) = tag.zip(enqueue_ns) {
+                let flushed_ns = monotonic_ns()?;
+                eprintln!(
+                    "live-preview-target: paced tag={tag} color={code} enqueue_ns={enqueue_ns} flushed_ns={flushed_ns}"
+                );
+            }
             if last != Some(color) {
                 eprintln!("live-preview-target: committed {}", ["A", "B"][color]);
                 last = Some(color);
