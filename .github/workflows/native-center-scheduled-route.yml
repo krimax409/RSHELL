@@ -1,0 +1,42 @@
+name: Exact Native Center scheduled key routing
+on:
+  push:
+    branches:
+      - ci-lab/center-early-scheduled-v1
+permissions:
+  contents: read
+concurrency:
+  group: center-early-scheduled-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - name: Pin and archive the previously measured canonical product
+        run: bash .github/qa/center-secondary/scheduled-stages.sh prepare
+      - name: Install only ephemeral test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev dbus-daemon fonts-dejavu-core
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build exact Native alias and prove protocol fixture on socketpairs
+        id: build
+        run: bash .github/qa/center-secondary/scheduled-stages.sh build
+      - name: Observe actual old focus and menu delivery at several F10 offsets
+        run: bash .github/qa/center-secondary/scheduled-stages.sh scheduled
+      - name: Publish strict routing and exact rendered-acceptance evidence
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: exact-center-scheduled-route
+          path: .center-scheduled-public/scheduled.json
+          if-no-files-found: warn
+          include-hidden-files: true
+          retention-days: 14
