@@ -79,7 +79,7 @@ jobs:
             --native-sha "$NATIVE_SHA" --native-tree "$NATIVE_TREE" \
             --keyboard "$r/examples/vkeyboard" --tray "$r/examples/gridlines_tray" \
             --noctalia "$NOCTALIA" --egl "$NOCTALIA_EGL" --egl-dri "$NOCTALIA_DRI" \
-            --out .noctalia-preflight --pairs 6
+            --out .noctalia-preflight --pairs 6 --diagnose-smaps
       - name: Save preflight evidence
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0

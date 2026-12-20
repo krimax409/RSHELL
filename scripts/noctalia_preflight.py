@@ -18,6 +18,7 @@ from pathlib import Path
 
 import bench_github as b
 import bench_proc
+import noctalia_smaps
 
 SOFTWARE_GLES = re.compile(r'OpenGL ES vendor="[^"]*" renderer="[^"]*llvmpipe[^"]*" version="[^"]*"', re.I)
 from gridlines import read_png
@@ -357,6 +358,40 @@ def trial(args, role, directory):
             lab.capture(lab.directory / "warm-reopened-full.png")
             if catalog_manifest(lab.env) != catalog:
                 raise RuntimeError("desktop catalog changed during trial")
+            # All performance measurements above are complete. A second
+            # close is a separate, near-equivalent settled diagnostic state.
+            logs = [lab.directory / "daemon.log", lab.directory / "cache/noctalia/noctalia.log"]
+            render_receipts = [m.group() for path in logs if path.is_file()
+                               for m in SOFTWARE_GLES.finditer(path.read_text(errors="replace"))]
+            trace = logs[0].read_text(errors="replace")
+            renderer = {"application": "Noctalia GLES llvmpipe" if is_noc else "Native Classic wl_shm path",
+                        "actual_gles_log": sorted(set(render_receipts)),
+                        "native_bar_trace": None if is_noc else next(
+                            (line for line in trace.splitlines() if line.startswith("classic-bar ")), None),
+                        "compositor_process_version": json.loads(lab.run(
+                            "swaymsg", "-r", "-t", "get_version", capture_output=True, text=True).stdout),
+                        "compositor_renderer_request": lab.env.get("WLR_RENDERER"),
+                        "physical_gpu_or_vram_measured": False}
+            diagnosis = None
+            if args.diagnose_smaps:
+                directory.mkdir(parents=True, exist_ok=True)
+                try:
+                    if is_noc:
+                        noc("panel-close", "launcher")
+                        lab.wait("diagnostic launcher closed", lambda: not status().get("panelOpen", True))
+                    else:
+                        lab.run(*native_cli, "hide", "--classic-lab")
+                    lab.wait("diagnostic menu pixels removed",
+                             lambda: not launcher_painted(frame("diagnostic-closed", menuregion), closed))
+                    time.sleep(3)
+                    lab.wait("diagnostic visible bar with four SNI pixmaps",
+                             lambda: min(sni_pixels(frame("diagnostic-visible-bar", barregion)).values()) >= 20)
+                    diagnosis = noctalia_smaps.sample(group, proc.pid, directory/"smaps")
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as err:
+                    # Preserve the already completed comparator measurements;
+                    # incomplete attribution still fails its own proof below.
+                    diagnosis = {"error": str(err), "type": type(err).__name__}
+                b.write_json(directory/"smaps-attribution.json", diagnosis)
             graphics_maps = sorted({line.split()[-1] for line in Path(f"/proc/{proc.pid}/maps").read_text().splitlines()
                                     if any(mark in line for mark in ("libvulkan_lvp", "libEGL", "libGLES", "libLLVM", "_dri.so", "libgallium"))})
             if not is_noc:
@@ -365,6 +400,9 @@ def trial(args, role, directory):
                     raise RuntimeError("native installed CLI failed graceful quit")
             return {"role": role, "catalog": catalog, "sni_bar_rgb_counts": sni, "graphics_mappings_not_adapter_proof": graphics_maps,
                     "fresh": fresh, "open": opened, "retained": retained,
+                    "renderer_receipt": renderer,
+                    "untimed_smaps": "smaps-attribution.json" if diagnosis is not None else None,
+                    "smaps_complete": diagnosis is not None and "error" not in diagnosis,
                     "timing": {"first_bar": first_bar, "first_open_frame": open_frame, "warm_reopen_frame": warm_frame, "exec_gate": boot},
                     "idle_cpu": {"window_ns": elapsed_ns, "usec": cpu_end - cpu_start,
                                  "percent_one_core": (cpu_end - cpu_start) * 1e5 / elapsed_ns},
@@ -383,6 +421,7 @@ def main():
     p.add_argument("--pairs", type=int, choices=(3, 6), default=6)
     p.add_argument("--native-sha", required=True)
     p.add_argument("--native-tree", required=True)
+    p.add_argument("--diagnose-smaps", action="store_true")
     args = p.parse_args()
     if not all(re.fullmatch(r"[a-f0-9]{40}", v) for v in (args.native_sha, args.native_tree)):
         p.error("candidate requires an immutable SHA")
@@ -391,10 +430,24 @@ def main():
     b.hosted_only()
     args.out.mkdir()
     isolation = verify_catalog_isolation()
+    cpu = b.command_text("lscpu", "-J")
+    if not cpu:
+        raise RuntimeError("runner CPU inventory unavailable")
+    fields = ("Architecture", "CPU(s)", "Model name", "Thread(s) per core", "Core(s) per socket",
+              "Socket(s)", "Hypervisor vendor", "Virtualization type")
+    def inventory(items):
+        for item in items:
+            key = item["field"].strip().rstrip(":")
+            if key in fields:
+                yield key, item["data"]
+            yield from inventory(item.get("children") or ())
+    cpu = dict(inventory(json.loads(cpu)["lscpu"]))
+    if not all(cpu.get(field) for field in ("Architecture", "CPU(s)", "Model name")):
+        raise RuntimeError("runner CPU architecture/count/model absent")
     b.write_json(args.out / "metadata.json", {
         "scope": "capture-observed intervals, not input readiness, GPU presentation or RPC metrics; inspect frames",
         "renderer": "Sway/Pixman; native wl_shm and Noctalia pinned Mesa GLES software",
-        "runner": {"sway": b.command_text("sway", "--version"), "kernel": b.command_text("uname", "-a"),
+        "runner": {"lscpu": cpu, "sway": b.command_text("sway", "--version"), "kernel": b.command_text("uname", "-a"),
                    "mesa_ubuntu": b.command_text("dpkg-query", "-W", "mesa-vulkan-drivers"),
                    "mesa_nix": str(args.egl_dri.parent.parent)},
         "rshell_native_sha": args.native_sha,
@@ -439,6 +492,20 @@ def main():
                                                         for r in rows if r["timing"][name] is not None)
                                    for name in ("first_bar", "first_open_frame", "warm_reopen_frame")},
     } for role, rows in records.items()})
+    if args.diagnose_smaps:
+        summary = {}
+        for role, rows in records.items():
+            facts = [json.loads((Path(row["evidence"]) / "smaps-attribution.json").read_text())
+                     for row in rows if row["smaps_complete"]]
+            groups = sorted({key for snap in facts for key in snap["by_kind"]})
+            summary[role] = {"n": len(facts), "expected": len(rows),
+                             "pss_kib_median_by_vma_kind": {
+                                 key: statistics.median(
+                                     snap["by_kind"].get(key, {}).get("pss_kib", 0) for snap in facts)
+                                 for key in groups}}
+        b.write_json(args.out/"smaps-summary.json", summary)
+        if any(s["n"] != s["expected"] for s in summary.values()):
+            raise RuntimeError("untimed attribution incomplete; timed comparison remains in summary.json")
 
 
 if __name__ == "__main__":
