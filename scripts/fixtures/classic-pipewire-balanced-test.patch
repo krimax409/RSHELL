@@ -1,0 +1,178 @@
+--- a/crates/rshell-native-shm-spike/classic_audio.rs
++++ b/crates/rshell-native-shm-spike/classic_audio.rs
+@@ -728,6 +728,175 @@
+     }
+ 
+     #[test]
++    #[ignore = "requires authenticated private PipeWire graph; run scripts/probe_classic_pipewire_pulse.py --require-playback --test-bin"]
++    fn real_pactl_private_pipewire_audio() {
++        use std::{
++            os::unix::{
++                fs::{FileTypeExt, MetadataExt},
++                net::UnixStream,
++            },
++            path::{Path, PathBuf},
++        };
++        // Match the stock Pulse test's private directory, socket and peer
++        // checks with a distinct path namespace, and attest the native graph
++        // core in addition to the Pulse protocol peer.
++        let root =
++            PathBuf::from(env::var_os("RSHELL_PULSE_QA_ROOT").expect("private harness root"));
++        let runtime = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").expect("private runtime"));
++        assert_eq!(root.parent(), Some(Path::new("/tmp")));
++        assert!(
++            root.file_name()
++                .unwrap()
++                .to_string_lossy()
++                .starts_with("rshell-pipewire-qa.")
++        );
++        assert_eq!(root.canonicalize().unwrap(), root);
++        assert_eq!(runtime, root.join("runtime"));
++        assert!(env::var_os("PULSE_SERVER").is_none());
++        let private = |p: &Path| {
++            let m = fs::symlink_metadata(p).expect("private directory metadata");
++            assert!(m.is_dir() && m.mode() & 0o777 == 0o700);
++            m.uid()
++        };
++        let uid = private(&root);
++        assert_eq!(private(&runtime), uid);
++        assert_eq!(private(&runtime.join("pulse")), uid);
++        let attest = || {
++            for (relative, pid_key) in [
++                ("pulse/native", "RSHELL_PULSE_QA_PID"),
++                ("rshell-qa-core", "RSHELL_PIPEWIRE_QA_CORE_PID"),
++            ] {
++                let sock = runtime.join(relative);
++                let metadata = fs::symlink_metadata(&sock).expect("owned socket metadata");
++                assert!(metadata.file_type().is_socket() && metadata.uid() == uid);
++                let pid: i32 = env::var(pid_key).expect("fixture PID").parse().unwrap();
++                assert!(pid > 0);
++                let peer = crate::live_native::peer_credentials(
++                    &UnixStream::connect(&sock).expect("connect owned peer"),
++                )
++                .expect("read socket peer identity");
++                assert_eq!(
++                    (peer.pid, peer.uid),
++                    (pid, uid),
++                    "unexpected fixture peer {relative}"
++                );
++            }
++        };
++        let env_index = |key| {
++            env::var(key)
++                .expect("verified fixture index")
++                .parse::<u32>()
++                .ok()
++                .filter(|i| *i != u32::MAX)
++                .expect("non-sentinel fixture index")
++        };
++        let fixture_stream = env_index("RSHELL_PIPEWIRE_QA_STREAM_INDEX");
++        let fixture_sink = env_index("RSHELL_PIPEWIRE_QA_SINK_INDEX");
++        let serial = env::var("RSHELL_PIPEWIRE_QA_OBJECT_SERIAL").expect("verified stream serial");
++        assert!(serial.parse::<u64>().is_ok_and(|id| id > 0));
++        let cancelled = AtomicBool::new(false);
++        let mut ex = Pactl;
++        let mut model = Model::default();
++        model.set_visible(true);
++        // Only the two null devices and their monitor aliases, no cards.
++        attest();
++        assert_eq!(
++            json(
++                &mut ex,
++                &["list", "cards"],
++                Instant::now() + REQUEST_TIME,
++                &cancelled
++            )
++            .expect("list private Pulse cards"),
++            serde_json::json!([])
++        );
++        let update = |model: &mut Model, ex: &mut Pactl| {
++            attest();
++            let req = model.request_refresh().expect("queue actual Pactl refresh");
++            assert!(model.accept(req.run(ex)));
++            assert_eq!(model.error, None);
++            let s = model.snapshot.as_ref().expect("actual backend snapshot");
++            let names = |rows: &[Row]| {
++                let mut keys: Vec<String> = rows
++                    .iter()
++                    .filter_map(|row| row.target.name.clone())
++                    .collect();
++                keys.sort_unstable();
++                keys
++            };
++            assert_eq!(names(&s.outputs), ["rshell_qa_a", "rshell_qa_b"]);
++            assert_eq!(
++                names(&s.inputs),
++                ["rshell_qa_a.monitor", "rshell_qa_b.monitor"]
++            );
++            let sink = s
++                .outputs
++                .iter()
++                .find(|r| r.target.name.as_deref() == Some("rshell_qa_b"))
++                .unwrap();
++            assert_eq!(sink.target.index, fixture_sink);
++            assert_eq!(s.playback.len(), 1);
++            let row = &s.playback[0];
++            assert_eq!(row.label, "RSHELL-PipeWire-QA");
++            assert_eq!(row.target.index, fixture_stream);
++            assert_eq!(row.target.identity[2].as_deref(), Some(serial.as_str()));
++            assert_eq!(row.routed_output, Some(fixture_sink));
++            assert!(!row.allows(Action::Default));
++            row.clone()
++        };
++        let expect_raw = |row: &Row, pct, expected: [u32; 2]| {
++            assert_eq!(row.volume_percent, Some(pct));
++            let got = &row.channels.as_ref().expect("real ordered channel map").0;
++            assert_eq!(got.len(), 2);
++            // Permit up to two least-significant Pulse units for a PipeWire
++            // float round trip; a flattened or reversed balance fails.
++            assert!(
++                got.iter().zip(expected).all(|(&x, y)| x.abs_diff(y) <= 2),
++                "actual ordered channel volumes {got:?}, expected {expected:?}"
++            );
++        };
++        let mut row = update(&mut model, &mut ex);
++        let target = row.target.clone();
++        expect_raw(&row, 60, [39_322, 19_661]);
++        assert_eq!(row.muted, Some(false));
++        for (action, pct, raw, muted) in [
++            (Action::SetMute(true), 60, [39_322, 19_661], true),
++            (Action::SetVolume(65), 65, [42_598, 21_299], true),
++            (Action::SetMute(false), 65, [42_598, 21_299], false),
++        ] {
++            attest();
++            assert_eq!(row.target, target, "actual playback identity changed");
++            let req = model
++                .request_action(model.revision(), &target, action)
++                .expect("accept proven fixture target");
++            assert!(model.accept(req.run(&mut ex)) && model.needs_refresh);
++            assert_eq!(model.error, None);
++            let deadline = Instant::now() + REQUEST_TIME;
++            loop {
++                row = update(&mut model, &mut ex);
++                assert_eq!(
++                    row.target, target,
++                    "actual playback identity changed after action"
++                );
++                let settled = row.volume_percent == Some(pct)
++                    && row.muted == Some(muted)
++                    && row.channels.as_ref().is_some_and(|c| {
++                        c.0.len() == 2 && c.0.iter().zip(raw).all(|(&x, y)| x.abs_diff(y) <= 2)
++                    });
++                if settled || Instant::now() >= deadline {
++                    break;
++                }
++                std::thread::sleep(Duration::from_millis(25));
++            }
++            expect_raw(&row, pct, raw);
++            assert_eq!(row.muted, Some(muted));
++        }
++        println!(
++            "owned PipeWire adapter: real listing, mute/unmute, ordered 60/30 to 65/32.5 affirmed"
++        );
++    }
++
++    #[test]
+     #[ignore = "requires scripts/test_classic_pactl.py and an owned private PulseAudio fixture"]
+     fn real_pactl_private_null_audio() {
+         use std::{

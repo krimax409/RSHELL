@@ -1,0 +1,98 @@
+name: Native Classic adapter on owned private PipeWire
+on:
+  push:
+    branches:
+      - ci-lab/native-center-pipewire-rust-v1
+permissions:
+  contents: read
+jobs:
+  adapter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CARGO_INCREMENTAL: "0"
+      APP_SHA: 6c8ef8d1439a290de2e1f1a2713b737ca665a1cd
+      APP_TREE: aa90ea334debee617d9bf4eb5d5d7b3a7f1d4fc0
+      OUT: .native-private-pipewire-adapter
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 6c8ef8d1439a290de2e1f1a2713b737ca665a1cd
+          path: .classic-audio-exact
+          persist-credentials: false
+      - name: Pin exact audio tree and install fixture tooling on the disposable runner
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C .classic-audio-exact rev-parse HEAD)" = "$APP_SHA"
+          test "$(git -C .classic-audio-exact rev-parse HEAD^{tree})" = "$APP_TREE"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends             pipewire pipewire-bin pipewire-pulse pulseaudio-utils libxkbcommon-dev libwayland-dev pkg-config
+          mkdir -p "$OUT"
+          dpkg-query -W pipewire pipewire-bin pipewire-pulse pulseaudio-utils > "$OUT/packages.tsv"
+          printf 'app=%s\napp_tree=%s\nrunner_commit=%s\n' "$APP_SHA" "$APP_TREE" "$GITHUB_SHA" > "$OUT/source.txt"
+      - name: Compile the real adapter with only a test overlay and pin the resulting ELF
+        run: |
+          set -euo pipefail
+          app=.classic-audio-exact
+          target=crates/rshell-native-shm-spike/classic_audio.rs
+          patch="$GITHUB_WORKSPACE/scripts/fixtures/classic-pipewire-balanced-test.patch"
+          git -C "$app" apply --check "$patch"
+          git -C "$app" apply "$patch"
+          git -C "$app" diff --check
+          test "$(git -C "$app" diff --name-only)" = "$target"
+          python3 -B - "$app" "$target" <<'PY'
+          from pathlib import Path
+          import difflib, subprocess, sys
+          app, rel = sys.argv[1:]
+          base = subprocess.check_output(("git", "-C", app, "show", "HEAD:"+rel))
+          current = (Path(app)/rel).read_bytes()
+          marker = b"#[cfg(test)]\nmod tests {"
+          assert base.count(marker) == current.count(marker) == 1
+          assert base.split(marker)[0] == current.split(marker)[0]
+          assert b"fn real_pactl_private_pipewire_audio()" in current.split(marker)[1]
+          before = base.splitlines(keepends=True)
+          after = current.splitlines(keepends=True)
+          test_begin = base.split(marker)[0].count(b"\n")
+          test_end = base.index(b"#[cfg(test)]\npub(crate) fn scene_fixture")
+          test_end = base[:test_end].count(b"\n")
+          edits = difflib.SequenceMatcher(a=before, b=after, autojunk=False).get_opcodes()
+          assert any(op == "insert" for op, *_ in edits)
+          assert all(op == "equal" or (op == "insert" and test_begin < at < test_end)
+                     for op, at, _, _, _ in edits)
+          PY
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/native-pipewire-adapter-target"
+          (
+            cd "$app"
+            cargo test --jobs 2 --locked --manifest-path crates/rshell-native-shm-spike/Cargo.toml               --bin rshell-native-shm-spike --no-run --message-format=json
+          ) > "$OUT/cargo-build.jsonl" 2> "$OUT/cargo-build.log"
+          bin="$(jq -er -s '[.[] | select(.reason=="compiler-artifact" and .profile.test==true and
+                         .target.name=="rshell-native-shm-spike" and .executable!=null) | .executable] |
+                         if length == 1 then .[0] else error("ambiguous test ELF") end'                          "$OUT/cargo-build.jsonl")"
+          [[ "$bin" == "$CARGO_TARGET_DIR/"* ]]
+          test -x "$bin"
+          sha256sum "$bin" > "$OUT/test-elf.sha256"
+          echo "TEST_BIN=$bin" >> "$GITHUB_ENV"
+      - name: Confirm owned links, real Rust per-app mute and stereo balance
+        run: |
+          set -euo pipefail
+          python3 -B scripts/probe_classic_pipewire_pulse.py --require-playback --test-bin "$TEST_BIN"             2>&1 | tee "$OUT/owned-rust-adapter.jsonl"
+          python3 -B - "$OUT/owned-rust-adapter.jsonl" <<'PY'
+          import json, sys
+          from pathlib import Path
+          rows = [json.loads(row) for row in Path(sys.argv[1]).read_text().splitlines() if row.startswith("{")]
+          assert any(row.get("stage") == "verified-active-private-stereo-links" for row in rows)
+          assert rows[-1]["playback_wire_verified"] is True
+          assert rows[-1]["rust_adapter_verified"] is True
+          PY
+      - name: Save actual routed adapter receipts
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-classic-private-pipewire-adapter
+          path: .native-private-pipewire-adapter/
+          include-hidden-files: true
+          retention-days: 30

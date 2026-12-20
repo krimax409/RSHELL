@@ -206,7 +206,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--require-playback", action="store_true",
                         help="also require real stream routing through verified private stereo ports")
+    parser.add_argument("--test-bin", type=Path,
+                        help="also run the guarded ignored Rust adapter test on the proven private route")
     args = parser.parse_args()
+    if args.test_bin and not args.require_playback:
+        parser.error("--test-bin requires --require-playback")
+    if args.test_bin:
+        args.test_bin = args.test_bin.resolve(strict=True)
     require(os.getuid() != 0 and os.getuid() == os.geteuid(), "nonroot fixture required")
     names = ("pipewire", "pipewire-pulse", "pw-metadata", "pactl")
     if args.require_playback:
@@ -367,6 +373,7 @@ def main():
                     ch.get("value_percent") == "51%" for ch in row["volume"].values())
             wait_for(expected_source)
             found = {}
+            rust_adapter_verified = False
 
 
             if args.require_playback:
@@ -486,17 +493,62 @@ def main():
                 require(active_links() and run("list", "cards") == [], "private route or no-card guard lost")
                 found = routed()
                 require(found is not None, "Pulse route disappeared after playback controls")
+                if args.test_bin:
+                    serial = found.get("properties", {}).get("object.serial")
+                    require(serial is not None and str(serial).isascii() and str(serial).isdecimal()
+                            and int(serial) > 0, "Rust adapter gate requires the actual stream serial")
+                    # Seed a 2:1 imbalance on this already proven null route.
+                    # The Rust adapter, not this script, performs the +5 and mute writes.
+                    run("set-sink-input-volume", stream_index, "39322", "19661", decode=False)
+
+                    def seeded():
+                        row = routed()
+                        if row is None or row.get("mute") is not False:
+                            return False
+                        require(row.get("channel_map") == "front-left,front-right", "unexpected private stereo map")
+                        return all(abs(index(row["volume"][channel]["value"]) - expected) <= 2
+                                   for channel, expected in (("front-left", 39322), ("front-right", 19661)))
+
+                    wait_for(seeded)
+                    verify(core_sock, core)
+                    verify(pulse_sock, pulse)
+                    test_env = dict(env, RSHELL_PULSE_QA_ROOT=str(root), RSHELL_PULSE_QA_PID=str(pulse.pid),
+                                    RSHELL_PIPEWIRE_QA_CORE_PID=str(core.pid),
+                                    RSHELL_PIPEWIRE_QA_SINK_INDEX=str(index(sink["index"])),
+                                    RSHELL_PIPEWIRE_QA_STREAM_INDEX=stream_index,
+                                    RSHELL_PIPEWIRE_QA_OBJECT_SERIAL=str(serial))
+                    test_filter = "classic_audio::tests::real_pactl_private_pipewire_audio"
+                    # libtest exits zero if the filter matches zero tests. Verify
+                    # the exact ignored case exists before accepting its verdict.
+                    listed = subprocess.run(
+                        [str(args.test_bin), "--ignored", "--exact", "--list", test_filter],
+                        env=test_env, stdin=subprocess.DEVNULL, capture_output=True,
+                        timeout=5, check=True, text=True,
+                    )
+                    require(f"{test_filter}: test" in listed.stdout.splitlines(),
+                            "requested native binary lacks the exact PipeWire adapter test")
+                    subprocess.run(
+                        [str(args.test_bin), "--ignored", "--exact", test_filter, "--nocapture"],
+                        env=test_env, stdin=subprocess.DEVNULL, timeout=30, check=True,
+                    )
+                    require(active_links() and run("list", "cards") == [], "private route or no-card guard lost")
+                    found = routed()
+                    require(found is not None and found["mute"] is False, "Rust route or mute postcondition failed")
+                    rust_adapter_verified = True
+
             fresh_info = run("info")
             require(fresh_info["cookie"] == info["cookie"], "cookie changed during one graph lifetime")
             print(json.dumps({"server": info["server_name"], "reported_version": info["server_version"],
                               "cookie_is_zero": info["cookie"] == "0000:0000",
                               "playback_fields": {key: type(found.get(key)).__name__
                                                   for key in ("index", "client", "owner_module", "sink")},
-                              "playback_wire_verified": bool(found), "session_policy": "none",
+                              "playback_wire_verified": bool(found), "rust_adapter_verified": rust_adapter_verified,
+                              "session_policy": "none",
                               "configured_defaults_verified": True,
                               "null_device_volume_and_mute_verified": True,
                               "object_serial_reported": "object.serial" in found.get("properties", {}),
-                              "scope": "raw-pactl-only; no physical audio or Rust/UI proof"}))
+                              "scope": ("raw Pactl plus exact Rust adapter; no hardware/UI/policy proof"
+                                        if rust_adapter_verified else "raw-pactl-only; no physical audio or Rust/UI proof")}))
         except (RuntimeError, subprocess.SubprocessError) as error:
             if last_metadata is not None:
                 print(json.dumps({"stage": "last-private-metadata-probe",
