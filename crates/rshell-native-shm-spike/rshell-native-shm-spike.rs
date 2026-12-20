@@ -32,6 +32,7 @@ mod classic_bar_popup_scene;
 mod classic_bar_scene;
 mod classic_endpoint;
 mod classic_geometry;
+mod classic_folder_edit;
 mod classic_icons;
 mod classic_menu_model;
 mod classic_menu_scene;

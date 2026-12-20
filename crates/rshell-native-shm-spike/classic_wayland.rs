@@ -6,6 +6,7 @@ use crate::{
     classic_bar_popup_scene::{self, PopupEntry, PopupGlyph, PopupItem, PopupMenu},
     classic_bar_scene::{self, BarFrame, BarHit, TrayCell},
     classic_endpoint::Endpoint,
+    classic_folder_edit::FolderEdit,
     classic_geometry::{BAR_HEIGHT, Canvas, HOT_EDGE, MenuPlacement, Pixels, Rect},
     classic_icons::{self, Icon},
     classic_menu_model::{self, Action, ClassicMenu, Key},
@@ -415,6 +416,8 @@ struct Menu {
     focused: bool,
     focus_loss: Option<Instant>,
     search_engaged: bool,
+    folder_edit: Option<Box<FolderEdit>>,
+    last_folder_edit: u64,
     ime_cursor_rect: Option<(i32, i32, i32, i32)>,
     dirty: bool,
     power: Option<PowerView>,
@@ -425,6 +428,41 @@ struct Menu {
     drag: Option<PinDrag>,
 }
 impl Menu {
+    fn rename_folder(&mut self, catalog: &crate::native_catalog::Catalog) -> bool {
+        let classic_menu_model::View::Folder(index) = self.state.view() else { return false };
+        if self.folder_edit.is_none()
+            && let Some(target) = catalog.folder_rename_target(index)
+        {
+            self.state.set_preedit(String::new());
+            self.folder_edit = Some(Box::new(FolderEdit::new(
+                target, serial(&mut self.last_folder_edit),
+            )));
+            self.dirty = true;
+            return true;
+        }
+        false
+    }
+
+    fn finish_folder_edit(&mut self, catalog: &mut crate::native_catalog::Catalog) -> bool {
+        let Some(edit) = self.folder_edit.as_mut() else { return true };
+        if edit.composing() {
+            return false;
+        }
+        let accepted = edit.commit(catalog);
+        if accepted {
+            self.folder_edit = None;
+        }
+        self.dirty = true;
+        accepted
+    }
+
+    fn composing_text(&self) -> bool {
+        self.folder_edit.as_ref().map_or_else(
+            || !self.state.preedit().is_empty(),
+            |edit| edit.composing(),
+        )
+    }
+
     fn destroy(self) {
         self.panel_link.destroy();
         if let Some(viewport) = self.panel_viewport {
@@ -1263,6 +1301,8 @@ impl Classic {
             focused: false,
             focus_loss: None,
             search_engaged: false,
+            folder_edit: None,
+            last_folder_edit: 0,
             ime_cursor_rect: None,
             dirty: true,
             power: None,
@@ -1614,6 +1654,46 @@ impl Classic {
             }
             return;
         }
+        if matches!(key, Key::Rename) {
+            if m.rename_folder(&self.catalog)
+                && let Some(Some(state)) = self.compose.as_mut()
+            {
+                state.reset();
+            }
+            return;
+        }
+        if let Some(edit) = m.folder_edit.as_mut() {
+            let changed = match key {
+                Key::Escape => {
+                    m.folder_edit = None;
+                    if let Some(Some(state)) = self.compose.as_mut() {
+                        state.reset();
+                    }
+                    m.dirty = true;
+                    false
+                }
+                Key::Enter => {
+                    // Enter must never reach the selected tile from this mode.
+                    if !edit.composing() {
+                        let accepted = m.finish_folder_edit(&mut self.catalog);
+                        if accepted && let Some(Some(state)) = self.compose.as_mut() {
+                            state.reset();
+                        }
+                        if self.lab {
+                            println!("classic-folder-rename accepted={accepted}");
+                        }
+                    }
+                    false
+                }
+                Key::Clear => edit.clear(),
+                Key::Backspace => edit.backspace(),
+                Key::Text(text) => edit.change(0, &text),
+                _ => false,
+            };
+            self.ime.external_change |= changed;
+            m.dirty |= changed;
+            return;
+        }
         let old_len = m.state.query().len();
         let action = m.state.key(&self.catalog, key);
         // Current direct/Compose routes only append, truncate, or clear.
@@ -1733,6 +1813,27 @@ impl Classic {
                     .rev()
                     .find(|(r, _)| r.contains(lx, ly))
                     .map(|(_, h)| *h);
+                if hit == Some(MenuHit::FolderTitle) {
+                    if m.rename_folder(&self.catalog)
+                        && let Some(Some(state)) = self.compose.as_mut()
+                    {
+                        state.reset();
+                    }
+                    return;
+                }
+                if m.folder_edit.is_some() {
+                    let accepted = m.finish_folder_edit(&mut self.catalog);
+                    if accepted && let Some(Some(state)) = self.compose.as_mut() {
+                        state.reset();
+                    }
+                    if self.lab {
+                        println!("classic-folder-rename accepted={accepted}");
+                    }
+                    // A click finishing text editing must not also launch an app.
+                    if !accepted || hit != Some(MenuHit::DismissFolder) {
+                        return;
+                    }
+                }
                 let mut action = Action::None;
                 match hit {
                     Some(MenuHit::Item(item) | MenuHit::PinTile(item)) => {
@@ -3086,7 +3187,9 @@ impl Classic {
                 MenuStyle {
                     user: &self.menu_settings.user,
                     opacity: self.menu_settings.opacity,
-                    caret: m.focused && (m.search_engaged || !m.state.preedit().is_empty()),
+                    caret: m.folder_edit.is_none()
+                        && m.focused && (m.search_engaged || !m.state.preedit().is_empty()),
+                    folder_title: m.folder_edit.as_ref().map(|edit| edit.view(m.focused)),
                     visual: Visual { sample, pointer },
                 },
             );
@@ -3105,9 +3208,14 @@ impl Classic {
                 }
             }
             // Keyboard focus is on the transparent parent, not the positioned panel.
+            let caret_y = if m.folder_edit.is_some() {
+                classic_menu_scene::FOLDER_TITLE.mid_y() - 9.
+            } else {
+                67.
+            };
             m.ime_cursor_rect = Some((
                 x + (caret_x * pw as f32 / 640.).round() as i32,
-                y + (67. * ph as f32 / 720.).round() as i32,
+                y + (caret_y * ph as f32 / 720.).round() as i32,
                 1,
                 (18. * ph as f32 / 720.).round().max(1.) as i32,
             ));
@@ -3925,6 +4033,7 @@ fn classic_key(map: &xkb::State, key: u32) -> Option<Key> {
         xkb::keysyms::KEY_Escape => Key::Escape,
         xkb::keysyms::KEY_BackSpace if mods(xkb::MOD_NAME_CTRL) => Key::Clear,
         xkb::keysyms::KEY_BackSpace => Key::Backspace,
+        xkb::keysyms::KEY_F2 if !mods(xkb::MOD_NAME_CTRL) && !mods(xkb::MOD_NAME_ALT) && !mods(xkb::MOD_NAME_LOGO) => Key::Rename,
         xkb::keysyms::KEY_Return | xkb::keysyms::KEY_KP_Enter => Key::Enter,
         xkb::keysyms::KEY_Left => Key::Left,
         xkb::keysyms::KEY_Right => Key::Right,
@@ -4040,7 +4149,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Classic {
                 if st
                     .menu
                     .as_ref()
-                    .is_some_and(|m| m.focused && m.power.is_none() && m.state.preedit().is_empty())
+                    .is_some_and(|m| m.focused && m.power.is_none() && !m.composing_text())
                     && let Some(map) = &st.xkb
                     && let Some(code) = key.checked_add(8)
                 {
@@ -4067,7 +4176,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Classic {
                 if let Some(decoded) = composed.or(direct) {
                     if !composed_input
                         && repeatable
-                        && !matches!(decoded, Key::Enter | Key::Escape | Key::Tab)
+                        && !matches!(decoded, Key::Enter | Key::Escape | Key::Tab | Key::Rename)
                         && st.menu.as_ref().is_some_and(|m| m.focused)
                         && let Some((delay, rate)) = st.repeat_settings
                     {

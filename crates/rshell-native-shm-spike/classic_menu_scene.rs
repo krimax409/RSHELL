@@ -2,6 +2,7 @@
 #![allow(clippy::too_many_arguments)] // Drawing helpers keep painter, clip, and source explicit.
 use crate::classic_motion::{Visual, color_mix, faded, glow};
 use crate::{
+    classic_folder_edit::FolderTitle,
     classic_geometry::{
         ACCENT, Canvas, Color, INK, INK2, INK3, ON_PAPER, RULE, Rect, STRONG, TILE_HEIGHT,
         TILE_WIDTH, ground,
@@ -22,6 +23,7 @@ const SEARCH_LIST: Rect = Rect::new(33., 113., 272., 534.);
 const SEARCH_FIELD: Rect = Rect::new(33., 53., 574., 46.);
 const CARD: Rect = Rect::new(319., 113., 288., 534.);
 const FOLDER_TOP: f32 = 100.;
+pub(crate) const FOLDER_TITLE: Rect = Rect::new(124., 129., 392., 36.);
 const FOLDER_TILE_TOP: f32 = FOLDER_TOP + 81.;
 const FOLDER_BODY_MAX: f32 = 720. - FOLDER_TILE_TOP - 17.;
 
@@ -34,6 +36,7 @@ pub(crate) enum MenuHit {
     Power,
     Expand,
     DismissFolder,
+    FolderTitle,
     SearchField,
 }
 #[derive(Clone, Copy)]
@@ -41,6 +44,7 @@ pub(crate) struct MenuStyle<'a> {
     pub user: &'a str,
     pub opacity: f32,
     pub caret: bool,
+    pub folder_title: Option<FolderTitle<'a>>,
     pub visual: Visual,
 }
 
@@ -1042,6 +1046,37 @@ fn search(
     preview_card(p, c, cat, results[selected], s, hits);
 }
 
+fn folder_rename(p: &mut Painter, c: &mut Canvas<'_>, edit: FolderTitle<'_>) -> f32 {
+    let r = FOLDER_TITLE;
+    let edge = if edit.refused { [233, 122, 114, 255] } else { ACCENT };
+    c.fill(r, [27, 24, 21, 255]);
+    c.frame(r, 1., if edit.focused { edge } else { RULE });
+    let text = if edit.preedit.is_empty() {
+        Cow::Borrowed(edit.text)
+    } else {
+        Cow::Owned(format!("{}{}", edit.text, edit.preedit))
+    };
+    let fitted = p.ellipsis(c, &text, r.w - 8., 11., Weight::Medium, 0.);
+    let width = p.label(c, r, Align::Center, &fitted, 11., Weight::Medium, INK, 0.);
+    let left = r.mid_x() - width * 0.5;
+    let caret = if edit.preedit.is_empty() {
+        Some(edit.text.len())
+    } else {
+        edit.preedit_caret.map(|i| edit.text.len() + i)
+    };
+    let x = caret.filter(|i| *i <= fitted.len() && fitted.is_char_boundary(*i))
+        .map_or(left + width, |n| left + p.measure(c, &fitted[..n], 11., Weight::Medium, 0.))
+        .clamp(r.x + 2., r.right() - 3.);
+    if edit.focused && caret.is_some() {
+        c.fill(Rect::new(x, r.mid_y() - 7., 1., 14.), edge);
+    }
+    if edit.refused {
+        label(p, c, Rect::new(r.x, r.bottom() + 2., r.w, 12.),
+              Align::Right, "NOT SAVED", 9., Weight::Semibold, edge, 0.);
+    }
+    x
+}
+
 fn folder(
     p: &mut Painter,
     c: &mut Canvas,
@@ -1051,9 +1086,9 @@ fn folder(
     s: &MenuStyle<'_>,
     hits: &mut Vec<(Rect, MenuHit)>,
     pin: usize,
-) {
+) -> Option<f32> {
     let Some(Pin::Folder { name, .. }) = cat.pins().get(pin) else {
-        return;
+        return None;
     };
     let body = folder_total(m).min(FOLDER_BODY_MAX);
     let rect = Rect::new(112., FOLDER_TOP, 416., 98. + body);
@@ -1083,20 +1118,16 @@ fn folder(
         p,
         c,
         Rect::new(rect.x + 1., rect.y + 1., rect.w - 2., 28.),
-        "FOLDER",
+        if s.folder_title.is_some() { "EDIT NAME" } else { "FOLDER" },
         &format!("{ordinal:02}"),
     );
-    label(
-        p,
-        c,
-        Rect::new(rect.x + 12., rect.y + 29., rect.w - 24., 36.),
-        Align::Center,
-        bounded(name),
-        11.,
-        Weight::Medium,
-        INK,
-        0.,
-    );
+    let caret = if let Some(edit) = s.folder_title {
+        Some(folder_rename(p, c, edit))
+    } else {
+        label(p, c, FOLDER_TITLE, Align::Center, bounded(name), 11., Weight::Medium, INK, 0.);
+        None
+    };
+    hit(hits, c, FOLDER_TITLE, MenuHit::FolderTitle);
     line(c, rect.x + 1., rect.y + 64., rect.w - 2.);
     let clip = c.clip;
     let viewport = Rect::new(rect.x + 16., FOLDER_TILE_TOP, rect.w - 32., body);
@@ -1127,6 +1158,7 @@ fn folder(
         hit(hits, c, r, MenuHit::Item(item));
     }
     c.clip = clip;
+    caret
 }
 
 /// Paint one panel-local native surface. Only clipped-in cells are drawn and can
@@ -1142,7 +1174,7 @@ pub(crate) fn paint(
     let mut hits = Vec::new();
     c.fill(PANEL, ground(style.opacity));
     c.frame(PANEL, 1., STRONG);
-    let caret_x = band(p, c, menu, catalog, &style);
+    let mut caret_x = band(p, c, menu, catalog, &style);
     if !matches!(menu.view(), View::Folder(_)) {
         hit(&mut hits, c, SEARCH_FIELD, MenuHit::SearchField);
     }
@@ -1159,8 +1191,10 @@ pub(crate) fn paint(
         }
     }
     footer(p, c, &style, &mut hits);
-    if let View::Folder(pin) = menu.view() {
-        folder(p, c, menu, catalog, scroll, &style, &mut hits, pin);
+    if let View::Folder(pin) = menu.view()
+        && let Some(x) = folder(p, c, menu, catalog, scroll, &style, &mut hits, pin)
+    {
+        caret_x = x;
     }
     for (x, y) in [(11., 11.), (629., 11.), (11., 709.), (629., 709.)] {
         c.crosshair(x, y, STRONG);
@@ -1194,6 +1228,7 @@ mod tests {
         MenuStyle {
             user: "Виктор",
             opacity: 0.78,
+            folder_title: None,
             caret: false,
             visual: Visual::default(),
         }

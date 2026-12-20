@@ -58,6 +58,7 @@ pub(crate) enum Key {
     Text(String),
     Backspace,
     Clear,
+    Rename,
     Escape,
     Enter,
     Left,

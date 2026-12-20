@@ -3,11 +3,29 @@ use wayland_protocols::wp::text_input::zv3::client::{
     zwp_text_input_manager_v3 as manager, zwp_text_input_v3 as input,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Search(u64),
+    FolderName(u64, u64),
+}
+impl Target {
+    fn of(menu: &Menu) -> Self {
+        menu.folder_edit.as_ref().map_or(Self::Search(menu.generation), |edit| {
+            Self::FolderName(menu.generation, edit.generation)
+        })
+    }
+
+    fn surrounding(menu: &Menu) -> &str {
+        menu.folder_edit.as_ref().map_or_else(|| menu.state.query(), |edit| edit.value())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Ime {
     pub(super) wire: Option<input::ZwpTextInputV3>,
     surface: Option<wl_surface::WlSurface>,
     epoch: Option<u32>,
+    target: Option<Target>,
     serial: u32,
     sent: String,
     cursor_rect: Option<(i32, i32, i32, i32)>,
@@ -38,17 +56,34 @@ impl Ime {
                 wire.commit();
                 self.serial = self.serial.wrapping_add(1);
             }
+            self.target = None;
             self.batch = Batch::default();
             self.defer = false;
             self.external_change = false;
             return;
         };
+        let target = Target::of(menu);
+        if self.target != Some(target) {
+            // Search and folder naming can share a Wayland surface, but not
+            // pending text-input batches. Use a new enable/commit epoch.
+            if self.epoch.take().is_some() {
+                wire.disable();
+                wire.commit();
+                self.serial = self.serial.wrapping_add(1);
+            }
+            self.batch = Batch::default();
+            self.defer = false;
+            self.external_change = false;
+            self.sent.clear();
+            self.cursor_rect = None;
+            self.target = Some(target);
+        }
         let enabling = self.epoch.is_none();
         let cursor_rect = menu.ime_cursor_rect;
         if self.defer
             || (!enabling
                 && !self.external_change
-                && self.sent == menu.state.query()
+                && self.sent == Target::surrounding(menu)
                 && self.cursor_rect == cursor_rect)
         {
             return;
@@ -62,7 +97,7 @@ impl Ime {
         }
         self.sent.clear();
         // Protocol messages are capped at 4000 bytes. This field's cursor is at its end.
-        let query = menu.state.query();
+        let query = Target::surrounding(menu);
         let mut start = query.len().saturating_sub(4000);
         while !query.is_char_boundary(start) {
             start += 1;
@@ -82,6 +117,9 @@ impl Ime {
     }
 
     pub(super) fn cancel_preedit(menu: &mut Menu) {
+        if let Some(edit) = menu.folder_edit.as_mut() {
+            menu.dirty |= edit.set_preedit("", 0);
+        }
         if !menu.state.preedit().is_empty() {
             menu.state.set_preedit(String::new());
             menu.dirty = true;
@@ -106,6 +144,7 @@ impl Dispatch<input::ZwpTextInputV3, ()> for Classic {
                     Ime::cancel_preedit(menu);
                 }
                 st.ime.epoch = None;
+                st.ime.target = None;
                 st.ime.batch = Batch::default();
                 st.ime.defer = false;
                 st.ime.external_change = false;
@@ -117,6 +156,7 @@ impl Dispatch<input::ZwpTextInputV3, ()> for Classic {
                 }
                 st.ime.surface = None;
                 st.ime.epoch = None;
+                st.ime.target = None;
                 st.ime.batch = Batch::default();
                 st.ime.defer = false;
                 st.ime.external_change = false;
@@ -150,15 +190,30 @@ impl Dispatch<input::ZwpTextInputV3, ()> for Classic {
                 }) else {
                     return;
                 };
+                if st.ime.target != Some(Target::of(m)) {
+                    return;
+                }
                 st.ime.defer = serial != st.ime.serial;
                 // Offsets belong to the snapshot acknowledged by this batch.
                 let before = safe_delete(
                     serial == st.ime.serial && !st.ime.external_change,
-                    m.state.query(),
+                    Target::surrounding(m),
                     &st.ime.sent,
                     b.before,
                     b.after,
                 );
+                if let Some(edit) = m.folder_edit.as_mut() {
+                    let edited = edit.change(before, &b.commit);
+                    let painted = edit.set_preedit(&b.preedit, b.preedit_cursor.1);
+                    m.dirty |= edited || painted;
+                    if st.lab && (edited || painted) {
+                        println!(
+                            "classic-folder-ime committed={} deleted={}",
+                            edited && !b.commit.is_empty(), before != 0,
+                        );
+                    }
+                    return;
+                }
                 let edited = m.state.ime_edit(&st.catalog, before, 0, &b.commit);
                 let painted = m.state.set_positioned_preedit(b.preedit, b.preedit_cursor);
                 m.search_engaged |= edited && !m.state.query().is_empty();

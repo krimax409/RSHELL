@@ -1,0 +1,100 @@
+name: Native Classic rename group on private Wayland
+on:
+  push:
+    branches:
+      - 'ci-lab/native-folder-rename-*'
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      BASE: 1a3df92f4e0f2164b8225fed3470d2585611c940
+      OUT: .native-folder-rename
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 1a3df92f4e0f2164b8225fed3470d2585611c940
+          path: .folder-rename-control
+          persist-credentials: false
+      - name: Pin both sources and private Wayland prerequisites
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C .folder-rename-control rev-parse HEAD)" = "$BASE"
+          test "$(git -C .folder-rename-control rev-parse HEAD:crates)" = 95b0bf4ed07ef54398871796d154f75c35795397
+          mkdir -p "$OUT"
+          printf 'baseline=%s\ncandidate=%s\ncandidate_crates=%s\n' "$BASE" "$GITHUB_SHA" "$(git rev-parse HEAD:crates)" > "$OUT/sources.txt"
+          lscpu > "$OUT/lscpu.txt"; uname -a > "$OUT/uname.txt"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libwayland-bin \
+              pkg-config dbus-daemon fonts-dejavu-core
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build exact installed Native packages and private input/IME clients
+        run: |
+          set -euo pipefail
+          helpers="$RUNNER_TEMP/folder-rename-helpers"
+          mkdir -p "$helpers"
+          (
+            cargo build --jobs 2 --locked --release --manifest-path scripts/fixtures/classic-rust/Cargo.toml \
+              --example vpointer --example vkeyboard --target-dir "$helpers"
+            xml=scripts/fixtures/input-method-unstable-v2.xml
+            wayland-scanner client-header "$xml" "$helpers/input-method-v2.h"
+            wayland-scanner private-code "$xml" "$helpers/input-method-v2.c"
+            cc -Wall -Wextra -Werror -I"$helpers" scripts/fixtures/classic-ime-peer.c \
+              "$helpers/input-method-v2.c" $(pkg-config --cflags --libs wayland-client) -o "$helpers/ime-peer"
+          ) > "$OUT/helpers.log" 2>&1 &
+          fixture_pid=$!
+          scripts/build_native_release_pair.sh "path:$GITHUB_WORKSPACE/.folder-rename-control" . "$RUNNER_TEMP/folder-rename" "$OUT" \
+            > "$OUT/build.log" 2>&1 &
+          package_pid=$!
+          failed=0
+          wait "$fixture_pid" || failed=1
+          wait "$package_pid" || failed=1
+          if [[ "$failed" != 0 ]]; then
+            tail -80 "$OUT/helpers.log" "$OUT/build.log"
+            exit 1
+          fi
+          for role in base candidate; do
+            bin="$(readlink -f "$RUNNER_TEMP/folder-rename-$role")/bin/start-menu"
+            test -x "$bin"
+            if timeout 4 "$bin" daemon --classic-lab > "$OUT/$role-unguarded.log" 2>&1; then
+              echo "unverified Classic lab accepted" >&2; exit 1
+            else
+              test "$?" -ne 124
+            fi
+            exe="$(readlink -f "$bin")"
+            sha256sum "$exe" > "$OUT/$role-elf.sha256"
+            readelf -W -l -d "$exe" > "$OUT/$role-elf.txt"
+            stat -c '%s %n' "$exe" > "$OUT/$role-size.txt"
+            grep -F '(NEEDED)' "$OUT/$role-elf.txt" | sed 's/^[[:space:]]*//' | sort > "$OUT/$role-needed.txt"
+            printf '%s_ALIAS=%s\n' "${role^^}" "$bin" >> "$GITHUB_ENV"
+          done
+          test "$(cut -d' ' -f1 "$OUT/base-elf.sha256")" = b87afc0515c2352989ca8adaf930ab22f59d418a2e9adde05d689bbe85776be8
+          cmp "$OUT/base-needed.txt" "$OUT/candidate-needed.txt"
+          sha256sum "$helpers/ime-peer" "$helpers/release/examples/"{vpointer,vkeyboard} > "$OUT/fixture-elf.sha256"
+          echo "HELPERS=$helpers" >> "$GITHUB_ENV"
+      - name: Real isolated 100% and 125% Wayland group rename and persistent state
+        run: |
+          set -euo pipefail
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          p="github:NixOS/nixpkgs/$rev"
+          for scale in 1.0 1.25; do
+            nix shell --max-jobs 0 "$p#sway" "$p#grim" "$p#wayland-utils" --command \
+              python3 -B scripts/ui_classic_folder_rename.py --baseline "$BASE_ALIAS" --cli "$CANDIDATE_ALIAS" \
+                --pointer "$HELPERS/release/examples/vpointer" --keyboard "$HELPERS/release/examples/vkeyboard" \
+                --ime-peer "$HELPERS/ime-peer" --out "$OUT/scenes" --scale "$scale"
+          done
+      - name: Preserve source, screenshot and real input/state receipts
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-classic-folder-rename
+          path: .native-folder-rename/
+          include-hidden-files: true
+          retention-days: 30

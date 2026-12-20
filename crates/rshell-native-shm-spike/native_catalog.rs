@@ -37,6 +37,19 @@ pub(crate) struct Catalog {
     recent_first_run: bool,
 }
 
+/// A folder rename targets the original group, not its old row position.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct FolderRenameTarget {
+    name: String,
+    ids: Vec<String>,
+}
+
+impl FolderRenameTarget {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
 enum LaunchMode {
     Lab {
         bin: PathBuf,
@@ -284,7 +297,62 @@ impl Catalog {
         self.install_pins(next.pinned)
     }
 
+    pub fn folder_rename_target(&self, index: usize) -> Option<FolderRenameTarget> {
+        self.recent_path.as_ref()?;
+        if self.recent_first_run || self.state.version != 3 {
+            return None;
+        }
+        let state::Pin::Folder { name, apps } = self.state.pinned.get(index)? else {
+            return None;
+        };
+        let key = apps.first().filter(|id| !id.is_empty())?;
+        // Do not let the shared rename select another pin in a manually
+        // edited file where this member id appears in more than one group.
+        let mut matches = self
+            .state
+            .pinned
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| match p {
+                state::Pin::App(id) => id == key,
+                state::Pin::Folder { apps, .. } => apps.iter().any(|id| id == key),
+            });
+        if matches.next().map(|(i, _)| i) != Some(index) || matches.next().is_some() {
+            return None;
+        }
+        Some(FolderRenameTarget {
+            name: name.clone(),
+            ids: apps.clone(),
+        })
+    }
+
+    /// True only when a changed name was persisted.
+    pub fn commit_folder_rename(&mut self, target: &FolderRenameTarget, name: &str) -> bool {
+        let name = name.trim();
+        if name == target.name
+            || name.chars().take(41).count() > 40
+            || name.chars().any(char::is_control)
+        {
+            return false;
+        }
+        let Some(index) = self.state.pinned.iter().position(|pin| {
+            matches!(pin, state::Pin::Folder { name, apps } if *name == target.name && *apps == target.ids)
+        }) else {
+            return false;
+        };
+        if self.folder_rename_target(index).as_ref() != Some(target) {
+            return false;
+        }
+        let mut next = self.state.clone();
+        next.rename_folder(&target.ids[0], name);
+        next.pinned != self.state.pinned && self.install_pins_edit(next.pinned, Some(index))
+    }
+
     fn install_pins(&mut self, pins: Vec<state::Pin>) -> bool {
+        self.install_pins_edit(pins, None)
+    }
+
+    fn install_pins_edit(&mut self, pins: Vec<state::Pin>, renamed_folder: Option<usize>) -> bool {
         if let Some(path) = self.recent_path.as_deref() {
             let result = if self.recent_first_run {
                 // Initial pins need the same private, atomic creation as a first launch.
@@ -296,7 +364,22 @@ impl Catalog {
                     if validated.pinned != self.state.pinned {
                         return Err("pinned state changed since the launcher opened".into());
                     }
-                    doc["pinned"] = serde_json::to_value(&pins)?;
+                    if let Some(index) = renamed_folder {
+                        // Only the name changes; preserve other fields even
+                        // inside the original raw pinned folder object.
+                        let Some(state::Pin::Folder { name, .. }) = pins.get(index) else {
+                            return Err("renamed pin is not a folder".into());
+                        };
+                        let slot = doc
+                            .get_mut("pinned")
+                            .and_then(serde_json::Value::as_array_mut)
+                            .and_then(|pins| pins.get_mut(index))
+                            .and_then(|folder| folder.get_mut("name"))
+                            .ok_or("state folder name was not found")?;
+                        *slot = serde_json::Value::String(name.clone());
+                    } else {
+                        doc["pinned"] = serde_json::to_value(&pins)?;
+                    }
                     Ok(())
                 })
             };
@@ -929,6 +1012,58 @@ mod tests {
                 read_classic_state(&path)?.0.pinned,
                 vec![state::Pin::App("external".into())]
             );
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        result
+    }
+
+    #[test]
+    fn folder_rename_updates_only_the_name_and_rejects_stale_or_read_only_targets() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("rshell-folder-rename-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let result = (|| {
+            let path = dir.join("start-menu.json");
+            let opening = r#"{"version":3,"pinned":["a",{"name":"Old","apps":["b","c"],"extra":42}],"recent":["r"],"extra":true}"#;
+            fs::write(&path, opening)?;
+            let app = apps::AppEntry {
+                id: "a".into(),
+                name: "A".into(),
+                ..Default::default()
+            };
+            let mut catalog = Catalog::fixture(vec![app], read_classic_state(&path)?.0.pinned);
+            assert!(catalog.folder_rename_target(1).is_none());
+            catalog.recent_path = Some(path.clone());
+            assert!(catalog.folder_rename_target(0).is_none());
+            let first = catalog.folder_rename_target(1).unwrap();
+            assert_eq!(first.name(), "Old");
+            assert!(!catalog.commit_folder_rename(&first, "Old"));
+            assert!(!catalog.commit_folder_rename(&first, "x\ty"));
+            assert!(!catalog.commit_folder_rename(&first, &"🦀".repeat(41)));
+            assert_eq!(fs::read_to_string(&path)?, opening);
+            assert!(catalog.commit_folder_rename(&first, &format!("  {}  ", "🦀".repeat(40))));
+            let renamed = catalog.folder_rename_target(1).unwrap();
+            let document = read_classic_document(&path)?.0;
+            assert_eq!(document["pinned"][0], "a");
+            assert_eq!(document["pinned"][1]["extra"], 42);
+            assert_eq!(document["pinned"][1]["apps"], serde_json::json!(["b", "c"]));
+            assert_eq!(document["recent"], serde_json::json!(["r"]));
+            assert_eq!(document["extra"], true);
+            assert!(!catalog.commit_folder_rename(&first, "stale"));
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o400))?;
+            let saved = fs::read(&path)?;
+            assert!(!catalog.commit_folder_rename(&renamed, "blocked"));
+            assert_eq!(fs::read(&path)?, saved);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+
+            assert!(catalog.commit_folder_rename(&renamed, "     "));
+            let current = catalog.folder_rename_target(1).unwrap();
+            assert_eq!(current.name(), state::DEFAULT_FOLDER_NAME);
+            let external =
+                r#"{"version":3,"pinned":[{"name":"New","apps":["b","d"]}],"recent":[]}"#;
+            fs::write(&path, external)?;
+            assert!(!catalog.commit_folder_rename(&current, "stale external"));
+            assert_eq!(fs::read_to_string(&path)?, external);
             Ok(())
         })();
         let _ = fs::remove_dir_all(&dir);

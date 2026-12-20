@@ -51,9 +51,17 @@ or available in GPUI, not claimed as native persistent drag/reorder. Tray
 Hide/Show and taskbar option changes are session-local. The private UI lab
 cannot invoke desktop power/control commands.
 
-The tested scope is not complete GPUI parity. Persistent pin drag/reorder/rename,
-the bar music strip, pixel-for-pixel rendering, off-screen previews, display
-hotplug/lifecycle and broader IME compatibility remain separate. No live
+The tested scope is not complete GPUI parity. Spotify controls in task-hover
+previews, pixel-for-pixel rendering, off-screen previews, display hotplug/lifecycle
+and broader IME compatibility remain separate.
+
+In the experimental folder-rename branch, click the title of an already
+open pinned group or press F2 to edit it in place. Press Enter to save or
+Escape to cancel without leaving the group. Closing the launcher cancels
+an unconfirmed draft. The native editor keeps its own input-method state
+and does not activate a tile when confirming a name. Empty names use
+the same default as Classic. Changes are rejected if the saved pins
+have changed or the state is not writable. No live
 Hyprland/RTX, physical GPU/VRAM or laptop battery test is inferred from Sway.
 The IME uses a real protocol peer, while the verified notification-command fixture
 does not claim compatibility with other notification daemons.
