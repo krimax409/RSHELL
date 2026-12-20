@@ -1,0 +1,64 @@
+name: Native Center RGB and first symbol on exact merged tree
+on:
+  push:
+    branches:
+      - ci-lab/center-rgb-receipts-main-v2
+permissions:
+  contents: read
+jobs:
+  visual:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 10
+          persist-credentials: false
+      - name: Pin stock and exact merged sources
+        run: bash .github/qa/center-rgb/stages.sh prepare
+      - name: Install only ephemeral test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev dbus-daemon fonts-dejavu-core
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build installed Nix packages and fixture helpers
+        id: build
+        run: bash .github/qa/center-rgb/stages.sh build
+      - name: Strict RGB all five tabs at 100 and 125 percent
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        timeout-minutes: 8
+        run: bash .github/qa/center-rgb/stages.sh visual-gallery
+      - name: Save independent gallery evidence
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: center-rgb-main-v2-gallery
+          path: ${{ runner.temp }}/center-rgb-receipts/public/visual/gallery/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Current presented hitbox and real close/reopen
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        timeout-minutes: 4
+        run: bash .github/qa/center-rgb/stages.sh visual-reopen
+      - name: Save independent reopen evidence
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: center-rgb-main-v2-reopen
+          path: ${{ runner.temp }}/center-rgb-receipts/public/visual/reopen/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Real START/F10 and accepted first symbol after focus
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        timeout-minutes: 6
+        run: bash .github/qa/center-rgb/stages.sh visual-launcher
+      - name: Save independent launcher evidence
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: center-rgb-main-v2-launcher
+          path: ${{ runner.temp }}/center-rgb-receipts/public/visual/launcher/
+          if-no-files-found: error
+          retention-days: 14
