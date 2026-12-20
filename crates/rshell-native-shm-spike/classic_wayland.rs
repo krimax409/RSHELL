@@ -7,7 +7,9 @@ use crate::{
     classic_bar_scene::{self, BarFrame, BarHit, TrayCell},
     classic_endpoint::Endpoint,
     classic_folder_edit::FolderEdit,
-    classic_geometry::{BAR_HEIGHT, Canvas, HOT_EDGE, MenuPlacement, Pixels, Rect},
+    classic_geometry::{
+        BAR_HEIGHT, Canvas, HOT_EDGE, MenuPlacement, Pixels, Rect, ground, premultiplied_bgra,
+    },
     classic_icons::{self, Icon},
     classic_menu_model::{self, Action, ClassicMenu, Key},
     classic_menu_scene::{self, MenuHit, MenuStyle, ScrollState},
@@ -88,6 +90,7 @@ enum DrawBuffer {
     Blank,
     Bar(u32),
     Panel(u64),
+    MenuBackdrop,
     Popup(PopupId),
     Preview(PopupId, usize, u64),
 }
@@ -429,7 +432,7 @@ struct Menu {
     power: Option<PowerView>,
     animation: Animation,
     raster: Raster,
-    overlay: Option<(u32, u32, u32)>,
+    overlay: Option<MenuOverlay>,
     hits: Vec<(Rect, MenuHit)>,
     drag: Option<PinDrag>,
 }
@@ -476,6 +479,9 @@ impl Menu {
         }
         self.panel.destroy();
         self.layer.destroy();
+        if let Some(overlay) = self.overlay {
+            overlay.destroy();
+        }
     }
 }
 
@@ -1011,6 +1017,109 @@ fn pixels(logical: u32, scale_120: u32) -> u32 {
     ((u64::from(logical) * u64::from(scale_120)).div_ceil(120) as u32).max(1)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MenuBackdropLayout {
+    size: (u32, u32),
+    tint: Pixels,
+    bgra: [u8; 4],
+}
+
+impl MenuBackdropLayout {
+    fn fit(
+        logical: (u32, u32),
+        scale: u32,
+        (x, y, w, h): (i32, i32, u32, u32),
+        opacity: f32,
+    ) -> Option<Self> {
+        let (x, y) = (u32::try_from(x).ok()?, u32::try_from(y).ok()?);
+        let (right, bottom) = (x.checked_add(w)?, y.checked_add(h)?);
+        if w == 0 || h == 0 || right > logical.0 || bottom > logical.1 {
+            return None;
+        }
+        let bgra = premultiplied_bgra(ground(opacity));
+        if bgra[3] == 255 {
+            return None;
+        }
+        let physical = |logical| {
+            u32::try_from((u64::from(logical) * u64::from(scale)).div_ceil(120)).ok()
+        };
+        let size = (physical(logical.0)?, physical(logical.1)?);
+        rgba_size(size.0, size.1).ok()?;
+
+        // Match the integer Wayland panel rectangle in the root viewport. Do
+        // not round width separately: both edges must align at fractional DPI.
+        let edge = |coord: u32, logical: u32, physical: u32| {
+            ((u64::from(coord) * u64::from(physical) + u64::from(logical / 2))
+                / u64::from(logical)) as usize
+        };
+        let left = edge(x, logical.0, size.0);
+        let top = edge(y, logical.1, size.1);
+        let right = edge(right, logical.0, size.0);
+        let bottom = edge(bottom, logical.1, size.1);
+        (left < right && top < bottom).then_some(Self {
+            size,
+            tint: Pixels {
+                x: left,
+                y: top,
+                w: right - left,
+                h: bottom - top,
+            },
+            bgra,
+        })
+    }
+
+    fn file(self) -> Result<(File, usize)> {
+        let len = rgba_size(self.size.0, self.size.1)?;
+        let file = shm_file(len)?;
+        // Unwritten regions of the new file are transparent. No screen-sized
+        // userspace allocation, clear or per-keystroke upload is needed.
+        let row = self.bgra.repeat(self.tint.w);
+        let stride = u64::from(self.size.0) * 4;
+        let x = self.tint.x as u64 * 4;
+        for y in self.tint.y..self.tint.y + self.tint.h {
+            file.write_all_at(&row, y as u64 * stride + x)?;
+        }
+        Ok((file, len))
+    }
+}
+
+struct MenuOverlay {
+    logical: (u32, u32),
+    layout: Option<MenuBackdropLayout>,
+    buffer: Option<wl_buffer::WlBuffer>,
+}
+
+impl MenuOverlay {
+    fn prepare(
+        logical: (u32, u32),
+        layout: Option<MenuBackdropLayout>,
+        shm: &wl_shm::WlShm,
+        qh: &QueueHandle<Classic>,
+    ) -> Self {
+        let buffer = layout.and_then(|layout| match layout.file() {
+            Ok((file, len)) => Some(buffer_from_file(
+                shm,
+                qh,
+                layout.size,
+                len,
+                &file,
+                DrawBuffer::MenuBackdrop,
+            )),
+            Err(error) => {
+                eprintln!("rshell: cannot allocate launcher blur backdrop; retaining compact menu: {error}");
+                None
+            }
+        });
+        Self { logical, layout, buffer }
+    }
+
+    fn destroy(self) {
+        if let Some(buffer) = self.buffer {
+            buffer.destroy();
+        }
+    }
+}
+
 fn attach(
     surface: &wl_surface::WlSurface,
     viewport: Option<&wp_viewport::WpViewport>,
@@ -1280,6 +1389,9 @@ impl Classic {
         let zone_changed = self.settings.autohide != settings.autohide;
         self.settings = settings;
         self.menu_settings = crate::classic_endpoint::MenuSettings::load(config);
+        if let Some(menu) = &mut self.menu {
+            menu.dirty = true;
+        }
         if zone_changed {
             self.apply_bar_zone();
         }
@@ -3645,6 +3757,20 @@ impl Classic {
             let scale = scale_120(&m.layer, integer);
             let size = (pixels(pw, scale), pixels(ph, scale));
             let geometry_changed = m.placement.is_none_or(|old| old.rect != place.rect);
+            // Hyprland applies the layer's behind-surface blur to its first
+            // buffer, not the UI subsurface. Keep the configured tint there
+            // and paint the controls on the small synchronized child.
+            let logical = (w, h);
+            let layout =
+                MenuBackdropLayout::fit(logical, scale, (x, y, pw, ph), self.menu_settings.opacity);
+            let overlay = m.overlay
+                .as_ref()
+                .is_none_or(|old| old.logical != logical || old.layout != layout)
+                .then(|| MenuOverlay::prepare(logical, layout, &self.shm, qh));
+            let separate_tint = overlay
+                .as_ref()
+                .or(m.overlay.as_ref())
+                .is_some_and(|active| active.buffer.is_some());
             let phase = m.animation.phase.unwrap_or(if m.placement.is_none() {
                 "reveal"
             } else {
@@ -3658,7 +3784,7 @@ impl Classic {
                 "input"
             };
             let sample = m.animation.sample(now, self.motion_enabled);
-            let footprint = (!m.dirty && !geometry_changed)
+            let footprint = (!m.dirty && !geometry_changed && overlay.is_none())
                 .then(|| m.animation.damage(sample, classic_menu_scene::FOCUS_RULE))
                 .flatten();
             let (mut canvas, damage) = m.raster.begin(size, (640., 720.), footprint)?;
@@ -3673,7 +3799,7 @@ impl Classic {
                 &m.scroll,
                 MenuStyle {
                     user: &self.menu_settings.user,
-                    opacity: self.menu_settings.opacity,
+                    tint: (!separate_tint).then_some(self.menu_settings.opacity),
                     caret: m.folder_edit.is_none()
                         && m.focused && (m.search_engaged || !m.state.preedit().is_empty()),
                     folder_title: m.folder_edit.as_ref().map(|edit| edit.view(m.focused)),
@@ -3764,20 +3890,18 @@ impl Classic {
                 integer,
                 damage,
             );
-            if m.overlay != Some((w, h, integer)) {
-                let viewport = m.layer.viewport.as_ref().ok_or("Classic launcher requires the compositor viewporter for its sparse transparent overlay")?;
-                attach(
-                    &m.layer.surface,
-                    Some(viewport),
-                    &self.blank,
-                    (w, h),
-                    (1, 1),
-                    integer,
-                );
-                m.overlay = Some((w, h, integer));
+            if let Some(overlay) = overlay {
+                let viewport = m.layer.viewport.as_ref().ok_or("Classic launcher requires the compositor viewporter for its sparse overlay")?;
+                let (buffer, physical) = match (&overlay.buffer, overlay.layout) {
+                    (Some(buffer), Some(layout)) => (buffer, layout.size),
+                    _ => (&self.blank, (1, 1)),
+                };
+                attach(&m.layer.surface, Some(viewport), buffer, logical, physical, integer);
+                if let Some(previous) = m.overlay.replace(overlay) {
+                    previous.destroy();
+                }
             } else {
-                // The synchronized child commit is latched by this commit.
-                // Its transparent parent buffer and focus are unchanged.
+                // Latch the synchronized child without uploading the backdrop.
                 m.layer.surface.commit();
             }
             m.pending += 1;
@@ -4209,7 +4333,8 @@ impl Dispatch<wl_buffer::WlBuffer, DrawBuffer> for Classic {
             return;
         }
         match *tag {
-            DrawBuffer::Blank => return,
+            // The immutable backdrop is owned by MenuOverlay until close or resize.
+            DrawBuffer::Blank | DrawBuffer::MenuBackdrop => return,
             DrawBuffer::Bar(i) => {
                 if let Some(o) = st.outputs.get_mut(&i) {
                     o.pending = o.pending.saturating_sub(1);
@@ -4997,6 +5122,46 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launcher_backdrop_is_a_sparse_layer_with_only_the_original_tint() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        for (scale, corners) in [
+            (120, (322, 128, 962, 608)),
+            (150, (403, 160, 1203, 760)),
+        ] {
+            let layout = MenuBackdropLayout::fit(
+                (1280, 720), scale, (322, 128, 640, 480), 0.70,
+            ).expect("the panel fits the output");
+            let (left, top, right, bottom) = corners;
+            let (file, len) = layout.file()?;
+            assert_eq!(file.metadata()?.len(), len as u64);
+            assert!(file.metadata()?.blocks() * 512 < len as u64);
+            let root_width = pixels(1280, scale) as u64;
+            let sample = |x: u64, y: u64| -> Result<[u8; 4]> {
+                let mut out = [0; 4];
+                file.read_exact_at(&mut out, (y * root_width + x) * 4)?;
+                Ok(out)
+            };
+            for (x, y) in [(0, 0), (left - 1, top), (left, top - 1),
+                           (right, top), (left, bottom)] {
+                assert_eq!(sample(x, y)?, [0; 4]);
+            }
+            for (x, y) in [(left, top), (right - 1, bottom - 1)] {
+                assert_eq!(sample(x, y)?, [8, 8, 8, 179]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn launcher_backdrop_refuses_oversized_or_invalid_geometry() {
+        assert!(MenuBackdropLayout::fit((8192, 8192), 150, (32, 32, 640, 720), 0.70).is_none());
+        assert!(MenuBackdropLayout::fit((1280, 720), 120, (-1, 0, 640, 720), 0.70).is_none());
+        assert!(MenuBackdropLayout::fit((1280, 720), 120, (700, 0, 640, 720), 0.70).is_none());
+        assert!(MenuBackdropLayout::fit((1280, 720), 120, (320, 0, 640, 720), 1.0).is_none());
+    }
 
     #[test]
     fn center_raster_is_scoped_to_popup() -> Result<()> {

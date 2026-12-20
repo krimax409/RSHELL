@@ -42,7 +42,7 @@ pub(crate) enum MenuHit {
 #[derive(Clone, Copy)]
 pub(crate) struct MenuStyle<'a> {
     pub user: &'a str,
-    pub opacity: f32,
+    pub tint: Option<f32>,
     pub caret: bool,
     pub folder_title: Option<FolderTitle<'a>>,
     pub visual: Visual,
@@ -1172,7 +1172,9 @@ pub(crate) fn paint(
     style: MenuStyle<'_>,
 ) -> (Vec<(Rect, MenuHit)>, f32) {
     let mut hits = Vec::new();
-    c.fill(PANEL, ground(style.opacity));
+    if let Some(opacity) = style.tint {
+        c.fill(PANEL, ground(opacity));
+    }
     c.frame(PANEL, 1., STRONG);
     let mut caret_x = band(p, c, menu, catalog, &style);
     if !matches!(menu.view(), View::Folder(_)) {
@@ -1227,11 +1229,32 @@ mod tests {
     fn style() -> MenuStyle<'static> {
         MenuStyle {
             user: "Виктор",
-            opacity: 0.78,
+            tint: Some(0.78),
             folder_title: None,
             caret: false,
             visual: Visual::default(),
         }
+    }
+
+    #[test]
+    fn layer_tint_is_not_drawn_again_on_the_foreground() {
+        let catalog = fixture();
+        let menu = ClassicMenu::new(&catalog);
+        let sample = |tint| {
+            let mut data = vec![0; 640 * 720 * 4];
+            let mut canvas = Canvas::new(&mut data, 640, 720, 640., 720.).unwrap();
+            let (hits, _) = paint(
+                &mut Painter::new(), &mut canvas, &menu, &catalog, &ScrollState::default(),
+                MenuStyle { tint, ..style() },
+            );
+            let offset = (339 * 640 + 4) * 4;
+            (data[offset..offset + 4].to_vec(), hits)
+        };
+        let (stock, stock_hits) = sample(Some(0.70));
+        let (foreground, foreground_hits) = sample(None);
+        assert_eq!(stock, [8, 8, 8, 179]);
+        assert_eq!(foreground, [0; 4]);
+        assert_eq!(foreground_hits, stock_hits);
     }
 
     #[test]

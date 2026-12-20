@@ -261,6 +261,10 @@ fn mul8(x: u8, y: u8) -> u8 {
     ((u16::from(x) * u16::from(y) + 127) / 255) as u8
 }
 
+pub(crate) fn premultiplied_bgra([red, green, blue, alpha]: Color) -> Color {
+    [mul8(blue, alpha), mul8(green, alpha), mul8(red, alpha), alpha]
+}
+
 fn over(dst: &mut [u8], bgra: Color) {
     let keep = 255 - bgra[3];
     for (out, src) in dst.iter_mut().zip(bgra) {
@@ -370,16 +374,12 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    pub fn fill(&mut self, r: Rect, [red, green, blue, alpha]: Color) {
+    pub fn fill(&mut self, r: Rect, color: Color) {
+        let alpha = color[3];
         if alpha == 0 {
             return;
         }
-        let bgra = [
-            mul8(blue, alpha),
-            mul8(green, alpha),
-            mul8(red, alpha),
-            alpha,
-        ];
+        let bgra = premultiplied_bgra(color);
         let p = self.pixels(r);
         if p.w == 0 || p.h == 0 {
             return;
