@@ -1,0 +1,54 @@
+name: Native main early-input proof
+on:
+  push:
+    branches:
+      - ci-lab/main-early-input-observer-v1
+permissions:
+  contents: read
+concurrency:
+  group: center-frame-diagnostic-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  diagnostic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Pin original product, archive and derive a separate diagnostic source
+        run: bash .github/qa/center-secondary/main-observer-stages.sh prepare
+      - name: Install only ephemeral test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev dbus-daemon fonts-dejavu-core
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build exact ELF and validate passive wire fixtures
+        id: build
+        run: bash .github/qa/center-secondary/main-observer-stages.sh build
+      - name: Unchanged exact frame criterion and passive app-state receipt
+        run: bash .github/qa/center-secondary/main-observer-stages.sh scheduled
+      - name: Publish exact structural receipt
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: main-exact-early-input
+          path: .main-early-input-public/scheduled.json
+          if-no-files-found: warn
+          include-hidden-files: true
+          retention-days: 14
+      - name: Separate pending/release diagnostic ELF
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        run: bash .github/qa/center-secondary/main-observer-stages.sh diagnostic
+      - name: Publish only instrumented timeline and first-frame attribution
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: main-instrumented-pending-release
+          path: .main-early-input-public/diagnostic.json
+          if-no-files-found: warn
+          include-hidden-files: true
+          retention-days: 14
