@@ -1,0 +1,83 @@
+name: Exact Native Center retest with separate receipts
+on:
+  push:
+    branches:
+      - ci-lab/center-secondary-exact-v2
+permissions:
+  contents: read
+concurrency:
+  group: center-secondary-exact-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - name: Pin original product, archive before any QA change, verify trace fixtures
+        run: bash .github/qa/center-secondary/stages.sh prepare
+      - name: Install only ephemeral runner dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libwayland-bin dbus-daemon fonts-dejavu-core
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build exact installed Native alias and private peers
+        id: build
+        run: bash .github/qa/center-secondary/stages.sh build
+      - name: Real F10 and pre-present accepted symbol on secondary 125%
+        id: early
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        run: bash .github/qa/center-secondary/stages.sh early
+      - name: Publish independent early evidence including incomplete proof
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: exact-retest-early-125
+          path: .center-secondary-public/early.json
+          if-no-files-found: warn
+          include-hidden-files: true
+          retention-days: 14
+      - name: Independent real IME and focus on secondary 125%
+        id: ime
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        run: bash .github/qa/center-secondary/stages.sh ime
+      - name: Publish independent ime evidence including incomplete proof
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: exact-retest-ime-125
+          path: .center-secondary-public/ime.json
+          if-no-files-found: warn
+          include-hidden-files: true
+          retention-days: 14
+      - name: Private SNI popup to native Center, no preview replay
+        id: tray
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        run: bash .github/qa/center-secondary/stages.sh tray
+      - name: Publish independent tray evidence including incomplete proof
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: exact-retest-tray-center
+          path: .center-secondary-public/tray.json
+          if-no-files-found: warn
+          include-hidden-files: true
+          retention-days: 14
+      - name: Pinned GPUI fallback and same-socket Native GPUI Native with keyboard
+        id: rollback
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        run: bash .github/qa/center-secondary/stages.sh rollback
+      - name: Publish independent rollback evidence including incomplete proof
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: exact-retest-packaged-rollback
+          path: .center-secondary-public/rollback.json
+          if-no-files-found: warn
+          include-hidden-files: true
+          retention-days: 14
