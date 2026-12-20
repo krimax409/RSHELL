@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Test that an exact source SHA selects both the archive and the recipe template.
+set -euo pipefail
+self="$(cd -- "$(dirname -- "$0")" && pwd)"
+work="$(mktemp -d)"
+trap 'rm -rf -- "$work"' EXIT
+repo="$work/repo"
+git init -q "$repo"
+mkdir -p "$repo/packaging/arch" "$repo/packaging/share" "$repo/crates/rshell-native-shm-spike"
+cp -- "$self/arch/make-release-source" "$repo/packaging/arch/make-release-source"
+printf 'version=@VERSION@\ncommit=@COMMIT@\nchecksum=@SHA256@\n' > "$repo/packaging/arch/PKGBUILD.in"
+printf '[Desktop Entry]\nExec=start-menu show\n' > "$repo/packaging/share/rshell-start-menu.desktop"
+printf 'version = 4\n' > "$repo/crates/rshell-native-shm-spike/Cargo.lock"
+cd -- "$repo"
+git add .
+git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm 'Synthetic release source'
+base="$(git rev-parse HEAD)"
+recipe=packaging/arch/PKGBUILD.in
+bash packaging/arch/make-release-source 0.1.0 "$base" "$work/one"
+printf '# local recipe edit only\n' >> "$recipe"
+bash packaging/arch/make-release-source 0.1.0 "$base" "$work/two"
+for path in PKGBUILD SOURCE SHA256SUMS "rshell-0.1.0-$base.tar.gz"; do
+  cmp "$work/one/$path" "$work/two/$path"
+done
+git rm -q -f -- "$recipe"
+git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm 'Synthetic source missing the archived recipe'
+missing="$(git rev-parse HEAD)"
+printf 'version=@VERSION@\n' > "$recipe"
+if bash packaging/arch/make-release-source 0.1.0 "$missing" "$work/bad" > "$work/bad.log" 2>&1; then
+  echo 'pinned source without a recipe was accepted due to untracked local content' >&2
+  exit 1
+fi
+test ! -e "$work/bad/PKGBUILD"
+printf 'Exact recipe selection: dirty tree and missing committed recipe checks passed\n'

@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Materialize the exact source archive + PKGBUILD without network or Git writes.
+set -euo pipefail
+
+if [[ $# != 3 ]]; then
+    echo "usage: $0 VERSION FULL_SOURCE_SHA OUTPUT_DIR" >&2
+    exit 2
+fi
+version=$1
+commit=$2
+dest=$3
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+[[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+repo="$(git rev-parse --show-toplevel)"
+[[ "$(git -C "$repo" rev-parse --verify "$commit^{commit}")" == "$commit" ]]
+# Don't generate a recipe for a pre-packaging SHA that can't supply its desktop file.
+git -C "$repo" cat-file -e "$commit:packaging/share/rshell-start-menu.desktop"
+git -C "$repo" cat-file -e "$commit:crates/rshell-native-shm-spike/Cargo.lock"
+template=packaging/arch/PKGBUILD.in
+git -C "$repo" cat-file -e "$commit:$template"
+mkdir -p "$dest"
+work="$(mktemp -d "$dest/.rshell-source.XXXXXX")"
+trap 'rm -rf -- "$work"' EXIT
+archive="rshell-$version-$commit.tar.gz"
+git -C "$repo" -c tar.umask=0022 archive --format=tar --prefix="rshell-$commit/" "$commit" |
+    gzip -n > "$work/$archive"
+sha="$(sha256sum "$work/$archive" | cut -d ' ' -f1)"
+# The selected commit owns the recipe as well as the archive contents.
+git -C "$repo" show "$commit:$template" |
+    sed -e "s/@VERSION@/$version/g" -e "s/@COMMIT@/$commit/g" -e "s/@SHA256@/$sha/g" \
+        > "$work/PKGBUILD"
+printf '%s  %s\n' "$sha" "$archive" > "$work/SHA256SUMS"
+cargo_lock_sha="$(git -C "$repo" show "$commit:crates/rshell-native-shm-spike/Cargo.lock" |
+    sha256sum | cut -d ' ' -f1)"
+printf 'version=%s\nsource=%s\nsha256=%s\nnative_cargo_lock_sha256=%s\n' \
+    "$version" "$commit" "$sha" "$cargo_lock_sha" > "$work/SOURCE"
+for f in PKGBUILD SHA256SUMS SOURCE "$archive"; do
+    mv -- "$work/$f" "$dest/$f"
+done

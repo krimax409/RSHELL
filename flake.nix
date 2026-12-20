@@ -106,8 +106,14 @@
       packages.${system} = {
         default = native-test.overrideAttrs (old: {
           pname = "start-menu";
+          desktopItem = ./packaging/share/rshell-start-menu.desktop;
           postInstall = (old.postInstall or "") + ''
             ln -s rshell-native-shm-spike "$out/bin/start-menu"
+            desktopPath="$out/share/applications/rshell-start-menu.desktop"
+            install -Dm644 "$desktopItem" "$desktopPath"
+            substituteInPlace "$desktopPath" \
+              --replace-fail 'Exec=start-menu show' "Exec=$out/bin/start-menu show" \
+              --replace-fail 'TryExec=start-menu' "TryExec=$out/bin/start-menu"
           '';
           meta = old.meta // { mainProgram = "start-menu"; };
         });

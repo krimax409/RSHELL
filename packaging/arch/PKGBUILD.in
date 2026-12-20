@@ -1,0 +1,43 @@
+# Maintainer: RSHELL contributors
+pkgname=rshell
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='Native Classic panel and application launcher for Hyprland'
+arch=('x86_64')
+url='https://github.com/krimax409/RSHELL'
+license=('Apache-2.0' 'OFL-1.1')
+# Upstream's native release profile already strips symbols.
+options=('!debug')
+depends=('glibc' 'libgcc' 'wayland' 'libxkbcommon')
+makedepends=('rust' 'pkgconf')
+optdepends=('hyprland: supported production compositor'
+            'noctalia: notification center and do-not-disturb integration')
+_commit=@COMMIT@
+_archive="rshell-${pkgver}-${_commit}.tar.gz"
+source=("${url}/releases/download/v${pkgver}/${_archive}")
+sha256sums=('@SHA256@')
+
+prepare() {
+    cd "rshell-${_commit}/crates/rshell-native-shm-spike"
+    cargo fetch --locked --target host-tuple
+}
+
+build() {
+    cd "rshell-${_commit}/crates/rshell-native-shm-spike"
+    cargo build --frozen --release --target-dir target --bin rshell-native-shm-spike
+}
+
+check() {
+    cd "rshell-${_commit}/crates/rshell-native-shm-spike"
+    cargo test --frozen --target-dir target --bin rshell-native-shm-spike
+}
+
+package() {
+    cd "rshell-${_commit}"
+    install -Dm755 crates/rshell-native-shm-spike/target/release/rshell-native-shm-spike \
+        "${pkgdir}/usr/bin/start-menu"
+    install -Dm644 packaging/share/rshell-start-menu.desktop \
+        "${pkgdir}/usr/share/applications/rshell-start-menu.desktop"
+    install -Dm644 crates/start-menu/assets/fonts/OFL.txt \
+        "${pkgdir}/usr/share/licenses/${pkgname}/Geist-OFL.txt"
+}
