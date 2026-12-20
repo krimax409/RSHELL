@@ -1,0 +1,126 @@
+name: Native Classic SSE2 preview latency tail
+on:
+  push:
+    branches: [ci-lab/native-preview-sse-tail-v1]
+  workflow_dispatch:
+    inputs:
+      blocks:
+        description: 125% AB/BA blocks, 16 paced transitions per arm per block
+        type: choice
+        options: ["6", "8"]
+        default: "6"
+permissions:
+  contents: read
+jobs:
+  preview_tail:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CARGO_INCREMENTAL: "0"
+      BASE_SHA: 4ed11e0d0ffc9547b30bb2553aa49f2b5df9ef59
+      CANDIDATE_SHA: 4bc9eecedd48cc093a9b8a0d49194d5d505547fd
+      AB_BLOCKS: ${{ inputs.blocks || '6' }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Pin both historical sources and stage the same lab patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          [[ "$AB_BLOCKS" =~ ^[68]$ ]]
+          patch="$RUNNER_TEMP/classic-preview-tail-lab.patch"
+          base64 --decode scripts/fixtures/classic-preview-tail-lab.patch.b64 > "$patch"
+          echo "4eb59689b0932525cd05707b35abc062d38dea4c25cc9a8141262ef4e939a406  $patch" | sha256sum --check
+          out=.classic-preview-tail
+          mkdir -p "$out"
+          git fetch --no-tags --depth=1 origin "$BASE_SHA" "$CANDIDATE_SHA"
+          git diff --exit-code "$BASE_SHA" "$CANDIDATE_SHA" -- flake.nix flake.lock rust-toolchain.toml \
+            Cargo.toml Cargo.lock crates/rshell-native-shm-spike/Cargo.toml \
+            crates/rshell-native-shm-spike/Cargo.lock scripts/fixtures/classic-rust
+          {
+            git rev-parse HEAD
+            sha256sum "$patch" flake.lock rust-toolchain.toml
+            lscpu | grep -E '^Model name|^CPU\('
+            printf '%s\n' 'Archive ELF from prior CI (not rebuilt here):' \
+              'baseline 6cbb55ae98a472a5e6f6d4a38cd262ef2ad56e96794376af5fc316e3df7905e1' \
+              'candidate ac4c46d2526a6832d49576a3adfdefdde2f3cef40d43cd16dde6b04fc60c3b97'
+          } > "$out/inputs.txt"
+          for role in baseline candidate; do
+            sha="$BASE_SHA"
+            if [[ "$role" == candidate ]]; then sha="$CANDIDATE_SHA"; fi
+            src="$RUNNER_TEMP/preview-$role-src"
+            git worktree add --detach "$src" "$sha"
+            test "$(git -C "$src" rev-parse HEAD)" = "$sha"
+            git -C "$src" apply --index --check "$patch"
+            git -C "$src" apply --index "$patch"
+            git -C "$src" diff --exit-code
+            git -C "$src" diff --cached --check
+            git -C "$src" diff --cached --binary > "$out/$role.staged.patch"
+            staged="$(git -C "$src" write-tree)"
+            original="$(git -C "$src" rev-parse HEAD^{tree})"
+            test "$staged" != "$original"
+            printf '%s commit=%s original_tree=%s original_crates=%s instrumented_tree=%s instrumented_crates=%s\n' \
+              "$role" "$sha" "$original" "$(git -C "$src" rev-parse HEAD:crates)" "$staged" \
+              "$(git -C "$src" rev-parse "$staged:crates")" >> "$out/source-trees.txt"
+          done
+          # The capture source blob IDs differ because of the SIMD imports;
+          # the applied hunks and every context line must be identical.
+          cmp <(sed '/^index /d' "$out/baseline.staged.patch")             <(sed '/^index /d' "$out/candidate.staged.patch")
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev dbus-daemon fonts-dejavu-core
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build installed instrumented binaries and one shared Wayland fixture set
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=.classic-preview-tail
+          src="$RUNNER_TEMP/preview-candidate-src"
+          (
+            cargo build --jobs 2 --locked --release --example vpointer --example vkeyboard --example live-preview-target \
+              --manifest-path "$src/scripts/fixtures/classic-rust/Cargo.toml" --target-dir "$RUNNER_TEMP/tail-fixtures"
+          ) > "$out/fixtures-build.log" 2>&1 &
+          fixtures=$!
+          (
+            for role in baseline candidate; do
+              nix build --no-write-lock-file --out-link "$RUNNER_TEMP/preview-$role" "path:$RUNNER_TEMP/preview-$role-src#default"
+            done
+          ) > "$out/packages-build.log" 2>&1 &
+          packages=$!
+          ok=0
+          wait "$fixtures" || ok=1
+          wait "$packages" || ok=1
+          if [[ "$ok" != 0 ]]; then
+            tail -80 "$out/fixtures-build.log" "$out/packages-build.log"
+            exit 1
+          fi
+          base="$(readlink -f "$RUNNER_TEMP/preview-baseline/bin/start-menu")"
+          candidate="$(readlink -f "$RUNNER_TEMP/preview-candidate/bin/start-menu")"
+          file "$base" "$candidate" | tee "$out/instrumented-elf-types.txt"
+          test "$(grep -c ELF "$out/instrumented-elf-types.txt")" = 2
+          sha256sum "$base" "$candidate" "$RUNNER_TEMP/tail-fixtures/release/examples/"{vpointer,vkeyboard,live-preview-target} > "$out/instrumented-sha256.txt"
+          ! cmp -s "$base" "$candidate"
+      - name: Six or eight AB/BA pairs at 125 percent on one runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/preview-candidate-src"
+          helpers="$RUNNER_TEMP/tail-fixtures/release/examples"
+          rev="$(python3 -c 'import json; import sys; print(json.load(open(sys.argv[1]))["nodes"]["nixpkgs"]["locked"]["rev"])' "$src/flake.lock")"
+          pkgs="github:NixOS/nixpkgs/$rev"
+          cp scripts/bench_classic_preview_tail.py "$RUNNER_TEMP/bench_classic_preview_tail.py"
+          nix shell --max-jobs 0 "$pkgs#sway" "$pkgs#grim" "$pkgs#wayland-utils" --command \
+            env PYTHONPATH="$src/scripts" python3 -B "$RUNNER_TEMP/bench_classic_preview_tail.py" \
+              --baseline "$RUNNER_TEMP/preview-baseline/bin/start-menu" --candidate "$RUNNER_TEMP/preview-candidate/bin/start-menu" \
+              --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --preview-target "$helpers/live-preview-target" \
+              --out .classic-preview-tail/proof --blocks "$AB_BLOCKS" --profile-threads
+      - name: Publish raw frames, provenance, segmented and end-to-end receipts
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-classic-preview-sse-tail
+          path: .classic-preview-tail/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30
