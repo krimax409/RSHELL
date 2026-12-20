@@ -105,8 +105,8 @@ def props(obj):
     return obj.get("info", {}).get("props", {})
 
 
-def stereo_plan(graph, pulse_row, play_pid):
-    """Return exact output/input global port IDs and already present links."""
+def stereo_roster(graph, pulse_row, play_pid):
+    """Authorize only the two named null sinks and the attested owned stream."""
     require(isinstance(graph, list), "unexpected private native graph JSON")
     objects = lambda kind: [o for o in graph if o.get("type") == f"PipeWire:Interface:{kind}"]
     require(not objects("Device"), "unexpected hardware/device in private native graph")
@@ -120,7 +120,9 @@ def stereo_plan(graph, pulse_row, play_pid):
         name = obj.get("node.name")
         if name in NULL_NODES:
             require(name not in own_nodes, "duplicate private fixture node")
-            own_nodes[name] = index(node["id"])
+            if name != "RSHELL-QA-Driver":
+                require(obj.get("media.class") == "Audio/Sink", "private null node is not a sink")
+            own_nodes[name] = node
         else:
             require(playback is None and obj.get("media.class") == "Stream/Output/Audio",
                     "unexpected node in private native graph")
@@ -130,7 +132,7 @@ def stereo_plan(graph, pulse_row, play_pid):
             pid_matches = (obj.get("application.name") == PLAYBACK_NAME
                            and str(obj.get("application.process.id")) == str(play_pid))
             require(serial_matches or (serial is None and pid_matches), "unverified playback graph node")
-            playback = index(node["id"])
+            playback = node
     if playback is None or own_nodes.keys() != NULL_NODES:
         return None
 
@@ -140,18 +142,28 @@ def stereo_plan(graph, pulse_row, play_pid):
         attrs = props(obj)
         node = attrs.get("node.id")
         direction = attrs.get("port.direction")
-        if (str(node), direction) not in ((str(playback), "out"), (str(sink), "in")):
+        if (str(node), direction) not in ((str(playback["id"]), "out"), (str(sink["id"]), "in")):
             continue
         channel = attrs.get("audio.channel")
         require(channel in STEREO and channel not in ports[direction],
                 "unknown, duplicate or unlabelled private stereo port")
         ports[direction][channel] = index(obj["id"])
+    return {"out": playback, "in": sink}, ports, objects("Link")
+
+
+def stereo_plan(graph, pulse_row, play_pid):
+    """Return exact output/input global port IDs and already present links."""
+    roster = stereo_roster(graph, pulse_row, play_pid)
+    if roster is None:
+        return None
+    nodes, ports, links = roster
+    playback, sink = (index(nodes[key]["id"]) for key in ("out", "in"))
     if any(set(channel_ports) != set(STEREO) for channel_ports in ports.values()):
         return None
     expected = tuple((ports["out"][ch], ports["in"][ch]) for ch in STEREO)
     require(all(out and inp and out != inp for out, inp in expected), "invalid private port IDs")
     present = {}
-    for link in objects("Link"):
+    for link in links:
         info = link.get("info", {})
         pair = index(info["output-port-id"]), index(info["input-port-id"])
         require(pair in expected and pair not in present and
@@ -160,15 +172,45 @@ def stereo_plan(graph, pulse_row, play_pid):
         present[pair] = info.get("state")
     return expected, present
 
+
+def configured_port_request(roster, side):
+    """Build one authorized test-only request, or return no operation."""
+    nodes, ports, links = roster
+    if set(ports[side]) == set(STEREO):
+        return None
+    require(not ports[side] and not links, "refusing to alter a partial or already linked stereo graph")
+    item = nodes[side]
+    node_id = index(item["id"])
+    obj = props(item)
+    serial = index(obj.get("object.serial"))
+    require(node_id > 0 and serial > 0, "missing private native node identity")
+    direction = {"in": "Input", "out": "Output"}[side]
+    params = item.get("info", {}).get("params", {})
+    available = [record["mode"] for record in params.get("EnumPortConfig", [])
+                 if record.get("direction") == direction and "mode" in record]
+    require(any(mode == "dsp" or isinstance(mode, dict) and "dsp" in mode.values()
+                for mode in available), "attested node did not advertise DSP PortConfig for its direction")
+    current = [record for record in params.get("PortConfig", []) if record.get("direction") == direction]
+    require(len(current) == 1 and type(current[0].get("monitor")) is bool and
+            type(current[0].get("control")) is bool, "can't preserve current private port flags")
+    request = {
+        "direction": direction, "mode": "dsp", "monitor": current[0]["monitor"],
+        "control": current[0]["control"],
+        "format": {"mediaType": "audio", "mediaSubtype": "raw", "format": "F32P",
+                   "rate": 48000, "channels": 2, "position": list(STEREO)},
+    }
+    return node_id, serial, request
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--require-playback", action="store_true",
-                        help="also require real stream routing; an isolated session policy may be needed")
+                        help="also require real stream routing through verified private stereo ports")
     args = parser.parse_args()
     require(os.getuid() != 0 and os.getuid() == os.geteuid(), "nonroot fixture required")
     names = ("pipewire", "pipewire-pulse", "pw-metadata", "pactl")
     if args.require_playback:
-        names += ("pacat", "pw-dump", "pw-link")
+        names += ("pacat", "pw-dump", "pw-link", "pw-cli")
     tools = {name: shutil.which(name) for name in names}
     for name, location in tools.items():
         require(location, f"missing {name}")
@@ -333,7 +375,7 @@ def main():
                 with open("/dev/zero", "rb") as zeros:
                     play = subprocess.Popen(
                         [tools["pacat"], endpoint, "--playback", "--raw",
-                         "--channels=2", "--channel-map=front-left,front-right",
+                         "--channels=2", "--rate=48000", "--channel-map=front-left,front-right",
                          "--device=rshell_qa_b", f"--property=application.name={PLAYBACK_NAME}"],
                         env=env, stdin=zeros, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     )
@@ -358,16 +400,46 @@ def main():
 
                 unlinked = wait_for(stream)
 
-                def plan():
-                    graph = json.loads(native("pw-dump"))
-                    return stereo_plan(graph, unlinked, play.pid)
+                def graph_snapshot():
+                    return json.loads(native("pw-dump"))
 
+                def plan():
+                    return stereo_plan(graph_snapshot(), unlinked, play.pid)
+
+                first = wait_for(lambda: stereo_roster(graph_snapshot(), unlinked, play.pid))
+                origin, before, _ = first
+                identities = {side: (index(obj["id"]), props(obj).get("object.serial"))
+                              for side, obj in origin.items()}
+                print(json.dumps({"stage": "attested-private-port-roster",
+                                  "nodes": identities, "ports": before}), flush=True)
+                for side in ("in", "out"):
+                    # Re-attest both exact nodes, no cards, no outside
+                    # devices, and both core & Pulse peers before any write.
+                    require(run("list", "cards") == [], "nonempty card list before private PortConfig")
+                    live = stream()
+                    require(live is not None and index(live["index"]) == index(unlinked["index"]),
+                            "private Pulse stream identity changed before PortConfig")
+                    if unlinked.get("properties", {}).get("object.serial") is not None:
+                        require(live.get("properties", {}).get("object.serial")
+                                == unlinked["properties"]["object.serial"], "private stream serial changed")
+                    fresh = stereo_roster(graph_snapshot(), unlinked, play.pid)
+                    require(fresh is not None and all(
+                        (index(obj["id"]), props(obj).get("object.serial")) == identities[role]
+                        for role, obj in fresh[0].items()), "private native node identity changed")
+                    configured = configured_port_request(fresh, side)
+                    if configured is not None:
+                        node_id, serial, request = configured
+                        native("pw-cli", "set-param", str(node_id), "PortConfig", json.dumps(request))
+                        print(json.dumps({"stage": "requested-private-stereo-PortConfig",
+                                          "node_id": node_id, "serial": serial,
+                                          "direction": request["direction"]}), flush=True)
                 try:
                     expected, _ = wait_for(plan)
                 except RuntimeError as err:
-                    # Only in the authenticated synthetic graph, cap diagnostic
-                    # metadata so missing policy-created ports is distinguishable.
-                    print("private native graph tail:", native("pw-dump")[-3000:].decode(errors="replace"))
+                    # Only inspect the authenticated synthetic graph.
+                    now = stereo_roster(graph_snapshot(), unlinked, play.pid)
+                    print(json.dumps({"stage": "unresolved-private-port-roster",
+                                      "ports": now[1] if now is not None else None}), flush=True)
                     raise RuntimeError(f"no verified private stereo port plan: {err}") from err
                 for out_port, in_port in expected:
                     current = plan()
