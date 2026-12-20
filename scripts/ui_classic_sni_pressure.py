@@ -19,9 +19,9 @@ WATCHER = "org.kde.StatusNotifierWatcher"
 ITEM = "org.kde.StatusNotifierItem"
 
 
-def fingerprints(rows, scale):
+def fingerprints(rows,scale,colors=COLORS):
     result = []
-    for color in COLORS:
+    for color in colors:
         coords = [(x,y) for y, row in enumerate(rows) for x, pixel in enumerate(row)
                   if pixel[:3] == color]
         if len(coords) < 10:
@@ -40,7 +40,7 @@ def fingerprints(rows, scale):
         result.append(dict(rgb=color, count=len(coords), box=bounds, sha256=h,
                            crop_px=[x0,y0,x1-x0,y1-y0],
                            full_rgba_sha256=hashlib.sha256(rgba).hexdigest()))
-    if len({tuple(r["box"]) for r in result}) != len(COLORS):
+    if len({tuple(r["box"]) for r in result}) != len(colors):
         return None
     return result
 
@@ -107,17 +107,17 @@ def run(cli, pointer, keyboard, helper, out, scale, profile, after_exit_seconds)
             lab.wait("native bar hidden", hidden)
             time.sleep(2)
 
-        def four(label):
+        def four(label,colors=COLORS):
             move(W-4,H-1)
             prior = None
             def settled(rows):
                 nonlocal prior
-                current = fingerprints(rows, scale)
+                current = fingerprints(rows,scale,colors)
                 matched = current is not None and current == prior
                 prior = current
                 return matched
             png = capture_marker(lab, out, label, settled)
-            result["pixels"][label] = fingerprints(bench.decode_png(png), scale)
+            result["pixels"][label] = fingerprints(bench.decode_png(png),scale,colors)
 
         def call(idx, method, *args):
             return lab.run("busctl", f"--address={lab.env['DBUS_SESSION_BUS_ADDRESS']}",
@@ -137,6 +137,7 @@ def run(cli, pointer, keyboard, helper, out, scale, profile, after_exit_seconds)
         hide()
         snapshot("hidden-four-icons")
         before = reads()
+        before_reuse = log.read_text().count("sni-private large-raw-byte-identical\n")
         cpu_start = bench_proc.sample(group, daemon.pid)
         for i in range(4,8):
             call(i, "BenchSetIcon", "b", "false")  # same bytes, real NewIcon signal
@@ -144,6 +145,7 @@ def run(cli, pointer, keyboard, helper, out, scale, profile, after_exit_seconds)
                  lambda: all(now > old for now, old in zip(reads(),before)))
         time.sleep(2)
         cpu_end = snapshot("hidden-after-same-NewIcon")
+        result["early_raw_reuses"] = log.read_text().count("sni-private large-raw-byte-identical\n") - before_reuse
         elapsed = cpu_end["t_ns"] - cpu_start["t_ns"]
         cpu_use = bench.usage_delta(cpu_start, cpu_end, "cpu_usage_usec")
         result["same_data_refresh_cpu"] = dict(
@@ -209,6 +211,23 @@ def run(cli, pointer, keyboard, helper, out, scale, profile, after_exit_seconds)
         capture_marker(lab, out, "tray-after-exit", empty_tray)
         result["visible_marker_exit_confirmed"] = True
         result["reads_after_refresh"] = reads()
+        if profile == "color":
+            # Integrity challenge only after every passive measurement. A new
+            # unique owner must display and an actual NewIcon must recolor the
+            # first cell without replacing its three neighbors.
+            lab.spawn("tray-next-owner",helper,"4","--serve")
+            four("tray-new-owner")
+            base = result["pixels"]["tray-new-owner"]
+            count_before = log.read_text().count("sni-private large-raw-byte-identical\n")
+            call(4,"BenchSetIcon","b","true")
+            four("tray-genuine-newicon",((238,40,250),*COLORS[1:]))
+            changed = result["pixels"]["tray-genuine-newicon"]
+            result["genuine_color_change"] = (
+                changed[0]["full_rgba_sha256"] != base[0]["full_rgba_sha256"]
+                and changed[1:] == base[1:]
+                and log.read_text().count("sni-private large-raw-byte-identical\n") == count_before)
+            if not result["genuine_color_change"]:
+                raise RuntimeError("actual changed icon was lost or replaced a neighbor")
     bench.write_json(out/"result.json",result)
 
 

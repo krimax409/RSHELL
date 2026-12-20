@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -379,6 +379,12 @@ struct Entry {
     menu: Option<String>,
 }
 
+/// No strong ownership crosses GetNameOwner/GetAll awaits.
+struct RawReuse {
+    owner: String,
+    pixels: Weak<crate::TrayPixels>,
+}
+
 struct ReadOutcome {
     key: String,
     generation: u64,
@@ -704,11 +710,20 @@ impl Backend {
         self.retry_reads.remove(key);
         let key = key.to_string();
         let generation = self.generation;
-        self.reads
-            .push(Box::pin({
-                let pixmaps_only = matches!(self.bus, Bus::PrivatePixmaps(_));
-                async move { read_item(conn, key, generation, pixmaps_only).await }
-            }));
+        let reuse = self
+            .entries
+            .get(&key)
+            .and_then(|entry| match &entry.item.icon {
+                TrayIcon::Pixmap(icon) if icon.is_large_raw() => Some(RawReuse {
+                    owner: entry.owner.clone(),
+                    pixels: Arc::downgrade(icon),
+                }),
+                _ => None,
+            });
+        self.reads.push(Box::pin({
+            let pixmaps_only = matches!(self.bus, Bus::PrivatePixmaps(_));
+            async move { read_item(conn, key, generation, pixmaps_only, reuse).await }
+        }));
     }
 
     /// Spawn everything whose coalescing window has passed.
@@ -1330,7 +1345,13 @@ async fn fetch_watcher_owner(conn: &Connection) -> Option<String> {
     }
 }
 
-async fn read_item(conn: Connection, key: String, generation: u64, pixmaps_only: bool) -> ReadOutcome {
+async fn read_item(
+    conn: Connection,
+    key: String,
+    generation: u64,
+    pixmaps_only: bool,
+    reuse: Option<RawReuse>,
+) -> ReadOutcome {
     let read = async {
         let Some((bus, path)) = split_service(&key) else {
             return ReadKind::Gone;
@@ -1340,13 +1361,18 @@ async fn read_item(conn: Connection, key: String, generation: u64, pixmaps_only:
             Ok(owner) => owner,
             Err(_) => return ReadKind::Gone,
         };
-        let properties = match get_all(&conn, &bus, &path, SNI_IFACE).await {
-            Ok(properties) => properties,
-            Err(_) => match get_all(&conn, &bus, &path, SNI_IFACE_FALLBACK).await {
+        let reuse = reuse.as_ref().filter(|previous| previous.owner == owner);
+        let expected_sender = reuse.map(|previous| previous.owner.as_str());
+        let (properties, sender_matches) =
+            match get_all(&conn, &bus, &path, SNI_IFACE, expected_sender).await {
                 Ok(properties) => properties,
-                Err(_) => return ReadKind::Failed,
-            },
-        };
+                Err(_) => {
+                    match get_all(&conn, &bus, &path, SNI_IFACE_FALLBACK, expected_sender).await {
+                        Ok(properties) => properties,
+                        Err(_) => return ReadKind::Failed,
+                    }
+                }
+            };
         ReadKind::Found(Box::new(entry_from_properties(
             key.clone(),
             bus,
@@ -1354,6 +1380,9 @@ async fn read_item(conn: Connection, key: String, generation: u64, pixmaps_only:
             owner,
             properties,
             pixmaps_only,
+            reuse
+                .filter(|_| sender_matches)
+                .map(|previous| &previous.pixels),
         )))
     };
 
@@ -1376,18 +1405,17 @@ async fn get_all(
     bus: &str,
     path: &str,
     interface: &str,
-) -> zbus::Result<Props> {
-    let reply = call(
-        conn,
-        bus,
-        path,
-        PROPERTIES_IFACE,
-        "GetAll",
-        &(interface,),
-    )
-    .await?;
+    expected_sender: Option<&str>,
+) -> zbus::Result<(Props, bool)> {
+    let reply = call(conn, bus, path, PROPERTIES_IFACE, "GetAll", &(interface,)).await?;
+    let sender_matches = expected_sender.is_some_and(|expected| {
+        reply
+            .header()
+            .sender()
+            .is_some_and(|sender| sender.as_str() == expected)
+    });
     let properties = reply.body().deserialize::<HashMap<String, OwnedValue>>()?;
-    Ok(Props(properties))
+    Ok((Props(properties), sender_matches))
 }
 
 async fn load_menu(
@@ -1691,12 +1719,24 @@ fn build_icon(
     name: Option<&str>,
     theme_path: Option<&str>,
     pixmaps_only: bool,
+    reuse: Option<&Weak<crate::TrayPixels>>,
     pixmaps: impl FnOnce() -> Vec<PixmapData>,
 ) -> TrayIcon {
     if !pixmaps_only && let Some(path) = name.and_then(|name| resolve_icon_name(name, theme_path)) {
         return TrayIcon::Path(path);
     }
     if let Some((width, height, bgra)) = choose_pixmap(pixmaps()) {
+        // Only now, after wire data and the resolved owner were checked,
+        // try to upgrade. Failure leaves the existing codec path untouched.
+        if let Some(old) =
+            reuse.and_then(|weak| crate::TrayPixels::reuse_large_raw(weak, width, height, &bgra))
+        {
+            // Trace only the already authenticated Pixmaps test transport.
+            if pixmaps_only {
+                eprintln!("sni-private large-raw-byte-identical");
+            }
+            return TrayIcon::Pixmap(old);
+        }
         return TrayIcon::Pixmap(Arc::new(crate::TrayPixels::new(width, height, bgra)));
     }
     TrayIcon::None
@@ -1717,6 +1757,7 @@ fn entry_from_properties(
     owner: String,
     mut properties: Props,
     pixmaps_only: bool,
+    reuse: Option<&Weak<crate::TrayPixels>>,
 ) -> Entry {
     let id = properties.string("Id").unwrap_or_default();
     let title = properties.string("Title").unwrap_or_default();
@@ -1734,15 +1775,16 @@ fn entry_from_properties(
             attention_name.as_deref(),
             theme_path.as_deref(),
             pixmaps_only,
+            reuse,
             || properties.pixmaps("AttentionIconPixmap"),
         );
         if matches!(icon, TrayIcon::None) {
-            regular_icon(&mut properties, theme_path.as_deref(), pixmaps_only)
+            regular_icon(&mut properties, theme_path.as_deref(), pixmaps_only, reuse)
         } else {
             icon
         }
     } else {
-        regular_icon(&mut properties, theme_path.as_deref(), pixmaps_only)
+        regular_icon(&mut properties, theme_path.as_deref(), pixmaps_only, reuse)
     };
 
     Entry {
@@ -1763,9 +1805,16 @@ fn entry_from_properties(
     }
 }
 
-fn regular_icon(properties: &mut Props, theme_path: Option<&str>, pixmaps_only: bool) -> TrayIcon {
+fn regular_icon(
+    properties: &mut Props,
+    theme_path: Option<&str>,
+    pixmaps_only: bool,
+    reuse: Option<&Weak<crate::TrayPixels>>,
+) -> TrayIcon {
     let name = properties.string("IconName");
-    build_icon(name.as_deref(), theme_path, pixmaps_only, || properties.pixmaps("IconPixmap"))
+    build_icon(name.as_deref(), theme_path, pixmaps_only, reuse, || {
+        properties.pixmaps("IconPixmap")
+    })
 }
 
 /// `org.freedesktop.DBus.Properties.GetAll` result with typed accessors. Values are consumed
@@ -2446,9 +2495,9 @@ mod tests {
     #[test]
     fn lightweight_icons_use_supplied_pixels_and_never_treat_a_name_as_pixels() {
         let named = Some("/proc/self/exe");
-        assert!(matches!(build_icon(named, None, false, Vec::new), TrayIcon::Path(_)));
-        assert!(matches!(build_icon(named, None, true, Vec::new), TrayIcon::None));
-        let icon = build_icon(named, None, true, || vec![(1, 1, vec![255, 7, 8, 9])]);
+        assert!(matches!(build_icon(named, None, false, None, Vec::new), TrayIcon::Path(_)));
+        assert!(matches!(build_icon(named, None, true, None, Vec::new), TrayIcon::None));
+        let icon = build_icon(named, None, true, None, || vec![(1, 1, vec![255, 7, 8, 9])]);
         let TrayIcon::Pixmap(icon) = icon else { panic!("expected actual supplied pixmap"); };
         assert_eq!(icon.bgra().unwrap().as_ref(), [9, 8, 7, 255]);
     }

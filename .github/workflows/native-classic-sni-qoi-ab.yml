@@ -1,8 +1,8 @@
-name: Native Classic bounded QOI on real private SNI
+name: Native Classic exact large-Raw SNI reuse
 on:
   push:
     branches:
-      - ci-lab/native-sni-qoi-ab-v1
+      - ci-lab/native-sni-raw-reuse-v1
 permissions:
   contents: read
 jobs:
@@ -13,8 +13,8 @@ jobs:
       CARGO_INCREMENTAL: "0"
       BASE_SHA: 65fa0b36d5e94f3bc68a3b0c86228fe43f58c68d
       BASE_TREE: 95b0bf4ed07ef54398871796d154f75c35795397
-      EXPECTED_CRATES: b7b647e7ae7e824fb27231434651094054d0e1c8
-      OUT: .native-sni-qoi-ab
+      EXPECTED_CRATES: d202afcbdf2282100135fd25af161ea284b2df87
+      OUT: .native-sni-raw-reuse
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -33,7 +33,8 @@ jobs:
           test "$(git -C .sni-control rev-parse HEAD:crates)" = "$BASE_TREE"
           git fetch --no-tags --depth=1 ./.sni-control "$BASE_SHA"
           test "$(git rev-parse FETCH_HEAD)" = "$BASE_SHA"
-          test "$(git diff --name-only "$BASE_SHA" HEAD -- crates)" = crates/rshell-tray-core/src/pixels.rs
+          expected="$(printf '%s\n' crates/rshell-tray-core/src/{pixels,tray}.rs)"
+          test "$(git diff --name-only "$BASE_SHA" HEAD -- crates)" = "$expected"
           git diff --exit-code "$BASE_SHA" HEAD -- flake.nix flake.lock rust-toolchain.toml
           mkdir -p "$OUT"
           git rev-parse "$BASE_SHA" HEAD "$BASE_SHA:crates" HEAD:crates > "$OUT/sources.txt"
@@ -84,7 +85,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: native-classic-sni-qoi-ab
-          path: .native-sni-qoi-ab/
+          name: native-classic-sni-raw-reuse
+          path: .native-sni-raw-reuse/
           include-hidden-files: true
           retention-days: 30

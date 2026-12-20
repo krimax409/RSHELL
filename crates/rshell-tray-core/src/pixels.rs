@@ -1,7 +1,9 @@
 use std::{
     borrow::Cow,
-    io::{self, Write},
+    sync::{Arc, Weak},
 };
+
+const LARGE_RAW_BYTES: usize = 64 * 1024;
 
 /// Lossless storage for the original tray raster. Device sizes are not known to the
 /// SNI thread, and scaling an already resized image would change its pixels.
@@ -18,66 +20,43 @@ enum TrayPixelStorage {
     Qoi(Box<[u8]>),
 }
 
-// qoi::encode_to_vec initializes the codec's worst-case output length,
-// even for a flat color. Never allocate bytes beyond our retention limit;
-// a stream that would not be retained can stop as soon as it crosses it.
-struct LimitedQoi {
-    bytes: Vec<u8>,
-    limit: usize,
-}
-
-impl Write for LimitedQoi {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let need = self
-            .bytes
-            .len()
-            .checked_add(data.len())
-            .filter(|&n| n <= self.limit)
-            .ok_or_else(|| io::Error::other("QOI exceeds retention limit"))?;
-        if need > self.bytes.capacity() {
-            let capacity = need
-                .max(self.bytes.capacity().saturating_mul(2))
-                .min(self.limit);
-            self.bytes
-                .try_reserve_exact(capacity - self.bytes.len())
-                .map_err(io::Error::other)?;
-        }
-        self.bytes.extend_from_slice(data);
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-fn encode_small(bgra: &[u8], width: u32, height: u32) -> Option<Box<[u8]>> {
-    let mut dst = LimitedQoi {
-        bytes: Vec::new(),
-        limit: bgra.len() / 2,
-    };
-    qoi::Encoder::new(bgra, width, height)
-        .ok()?
-        .encode_to_stream(&mut dst)
-        .ok()?;
-    Some(dst.bytes.into_boxed_slice())
-}
-
 impl TrayPixels {
     pub fn new(width: u32, height: u32, bgra: Vec<u8>) -> Self {
         // Leave small icons free of codec overhead. Only retain compressed bytes when
         // there is a substantial saving, and discard the encoder's spare capacity.
-        let compressed = (bgra.len() >= 64 * 1024)
-            .then(|| encode_small(&bgra, width, height))
-            .flatten();
+        let compressed = (bgra.len() >= LARGE_RAW_BYTES)
+            .then(|| qoi::encode_to_vec(&bgra, width, height).ok())
+            .flatten()
+            .filter(|data| data.len() <= bgra.len() / 2);
         let storage = match compressed {
-            Some(data) => TrayPixelStorage::Qoi(data),
+            Some(data) => TrayPixelStorage::Qoi(data.into_boxed_slice()),
             None => TrayPixelStorage::Raw(bgra),
         };
         Self {
             width,
             height,
             storage,
+        }
+    }
+
+    pub(crate) fn is_large_raw(&self) -> bool {
+        matches!(&self.storage, TrayPixelStorage::Raw(bytes) if bytes.len() >= LARGE_RAW_BYTES)
+    }
+
+    pub(crate) fn reuse_large_raw(
+        old: &Weak<Self>,
+        width: u32,
+        height: u32,
+        bytes: &[u8],
+    ) -> Option<Arc<Self>> {
+        let old = old.upgrade()?;
+        if old.dimensions() == (width, height)
+            && bytes.len() >= LARGE_RAW_BYTES
+            && matches!(&old.storage, TrayPixelStorage::Raw(raw) if raw == bytes)
+        {
+            Some(old)
+        } else {
+            None
         }
     }
 
@@ -110,46 +89,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bounded_stream_keeps_exact_codec_output_and_raw_fallback() {
-        for (width, height) in [(16, 16), (256, 256), (512, 512)] {
-            let mut rng = 43u32;
-            for flat_rows in [0, height / 2, height - 1, height] {
-                let source: Vec<u8> = (0..width * height)
-                    .flat_map(|i| {
-                        if i / width < flat_rows {
-                            return [37, 112, 78, 159];
-                        }
-                        rng ^= rng << 13;
-                        rng ^= rng >> 17;
-                        rng ^= rng << 5;
-                        rng.to_le_bytes()
-                    })
-                    .collect();
-                let original = qoi::encode_to_vec(&source, width, height).unwrap();
-                let actual = TrayPixels::new(width, height, source.clone());
-                let keep_qoi = source.len() >= 64 * 1024 && original.len() <= source.len() / 2;
-                match (&actual.storage, keep_qoi) {
-                    (TrayPixelStorage::Qoi(buf), true) => assert_eq!(&**buf, original),
-                    (TrayPixelStorage::Raw(buf), false) => assert_eq!(buf, &source),
-                    _ => panic!("changed compression/retention policy"),
-                }
-                assert_eq!(&*actual.bgra().unwrap(), source);
-            }
-        }
+    fn exact_large_raw_reuses_pointer_only_while_owner_holds_it() {
+        let mut rng = 43u32;
+        let mut pixels: Vec<u8> = (0..256 * 256)
+            .flat_map(|_| {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                rng.to_le_bytes()
+            })
+            .collect();
+        let old = Arc::new(TrayPixels::new(256, 256, pixels.clone()));
+        assert!(old.is_large_raw());
+        let weak = Arc::downgrade(&old);
+        assert_eq!(Arc::strong_count(&old), 1);
+        let same = TrayPixels::reuse_large_raw(&weak, 256, 256, &pixels).unwrap();
+        assert!(Arc::ptr_eq(&old, &same));
+        drop(same);
+        assert!(TrayPixels::reuse_large_raw(&weak, 128, 512, &pixels).is_none());
+        let final_byte = pixels.last_mut().unwrap();
+        *final_byte ^= 1;
+        assert!(TrayPixels::reuse_large_raw(&weak, 256, 256, &pixels).is_none());
+        *pixels.last_mut().unwrap() ^= 1;
+        drop(old);
+        assert!(TrayPixels::reuse_large_raw(&weak, 256, 256, &pixels).is_none());
     }
 
     #[test]
-    fn capped_writer_never_accepts_an_over_limit_write() {
-        let mut writer = LimitedQoi {
-            bytes: Vec::new(),
-            limit: 9,
-        };
-        writer.write_all(&[1; 8]).unwrap();
-        assert!(writer.write_all(&[2; 2]).is_err());
-        assert_eq!(writer.bytes, [1; 8]);
-        writer.write_all(&[3]).unwrap();
-        assert_eq!(writer.bytes.capacity(), 9);
-        assert!(writer.write_all(&[4]).is_err());
+    fn small_and_compressed_are_not_raw_reuse_candidates() {
+        for side in [16, 512] {
+            let pixels = vec![255; side as usize * side as usize * 4];
+            let old = Arc::new(TrayPixels::new(side, side, pixels.clone()));
+            assert!(!old.is_large_raw());
+            assert!(
+                TrayPixels::reuse_large_raw(&Arc::downgrade(&old), side, side, &pixels).is_none()
+            );
+        }
     }
 
     #[test]
