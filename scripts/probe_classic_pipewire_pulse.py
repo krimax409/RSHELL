@@ -95,13 +95,81 @@ def monitor_alias(sink, source):
     )
     return alias
 
+
+PLAYBACK_NAME = "RSHELL-PipeWire-QA"
+NULL_NODES = {"RSHELL-QA-Driver", "rshell_qa_a", "rshell_qa_b"}
+STEREO = ("FL", "FR")
+
+
+def props(obj):
+    return obj.get("info", {}).get("props", {})
+
+
+def stereo_plan(graph, pulse_row, play_pid):
+    """Return exact output/input global port IDs and already present links."""
+    require(isinstance(graph, list), "unexpected private native graph JSON")
+    objects = lambda kind: [o for o in graph if o.get("type") == f"PipeWire:Interface:{kind}"]
+    require(not objects("Device"), "unexpected hardware/device in private native graph")
+    nodes = objects("Node")
+    require(len(nodes) <= len(NULL_NODES) + 1, "unexpected native node count")
+    serial = pulse_row.get("properties", {}).get("object.serial")
+    own_nodes = {}
+    playback = None
+    for node in nodes:
+        obj = props(node)
+        name = obj.get("node.name")
+        if name in NULL_NODES:
+            require(name not in own_nodes, "duplicate private fixture node")
+            own_nodes[name] = index(node["id"])
+        else:
+            require(playback is None and obj.get("media.class") == "Stream/Output/Audio",
+                    "unexpected node in private native graph")
+            # Bind the actual Pactl stream to the native object by the
+            # reported serial, or by the owned pacat pid and exact app name.
+            serial_matches = serial is not None and str(serial) == str(obj.get("object.serial"))
+            pid_matches = (obj.get("application.name") == PLAYBACK_NAME
+                           and str(obj.get("application.process.id")) == str(play_pid))
+            require(serial_matches or (serial is None and pid_matches), "unverified playback graph node")
+            playback = index(node["id"])
+    if playback is None or own_nodes.keys() != NULL_NODES:
+        return None
+
+    sink = own_nodes["rshell_qa_b"]
+    ports = {"out": {}, "in": {}}
+    for obj in objects("Port"):
+        attrs = props(obj)
+        node = attrs.get("node.id")
+        direction = attrs.get("port.direction")
+        if (str(node), direction) not in ((str(playback), "out"), (str(sink), "in")):
+            continue
+        channel = attrs.get("audio.channel")
+        require(channel in STEREO and channel not in ports[direction],
+                "unknown, duplicate or unlabelled private stereo port")
+        ports[direction][channel] = index(obj["id"])
+    if any(set(channel_ports) != set(STEREO) for channel_ports in ports.values()):
+        return None
+    expected = tuple((ports["out"][ch], ports["in"][ch]) for ch in STEREO)
+    require(all(out and inp and out != inp for out, inp in expected), "invalid private port IDs")
+    present = {}
+    for link in objects("Link"):
+        info = link.get("info", {})
+        pair = index(info["output-port-id"]), index(info["input-port-id"])
+        require(pair in expected and pair not in present and
+                index(info["output-node-id"]) == playback and index(info["input-node-id"]) == sink,
+                "unexpected link in private native graph")
+        present[pair] = info.get("state")
+    return expected, present
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--require-playback", action="store_true",
                         help="also require real stream routing; an isolated session policy may be needed")
     args = parser.parse_args()
     require(os.getuid() != 0 and os.getuid() == os.geteuid(), "nonroot fixture required")
-    tools = {name: shutil.which(name) for name in ("pipewire", "pipewire-pulse", "pw-metadata", "pactl", "pacat")}
+    names = ("pipewire", "pipewire-pulse", "pw-metadata", "pactl")
+    if args.require_playback:
+        names += ("pacat", "pw-dump", "pw-link")
+    tools = {name: shutil.which(name) for name in names}
     for name, location in tools.items():
         require(location, f"missing {name}")
         tools[name] = str(Path(location).resolve(strict=True))
@@ -258,30 +326,94 @@ def main():
             wait_for(expected_source)
             found = {}
 
+
             if args.require_playback:
-                print("PipeWire fixture stage: raw playback routing, no session manager", flush=True)
+                print("PipeWire fixture stage: manual private stereo links, no session manager", flush=True)
+                require(run("list", "cards") == [], "nonempty card list before private playback")
                 with open("/dev/zero", "rb") as zeros:
-                    play = subprocess.Popen([tools["pacat"], endpoint, "--playback", "--raw",
-                                             "--device=rshell_qa_b", "--property=application.name=RSHELL-PipeWire-QA"],
-                                            env=env, stdin=zeros, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    play = subprocess.Popen(
+                        [tools["pacat"], endpoint, "--playback", "--raw",
+                         "--channels=2", "--channel-map=front-left,front-right",
+                         "--device=rshell_qa_b", f"--property=application.name={PLAYBACK_NAME}"],
+                        env=env, stdin=zeros, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
                 stack.callback(stop, play)
 
                 def stream():
                     require(play.poll() is None, "owned playback fixture exited")
                     rows = run("list", "sink-inputs")
-                    return next((row for row in rows
-                                 if row.get("properties", {}).get("application.name") == "RSHELL-PipeWire-QA"), None)
+                    if not rows:
+                        return None
+                    require(len(rows) == 1 and rows[0].get("properties", {}).get("application.name")
+                            == PLAYBACK_NAME, "unexpected playback streams in private fixture")
+                    return rows[0]
 
-                found = wait_for(stream)
-                require(index(found["sink"]) == index(sink["index"]), "stream not routed to the verified null sink")
+                def native(tool, *cmd):
+                    verify(core_sock, core)
+                    verify(pulse_sock, pulse)
+                    return subprocess.run(
+                        [tools[tool], "--remote", "rshell-qa-core", *cmd], env=env,
+                        capture_output=True, timeout=2, check=True,
+                    ).stdout
+
+                unlinked = wait_for(stream)
+
+                def plan():
+                    graph = json.loads(native("pw-dump"))
+                    return stereo_plan(graph, unlinked, play.pid)
+
+                try:
+                    expected, _ = wait_for(plan)
+                except RuntimeError as err:
+                    # Only in the authenticated synthetic graph, cap diagnostic
+                    # metadata so missing policy-created ports is distinguishable.
+                    print("private native graph tail:", native("pw-dump")[-3000:].decode(errors="replace"))
+                    raise RuntimeError(f"no verified private stereo port plan: {err}") from err
+                for out_port, in_port in expected:
+                    current = plan()
+                    require(current is not None and current[0] == expected, "private port mapping changed")
+                    if (out_port, in_port) not in current[1]:
+                        native("pw-link", "--linger", str(out_port), str(in_port))
+
+                def active_links():
+                    active = plan()
+                    require(active is not None and active[0] == expected, "private port mapping changed")
+                    return set(active[1]) == set(expected) and all(state == "active" for state in active[1].values())
+
+                wait_for(active_links)
+                print(json.dumps({"stage": "verified-active-private-stereo-links",
+                                  "pairs": expected}), flush=True)
+
+                def routed():
+                    row = stream()
+                    if row is None:
+                        return None
+                    require(index(row["index"]) == index(unlinked["index"]), "private stream identity changed")
+                    reported_sink = row.get("sink")
+                    # An unconnected or still-pending stream may report
+                    # PA_INVALID_INDEX; never replace it with an expected ID.
+                    if reported_sink is None or str(reported_sink) == str(2**32-1):
+                        return None
+                    require(index(reported_sink) == index(sink["index"]), "foreign Pulse sink for private stream")
+                    return row
+
+                found = wait_for(routed)
                 stream_index = str(index(found["index"]))
                 run("set-sink-input-mute", stream_index, "1", decode=False)
                 run("set-sink-input-volume", stream_index, "37%", decode=False)
-                fresh_stream = wait_for(stream)
-                for row, expected in ((fresh_stream, "37%"),):
-                    require(row["mute"] is True and len(row["volume"]) == 2 and
-                            all(ch.get("value_percent") == expected for ch in row["volume"].values()),
-                            "PipeWire Pulse mute/volume receipt mismatch")
+                def confirmed_stream_volume(percent):
+                    row = routed()
+                    return row and row["mute"] is True and len(row["volume"]) == 2 and all(
+                        ch.get("value_percent") == f"{percent}%" for ch in row["volume"].values())
+                wait_for(lambda: confirmed_stream_volume(37))
+                for delta, expected_percent in (("+5%", 42), ("-5%", 37)):
+                    run("set-sink-input-volume", stream_index, delta, decode=False)
+                    wait_for(lambda: confirmed_stream_volume(expected_percent))
+                run("set-sink-input-mute", stream_index, "0", decode=False)
+                wait_for(lambda: (row := routed()) and row["mute"] is False)
+                require(active_links() and run("list", "cards") == [], "private route or no-card guard lost")
+                found = routed()
+                require(found is not None, "Pulse route disappeared after playback controls")
             fresh_info = run("info")
             require(fresh_info["cookie"] == info["cookie"], "cookie changed during one graph lifetime")
             print(json.dumps({"server": info["server_name"], "reported_version": info["server_version"],
