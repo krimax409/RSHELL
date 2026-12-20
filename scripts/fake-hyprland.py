@@ -205,6 +205,17 @@ def reply(cmd):
         return "unknown request"
 
 
+def answer_request(conn):
+    try:
+        # Exact native session checks authenticate the peer, then close
+        # without sending an IPC command. No business request was issued.
+        data = conn.recv(65536).decode().strip()
+        if data:
+            conn.sendall(reply(data).encode())
+    except (BrokenPipeError, ConnectionResetError, UnicodeDecodeError):
+        pass
+
+
 def serve_requests():
     path = os.path.join(root, ".socket.sock")
     srv = socket.socket(socket.AF_UNIX)
@@ -213,8 +224,7 @@ def serve_requests():
     while True:
         conn, _ = srv.accept()
         with conn:
-            data = conn.recv(65536).decode()
-            conn.sendall(reply(data.strip()).encode())
+            answer_request(conn)
 
 
 def serve_events():
