@@ -1,0 +1,243 @@
+{
+  "rationale": "Avoid rebuilding Native when only test inputs or GPUI renderer files change.",
+  "workflow_run": 50580424285,
+  "job": 156072131439,
+  "github_artifact": 17347448984,
+  "github_artifact_sha256": "9dc0bba4480c00ff3cbd8bd29a356081fe1666f598fe224952c334b90a35f792",
+  "runner": {
+    "cpu": "AMD EPYC 7763",
+    "logical_cpus": 4,
+    "compositor": "private Sway/Pixman",
+    "physical_gpu_measured": false
+  },
+  "baseline_commit": "7dc74d76b138cf703ca1dfffd71fd1031e633bbd",
+  "candidate_commit": "f4944616995b39222524792d627151c302792d15",
+  "both_crates_tree": "430b8d2382c14cc4a8a7a5aebecbe43027973b21",
+  "excluded": [
+    "crates/start-menu/examples",
+    "crates/rshell-tray-core/examples",
+    "crates/third-party/gpui-fast-wgpu"
+  ],
+  "installed_elf_sha256": {
+    "base": "ff47a19697dfb7d80b41a678cb88688b6ff54eead83aa0f8cc561e1ae63742ec",
+    "candidate": "ff47a19697dfb7d80b41a678cb88688b6ff54eead83aa0f8cc561e1ae63742ec"
+  },
+  "locked_native_graph_nodes": 162,
+  "derivation_controls": {
+    "checkout_original": {
+      "kind": "native",
+      "path": "/nix/store/5qnssdafcrhvlnxycczwmy82sizz6dn9-start-menu-0.1.0.drv"
+    },
+    "checkout_filtered": {
+      "kind": "native",
+      "path": "/nix/store/zixiybsn1h1zzydvh6ncvyigv8vwc9rd-start-menu-0.1.0.drv"
+    },
+    "both_original_sources": {
+      "kind": "gpui",
+      "path": "/nix/store/qwpxr5r32161jpr95vzpgfs6jrkz2w2s-start-menu-0.1.0.drv"
+    },
+    "fixture_edit_original": {
+      "kind": "native",
+      "path": "/nix/store/2419slf7hr42n35sqchybgy76m8r98wh-start-menu-0.1.0.drv"
+    },
+    "fixture_edit_filtered": {
+      "kind": "native",
+      "path": "/nix/store/zixiybsn1h1zzydvh6ncvyigv8vwc9rd-start-menu-0.1.0.drv"
+    },
+    "vendor_edit_original": {
+      "kind": "native",
+      "path": "/nix/store/750sarapqsdpq6mlcdaiyrhzgry1190n-start-menu-0.1.0.drv"
+    },
+    "vendor_edit_filtered": {
+      "kind": "native",
+      "path": "/nix/store/zixiybsn1h1zzydvh6ncvyigv8vwc9rd-start-menu-0.1.0.drv"
+    },
+    "shared_source_change_filtered": {
+      "kind": "native",
+      "path": "/nix/store/wxh2b9awci7nx19vq5dh1l0nhs58xkxs-start-menu-0.1.0.drv"
+    },
+    "native_source_change_filtered": {
+      "kind": "native",
+      "path": "/nix/store/q78i3447671m2bvv1n6lxbr3whx473by-start-menu-0.1.0.drv"
+    }
+  },
+  "timed_case": {
+    "measurement": "Same VM, dependencies and both original outputs pre-realized, two harmless irrelevant edits, actual offline build then reuse; one observation each, not a cold-build estimate.",
+    "wall_seconds": {
+      "original": 221.83,
+      "filtered": 0.05
+    },
+    "changed_baseline_realization": [
+      {
+        "drvPath": "/nix/store/750sarapqsdpq6mlcdaiyrhzgry1190n-start-menu-0.1.0.drv",
+        "outputs": {
+          "out": "/nix/store/nm0gr8flw2vp36hln4nzczp63xr39m9d-start-menu-0.1.0"
+        }
+      }
+    ],
+    "reused_candidate_realization": [
+      {
+        "drvPath": "/nix/store/zixiybsn1h1zzydvh6ncvyigv8vwc9rd-start-menu-0.1.0.drv",
+        "outputs": {
+          "out": "/nix/store/vr7w19ym81jh9j2g735hkx5wigm5z9jy-start-menu-0.1.0"
+        }
+      }
+    ]
+  },
+  "private_installed_ui": {
+    "base": {
+      "commands": {
+        "cold-show": true,
+        "no-bar": true,
+        "reload": true
+      },
+      "start": {
+        "1.0": {
+          "hidden": {
+            "hidden_frame": {
+              "capture_begin_ns": 750712072469,
+              "capture_end_ns": 750733564666,
+              "missed_frames": 0,
+              "last_absent_capture_ns": null
+            },
+            "pointer_request_ns": 750745703051,
+            "enter_ns": 750745844019,
+            "present_ns": 750764819516,
+            "edge_to_present_ms": 18.975497,
+            "click_request_ns": 750838111039,
+            "click_delivery_ns": 750838610310,
+            "menu": {
+              "capture_begin_ns": 750861770310,
+              "capture_end_ns": 750878760436,
+              "missed_frames": 2,
+              "last_absent_capture_ns": 750861467045
+            }
+          },
+          "consecutive": {
+            "visible_before_second_click": true,
+            "click_request_ns": 750895574405,
+            "click_delivery_ns": 750895711883,
+            "menu": {
+              "capture_begin_ns": 750911349671,
+              "capture_end_ns": 750928344065,
+              "missed_frames": 1,
+              "last_absent_capture_ns": 750911073226
+            }
+          },
+          "hidden_n": 1
+        },
+        "1.25": {
+          "hidden": {
+            "hidden_frame": {
+              "capture_begin_ns": 751329409177,
+              "capture_end_ns": 751354229840,
+              "missed_frames": 0,
+              "last_absent_capture_ns": null
+            },
+            "pointer_request_ns": 751373318132,
+            "enter_ns": 751373489223,
+            "present_ns": 751393893482,
+            "edge_to_present_ms": 20.404259,
+            "click_request_ns": 751513144837,
+            "click_delivery_ns": 751513833715,
+            "menu": {
+              "capture_begin_ns": 751536266738,
+              "capture_end_ns": 751553077812,
+              "missed_frames": 1,
+              "last_absent_capture_ns": 751535995974
+            }
+          },
+          "consecutive": {
+            "visible_before_second_click": true,
+            "click_request_ns": 751568284338,
+            "click_delivery_ns": 751568719022,
+            "menu": {
+              "capture_begin_ns": 751585866507,
+              "capture_end_ns": 751602901487,
+              "missed_frames": 1,
+              "last_absent_capture_ns": 751585559506
+            }
+          },
+          "hidden_n": 1
+        }
+      }
+    },
+    "candidate": {
+      "commands": {
+        "cold-show": true,
+        "no-bar": true,
+        "reload": true
+      },
+      "start": {
+        "1.0": {
+          "hidden": {
+            "hidden_frame": {
+              "capture_begin_ns": 753817954394,
+              "capture_end_ns": 753839513365,
+              "missed_frames": 0,
+              "last_absent_capture_ns": null
+            },
+            "pointer_request_ns": 753851569087,
+            "enter_ns": 753851733470,
+            "present_ns": 753870761903,
+            "edge_to_present_ms": 19.028433,
+            "click_request_ns": 753942904835,
+            "click_delivery_ns": 753943572175,
+            "menu": {
+              "capture_begin_ns": 753967839941,
+              "capture_end_ns": 753987130312,
+              "missed_frames": 2,
+              "last_absent_capture_ns": 753967524244
+            }
+          },
+          "consecutive": {
+            "visible_before_second_click": true,
+            "click_request_ns": 754002271497,
+            "click_delivery_ns": 754002472439,
+            "menu": {
+              "capture_begin_ns": 754019520764,
+              "capture_end_ns": 754035392531,
+              "missed_frames": 1,
+              "last_absent_capture_ns": 754019346840
+            }
+          },
+          "hidden_n": 1
+        },
+        "1.25": {
+          "hidden": {
+            "hidden_frame": {
+              "capture_begin_ns": 754433273761,
+              "capture_end_ns": 754458114676,
+              "missed_frames": 0,
+              "last_absent_capture_ns": null
+            },
+            "pointer_request_ns": 754477138749,
+            "enter_ns": 754477300919,
+            "present_ns": 754497865216,
+            "edge_to_present_ms": 20.564297,
+            "click_request_ns": 754619668422,
+            "click_delivery_ns": 754620241288,
+            "menu": {
+              "capture_begin_ns": 754641428941,
+              "capture_end_ns": 754659634194,
+              "missed_frames": 1,
+              "last_absent_capture_ns": 754640999061
+            }
+          },
+          "consecutive": {
+            "visible_before_second_click": true,
+            "click_request_ns": 754691855053,
+            "click_delivery_ns": 754692108648,
+            "menu": {
+              "capture_begin_ns": 754709289116,
+              "capture_end_ns": 754726545017,
+              "missed_frames": 1,
+              "last_absent_capture_ns": 754708948692
+            }
+          },
+          "hidden_n": 1
+        }
+      }
+    }
+  }
+}
