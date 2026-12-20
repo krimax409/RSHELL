@@ -1,0 +1,134 @@
+name: Explicit GPUI Nix rollback and shared preview resampler A/B
+on:
+  push:
+    branches:
+      - 'ci-lab/native-preview-avx2-gpui-rollback-v1'
+permissions:
+  contents: read
+jobs:
+  rollback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 58
+    env:
+      CARGO_INCREMENTAL: "0"
+      BASE_SHA: 7dc74d76b138cf703ca1dfffd71fd1031e633bbd
+      BASE_TREE: 430b8d2382c14cc4a8a7a5aebecbe43027973b21
+      APP_SHA: 8797c9dcc84542c59a8cc6f8ad81555a7afbb494
+      APP_TREE: 22c57d8c96de8c492f79f32914e621058aed6957
+      RESIZE_BLOB: 7cf2500e091fcdd6676666ed0cb7d8e7c23134f1
+      OUT: .native-preview-gpui-rollback
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 7dc74d76b138cf703ca1dfffd71fd1031e633bbd
+          path: .rollback-control
+          persist-credentials: false
+      - name: Pin both app trees and software-only fixture dependencies
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$APP_SHA"
+          test "$(git rev-parse HEAD:crates)" = "$APP_TREE"
+          test "$(git rev-parse HEAD:crates/start-menu/src/capture/resample.rs)" = "$RESIZE_BLOB"
+          test "$(git -C .rollback-control rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C .rollback-control rev-parse HEAD:crates)" = "$BASE_TREE"
+          git fetch --no-tags --depth=1 ./.rollback-control "$BASE_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$BASE_SHA"
+          test "$(git diff --name-only "$BASE_SHA" HEAD -- crates)" = crates/start-menu/src/capture/resample.rs
+          git diff --exit-code "$BASE_SHA" HEAD -- flake.nix flake.lock rust-toolchain.toml
+          grep -qw avx2 /proc/cpuinfo
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev \
+            pkg-config wayland-utils libwayland-bin dbus-daemon
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build exact installed Native, both explicit GPUI packages and input peers
+        id: build
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT"
+          helpers="$RUNNER_TEMP/preview-rollback-fixtures"
+          (
+            cargo build --jobs 2 --locked --release --example vpointer --example vkeyboard \
+              --example live-preview-target --manifest-path scripts/fixtures/classic-rust/Cargo.toml \
+              --target-dir "$helpers"
+          ) > "$OUT/fixture-build.log" 2>&1 &
+          fixture_pid=$!
+          build() {
+            local name="$1" flake="$2" pkg="$3" link="$RUNNER_TEMP/rollback-proof-$1"
+            local cli elf
+            /usr/bin/time -p -o "$OUT/$name-build.time" \
+              nix build --no-write-lock-file --max-jobs 2 --cores 2 --out-link "$link" "$flake#$pkg" \
+              > "$OUT/$name-build.log" 2>&1 ||
+              { tail -100 "$OUT/$name-build.log"; return 1; }
+            cli="$(readlink -f "$link")/bin/start-menu"
+            test -x "$cli"
+            "$cli" --help > "$OUT/$name-help.txt"
+            printf '%s\n' "$cli" > "$OUT/$name-cli.txt"
+            sha256sum "$cli" > "$OUT/$name-entry.sha256"
+            elf="$(readlink -f "$cli")"
+            if [[ "$pkg" == gpui ]]; then elf="${cli%/*}/.start-menu-wrapped"; fi
+            test -x "$elf"
+            sha256sum "$elf" > "$OUT/$name-elf.sha256"
+            nix path-info -rS "${cli%/bin/start-menu}" > "$OUT/$name-closure.txt"
+            readelf -W -h -l -d -V "$elf" > "$OUT/$name-elf.txt"
+          }
+          build candidate-native . default
+          build base-gpui "path:$GITHUB_WORKSPACE/.rollback-control" gpui
+          build candidate-gpui . gpui
+          wait "$fixture_pid" || { tail -100 "$OUT/fixture-build.log"; exit 1; }
+          sha256sum "$helpers"/release/examples/{vpointer,vkeyboard,live-preview-target} > "$OUT/fixture-elf.sha256"
+          native="$(cat "$OUT/candidate-native-cli.txt")"
+          if timeout 4 "$native" daemon --classic-lab > "$OUT/rejected-unguarded.log" 2>&1; then
+            echo "unguarded Native lab invocation passed" >&2; exit 1
+          else
+            test "$?" -ne 124
+          fi
+          base="$(cut -d' ' -f1 "$OUT/base-gpui-elf.sha256")"
+          candidate="$(cut -d' ' -f1 "$OUT/candidate-gpui-elf.sha256")"
+          test "$base" != "$candidate"
+          printf 'candidate_ref=%s\ncandidate_tree=%s\nbase_ref=%s\nbase_tree=%s\nobserver_ref=%s\n' \
+            "$APP_SHA" "$APP_TREE" "$BASE_SHA" "$BASE_TREE" "$GITHUB_SHA" > "$OUT/SOURCE"
+          lscpu > "$OUT/lscpu.txt"
+          uname -a > "$OUT/uname.txt"
+          printf 'HELPERS=%s\n' "$helpers/release/examples" >> "$GITHUB_ENV"
+      - name: Select Native, explicit GPUI and Native again in one Wayland session per scale
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          for scale in 1.0 1.25; do
+            nix develop --no-write-lock-file .#ui -c env -u LD_LIBRARY_PATH \
+              python3 -B scripts/check_native_preview_gpui_rollback.py \
+                --cli "$(cat "$OUT/candidate-native-cli.txt")" \
+                --rollback-gpui "$(cat "$OUT/candidate-gpui-cli.txt")" \
+                --keyboard "$HELPERS/vkeyboard" --scale "$scale" --out "$OUT/switch-$scale"
+          done
+      - name: Real private window previews in alternating explicit GPUI packages
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          nix develop --no-write-lock-file .#ui -c bash --noprofile --norc -c '
+            set -euo pipefail
+            export VK_DRIVER_FILES="$(find "$RSHELL_LAB_MESA_DIR/share/vulkan/icd.d" -name "lvp_icd*.json" -print -quit)"
+            test -f "$VK_DRIVER_FILES"
+            sway --version > "$OUT/sway-version.txt"
+            for scale in 1.0 1.25; do
+              env -u LD_LIBRARY_PATH python3 -B scripts/ui_live_preview.py \
+                --base "$(cat "$OUT/base-gpui-cli.txt")" --candidate "$(cat "$OUT/candidate-gpui-cli.txt")" \
+                --base-sha "$BASE_SHA" --candidate-sha "$APP_SHA" \
+                --pointer "$HELPERS/vpointer" --keyboard "$HELPERS/vkeyboard" \
+                --fixture "$HELPERS/live-preview-target" --scale "$scale" --out "$OUT/preview-$scale"
+            done
+          '
+      - name: Preserve the exact packages, private Wayland frames and raw receipts
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-preview-avx2-gpui-rollback
+          path: .native-preview-gpui-rollback/
+          include-hidden-files: true
+          retention-days: 30
+          if-no-files-found: warn

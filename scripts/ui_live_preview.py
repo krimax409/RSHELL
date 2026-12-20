@@ -87,6 +87,7 @@ def trial(args, role, number):
     with bench.daemon_group() as (group, membership), open_lab(
         binary, size=bench.SIZE, pointer=args.pointer, keyboard=args.keyboard, defer_daemon=True,
         tray_count=0, bar={"autohide": False, "live_preview": "always"},
+        output_scale=args.scale,
         artifacts=args.out / "frames" / role / f"pair-{number:02}", prepare_fixture=prepare,
     ) as lab:
         bench.configure_gpu_policy(lab.env, "default")
@@ -161,6 +162,7 @@ def main():
         parser.add_argument(f"--{name}", type=Path, required=True)
     for name in ("base-sha", "candidate-sha"):
         parser.add_argument(f"--{name}", required=True)
+    parser.add_argument('--scale', type=float, choices=(1.0, 1.25), default=1.0)
     args = parser.parse_args()
     args.renderer = "software-lavapipe"
     bench.hosted_only()
@@ -174,6 +176,7 @@ def main():
         "scope": "Real Wayland per-window SHM capture: Sway 1.12 with mock Hyprland IPC; not native GPU",
         "machine": bench.machine_info(args), "sway_actual": bench.command_text("sway", "--version"),
         "baseline_sha": args.base_sha, "candidate_sha": args.candidate_sha,
+        "output_scale": args.scale,
     })
     trials = []
     for number, role in plan(2):
