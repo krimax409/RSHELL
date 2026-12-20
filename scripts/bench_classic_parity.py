@@ -14,6 +14,7 @@ import time
 
 import bench_github as bench
 import bench_input
+import bench_maps
 import bench_proc
 from gridlines import decode_png, read_png
 from ui_lab import is_socket, open_lab, pointer_command
@@ -541,6 +542,7 @@ def check_quiet_search(lab, pointer, move, region, field_click, timeout=1.35):
 def trial(args, arm, n, cfg):
     destination = args.out / f"block-{n:03}" / arm
     destination.mkdir(parents=True)
+    packaged = args.default_gate or getattr(args, "packaged_native_ab", False)
     result = {"role": arm, "block": n, "events": []}
     def outputs_fixture(lab, fixture):
         if args.sni_menu:
@@ -634,16 +636,41 @@ def trial(args, arm, n, cfg):
         def hidden():
             move(*away)
             observed(lab, region["menu-badge"], lambda p: not paper(p))
+            if is_native(arm):
+                trace = lab.directory / "daemon.log"
+                visibility = re.compile(
+                    rf"^classic-bar output={re.escape(output['name'])} visible=(true|false) ", re.M)
+                def wayland_hidden():
+                    states = visibility.findall(trace.read_text(errors="replace"))
+                    return bool(states) and states[-1] == "false"
+                lab.wait("native target output actually hidden", wayland_hidden)
             observed(lab, region["bar"], lambda p: not start_in(p))
+            if is_native(arm) and not wayland_hidden():
+                raise RuntimeError("native hidden Wayland state disagrees with absent START pixels")
 
-        def settled_hidden():
+        diagnostic_maps = getattr(args, "residency_maps", False)
+        maps = destination / "residency-maps"
+
+        def diagnostic(phase, activity=None):
+            if not diagnostic_maps:
+                return
+            item = bench_maps.sample(group, exe.pid, raw=maps / phase)
+            if activity is not None:
+                item["thread_activity"] = bench_maps.thread_activity_delta(
+                    activity, bench_maps.thread_activity(group))
+            bench.write_json(maps / f"{phase}.json", item)
+
+        def settled_hidden(phase):
             hidden()
+            activity = bench_maps.thread_activity(group) if diagnostic_maps else None
             a = bench_proc.sample(group, exe.pid)
             time.sleep(args.idle_s)
             b = bench_proc.sample(group, exe.pid)
-            return bench.phase_metrics(a, b, [a, b])
+            result = bench.phase_metrics(a, b, [a, b])
+            diagnostic(phase, activity)
+            return result, a["t_ns"], b["t_ns"]
 
-        result["hidden"] = settled_hidden()
+        result["hidden"], _, _ = settled_hidden("cold-hidden")
         state_artifacts(lab, "hidden", whole)
         # First deliberate activation is recorded; later untimed coordinate
         # calibration cannot reduce the official cold request lifetime.
@@ -664,7 +691,8 @@ def trial(args, arm, n, cfg):
             if actual is None or any(actual[key] != value for key, value in expected_view.items()):
                 raise RuntimeError("actual native edge uses the wrong output's workspace or task list")
         result["visible_sample"] = bench_proc.sample(group, exe.pid)
-        if args.default_gate:
+        if packaged:
+            activity = bench_maps.thread_activity(group) if diagnostic_maps else None
             a = bench_proc.sample(group, exe.pid)
             t0 = bench.monotonic()
             time.sleep(args.idle_s)
@@ -672,11 +700,15 @@ def trial(args, arm, n, cfg):
             b = bench_proc.sample(group, exe.pid)
             result["visible_idle"] = bench.phase_metrics(a, b, [a, b])
             result["visible_idle"]["observed_seconds"] = (t1 - t0) / 1e9
+            diagnostic("visible-bar", activity)
+        elif diagnostic_maps:
+            diagnostic("visible-bar")
         move(*click_at)
         pointer_command(pointer, ("click", "left"))
         observed(lab, region["menu-badge"], paper)
         state_artifacts(lab, "home", whole)
-        if args.default_gate and is_native(arm):
+        diagnostic("launcher-home")
+        if packaged and is_native(arm):
             fx, fy, fw, fh = BASE_REGIONS["field"]
             result["quiet_search"] = check_quiet_search(
                 lab, pointer, move, region, (x + fx + fw // 2, y + fy + fh // 2))
@@ -689,6 +721,7 @@ def trial(args, arm, n, cfg):
         observed(lab, region["field"], full_query)
         observed(lab, region["result"], green)
         state_artifacts(lab, "search", whole)
+        diagnostic("launcher-search")
         bench_input.key(lab, keys=["Escape", "Escape"])
         hidden()
 
@@ -696,6 +729,8 @@ def trial(args, arm, n, cfg):
             for lane in (("START", "F10", "toggle") if i % 2 == 0 else ("toggle", "F10", "START")):
                 ev = {"repeat": i, "lane": lane}
                 result["events"].append(ev)
+                if lane == "START":
+                    hidden()
                 sample = bench.Samples(group, exe.pid, "software-lavapipe")
                 a = sample.sample()
                 sample.thread.start()
@@ -710,7 +745,7 @@ def trial(args, arm, n, cfg):
                     ev["action_ns"] = bench.monotonic()
                     if lane == "START":
                         pointer_command(pointer, ("click", "left"))
-                        if is_native(arm) and (args.native_ab or args.default_gate) and args.key_at_ms is not None:
+                        if is_native(arm) and (args.native_ab or packaged) and args.key_at_ms is not None:
                             ev["click_delivery_ns"] = wait_actual_start(lab.directory / "daemon.log", ev["action_ns"])
                     elif lane == "F10":
                         bench_input.key(lab, keys=["F10"])
@@ -770,13 +805,11 @@ def trial(args, arm, n, cfg):
             bench.write_json(destination / "partial.json", result)
         # Do not let a cold hidden sample stand in for residency after fonts,
         # launcher, application icons and real SNI state were touched.
-        warm_before = bench.monotonic()
-        result["warm_hidden"] = settled_hidden()
-        if args.default_gate and is_native(arm):
-            t1 = bench.monotonic()
-            # settled_hidden waits for the hidden screenshot before taking
-            # its PSS/CPU sample; only count the interior of the idle window.
-            t0 = max(warm_before, t1 - int(args.idle_s * 1e9)) + 100_000_000
+        result["warm_hidden"], t0, t1 = settled_hidden("warm-hidden")
+        if packaged and is_native(arm):
+            # Preserve the measured boundaries before collecting attribution.
+            # Exclude only the first 100 ms of the validated hidden interval.
+            t0 += 100_000_000
             trace = (lab.directory / "daemon.log").read_text(errors="replace")
             result["hidden_commits"] = sum(t0 <= int(t) <= t1 for t in NATIVE_COMMITS.findall(trace))
         if is_native(arm):
@@ -1053,8 +1086,12 @@ def main():
     mode.add_argument("--reference-only", action="store_true")
     mode.add_argument("--native-ab", action="store_true",
                       help="native control/candidate on one runner, strict present and candidate quiescence")
+    parser.add_argument("--packaged-native-ab", action="store_true",
+                        help="require both real native package CLIs, quiet search, and 10 s idle")
     parser.add_argument("--enforce-visual", action="store_true")
     parser.add_argument("--default-entry-smoke", action="store_true")
+    parser.add_argument("--residency-maps", action="store_true",
+                        help="collect extra untimed smaps and matching-thread counters in isolated runs")
     parser.add_argument("--default-gate", action="store_true",
                         help="require packaged CLI, actual presentation and quiet search")
     parser.add_argument("--sni-menu", action="store_true", help="actual private SNI right-click and first DBusMenu leaf")
@@ -1083,7 +1120,16 @@ def main():
         socket_name = profile.get("ready_socket", "")
         if socket_name and (socket_name in {".", ".."} or Path(socket_name).name != socket_name):
             parser.error("readiness socket must be a basename in the private runtime")
-    if args.default_gate:
+    if args.packaged_native_ab:
+        if not args.native_ab or args.default_gate or args.idle_s < 10:
+            parser.error("packaged native crossover requires --native-ab and 10 s idle")
+        for arm in spec.values():
+            binary = arm["launch"][0]
+            if (Path(binary).name != "start-menu"
+                    or any(arm[k] != [binary, verb, "--classic-lab"]
+                           for k, verb in (("launch", "daemon"), ("toggle", "toggle"), ("quit", "quit")))):
+                parser.error("use the same installed start-menu binary on all routes for each arm")
+    elif args.default_gate:
         if args.native_ab or args.reference_only or args.idle_s < 10:
             parser.error("default gate requires GPUI/native crossover with at least 10 s idle")
         n = spec["native"]
@@ -1156,7 +1202,25 @@ def main():
             row, delayed_pass = {"error": str(err)}, False
         bench.write_json(args.out/"native-dwell-80.json", {
             "explicit_edge_dwell_ms": 80, "pass": delayed_pass, "trial": row})
-        budget_failure = not (metrics["pass"] and delayed_pass)
+        packaged_pass = True
+        if args.packaged_native_ab:
+            package_rows = [r for r in rows if r.get("block", 0) <= args.blocks]
+            package_evidence = {
+                role: [{"block": r["block"], "cold_hidden": r.get("hidden"),
+                        "warm_hidden": r.get("warm_hidden"), "visible_idle": r.get("visible_idle"),
+                        "hidden_commits": r.get("hidden_commits"), "quiet_search": r.get("quiet_search"),
+                        "sni_menu": r.get("sni_menu")} for r in package_rows if r["role"] == role]
+                for role in NATIVE_AB_ROLES}
+            packaged_pass = all(
+                len(cohort) == args.blocks and all(
+                    (r.get("visible_idle") or {}).get("observed_seconds", 0.) >= 10.
+                    and r.get("hidden_commits") == 0 and bool(r.get("quiet_search"))
+                    and (not args.sni_menu or bool(r.get("sni_menu")))
+                    for r in cohort)
+                for cohort in package_evidence.values())
+            bench.write_json(args.out/"native-packaged-ab.json", {
+                "pass": packaged_pass, "arms": package_evidence})
+        budget_failure = not (metrics["pass"] and delayed_pass and packaged_pass)
         if budget_failure:
             print("Native immediate or explicit-dwell gate not proved; see native-ab.json and native-dwell-80.json", flush=True)
     elif not args.reference_only:
