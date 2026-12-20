@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Real Sway pixels and private Spotify MPRIS actions for the opt-in preview."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -8,6 +9,7 @@ import subprocess
 import time
 
 import bench_github as bench
+import bench_input
 import bench_proc
 from bench_classic_parity import H, W, native_lab_env, observed, rectangle, rgb_count
 from gridlines import decode_png
@@ -22,8 +24,10 @@ PLAYER = PEER.rsplit(".", 1)[0] + ".Player"
 def run(args, scale, name, spotify, enabled, binary, with_peer=True):
     out=args.out/str(scale)/name
     out.mkdir(parents=True)
+    special=spotify and enabled
     def prepare(lab, mock):
-        prepare_source(lab,mock,args.preview_target,"--damage-on-change")
+        modes=("--damage-on-change","--watch-keyboard") if special else ("--damage-on-change",)
+        prepare_source(lab,mock,args.preview_target,*modes)
         source=json.loads(mock.read_text())
         if spotify:
             source["clients"][0].update({"class":"Spotify","initialClass":"Spotify"})
@@ -92,8 +96,24 @@ def run(args, scale, name, spotify, enabled, binary, with_peer=True):
                     or max(start["pss_kib"],end["pss_kib"])>20*1024):
                 raise RuntimeError("hidden preview repainted, kept worker, or exceeded the PSS budget")
             return {"commits":n,"begin":start,"end":end}
+        key_log=lab.directory/"preview-target.log"
+        def key_events():
+            return re.findall(r"^preview-keyboard (enter|leave|key=0)$",key_log.read_text(),re.M)
+        def probe_keyboard():
+            # The private virtual keyboard encodes a one-symbol request at evdev 0.
+            # The actual fixture's wl_keyboard event establishes delivery, not swaymsg alone.
+            before=key_events().count("key=0")
+            bench_input.key(lab,keys=["F8"])
+            try:
+                lab.wait("actual source wl_keyboard F8 receipt",
+                         lambda:key_events().count("key=0")==before+1,timeout=.75)
+                return True
+            except TimeoutError:
+                return False
         if not (node:=target_node(lab)) or not node.get("focused"):
             raise RuntimeError("real fixture must start focused")
+        if special and not probe_keyboard():
+            raise RuntimeError("source did not receive the initial real F8 control")
         # No worker traffic merely because Spotify exists on the private bus.
         idle_before=idle_window()
         if reads() or actions():
@@ -108,7 +128,8 @@ def run(args, scale, name, spotify, enabled, binary, with_peer=True):
             r"classic-preview-placement x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)",log.read_text()))
         px,py,w,h=map(int,place.groups())
         py+=H-40
-        special=spotify and enabled
+        if special and "classic-preview-transport pointer-layer" not in log.read_text():
+            raise RuntimeError("missing no-keyboard Wayland layer role evidence")
         if (w,h)!=(360,294 if special else 230):
             raise RuntimeError(f"unexpected popup dimensions {(w,h)}")
         color_crop=spotbox(px+145,py+125,60,35)
@@ -117,13 +138,18 @@ def run(args, scale, name, spotify, enabled, binary, with_peer=True):
         if not special:
             time.sleep(.35)
             visible=sample()
+            # Capture only the card, not the clock or pointer. Both arms use the
+            # same A input buffer and title, regardless of the previous hover.
+            card=decode_png(lab.run("grim","-g",spotbox(px,py,w,h),"-",capture_output=True).stdout)
+            card_rgb=hashlib.sha256(bytes(byte for row in card for p in row for byte in p[:3])).hexdigest()
             if reads() or actions() or worker_alive():
                 raise RuntimeError("ordinary/off preview consulted Spotify")
             move(10,10)
             lab.wait("ordinary preview canceled",lambda:"classic-preview-stop" in log.read_text())
             idle_after=idle_window()
             bench.write_json(out/"result.json",{"geometry":[w,h],"background_mpris_reads":reads(),
-                "idle_before":idle_before,"visible_preview":visible,"idle_after":idle_after})
+                "card_rgb_sha256":card_rgb,"idle_before":idle_before,
+                "visible_preview":visible,"idle_after":idle_after})
             return
         def ready_receipt(control_mask,after=0,state="ready"):
             def match():
@@ -135,13 +161,18 @@ def run(args, scale, name, spotify, enabled, binary, with_peer=True):
             return lab.wait("real presented live media controls",match)
         pointer_receipts=[]
         focus_issues=[]
-        def record_focus(label):
+        source_initial_leaves=key_events().count("leave")
+        def record_focus(label, send_probe=False):
             node=target_node(lab)
             focus=bool(node and node.get("focused"))
+            actual_key=probe_keyboard() if send_probe else None
+            new_leaves=key_events().count("leave")-source_initial_leaves
             pointer_receipts.append({"label":label,"source_focused":focus,
+                                     "source_new_keyboard_leaves":new_leaves,
+                                     "source_actual_key_received":actual_key,
                                      "focus_dispatches":focuses(),"actions":actions()})
             bench.write_json(out/"pointer-focus-receipts.json",pointer_receipts)
-            if not focus:
+            if not focus or new_leaves or actual_key is False:
                 focus_issues.append(label)
             return focus
         def exact_pointer(mark,phases,local_x,local_y):
@@ -161,7 +192,7 @@ def run(args, scale, name, spotify, enabled, binary, with_peer=True):
             delivered=lab.wait("actual preview pointer release",lambda:exact_pointer(before_click,("click",),lx,ly))
             if delivered[1]!=motion[1]:
                 raise RuntimeError(f"popup changed before release: {label}: {delivered}")
-            record_focus(label+"-after-click")
+            record_focus(label+"-after-click",send_probe=True)
         if not with_peer:
             absent=ready_receipt("000",state="unavailable")
             snap("no-mpris")
@@ -246,6 +277,12 @@ def main():
                                    (("candidate",args.cli),("base",args.baseline))), 1):
             for role,binary in roles:
                 check(scale,f"ordinary-ab/{n}/{role}",True,False,binary)
+            location=args.out/str(scale)/"ordinary-ab"/str(n)
+            hashes=[json.loads(p.read_text())["card_rgb_sha256"]
+                    for role in ("base","candidate") if (p:=location/role/"result.json").is_file()]
+            if len(hashes)!=2 or hashes[0]!=hashes[1]:
+                failures.append({"scale":scale,"case":f"ordinary-rgb/{n}",
+                                 "error":"missing or different actual ordinary preview pixels"})
         for name,spotify in (("ordinary-opt-in",False),("spotify-opt-in",True)):
             check(scale,name,spotify,True,args.cli)
         check(scale,"spotify-absent",True,True,args.cli,with_peer=False)

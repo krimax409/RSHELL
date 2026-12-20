@@ -14,7 +14,7 @@ use crate::{
     classic_painter::{IconRequest, Painter},
     classic_popup_model::{self, PopupAction, PopupModel},
     classic_popup_timing::PopupTiming,
-    classic_popup_transport::{AnchorRect, LogicalSize, Popup, PopupId},
+    classic_popup_transport::{AnchorRect, LogicalSize, Placement, Popup, PopupId},
     classic_power::{PowerChoice, PowerView, external_panel},
     classic_preview_media::{self as preview_media, CheckedBus, Strip},
     classic_raster_pages::RasterPages,
@@ -670,11 +670,97 @@ struct PreviewBuffers {
     raster: Raster,
 }
 
+/// A preview profile with pointer-only controls needs to stay outside Sway's
+/// xdg_popup click path; clicking that path can clear the existing toplevel's
+/// focus even without an xdg grab. The ordinary anchored popup remains unchanged.
+enum BarPopupTransport {
+    Anchored(Popup),
+    PointerLayer(Box<PointerPreviewLayer>),
+}
+
+impl BarPopupTransport {
+    fn surface(&self) -> &wl_surface::WlSurface {
+        match self {
+            Self::Anchored(p) => &p.surface,
+            Self::PointerLayer(p) => &p.surface,
+        }
+    }
+
+    fn viewport(&self) -> Option<&wp_viewport::WpViewport> {
+        match self {
+            Self::Anchored(p) => p.viewport.as_ref(),
+            Self::PointerLayer(p) => p.viewport.as_ref(),
+        }
+    }
+}
+
+struct PointerPreviewLayer {
+    surface: wl_surface::WlSurface,
+    role: layer::ZwlrLayerSurfaceV1,
+    viewport: Option<wp_viewport::WpViewport>,
+    placement: Placement,
+}
+
+impl Drop for PointerPreviewLayer {
+    fn drop(&mut self) {
+        if let Some(viewport) = &self.viewport
+            && viewport.is_alive()
+        {
+            viewport.destroy();
+        }
+        if self.role.is_alive() {
+            self.role.destroy();
+        }
+        if self.surface.is_alive() {
+            self.surface.destroy();
+        }
+    }
+}
+
+fn pointer_preview_placement(anchor: Rect, output: (u32, f32), size: LogicalSize) -> Option<Placement> {
+    let output_w = i32::try_from(output.0).ok()?;
+    let y = -size.height.checked_add(6)?;
+    if size.width <= 0
+        || size.height <= 0
+        || output_w < size.width
+        || !output.1.is_finite()
+        || output.1 < (BAR_HEIGHT as f32 - y as f32)
+        || !anchor.x.is_finite()
+        || !anchor.w.is_finite()
+        || anchor.w <= 0.
+    {
+        return None;
+    }
+    let center = (anchor.x + anchor.w * 0.5).clamp(0., output_w as f32) as i32;
+    Some(Placement {
+        x: (center - size.width / 2).clamp(0, output_w - size.width),
+        y,
+        size,
+    })
+}
+
+#[test]
+fn pointer_preview_checks_output_and_clamps_at_both_sides() {
+    let size = LogicalSize { width: 360, height: 294 };
+    let mid = Rect::new(582., 0., 44., 40.);
+    assert_eq!(
+        pointer_preview_placement(mid, (1162, 1024.), size),
+        Some(Placement { x: 424, y: -300, size })
+    );
+    let left = Rect::new(5., 0., 44., 40.);
+    assert_eq!(pointer_preview_placement(left, (400, 900.), size).unwrap().x, 0);
+    let far = Rect::new(355., 0., 44., 40.);
+    assert_eq!(pointer_preview_placement(far, (400, 900.), size).unwrap().x, 40);
+    assert_eq!(pointer_preview_placement(mid, (359, 1024.), size), None);
+    assert_eq!(pointer_preview_placement(mid, (1162, 339.), size), None);
+    assert_eq!(pointer_preview_placement(mid, (1162, f32::NAN), size), None);
+}
+
 struct BarPopup {
     id: PopupId,
     output: u32,
     anchor: Rect,
-    transport: Popup,
+    transport: BarPopupTransport,
     view: PopupView,
     size: Option<LogicalSize>,
     opened: bool,
@@ -1291,7 +1377,7 @@ impl Classic {
         if let Some(p) = self
             .popup
             .as_ref()
-            .filter(|p| &p.transport.surface == surface)
+            .filter(|p| p.transport.surface() == surface)
         {
             Some(SurfaceId::Popup(p.id))
         } else if let Some((&id, _)) = self
@@ -1815,38 +1901,75 @@ impl Classic {
         }
     }
 
-    fn show_popup(&mut self, output: u32, anchor: Rect, view: PopupView, qh: &QueueHandle<Self>) {
+    fn show_popup(&mut self, output: u32, anchor: Rect, mut view: PopupView, qh: &QueueHandle<Self>) {
         let Some(wm) = &self.wm else { return };
         let Some(owner) = self.outputs.get(&output).filter(|o| o.visibility.shown) else {
             return;
         };
-        let (width, height) = view.size();
         if self.popup.is_some() || self.menu.is_some() {
             return;
         }
         self.generation = self.generation.wrapping_add(1);
         let id = PopupId(self.generation);
-        // SNI preparation is asynchronous. Deliberately never reuse a stale
-        // pointer serial for a grab. This first native popup path is pointer-only.
-        let popup = Popup::create(
-            &self.compositor,
-            wm,
-            &owner.layer.role,
-            self.viewporter.as_ref(),
-            qh,
-            id,
-            AnchorRect {
-                x: anchor.x.floor() as i32,
-                y: anchor.y.floor() as i32,
-                width: anchor.w.ceil() as i32,
-                height: anchor.h.ceil() as i32,
-            },
-            LogicalSize {
-                width: width as i32,
-                height: height as i32,
-            },
-            None,
-        );
+        let media_placement = if matches!(&view, PopupView::Preview(card) if card.media.is_some()) {
+            let (width, height) = view.size();
+            let snapshot = self.data.snapshot();
+            let place = snapshot.output_info(&owner.name).and_then(|info| {
+                pointer_preview_placement(
+                    anchor,
+                    (owner.layer.width, info.logical_bounds[3]),
+                    LogicalSize { width: width as i32, height: height as i32 },
+                )
+            });
+            if place.is_none()
+                && let PopupView::Preview(card) = &mut view
+            {
+                // Very small/unknown output: keep the ordinary constrained
+                // thumbnail, not a cropped or off-output media button.
+                card.media = None;
+            }
+            place
+        } else {
+            None
+        };
+        let popup = if let Some(placement) = media_placement {
+            let surface = self.compositor.create_surface(qh, ());
+            let viewport = self.viewporter.as_ref().map(|m| m.get_viewport(&surface, qh, ()));
+            let role = self.shell.get_layer_surface(
+                &surface, Some(&owner.proxy), shell::Layer::Top,
+                "rshell-spotify-preview".into(), qh, SurfaceId::Popup(id),
+            );
+            role.set_anchor(layer::Anchor::Left | layer::Anchor::Bottom);
+            role.set_size(placement.size.width as u32, placement.size.height as u32);
+            // Anchor to the physical output even when the parent bar reserves space.
+            role.set_exclusive_zone(-1);
+            role.set_margin(0, 0, BAR_HEIGHT as i32 + 6, placement.x);
+            role.set_keyboard_interactivity(layer::KeyboardInteractivity::None);
+            surface.commit();
+            Ok(BarPopupTransport::PointerLayer(Box::new(PointerPreviewLayer {
+                surface, role, viewport, placement,
+            })))
+        } else {
+            let (width, height) = view.size();
+            // SNI preparation is asynchronous. Never reuse a stale pointer serial.
+            Popup::create(
+                &self.compositor,
+                wm,
+                &owner.layer.role,
+                self.viewporter.as_ref(),
+                qh,
+                id,
+                AnchorRect {
+                    x: anchor.x.floor() as i32,
+                    y: anchor.y.floor() as i32,
+                    width: anchor.w.ceil() as i32,
+                    height: anchor.h.ceil() as i32,
+                },
+                LogicalSize { width: width as i32, height: height as i32 },
+                None,
+            )
+            .map(BarPopupTransport::Anchored)
+        };
         if let Ok(transport) = popup {
             self.popup = Some(BarPopup {
                 id,
@@ -1965,7 +2088,7 @@ impl Classic {
         self.popup.as_ref().is_some_and(|p| {
             p.opened
                 && p.view.request().is_some()
-                && (&p.transport.surface == surface
+                && (p.transport.surface() == surface
                     || self
                         .outputs
                         .get(&p.output)
@@ -2693,7 +2816,7 @@ impl Classic {
         let seq = serial(&mut self.frame_sequence);
         if let Some(presentation) = &self.presentation {
             presentation.feedback(
-                &p.transport.surface,
+                p.transport.surface(),
                 qh,
                 PresentationMark {
                     surface: SurfaceId::Popup(p.id),
@@ -2703,8 +2826,8 @@ impl Classic {
             );
         }
         attach(
-            &p.transport.surface,
-            p.transport.viewport.as_ref(),
+            p.transport.surface(),
+            p.transport.viewport(),
             &buf,
             (w, h),
             (bw, bh),
@@ -3423,6 +3546,7 @@ impl Dispatch<xdg_popup::XdgPopup, PopupId> for Classic {
         let Some(p) = st.popup.as_mut().filter(|p| p.id == *id) else {
             return;
         };
+        let BarPopupTransport::Anchored(transport) = &mut p.transport else { return };
         match event {
             xdg_popup::Event::Configure {
                 x,
@@ -3430,12 +3554,12 @@ impl Dispatch<xdg_popup::XdgPopup, PopupId> for Classic {
                 width,
                 height,
             } => {
-                if p.transport.on_popup_configure(x, y, width, height).is_err() {
+                if transport.on_popup_configure(x, y, width, height).is_err() {
                     st.close_popup();
                 }
             }
             xdg_popup::Event::PopupDone => {
-                p.transport.on_done();
+                transport.on_done();
                 st.close_popup();
             }
             _ => {}
@@ -3454,11 +3578,11 @@ impl Dispatch<xdg_surface::XdgSurface, PopupId> for Classic {
         let Some(p) = st.popup.as_mut().filter(|p| p.id == *id) else {
             return;
         };
+        let BarPopupTransport::Anchored(transport) = &mut p.transport else { return };
         if let xdg_surface::Event::Configure { serial } = event {
-            match p.transport.on_surface_configure(serial) {
+            match transport.on_surface_configure(serial) {
                 Ok(Some(placement)) => {
-                    p.size = p
-                        .transport
+                    p.size = transport
                         .prepare_viewport()
                         .filter(|s| s.width <= 460 && s.height <= 720);
                     if p.size.is_none() {
@@ -3661,9 +3785,15 @@ impl Dispatch<layer::ZwlrLayerSurfaceV1, SurfaceId> for Classic {
                     SurfaceId::Bar(i) => {
                         if let Some(o) = st.outputs.get_mut(&i) {
                             if (160..=8192).contains(&width) && height == BAR_HEIGHT {
+                                let changed = o.layer.configured() && o.layer.width != width;
                                 o.layer.width = width;
                                 o.layer.height = height;
                                 o.dirty = true;
+                                if changed && st.popup.as_ref().is_some_and(|p| {
+                                    p.output == i && matches!(p.transport, BarPopupTransport::PointerLayer(_))
+                                }) {
+                                    st.close_popup();
+                                }
                             } else {
                                 st.failure = Some("unexpected Classic bar configuration".into());
                             }
@@ -3680,13 +3810,33 @@ impl Dispatch<layer::ZwlrLayerSurfaceV1, SurfaceId> for Classic {
                             }
                         }
                     }
-                    SurfaceId::Popup(_) => {}
+                    SurfaceId::Popup(id) => {
+                        let Some(p) = st.popup.as_mut().filter(|p| p.id == id) else { return };
+                        let BarPopupTransport::PointerLayer(transport) = &p.transport else { return };
+                        let place = transport.placement;
+                        if width != place.size.width as u32 || height != place.size.height as u32 {
+                            st.close_popup();
+                            return;
+                        }
+                        p.size = Some(place.size);
+                        p.dirty = true;
+                        if st.lab {
+                            println!("classic-preview-transport pointer-layer");
+                            println!(
+                                "classic-preview-placement x={} y={} w={} h={}",
+                                place.x, place.y, place.size.width, place.size.height,
+                            );
+                        }
+                    }
                 }
             }
             layer::Event::Closed => match *id {
                 SurfaceId::Bar(i) => st.remove_output(i),
                 SurfaceId::Menu(g) if st.menu.as_ref().is_some_and(|m| m.generation == g) => {
                     st.close_menu()
+                }
+                SurfaceId::Popup(id) if st.popup.as_ref().is_some_and(|p| p.id == id) => {
+                    st.close_popup()
                 }
                 _ => {}
             },

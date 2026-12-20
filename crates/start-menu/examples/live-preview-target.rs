@@ -9,9 +9,12 @@ use std::{
     time::Duration,
 };
 use wayland_client::{
-    Connection, Dispatch, QueueHandle, delegate_noop,
+    Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop,
     globals::{GlobalListContents, registry_queue_init},
-    protocol::{wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface},
+    protocol::{
+        wl_buffer, wl_compositor, wl_keyboard, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+        wl_surface,
+    },
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
@@ -25,6 +28,7 @@ const APP_ID: &str = "rshell-live-preview-target";
 struct State {
     configured: bool,
     closed: bool,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
@@ -85,6 +89,54 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
     }
 }
 
+impl Dispatch<wl_seat::WlSeat, ()> for State {
+    fn event(
+        state: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(cap),
+        } = event
+        {
+            if cap.contains(wl_seat::Capability::Keyboard) {
+                state
+                    .keyboard
+                    .get_or_insert_with(|| seat.get_keyboard(qh, ()));
+            } else if let Some(keyboard) = state.keyboard.take()
+                && keyboard.version() >= 3
+            {
+                keyboard.release();
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Enter { .. } => eprintln!("preview-keyboard enter"),
+            wl_keyboard::Event::Leave { .. } => eprintln!("preview-keyboard leave"),
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                ..
+            } => eprintln!("preview-keyboard key={key}"),
+            _ => {}
+        }
+    }
+}
+
 delegate_noop!(State: ignore wl_compositor::WlCompositor);
 delegate_noop!(State: ignore wl_surface::WlSurface);
 delegate_noop!(State: ignore wl_shm::WlShm);
@@ -97,11 +149,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .nth(1)
             .ok_or("usage: live-preview-target CONTROL_FILE")?,
     );
-    let change_only = match env::args_os().nth(2) {
-        None => false,
-        Some(flag) if flag == "--damage-on-change" => true,
-        Some(_) => return Err("expected --damage-on-change or no mode argument".into()),
-    };
+    let (mut change_only, mut watch_keyboard) = (false, false);
+    for flag in env::args_os().skip(2) {
+        if flag == "--damage-on-change" && !change_only {
+            change_only = true;
+        } else if flag == "--watch-keyboard" && !watch_keyboard {
+            watch_keyboard = true;
+        } else {
+            return Err("unexpected live-preview fixture switch".into());
+        }
+    }
     if change_only {
         eprintln!("live-preview-target: damage-on-change");
     }
@@ -118,7 +175,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for [red, green, blue] in [[0xef, 0x24, 0xb5], [0x12, 0xda, 0xea]] {
         let mut pixels = [blue, green, red, 0xff].repeat((WIDTH * HEIGHT) as usize);
         for shade in [0x12, 0xf0] {
-            for row in pixels.as_chunks_mut::<{ STRIDE as usize }>().0.iter_mut().take(16) {
+            for row in pixels
+                .as_chunks_mut::<{ STRIDE as usize }>()
+                .0
+                .iter_mut()
+                .take(16)
+            {
                 for pixel in row.as_chunks_mut::<4>().0.iter_mut().take(16) {
                     *pixel = [shade, shade, shade, 0xff];
                 }
@@ -130,6 +192,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let conn = Connection::connect_to_env()?;
     let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
     let qh = queue.handle();
+    let _seat: Option<wl_seat::WlSeat> = if watch_keyboard {
+        Some(globals.bind(&qh, 1..=8, ())?)
+    } else {
+        None
+    };
     let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 1..=4, ())?;
     let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ())?;
     let wm: xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=1, ())?;

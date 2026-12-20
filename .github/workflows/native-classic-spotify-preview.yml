@@ -13,6 +13,7 @@ jobs:
       CARGO_INCREMENTAL: "0"
       BASE: 1a3df92f4e0f2164b8225fed3470d2585611c940
       OUT: .native-spotify-preview
+      APP_TREE: 3aba4c57633483afeef3e51752800c78b098215e
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -26,6 +27,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD:crates)" = "$APP_TREE"
           test "$(git -C .spotify-preview-control rev-parse HEAD)" = "$BASE"
           test "$(git -C .spotify-preview-control rev-parse HEAD:crates)" = 95b0bf4ed07ef54398871796d154f75c35795397
           mkdir -p "$OUT"
