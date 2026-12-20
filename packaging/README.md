@@ -19,9 +19,12 @@ and separate manual `#gpui` rollback remain. No service is started on install.
   user in an isolated compatible x86_64 Arch image with pinned packages. The
   recipe's fallback release download is not usable before release publication.
 - From the selected checkout on the matching package runner, run
-  `packaging/check-installed PATH_TO_PACKAGED_START_MENU OUT_DIR`, then
-  `python3 packaging/smoke-installed.py --cli PATH_TO_PACKAGED_START_MENU --out
-  OUT_DIR/wayland` **only** via the existing authenticated hosted CI lab.
+  `packaging/check-installed PATH_TO_PACKAGED_START_MENU OUT_DIR`. For Wayland
+  smoke, first build the standalone keyboard fixture with
+  `cargo build --locked --release --manifest-path scripts/fixtures/classic-rust/Cargo.toml --example vkeyboard --target-dir FIXTURES`.
+  Run `python3 packaging/smoke-installed.py --cli PATH_TO_PACKAGED_START_MENU
+  --keyboard FIXTURES/release/examples/vkeyboard --out OUT_DIR/wayland`
+  **only** via the existing authenticated hosted CI lab.
   Add `--rollback-gpui PATH_TO_GPUI_START_MENU` for the Nix rollback scenario.
   The latter smoke checks regular/cold/launcher-only starts, IPC, launcher
   frames and clean quits. Neither check substitutes for feature parity or a
