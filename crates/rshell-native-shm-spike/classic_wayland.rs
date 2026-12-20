@@ -16,6 +16,7 @@ use crate::{
     classic_popup_timing::PopupTiming,
     classic_popup_transport::{AnchorRect, LogicalSize, Popup, PopupId},
     classic_power::{PowerChoice, PowerView, external_panel},
+    classic_preview_media::{self as preview_media, CheckedBus, Strip},
     classic_raster_pages::RasterPages,
     classic_task_popup::{TaskAction, TaskPopup, launcher_for_window},
     classic_tray::{ClassicTray, TrayMenuReply, TrayRequest, TrayTarget},
@@ -440,6 +441,7 @@ enum BarPopupAction {
     Task(TaskAction),
     Tray(PopupAction),
     Settings(SettingsAction),
+    Media(preview_media::Hit),
 }
 
 #[derive(Clone, Copy)]
@@ -508,6 +510,7 @@ impl SettingsPopup {
 }
 
 struct PreviewCard {
+    media: Option<Box<Strip>>,
     live: bool,
     frame: crate::capture::Thumbnail,
     address: String,
@@ -530,7 +533,14 @@ enum PopupView {
 impl PopupView {
     fn size(&self) -> (u32, u32) {
         match self {
-            Self::Preview(_) => (360, 230),
+            Self::Preview(card) => (
+                360,
+                if card.media.is_some() {
+                    (preview_media::MIN_BODY + preview_media::HEIGHT) as u32
+                } else {
+                    230
+                },
+            ),
             Self::Tasks(m) => m.with_menu(classic_bar_popup_scene::preferred_size),
             Self::Settings(m) => m.with_menu(classic_bar_popup_scene::preferred_size),
             Self::Tray(m) | Self::Context { model: m, .. } => {
@@ -807,6 +817,7 @@ struct Classic {
     popup: Option<BarPopup>,
     pending_popup: Option<PendingPopup>,
     preview: crate::classic_preview::Preview,
+    spotify_bus: Option<CheckedBus>,
     preview_target: Option<(u32, String)>,
     preview_started: bool,
     preview_deadline: Option<Instant>,
@@ -825,6 +836,7 @@ struct Classic {
     pointer_at: Option<(SurfaceId, f64, f64)>,
     last_bar: Option<u32>,
     left_down: Option<(SurfaceId, f64, f64)>,
+    left_media: Option<(PopupId, preview_media::Hit)>,
     repeat_settings: Option<(Duration, Duration)>,
     repeat: Option<(u32, Instant, Duration)>,
     peek_until: Option<Instant>,
@@ -1530,6 +1542,7 @@ impl Classic {
         }
         if self.left_down.is_some_and(|(target, _, _)| target == id) {
             self.left_down = None;
+            self.left_media = None;
         }
         if let Some(a) = self.animation(id)
             && a.model.set_pressed(None, now)
@@ -1777,6 +1790,7 @@ impl Classic {
         self.pending_popup = None;
         self.tray.cancel_pending();
         if let Some(p) = self.popup.take() {
+            self.left_media = None;
             if p.opened
                 && p.view.request().is_some()
                 && let Some(o) = self.outputs.get(&p.output)
@@ -2068,6 +2082,27 @@ impl Classic {
             _ => {}
         }
         true
+    }
+
+    fn media_hit(&self, id: SurfaceId, x: f64, y: f64) -> Option<(PopupId, preview_media::Hit)> {
+        let SurfaceId::Popup(id) = id else { return None };
+        let popup = self.popup.as_ref().filter(|p| p.id == id)?;
+        let hit = popup.hits.iter().find(|r| r.rect.contains(x, y))?;
+        let BarPopupAction::Media(action) = hit.primary.as_ref()? else { return None };
+        Some((id, action.clone()))
+    }
+
+    fn media_release(&mut self, at: (SurfaceId, f64, f64), armed: (PopupId, preview_media::Hit)) {
+        let (id, x, y) = at;
+        if self.media_hit(id, x, y).as_ref() != Some(&armed) {
+            return;
+        }
+        let Some(popup) = self.popup.as_mut().filter(|p| p.id == armed.0) else { return };
+        if let PopupView::Preview(card) = &mut popup.view
+            && let Some(strip) = card.media.as_mut()
+        {
+            strip.command(&armed.1);
+        }
     }
 
     fn popup_click(&mut self, id: PopupId, x: f64, y: f64, secondary: bool) {
@@ -2372,7 +2407,11 @@ impl Classic {
                     p.dirty = true;
                 }
             } else {
+                let media = (self.spotify_bus.is_some()
+                    && preview_media::spotify_class(&client.class, &client.initial_class))
+                    .then(|| Box::new(Strip::default()));
                 let view = PopupView::Preview(PreviewCard {
+                    media,
                     live: self.preview.is_live(),
                     frame,
                     address: client.address.clone(),
@@ -2384,6 +2423,36 @@ impl Classic {
                 }
             }
         }
+    }
+
+    fn preview_media(&mut self) -> Option<(&mut bool, &mut Strip)> {
+        let popup = self.popup.as_mut()?;
+        let PopupView::Preview(card) = &mut popup.view else { return None };
+        Some((&mut popup.dirty, card.media.as_mut()?))
+    }
+
+    fn media_fd(&self) -> RawFd {
+        self.popup.as_ref().and_then(|popup| {
+            let PopupView::Preview(card) = &popup.view else { return None };
+            card.media.as_ref().map(|strip| strip.fd())
+        }).unwrap_or(-1)
+    }
+
+    fn media_after_flush(&mut self) -> bool {
+        let Some(popup) = self.popup.as_mut().filter(|p| p.opened) else { return false };
+        let PopupView::Preview(card) = &mut popup.view else { return false };
+        let Some(strip) = card.media.as_mut() else { return false };
+        let has_footer = popup.size.is_some_and(|size| {
+            preview_media::footer(Rect::new(0., 0., size.width as f32, size.height as f32)).is_some()
+        });
+        if !has_footer {
+            strip.set_unmapped();
+            return false;
+        }
+        let Some(bus) = self.spotify_bus.as_ref() else { return false };
+        let updated = strip.start(bus);
+        popup.dirty |= updated;
+        updated
     }
 
     fn draw_popup(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
@@ -2451,13 +2520,16 @@ impl Classic {
                 })
                 .collect()
         }
-        p.hits = match &p.view {
+        p.hits = match &mut p.view {
             PopupView::Preview(card) => {
                 use crate::{classic_painter::Align, classic_text::Weight};
                 let thumb = &card.frame;
                 let title = Rect::new(8., 0., bounds.w - 42., 26.);
                 let close = Rect::new(bounds.w - 30., 0., 30., 26.);
-                let body = Rect::new(0., 26., bounds.w, bounds.h - 26.);
+                let footer = card.media.as_ref().and_then(|_| preview_media::footer(bounds));
+                let body_end = footer.map_or(bounds.h, |r| r.y);
+                let body = Rect::new(0., 26., bounds.w, body_end - 26.);
+                let focus = Rect::new(0., 0., bounds.w, body_end);
                 let bg = [16, 16, 23, 255];
                 let fg = [245, 245, 245, 255];
                 canvas.fill(bounds, bg);
@@ -2497,12 +2569,12 @@ impl Classic {
                     &thumb.bgra,
                 );
                 let mut hits = std::mem::take(&mut p.hits);
+                hits.truncate(2);
                 if let [close_hit, focus_hit] = &mut hits[..] {
                     close_hit.rect = close;
-                    focus_hit.rect = bounds;
-                    hits
+                    focus_hit.rect = focus;
                 } else {
-                    vec![
+                    hits = vec![
                         PopupRow {
                             index: 1,
                             rect: close,
@@ -2513,14 +2585,30 @@ impl Classic {
                         },
                         PopupRow {
                             index: 0,
-                            rect: bounds,
+                            rect: focus,
                             primary: Some(BarPopupAction::Task(TaskAction::Focus(
                                 card.address.clone(),
                             ))),
                             secondary: None,
                         },
-                    ]
+                    ];
                 }
+                if let Some(area) = footer
+                    && let Some(strip) = card.media.as_mut()
+                {
+                    strip.paint(&mut canvas, &mut self.painter, area, p.hover);
+                    for (i, (rect, hit)) in strip.hits(area).into_iter().enumerate() {
+                        if let Some(hit) = hit {
+                            hits.push(PopupRow {
+                                index: i + 2,
+                                rect,
+                                primary: Some(BarPopupAction::Media(hit)),
+                                secondary: None,
+                            });
+                        }
+                    }
+                }
+                hits
             }
             PopupView::Tasks(model) => model.with_menu(|menu| {
                 paint(
@@ -2631,6 +2719,16 @@ impl Classic {
         p.dirty = false;
         if self.lab {
             trace_frame("popup", &out.name, seq, "settled", "state", (bw, bh), None);
+            if let PopupView::Preview(card) = &p.view
+                && let Some(strip) = card.media.as_ref()
+                && preview_media::footer(bounds).is_some()
+            {
+                let [prev, toggle, next] = strip.painted_controls();
+                println!(
+                    "classic-preview-media-frame seq={seq} state={} controls={prev}{toggle}{next}",
+                    strip.timing_state(),
+                );
+            }
         }
         Ok(())
     }
@@ -3655,6 +3753,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for Classic {
                     st.pointer_departed(id, Instant::now());
                 }
                 st.left_down = None;
+                st.left_media = None;
                 if p.version() >= 3 {
                     p.release();
                 }
@@ -3771,6 +3870,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
                 ..
             } => {
                 st.left_down = st.pointer_at;
+                st.left_media = st.left_down.and_then(|(id, x, y)| st.media_hit(id, x, y));
                 if let Some((id, x, y)) = st.left_down {
                     st.pin_drag_press(id, x, y);
                 }
@@ -3791,6 +3891,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
                 ..
             } => {
                 let down = st.left_down.take();
+                let armed = st.left_media.take();
                 let dragged = down.is_some_and(|(id, _, _)| st.finish_pin_drag(id, st.pointer_at));
                 let valid = match (st.pointer_at, down) {
                     (Some((id, x, y)), Some((a, px, py)))
@@ -3814,7 +3915,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Classic {
                     }
                 }
                 if let Some((id, x, y)) = valid {
-                    st.click(id, x, y, qh);
+                    match armed {
+                        Some(player) => st.media_release((id, x, y), player),
+                        None => st.click(id, x, y, qh),
+                    }
                 }
             }
             wl_pointer::Event::Button {
@@ -4093,7 +4197,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Classic {
 /// Preserve the nonblocking read semantics from the fixed prototype. Notifications
 /// share the blocking poll; no interval timer runs while every bar is hidden.
 fn poll(conn: &Connection, deadline: Option<Instant>, notifications: &[RawFd]) -> Result<()> {
-    const MAX_NOTIFY_FDS: usize = 5;
+    const MAX_NOTIFY_FDS: usize = 6;
     if notifications.len() > MAX_NOTIFY_FDS {
         return Err("too many Classic notification descriptors".into());
     }
@@ -4154,6 +4258,7 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
     let Endpoint {
         wayland,
         bus,
+        spotify_bus,
         ipc,
         bar,
         catalog,
@@ -4200,6 +4305,7 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
         popup: None,
         pending_popup: None,
         preview: crate::classic_preview::Preview::new()?,
+        spotify_bus,
         preview_target: None,
         preview_started: false,
         preview_deadline: None,
@@ -4222,6 +4328,7 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
         pointer_at: None,
         last_bar: None,
         left_down: None,
+        left_media: None,
         repeat_settings: None,
         repeat: None,
         peek_until: None,
@@ -4314,11 +4421,16 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
         }
         st.update(Instant::now());
         st.update_preview(&qh);
+        if let Some((dirty, strip)) = st.preview_media() {
+            *dirty |= strip.receive();
+        }
         st.draw(&qh)?;
         st.ime.sync(st.menu.as_mut());
         // Do not start filesystem icon work ahead of the submitted first frame.
+        let mut media_dirty = false;
         match conn.flush() {
             Ok(()) => {
+                media_dirty = st.media_after_flush();
                 let needs = st.painter.take_requests();
                 let after_frame = st.outputs.values().any(|o| o.visibility.shown && !o.dirty)
                     || st
@@ -4341,17 +4453,19 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
             Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(e.into()),
         }
-        poll(
-            &conn,
-            st.next_deadline(),
-            &[
-                ipc.wake.as_raw_fd(),
-                st.tray.wake_fd(),
-                st.data.wake_fd(),
-                st.icons.as_ref().map_or(-1, |w| w.wake.as_raw_fd()),
-                st.preview.fd(),
-            ],
-        )?;
+        if media_dirty {
+            continue;
+        }
+        let media_fd = st.media_fd();
+        let wake = [
+            ipc.wake.as_raw_fd(),
+            st.tray.wake_fd(),
+            st.data.wake_fd(),
+            st.icons.as_ref().map_or(-1, |w| w.wake.as_raw_fd()),
+            st.preview.fd(),
+            media_fd,
+        ];
+        poll(&conn, st.next_deadline(), &wake[..5 + usize::from(media_fd >= 0)])?;
     }
 }
 

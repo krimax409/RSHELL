@@ -2,6 +2,8 @@
 
 pub mod icons;
 mod pixels;
+mod media_state;
+pub mod spotify;
 pub mod tray;
 pub mod xdg;
 

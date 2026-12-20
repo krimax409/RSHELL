@@ -2,6 +2,7 @@
 use crate::{
     Result,
     classic_bar_data::{BarSettings, ClassicBarData},
+    classic_preview_media::CheckedBus,
     live_native::{Ipc, Session, peer_credentials},
     native_catalog::Catalog,
     native_tray::session_bus,
@@ -17,6 +18,7 @@ use std::path::{Path, PathBuf};
 pub(crate) struct Endpoint {
     pub wayland: UnixStream,
     pub bus: UnixStream,
+    pub spotify_bus: Option<CheckedBus>,
     pub ipc: Ipc,
     pub bar: ClassicBarData,
     pub catalog: Catalog,
@@ -135,6 +137,7 @@ impl Endpoint {
         let session = Session::open()?;
         let bar = ClassicBarData::live(&session)?;
         let bus = session_bus(&session.runtime)?;
+        let spotify_bus = CheckedBus::for_preview(&session.runtime, &bus);
         let ipc = Ipc::bind_verified_runtime(&session.runtime, &session.display, true)?;
         let config = env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
@@ -146,6 +149,7 @@ impl Endpoint {
             wayland: session.wayland,
             ipc,
             bus,
+            spotify_bus,
             bar,
             catalog,
             settings,
@@ -199,6 +203,7 @@ impl Endpoint {
 
     pub fn lab() -> Result<Self> {
         let (root, runtime, display, wayland, bus) = Self::lab_connection()?;
+        let spotify_bus = CheckedBus::for_preview(&runtime, &bus);
         let pid = env::var("RSHELL_CLASSIC_LAB_HYPR_PID")?.parse()?;
         let bar = ClassicBarData::lab(&runtime, pid)?;
         let catalog = Catalog::from_classic_lab(&root, &display)?;
@@ -209,6 +214,7 @@ impl Endpoint {
         Ok(Self {
             wayland,
             bus,
+            spotify_bus,
             ipc,
             bar,
             catalog,

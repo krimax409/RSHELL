@@ -1,0 +1,92 @@
+name: Native Spotify task preview opt-in
+on:
+  push:
+    branches:
+      - 'ci-lab/native-spotify-preview-*'
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      BASE: 1a3df92f4e0f2164b8225fed3470d2585611c940
+      OUT: .native-spotify-preview
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 1a3df92f4e0f2164b8225fed3470d2585611c940
+          path: .spotify-preview-control
+          persist-credentials: false
+      - name: Pin both sources and private Wayland prerequisites
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C .spotify-preview-control rev-parse HEAD)" = "$BASE"
+          test "$(git -C .spotify-preview-control rev-parse HEAD:crates)" = 95b0bf4ed07ef54398871796d154f75c35795397
+          mkdir -p "$OUT"
+          printf 'baseline=%s\ncandidate=%s\ncandidate_crates=%s\n' "$BASE" "$GITHUB_SHA" "$(git rev-parse HEAD:crates)" > "$OUT/sources.txt"
+          lscpu > "$OUT/lscpu.txt"; uname -a > "$OUT/uname.txt"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev dbus-daemon fonts-dejavu-core
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build exact installed Native packages and isolated input/MPRIS clients
+        run: |
+          set -euo pipefail
+          helpers="$RUNNER_TEMP/spotify-preview-helpers"
+          (
+            cargo build --jobs 2 --locked --release --manifest-path scripts/fixtures/classic-rust/Cargo.toml \
+              --example vpointer --example vkeyboard --example live-preview-target \
+              --example classic-spotify-preview-peer --target-dir "$helpers"
+          ) > "$OUT/helpers.log" 2>&1 &
+          fixture_pid=$!
+          scripts/build_native_release_pair.sh "path:$GITHUB_WORKSPACE/.spotify-preview-control" . "$RUNNER_TEMP/spotify-preview" "$OUT" \
+            > "$OUT/build.log" 2>&1 &
+          package_pid=$!
+          failed=0
+          wait "$fixture_pid" || failed=1
+          wait "$package_pid" || failed=1
+          if [[ "$failed" != 0 ]]; then
+            tail -80 "$OUT/helpers.log" "$OUT/build.log"
+            exit 1
+          fi
+          for role in base candidate; do
+            bin="$(readlink -f "$RUNNER_TEMP/spotify-preview-$role")/bin/start-menu"
+            test -x "$bin"
+            if timeout 4 "$bin" daemon --classic-lab > "$OUT/$role-unguarded.log" 2>&1; then
+              echo "unverified Classic lab accepted" >&2; exit 1
+            else
+              test "$?" -ne 124
+            fi
+            exe="$(readlink -f "$bin")"
+            sha256sum "$exe" > "$OUT/$role-elf.sha256"
+            readelf -W -l -d "$exe" > "$OUT/$role-elf.txt"
+            stat -c '%s %n' "$exe" > "$OUT/$role-size.txt"
+            grep -F '(NEEDED)' "$OUT/$role-elf.txt" | sed 's/^[[:space:]]*//' | sort > "$OUT/$role-needed.txt"
+            printf '%s_ALIAS=%s\n' "${role^^}" "$bin" >> "$GITHUB_ENV"
+          done
+          test "$(cut -d' ' -f1 "$OUT/base-elf.sha256")" = b87afc0515c2352989ca8adaf930ab22f59d418a2e9adde05d689bbe85776be8
+          cmp "$OUT/base-needed.txt" "$OUT/candidate-needed.txt"
+          sha256sum "$helpers/release/examples/"{vpointer,vkeyboard,live-preview-target,classic-spotify-preview-peer} > "$OUT/fixture-elf.sha256"
+          echo "HELPERS=$helpers/release/examples" >> "$GITHUB_ENV"
+      - name: Real isolated 100% and 125% Wayland preview and MPRIS
+        run: |
+          set -euo pipefail
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          p="github:NixOS/nixpkgs/$rev"
+          nix shell --max-jobs 0 "$p#sway" "$p#grim" "$p#wayland-utils" --command \
+            python3 -B scripts/ui_classic_spotify_preview.py --baseline "$BASE_ALIAS" --cli "$CANDIDATE_ALIAS" \
+              --pointer "$HELPERS/vpointer" --keyboard "$HELPERS/vkeyboard" --preview-target "$HELPERS/live-preview-target" \
+              --mpris-peer "$HELPERS/classic-spotify-preview-peer" --out "$OUT/scenes"
+      - name: Preserve source, screenshot and real action receipts
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-spotify-task-preview
+          path: .native-spotify-preview/
+          include-hidden-files: true
+          retention-days: 30

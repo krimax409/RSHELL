@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Real Sway pixels and private Spotify MPRIS actions for the opt-in preview."""
+import argparse
+import json
+from pathlib import Path
+import re
+import time
+
+import bench_github as bench
+import bench_proc
+from bench_classic_parity import H, W, native_lab_env, observed, rectangle, rgb_count
+from gridlines import decode_png
+from ui_lab import is_socket, open_lab, pointer_command
+from ui_live_preview import A, prepare_source, target_node
+
+PEER = "org.mpris.MediaPlayer2.spotify"
+OBJECT = "/org/mpris/MediaPlayer2"
+PLAYER = PEER.rsplit(".", 1)[0] + ".Player"
+
+
+def run(args, scale, name, spotify, enabled, binary, with_peer=True):
+    out=args.out/str(scale)/name
+    out.mkdir(parents=True)
+    def prepare(lab, mock):
+        prepare_source(lab,mock,args.preview_target,"--damage-on-change")
+        source=json.loads(mock.read_text())
+        if spotify:
+            source["clients"][0].update({"class":"Spotify","initialClass":"Spotify"})
+        mock.write_text(json.dumps(source))
+    with bench.daemon_group() as (group, membership), open_lab(
+                  binary,size=(W,H),fixture="bar-worst",pointer=args.pointer,
+                  keyboard=args.keyboard,artifacts=out,defer_daemon=True,
+                  prepare_fixture=prepare,output_scale=scale,
+                  bar={"autohide":True,"seconds":False,"live_preview":"always"}) as lab:
+        lab.env.update(native_lab_env(lab))
+        lab.env["RSHELL_CLASSIC_LAB_TRACE"]="1"
+        lab.env.pop("RSHELL_CLASSIC_SPOTIFY_PREVIEW",None)
+        lab.env["RSHELL_SPOTIFY_PREVIEW_FIXTURE"]="1"
+        if enabled:
+            lab.env["RSHELL_CLASSIC_SPOTIFY_PREVIEW"]="1"
+        peer=lab.directory/"spotify-peer.log"
+        if with_peer:
+            lab.spawn("spotify-peer",args.mpris_peer.resolve())
+            lab.wait("authenticated Spotify MPRIS peer",lambda:"spotify-peer ready" in peer.read_text())
+        cli=str(binary.absolute())
+        lab.shutdown_argv=(cli,"quit","--classic-lab")
+        daemon, _, _ = bench.gated_launch(lab, group, membership,
+                                          command=(cli,"daemon","--classic-lab"))
+        lab.wait("native IPC",lambda:is_socket(lab.ipc))
+        pointer=lab.directory/"pointer.pipe"
+        log=lab.directory/"daemon.log"
+        hypr=lab.directory/"hypr.log"
+        def move(x,y):
+            pointer_command(pointer,("abs",str(round(x)),str(round(y))))
+        def click(x,y):
+            move(x,y)
+            pointer_command(pointer,("click","left"))
+        def actions():
+            return re.findall(r"^spotify-peer action=(\w+)$",peer.read_text(),re.M) if with_peer else []
+        def reads():
+            return peer.read_text().count("spotify-peer read=") if with_peer else 0
+        def focuses():
+            return hypr.read_text().count("hl.dsp.focus(")
+        def snap(tag):
+            lab.capture(lab.directory/(tag+".png"))
+        def spotbox(x,y,w,h):
+            return rectangle((round(x),round(y),round(w),round(h)))
+        def worker_alive():
+            task=Path(f"/proc/{daemon.pid}/task")
+            for thread in task.iterdir():
+                try:
+                    if (thread/"comm").read_text().startswith("classic-spotify"):
+                        return True
+                except FileNotFoundError:
+                    pass
+            return False
+        def hidden():
+            states=re.findall(r"^classic-bar output=HEADLESS-1 visible=(true|false) ",log.read_text(),re.M)
+            return states[-1:]==["false"]
+        def sample():
+            row=bench_proc.sample(group,daemon.pid)
+            if not row["coverage"]["complete"] or row["pss_kib"] is None or row["rss_kib"] is None:
+                raise RuntimeError("incomplete Spotify test process-tree memory")
+            return row
+        def idle_window():
+            lab.wait("bar really hidden before idle accounting",hidden)
+            time.sleep(.20)
+            commits=log.read_text().count("classic-motion-frame ")
+            start=sample()
+            time.sleep(2.0)
+            end=sample()
+            n=log.read_text().count("classic-motion-frame ")-commits
+            if (n or not hidden() or worker_alive()
+                    or max(start["pss_kib"],end["pss_kib"])>20*1024):
+                raise RuntimeError("hidden preview repainted, kept worker, or exceeded the PSS budget")
+            return {"commits":n,"begin":start,"end":end}
+        if not (node:=target_node(lab)) or not node.get("focused"):
+            raise RuntimeError("real fixture must start focused")
+        # No worker traffic merely because Spotify exists on the private bus.
+        idle_before=idle_window()
+        if reads() or actions():
+            raise RuntimeError("background MPRIS access before hover")
+        move(W-4,H-1)
+        rect=lab.wait("visible task with real capture identity",lambda:re.search(
+            r"classic-preview-target x=([\d.]+) y=([\d.]+) w=([\d.]+) h=([\d.]+)",log.read_text()))
+        x,y,w,h=map(float,rect.groups())
+        task=(x+w/2,H-40+y+h/2)
+        move(*task)
+        place=lab.wait("configured actual preview popup",lambda:re.search(
+            r"classic-preview-placement x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)",log.read_text()))
+        px,py,w,h=map(int,place.groups())
+        py+=H-40
+        special=spotify and enabled
+        if (w,h)!=(360,294 if special else 230):
+            raise RuntimeError(f"unexpected popup dimensions {(w,h)}")
+        color_crop=spotbox(px+145,py+125,60,35)
+        observed(lab,color_crop,lambda rgb:rgb_count(rgb,A)>=80)
+        snap("ready")
+        if not special:
+            time.sleep(.35)
+            visible=sample()
+            if reads() or actions() or worker_alive():
+                raise RuntimeError("ordinary/off preview consulted Spotify")
+            move(10,10)
+            lab.wait("ordinary preview canceled",lambda:"classic-preview-stop" in log.read_text())
+            idle_after=idle_window()
+            bench.write_json(out/"result.json",{"geometry":[w,h],"background_mpris_reads":reads(),
+                "idle_before":idle_before,"visible_preview":visible,"idle_after":idle_after})
+            return
+        def ready_receipt(control_mask,after=0,state="ready"):
+            def match():
+                s=log.read_text()
+                hits=re.findall(rf"^classic-preview-media-frame seq=(\d+) state={state} controls=([^\s]+)",s[after:],re.M)
+                return next(((seq,controls) for seq,controls in reversed(hits)
+                             if controls==control_mask
+                             and re.search(rf"^classic-motion-present seq={seq} ",s,re.M)),None)
+            return lab.wait("real presented live media controls",match)
+        if not with_peer:
+            absent=ready_receipt("000",state="unavailable")
+            snap("no-mpris")
+            before=focuses()
+            click(px+300,py+262)
+            time.sleep(.25)
+            if focuses()!=before:
+                raise RuntimeError("unavailable MPRIS control focused the underlying task")
+            move(10,10)
+            lab.wait("unavailable preview canceled",lambda:"classic-preview-stop" in log.read_text())
+            idle_after=idle_window()
+            bench.write_json(out/"result.json",{"geometry":[w,h],"unavailable_present":absent,
+                "idle_before":idle_before,"idle_after":idle_after})
+            return
+        initial=ready_receipt("011")
+        if not worker_alive():
+            raise RuntimeError("ready controls without actual MPRIS worker")
+        visible=sample()
+        snap("controls-ready")
+        before=focuses()
+        click(px+266,py+262)  # Previous disabled until the real Next receipt
+        click(px+283,py+262)  # gap, no playback and no underlying task activation
+        time.sleep(.30)
+        if actions() or focuses()!=before or not target_node(lab).get("focused"):
+            raise RuntimeError("disabled/gap hit dispatched a command or focused the source")
+        footer=spotbox(px+8,py+233,235,54)
+        old=decode_png(lab.run("grim","-g",footer,"-",capture_output=True).stdout)
+        mark=len(log.read_text())
+        click(px+334,py+262)
+        lab.wait("one true MPRIS Next",lambda:actions()==["Next"])
+        updated=ready_receipt("111",mark)
+        def metadata_changed(rows):
+            return sum(a[:3]!=b[:3] for r,q in zip(rows,old) for a,b in zip(r,q)) > 12
+        observed(lab,footer,metadata_changed)
+        snap("metadata-tick")
+        click(px+266,py+262)
+        lab.wait("enabled real MPRIS Previous",lambda:actions()==["Next","Previous"])
+        click(px+300,py+262)
+        lab.wait("one real MPRIS PlayPause",lambda:actions()==["Next","Previous","PlayPause"])
+        move(10,10)
+        lab.wait("preview canceled",lambda:"classic-preview-stop" in log.read_text())
+        observed(lab,color_crop,lambda rgb:rgb_count(rgb,A)<80)
+        lab.wait("Spotify MPRIS worker exited with the preview",lambda:not worker_alive())
+        idle_after=idle_window()
+        # A real D-Bus signal while the preview is closed must not trigger polling/actions.
+        lab.run("busctl",f"--address={lab.env['DBUS_SESSION_BUS_ADDRESS']}","--timeout=2s",
+                "call",PEER,OBJECT,PLAYER,"FixtureTick",capture_output=True)
+        settled=(reads(),actions(),focuses())
+        time.sleep(1.0)
+        if (reads(),actions(),focuses())!=settled or focuses()!=before:
+            raise RuntimeError("closed popup generated extra commands/focus/reads")
+        bench.write_json(out/"result.json",{"geometry":[w,h],"initial_present":initial,
+            "metadata_present":updated,"actions":actions(),"cancelled":True,
+            "idle_before":idle_before,"visible_preview":visible,"idle_after":idle_after,
+            "idle_scope":"no observed property reads/actions; dedicated MPRIS worker exited"})
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    for name in ("baseline","cli","pointer","keyboard","preview-target","mpris-peer","out"):
+        parser.add_argument("--"+name,type=Path,required=True)
+    args=parser.parse_args()
+    bench.hosted_only()
+    for scale in (1.,1.25):
+        # Independent actual installed aliases, exact same otherwise ordinary
+        # preview workload, each runner order once. Small sample, no p95.
+        for n,roles in enumerate(((("base",args.baseline),("candidate",args.cli)),
+                                   (("candidate",args.cli),("base",args.baseline))), 1):
+            for role,binary in roles:
+                run(args,scale,f"ordinary-ab/{n}/{role}",True,False,binary)
+        for name,spotify in (("ordinary-opt-in",False),("spotify-opt-in",True)):
+            run(args,scale,name,spotify,True,args.cli)
+        run(args,scale,"spotify-absent",True,True,args.cli,with_peer=False)
+
+
+if __name__=="__main__":
+    main()

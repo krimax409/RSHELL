@@ -98,3 +98,14 @@ feature scenarios. The [earlier default-package measurements](../benchmarks/nati
 are retained for their older SHA. [Nix and Arch package evidence](https://github.com/krimax409/RSHELL/actions/runs/50548161648)
 covers normal, cold and launcher-only starts; the Nix artifact also tests a manual
 native → GPUI → native handoff. These artifacts are not a published release.
+
+### Optional Spotify task-hover preview experiment
+
+On the separate Spotify preview branch, `RSHELL_CLASSIC_SPOTIFY_PREVIEW=1`
+enables a native reproduction of the GPUI Spotify footer. This is not a
+permanent media strip on the bar and does not change ordinary popups.
+Previous, Play/Pause and Next are driven by the current Spotify MPRIS
+player; without a real player the controls remain disabled. The playback
+worker starts only after the actual preview is submitted, wakes only for
+events, and its subscription is dropped when you leave the preview.
+The option is off by default. This is not the Control Center's Media tab.
