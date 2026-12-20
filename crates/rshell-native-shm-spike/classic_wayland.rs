@@ -200,6 +200,13 @@ impl Animation {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReleaseRaster {
+    Off,
+    Menu,
+    Bar,
+}
+
 #[derive(Default)]
 struct Raster {
     pages: Option<RasterPages>,
@@ -212,6 +219,15 @@ impl Raster {
             .as_ref()
             .expect("raster was prepared before attach")
             .bytes()
+    }
+
+    /// The frame was already copied to its own wl_shm file. Keep the
+    /// configured size: dropping CPU backing does not announce a new reveal.
+    fn release_settled(&mut self, animation: &Animation) -> usize {
+        if animation.phase.is_some() || animation.due {
+            return 0;
+        }
+        self.pages.take().map_or(0, |pages| pages.bytes().len())
     }
 
     fn begin(
@@ -839,6 +855,7 @@ struct Classic {
     menu_settings: crate::classic_endpoint::MenuSettings,
     config_home: Option<std::path::PathBuf>,
     lab: bool,
+    lab_release_raster: ReleaseRaster,
     changed: bool,
     quitting: bool,
     failure: Option<String>,
@@ -2997,6 +3014,12 @@ impl Classic {
                 o.integer_scale,
                 damage,
             );
+            if self.lab_release_raster == ReleaseRaster::Bar && o.visibility.shown {
+                let bytes = o.raster.release_settled(&o.animation);
+                if bytes != 0 {
+                    println!("classic-raster-release surface=bar seq={seq} bytes={bytes}");
+                }
+            }
             if self.lab {
                 if o.visibility.shown
                     && let Some((bell, _)) = o
@@ -3184,6 +3207,12 @@ impl Classic {
                 // The synchronized child commit is latched by this commit.
                 // Its transparent parent buffer and focus are unchanged.
                 m.layer.surface.commit();
+            }
+            if self.lab_release_raster == ReleaseRaster::Menu {
+                let bytes = m.raster.release_settled(&m.animation);
+                if bytes != 0 {
+                    println!("classic-raster-release surface=menu seq={seq} bytes={bytes}");
+                }
             }
             m.pending += 1;
             m.placement = Some(place);
@@ -4236,6 +4265,15 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
         menu_settings: menu,
         config_home,
         lab,
+        lab_release_raster: if lab {
+            match std::env::var("RSHELL_CLASSIC_LAB_RELEASE_CPU_RASTER").as_deref() {
+                Ok("menu") => ReleaseRaster::Menu,
+                Ok("bar") => ReleaseRaster::Bar,
+                _ => ReleaseRaster::Off,
+            }
+        } else {
+            ReleaseRaster::Off
+        },
         changed: false,
         quitting: false,
         failure: None,
@@ -4583,5 +4621,62 @@ mod pin_drag_tests {
         assert!(drop(Item::App(2), 88.) == Some(PinDrop::After(Item::App(1))));
         assert!(drop(Item::Folder(2), 62.) == Some(PinDrop::After(Item::App(1))));
         assert!(drop(Item::App(2), 111.) == Some(PinDrop::End));
+    }
+}
+
+#[cfg(test)]
+mod released_raster_tests {
+    use super::*;
+
+    #[test]
+    fn first_hover_after_release_forces_full_repaint_at_fractional_scale() -> Result<()> {
+        let size = (80, 50); // 64×40 logical at 125%
+        let full = Rect::new(0., 0., 64., 40.);
+        let footprint = Rect::new(10., 8., 20., 12.);
+        let mut raster = Raster::default();
+        let (mut canvas, _) = raster.begin(size, (64., 40.), None)?;
+        canvas.fill(full, [27, 38, 49, 255]);
+        // The attached SHM file already owns an independent copy.
+        let attached = raster.bytes().to_vec();
+        assert_eq!(raster.release_settled(&Animation::default()), 80 * 50 * 4);
+        assert!(raster.pages.is_none());
+        assert_eq!(raster.size, size);
+
+        let paint = |r: &mut Raster, damage| -> Result<_> {
+            let (mut canvas, effective) = r.begin(size, (64., 40.), damage)?;
+            assert!(effective.is_none()); // whole-surface compositor damage
+            canvas.fill(full, [27, 38, 49, 255]);
+            canvas.fill(footprint, [192, 130, 9, 255]);
+            Ok(r.bytes().to_vec())
+        };
+        let reentered = paint(&mut raster, Some(footprint))?;
+        let reference = paint(&mut Raster::default(), None)?;
+        assert_eq!(reentered, reference);
+        assert_ne!(attached, reentered);
+        Ok(())
+    }
+
+    #[test]
+    fn animated_or_queued_input_preserves_partial_raster_until_settled() -> Result<()> {
+        let mut raster = Raster::default();
+        raster.begin((80, 50), (64., 40.), None)?;
+        for animation in [
+            Animation {
+                due: true,
+                ..Default::default()
+            },
+            Animation {
+                phase: Some("hover"),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(raster.release_settled(&animation), 0);
+            let (_, damage) =
+                raster.begin((80, 50), (64., 40.), Some(Rect::new(10., 8., 20., 12.)))?;
+            assert!(damage.is_some());
+        }
+        assert_eq!(raster.release_settled(&Animation::default()), 80 * 50 * 4);
+        assert_eq!(raster.release_settled(&Animation::default()), 0);
+        Ok(())
     }
 }

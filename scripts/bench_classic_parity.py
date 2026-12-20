@@ -578,6 +578,11 @@ def trial(args, arm, n, cfg):
         lab.env.update(cfg.get("env", {}))
         if is_native(arm):
             lab.env.update(native_lab_env(lab))
+        if getattr(args,"raster_menu_ab", False):
+            key = "RSHELL_CLASSIC_LAB_RELEASE_CPU_RASTER"
+            lab.env.pop(key, None)
+            if arm == "native_candidate":
+                lab.env[key] = "menu"
         # Explicit test adapter expands only paths inside the active lab.
         exe, _, start_marks = bench.gated_launch(lab, group, membership, command=expand(cfg["launch"], lab))
         if "ready_socket" in cfg:
@@ -660,6 +665,55 @@ def trial(args, arm, n, cfg):
                     activity, bench_maps.thread_activity(group))
             bench.write_json(maps / f"{phase}.json", item)
 
+        def settled_menu(phase):
+            start = bench_proc.sample(group, exe.pid)
+            time.sleep(args.idle_s)
+            end = bench_proc.sample(group, exe.pid)
+            log = (lab.directory / "daemon.log").read_text(errors="replace")
+            commits = sum(start["t_ns"] <= int(t) <= end["t_ns"]
+                          for t in MENU_COMMITS.findall(log))
+            diagnostic(phase)
+            result.setdefault("raster_menu_idle", {})[phase] = {
+                "window_ns": end["t_ns"] - start["t_ns"], "commits": commits,
+                "measurements": [start, end],
+                "release_receipts": len(re.findall(r"^classic-raster-release surface=menu ",
+                                                  log, re.M)),
+                "bar_release_receipts": len(re.findall(r"^classic-raster-release surface=bar ",
+                                                      log, re.M)),
+            }
+
+        def raster_first_hover():
+            # Same pinned tile used by the hosted drag test; the pointer was
+            # on START, outside the panel. No key, click or model update here.
+            box = rectangle((316, 200, 30, 30), x, y)
+            before = lab.run("grim", "-g", box, "-", capture_output=True).stdout
+            trace = lab.directory / "daemon.log"
+            mark = len(trace.read_text(errors="replace"))
+            initial_usage = bench_proc.sample(group,exe.pid)["cpu_usage_usec"]
+            fired = bench.monotonic()
+            move(x + (W-640)//2 + 70, y + H-40-12-720+165)
+            frame = observed(lab, box, lambda rows: rows != decode_png(before))
+            evidence = commit_png(lab, "raster-first-hover", frame)
+            def presented():
+                log = trace.read_text(errors="replace")[mark:]
+                for t, seq in re.findall(
+                    r"^classic-motion-frame t_ns=(\d+) surface=menu output=\S+ seq=(\d+) phase=hover ", log, re.M
+                ):
+                    match = re.search(rf"^classic-motion-present seq={seq} t_ns=(\d+)$", log, re.M)
+                    if match and fired <= int(t) <= int(match[1]):
+                        return int(match[1])
+                return None
+            shown = lab.wait("native same-cycle hover presentation", presented)
+            present = {"pointer_request_ns":fired,"present_ns":shown,
+                       "request_to_present_ms":(shown-fired)/1e6,"changed_pixels":evidence}
+            state_artifacts(lab, "raster-hover", whole)
+            finished_usage = bench_proc.sample(group,exe.pid)["cpu_usage_usec"]
+            if initial_usage is None or finished_usage is None or finished_usage < initial_usage:
+                raise RuntimeError("no monotonic cgroup accounting for pointer-only hover")
+            present["cgroup_cpu_usec_hover_and_settle"] = finished_usage - initial_usage
+            move(*click_at)
+            return present
+
         def settled_hidden(phase):
             hidden()
             activity = bench_maps.thread_activity(group) if diagnostic_maps else None
@@ -707,7 +761,11 @@ def trial(args, arm, n, cfg):
         pointer_command(pointer, ("click", "left"))
         observed(lab, region["menu-badge"], paper)
         state_artifacts(lab, "home", whole)
-        diagnostic("launcher-home")
+        if getattr(args,"raster_menu_ab", False):
+            settled_menu("launcher-home")
+            result["raster_hover"] = raster_first_hover()
+        else:
+            diagnostic("launcher-home")
         if packaged and is_native(arm):
             fx, fy, fw, fh = BASE_REGIONS["field"]
             result["quiet_search"] = check_quiet_search(
@@ -721,7 +779,10 @@ def trial(args, arm, n, cfg):
         observed(lab, region["field"], full_query)
         observed(lab, region["result"], green)
         state_artifacts(lab, "search", whole)
-        diagnostic("launcher-search")
+        if getattr(args,"raster_menu_ab", False):
+            settled_menu("launcher-search")
+        else:
+            diagnostic("launcher-search")
         bench_input.key(lab, keys=["Escape", "Escape"])
         hidden()
 
@@ -1090,6 +1151,8 @@ def main():
                         help="require both real native package CLIs, quiet search, and 10 s idle")
     parser.add_argument("--enforce-visual", action="store_true")
     parser.add_argument("--default-entry-smoke", action="store_true")
+    parser.add_argument("--raster-menu-ab", action="store_true",
+                        help="same-ELF, authenticated native lab: candidate releases menu raster only")
     parser.add_argument("--residency-maps", action="store_true",
                         help="collect extra untimed smaps and matching-thread counters in isolated runs")
     parser.add_argument("--default-gate", action="store_true",
@@ -1120,6 +1183,11 @@ def main():
         socket_name = profile.get("ready_socket", "")
         if socket_name and (socket_name in {".", ".."} or Path(socket_name).name != socket_name):
             parser.error("readiness socket must be a basename in the private runtime")
+    if args.raster_menu_ab and (
+        not args.packaged_native_ab or not args.residency_maps
+        or spec.get("native_control") != spec.get("native_candidate")
+    ):
+        parser.error("menu raster crossover requires identical packaged arms and raw maps")
     if args.packaged_native_ab:
         if not args.native_ab or args.default_gate or args.idle_s < 10:
             parser.error("packaged native crossover requires --native-ab and 10 s idle")

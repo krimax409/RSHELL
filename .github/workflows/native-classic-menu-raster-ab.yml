@@ -1,0 +1,87 @@
+name: Same-ELF native menu raster A/B
+on:
+  push:
+    branches:
+      - 'ci-lab/native-menu-raster-ab-*'
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: "0"
+      BASE: 1a3df92f4e0f2164b8225fed3470d2585611c940
+      BASE_TREE: 1f2f712fb3f7634873da146178fc803310506728
+      BASE_CRATES: 95b0bf4ed07ef54398871796d154f75c35795397
+      OUT: .native-menu-raster-ab
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git fetch --no-tags --depth=1 origin "$BASE"
+          test "$(git rev-parse "$BASE^{tree}")" = "$BASE_TREE"
+          test "$(git rev-parse "$BASE:crates")" = "$BASE_CRATES"
+          test "$(git diff --name-only "$BASE" HEAD -- crates)" = crates/rshell-native-shm-spike/classic_wayland.rs
+          git diff --exit-code "$BASE" HEAD -- flake.nix flake.lock rust-toolchain.toml Cargo.lock
+          mkdir -p "$OUT"
+          git -c core.abbrev=7 diff --no-ext-diff --no-color "$BASE" HEAD -- crates > "$OUT/app.diff"
+          test "$(sha256sum "$OUT/app.diff" | cut -d' ' -f1)" = 81220aeca63098c1f6f455e0db0f983cf68a1c5fdbba9080633b2cc48ea86fc0
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev \
+            dbus-daemon fonts-dejavu-core mesa-vulkan-drivers
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build one exact native package and standalone fixtures
+        id: build
+        run: |
+          set -euo pipefail
+          target="$RUNNER_TEMP/menu-raster-tools"
+          cargo build --locked --release --example vpointer --example vkeyboard --example gridlines_tray \
+            --manifest-path scripts/fixtures/classic-rust/Cargo.toml --target-dir "$target"
+          pkg="$(nix build --no-link --no-write-lock-file --max-jobs 2 --cores 2 --print-out-paths .#default)"
+          cli="$pkg/bin/start-menu"
+          test -x "$cli"
+          if timeout 4 "$cli" daemon --classic-lab; then exit 1; else test "$?" -ne 124; fi
+          sha256sum "$(readlink -f "$cli")" > "$OUT/elf.sha256"
+          git rev-parse "$BASE" HEAD HEAD:crates > "$OUT/source.txt"
+          lscpu > "$OUT/lscpu.txt"
+          printf 'HELPERS=%s\n' "$target/release/examples" >> "$GITHUB_ENV"
+          python3 - "$OUT" "$cli" <<'PY'
+          import json,sys
+          from pathlib import Path
+          o, p = sys.argv[1:]
+          arm = dict(launch=[p,"daemon","--classic-lab"],toggle=[p,"toggle","--classic-lab"],
+                     quit=[p,"quit","--classic-lab"],expected_edge_dwell_ms=0,
+                     env={"RSHELL_CLASSIC_LAB_TRACE":"1"})
+          Path(o, "arms.json").write_text(json.dumps({"native_control":arm,"native_candidate":arm}))
+          PY
+      - name: Same-raster ELF with real Wayland and isolated attribution
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          p="github:NixOS/nixpkgs/$rev"
+          status=0
+          for scale in 1.0 1.25; do
+            dir="$OUT/scale-$scale"
+            nix shell --max-jobs 0 "$p#sway" "$p#grim" "$p#wayland-utils" --command \
+              python3 -B scripts/bench_classic_parity.py --packaged-native-ab --native-ab --raster-menu-ab \
+                --pointer "$HELPERS/vpointer" --keyboard "$HELPERS/vkeyboard" --tray "$HELPERS/gridlines_tray" \
+                --config "$OUT/arms.json" --residency-maps --idle-s 10 --extra-apps 240 \
+                --blocks 4 --repeats 5 --key-at-ms 50 --scale "$scale" --out "$dir" || status=1
+            python3 -B scripts/check_classic_raster_ab.py "$dir" "$scale" || status=1
+          done
+          exit "$status"
+      - name: Archive raw receipts, pixels and memory maps, including rejected arms
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-menu-raster-ab
+          path: .native-menu-raster-ab/
+          include-hidden-files: true
+          if-no-files-found: warn
