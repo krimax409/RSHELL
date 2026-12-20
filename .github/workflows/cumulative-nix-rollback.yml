@@ -1,0 +1,90 @@
+name: Cumulative Native Classic Nix rollback proof
+on:
+  push:
+    branches: ['packaging/cumulative-rollback-ci-*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  rollback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      APP_SHA: 1a3df92f4e0f2164b8225fed3470d2585611c940
+      CRATES_TREE: 95b0bf4ed07ef54398871796d154f75c35795397
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ env.APP_SHA }}
+          path: application
+          persist-credentials: false
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build exact installed native alias and explicit GPUI
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir rollback-evidence
+          out="$PWD/rollback-evidence"
+          cd application
+          test "$(git rev-parse HEAD)" = "$APP_SHA"
+          test "$(git rev-parse HEAD:crates)" = "$CRATES_TREE"
+          printf 'app=%s\ncrates=%s\nworkflow=%s\n' "$APP_SHA" "$CRATES_TREE" "$GITHUB_SHA" > "$out/SOURCE"
+          for role in default gpui; do
+            /usr/bin/time -p -o "$out/$role-build.time" \
+              nix build --no-write-lock-file --max-jobs 2 --cores 2 \
+                --out-link "$RUNNER_TEMP/rollback-$role" ".#$role" > "$out/$role-build.log" 2>&1 ||
+              { tail -100 "$out/$role-build.log"; exit 1; }
+            alias_path="$(readlink -f "$RUNNER_TEMP/rollback-$role")/bin/start-menu"
+            test -x "$alias_path"
+            "$alias_path" --help > "$out/$role-help.txt"
+            sha256sum "$alias_path" > "$out/$role-entry.sha256"
+            nix-store -qR "${alias_path%/bin/start-menu}" > "$out/$role-closure.txt"
+            printf '%s\n' "$alias_path" > "$out/$role-cli.txt"
+            elf="$(readlink -f "$alias_path")"
+            if [[ "$role" == gpui ]]; then elf="${alias_path%/*}/.start-menu-wrapped"; fi
+            readelf -W -h -l -d -V "$elf" > "$out/$role-elf.txt"
+            sha256sum "$elf" > "$out/$role-elf.sha256"
+            if [[ "$role" == default ]]; then
+              test "$(cut -d' ' -f1 "$out/$role-elf.sha256")" = b87afc0515c2352989ca8adaf930ab22f59d418a2e9adde05d689bbe85776be8
+              if timeout 4 "$alias_path" daemon --classic-lab > "$out/unguarded-native.log" 2>&1; then
+                echo "unguarded native lab invocation passed" >&2
+                exit 1
+              else
+                test "$?" -ne 124
+              fi
+            fi
+          done
+      - name: Build the tested standalone virtual keyboard
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev pkg-config
+          cd application
+          /usr/bin/time -p -o ../rollback-evidence/vkeyboard-build.time \
+            cargo build --jobs 2 --locked --release --example vkeyboard \
+              --manifest-path scripts/fixtures/classic-rust/Cargo.toml \
+              --target-dir "$RUNNER_TEMP/rollback-fixtures"
+          sha256sum "$RUNNER_TEMP/rollback-fixtures/release/examples/vkeyboard" > ../rollback-evidence/vkeyboard.sha256
+      - name: Switch native to GPUI and back on the same guarded Wayland session
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$PWD/rollback-evidence"
+          cd application
+          # Identical fixture to the successful a3adc77 lane. Use the pinned
+          # compositor, Mesa and fonts, not the development linker path.
+          nix develop --no-write-lock-file .#ui -c env -u LD_LIBRARY_PATH \
+            python3 -B "$GITHUB_WORKSPACE/packaging/check-cumulative-rollback.py" \
+              --cli "$(cat "$out/default-cli.txt")" --rollback-gpui "$(cat "$out/gpui-cli.txt")" \
+              --keyboard "$RUNNER_TEMP/rollback-fixtures/release/examples/vkeyboard" --out "$out/wayland"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: cumulative-nix-rollback
+          path: rollback-evidence/
