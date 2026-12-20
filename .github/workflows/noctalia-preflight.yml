@@ -1,7 +1,7 @@
-name: RSHELL and Noctalia three-arm research
+name: Native Classic and Noctalia three-arm research
 on:
   push:
-    branches: ["research/noctalia-three-arm/**"]
+    branches: ["research/native-noctalia-three-arm/**"]
 permissions:
   contents: read
 jobs:
@@ -9,13 +9,18 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      RSHELL_SHA: 8439b24db879cda7c422192b96815b939005518d
-      RSHELL_CANDIDATE_SHA: a2171af667d4df24920c6ef3185ae9408da16b3b
+      NATIVE_SHA: a3adc77cc0cc66a6ffb15cb73ee8c6c89a0bcbfb
+      NATIVE_TREE: 97a52d3fafc684559fa53b065f832f6788214f49
       PKGS: github:NixOS/nixpkgs/23bf3288d87fd6d46b0f2ef6e7050b770839f5d6
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: a3adc77cc0cc66a6ffb15cb73ee8c6c89a0bcbfb
+          path: .classic-native-exact
           persist-credentials: false
       - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
         with:
@@ -38,27 +43,24 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config libfontconfig1-dev libfreetype-dev libwayland-dev libxkbcommon-dev libxcb1-dev \
             libegl1 libvulkan1 mesa-vulkan-drivers sway grim dbus-daemon fonts-dejavu-core
-      - name: Build exact RSHELL release and fixtures
+      - name: Build installed native alias and standalone private helpers
         run: |
-          git fetch --depth=1 --no-tags origin "$RSHELL_SHA"
-          test "$(git rev-parse FETCH_HEAD)" = "$RSHELL_SHA"
-          [[ "$RSHELL_CANDIDATE_SHA" =~ ^[a-f0-9]{40}$ ]]
-          test "$RSHELL_CANDIDATE_SHA" != "$RSHELL_SHA"
-          git worktree add --detach "$RUNNER_TEMP/pinned-rshell" "$RSHELL_SHA"
-          git fetch --depth=1 --no-tags origin "$RSHELL_CANDIDATE_SHA"
-          test "$(git rev-parse FETCH_HEAD)" = "$RSHELL_CANDIDATE_SHA"
-          git worktree add --detach "$RUNNER_TEMP/candidate-rshell" "$RSHELL_CANDIDATE_SHA"
-          target="$RUNNER_TEMP/noctalia-rshell-target"
-          cargo build --locked --release --manifest-path "$RUNNER_TEMP/pinned-rshell/Cargo.toml" --target-dir "$target" -p start-menu --bin start-menu
-          cp "$target/release/start-menu" "$RUNNER_TEMP/start-menu-base"
-          cargo build --locked --release --manifest-path "$RUNNER_TEMP/candidate-rshell/Cargo.toml" --target-dir "$target" -p start-menu --bin start-menu
-          cp "$target/release/start-menu" "$RUNNER_TEMP/start-menu-candidate"
-          cargo build --locked --release --manifest-path "$RUNNER_TEMP/pinned-rshell/Cargo.toml" --target-dir "$target" -p start-menu --example vkeyboard --example gridlines_tray
+          set -euo pipefail
+          test "$(git -C .classic-native-exact rev-parse HEAD)" = "$NATIVE_SHA"
+          test "$(git -C .classic-native-exact rev-parse HEAD:crates)" = "$NATIVE_TREE"
+          native="$(nix build --no-link --no-write-lock-file --print-out-paths "path:$GITHUB_WORKSPACE/.classic-native-exact#default")/bin/start-menu"
+          test -x "$native"
+          if timeout 4 "$native" daemon --classic-lab; then exit 1; else test "$?" -ne 124; fi
+          echo "NATIVE_ALIAS=$native" >> "$GITHUB_ENV"
+          cargo build --locked --release --manifest-path scripts/fixtures/classic-rust/Cargo.toml \
+            --target-dir "$RUNNER_TEMP/noctalia-fixtures" --example vkeyboard --example gridlines_tray
+          sha256sum "$(readlink -f "$native")" "$RUNNER_TEMP/noctalia-fixtures/release/examples/"{vkeyboard,gridlines_tray} > build-hashes.txt
+          printf 'Native: .#default\nFixtures: scripts/fixtures/classic-rust/Cargo.toml, --locked --release\n' > build-args.txt
       - name: Capture actual frames and measure each private process tree
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -f "$VK_DRIVER_FILES"
-          r="$RUNNER_TEMP/noctalia-rshell-target/release"
+          r="$RUNNER_TEMP/noctalia-fixtures/release"
           python3 -B scripts/bench_github.py --preflight
           mkdir -p "$RUNNER_TEMP/empty-system-app-catalog"
           test -z "$(ls -A "$RUNNER_TEMP/empty-system-app-catalog")"
@@ -73,11 +75,11 @@ jobs:
               done
               exec setpriv --reuid="$uid" --regid="$gid" --init-groups -- "$@"
             ' _ "$RUNNER_TEMP/empty-system-app-catalog" "$(id -u)" "$(id -g)" \
-            python3 -B scripts/noctalia_preflight.py --rshell "$RUNNER_TEMP/start-menu-base" \
-            --candidate "$RUNNER_TEMP/start-menu-candidate" --candidate-sha "$RSHELL_CANDIDATE_SHA" \
+            python3 -B scripts/noctalia_preflight.py --native "$NATIVE_ALIAS" \
+            --native-sha "$NATIVE_SHA" --native-tree "$NATIVE_TREE" \
             --keyboard "$r/examples/vkeyboard" --tray "$r/examples/gridlines_tray" \
             --noctalia "$NOCTALIA" --egl "$NOCTALIA_EGL" --egl-dri "$NOCTALIA_DRI" \
-            --out .noctalia-preflight --pairs 3
+            --out .noctalia-preflight --pairs 6
       - name: Save preflight evidence
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
@@ -86,5 +88,7 @@ jobs:
           path: |
             .noctalia-preflight/
             noctalia-version.txt
+            build-hashes.txt
+            build-args.txt
           include-hidden-files: true
           retention-days: 14
