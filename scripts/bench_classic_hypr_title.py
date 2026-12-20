@@ -27,7 +27,28 @@ EVENTS = [
 W, H = bench.SIZE
 VISIBLE = re.compile(r"^classic-bar output=HEADLESS-1 visible=(true|false) ", re.M)
 HIDDEN_FRAMES = re.compile(r"^classic-motion-frame .*? surface=bar ", re.M)
+BAR_SUBMIT = re.compile(r"^classic-motion-frame t_ns=(\d+) surface=bar output=HEADLESS-1 seq=(\d+) phase=(\S+)", re.M)
+PRESENT_SEQ = re.compile(r"^classic-motion-present seq=(\d+) t_ns=(\d+)$", re.M)
+DISCARD_SEQ = re.compile(r"^classic-motion-discard seq=(\d+)$", re.M)
 TITLE_REGION = rectangle((0, 758, 345, 39))
+
+
+def bar_presentation(trace, request):
+    submits = {int(seq): int(stamp) for stamp,seq,phase in BAR_SUBMIT.findall(trace)
+               if phase != "hidden" and int(stamp) >= request}
+    discards = set(map(int, DISCARD_SEQ.findall(trace)))
+    found = [(int(stamp),int(seq)) for seq,stamp in PRESENT_SEQ.findall(trace)
+             if int(seq) in submits and int(seq) not in discards and int(stamp) >= submits[int(seq)]]
+    if not found:
+        return None
+    present,seq = min(found)
+    edge = next((int(enter) for enter,t in PRESENTED_EDGE.findall(trace)
+                 if int(t)==present and request<=int(enter)<=submits[seq]), None)
+    discarded_first = next((s for s in sorted(submits) if s<seq and s in discards), None)
+    return dict(seq=seq, pointer_request_ns=request, submission_ns=submits[seq], actual_present_ns=present,
+                discarded_earlier_visible_seq=discarded_first, actual_edge_enter_ns=edge,
+                request_to_present_upper_ms=(present-request)/1e6,
+                actual_edge_to_present_ms=None if edge is None else (present-edge)/1e6)
 
 
 def prepare(_lab, fixture):
@@ -79,14 +100,13 @@ def trial(args, role, scale, block):
             t = bench.monotonic()
             move((W-4,H-1))
             lab.wait("visible native bar",lambda:visibility(True))
-            def correlate():
-                links = [(int(a),int(b)) for a,b in PRESENTED_EDGE.findall(log.read_text()) if int(a) >= t]
-                return links[0] if links else None
-            enter,present = lab.wait("first actual presented bar frame",correlate)
-            result = (present-enter)/1e6
-            if not 0 <= result < 100:
-                raise RuntimeError(f"edge→frame exceeded target: {result:.3f} ms")
-            return result
+            receipt = lab.wait("first actual presented bar frame",lambda:bar_presentation(log.read_text(),t))
+            if not 0 <= receipt["request_to_present_upper_ms"] < 100:
+                raise RuntimeError(f"request→presented bar exceeded 100 ms: {receipt}")
+            # A matching real frame must also show the usable START; a surface
+            # acknowledgement without a presented first frame is never enough.
+            clean_pixel_frame()
+            return receipt
         def start_click(start):
             move(start)
             t = bench.monotonic()
@@ -130,7 +150,7 @@ def trial(args, role, scale, block):
             return len(HIDDEN_FRAMES.findall(log.read_text()))
 
         rehide()
-        res["edge_initial_ms"]=reveal()
+        res["edge_initial"]=reveal()
         start=bench_input.paper_plate(clean_pixel_frame(),scale=scale)
         if not (0 <= start[0] < W and H-40 <= start[1] < H):
             raise RuntimeError(f"calibrated START outside bar: {start}")
@@ -150,7 +170,7 @@ def trial(args, role, scale, block):
         res["hidden_frames"] = trace_count()-before
         if res["hidden_frames"] != 0:
             raise RuntimeError("an event-only hidden bar committed a new frame")
-        res["edge_after_hidden_burst_ms"]=reveal()
+        res["edge_after_hidden_burst"]=reveal()
         final_title = capture("title-after-hidden",TITLE_REGION,lambda rows: rows != baseline_title)
 
         bench.require_ack(hypr,"bench/reset")
@@ -174,7 +194,7 @@ def trial(args, role, scale, block):
         rehide()
         bench.require_ack(hypr,"bench/start")
         lab.wait("title replay has begun",lambda:status()["sent"] >= 2)
-        res["edge_under_burst_ms"]=reveal()
+        res["edge_under_burst"]=reveal()
         click=start_click(start)
         mark=click+50_000_000
         now=bench.monotonic()
@@ -205,7 +225,11 @@ def report(rows, out, scale):
     for role, trials in by_role.items():
         facts[role] = {
             "n":len(trials),
-            "edge_under_burst_ms":bench.numeric_summary(t["edge_under_burst_ms"] for t in trials),
+            "edge_request_to_present_under_burst_upper_ms":bench.numeric_summary(
+                t["edge_under_burst"]["request_to_present_upper_ms"] for t in trials),
+            "actual_edge_to_present_under_burst_ms":bench.numeric_summary(
+                t["edge_under_burst"]["actual_edge_to_present_ms"] for t in trials
+                if t["edge_under_burst"]["actual_edge_to_present_ms"] is not None),
             "first_symbol_readback_upper_ms":bench.numeric_summary(t["first_symbol_readback_upper_ms"] for t in trials),
             "phases":{phase:{
                 field:bench.numeric_summary(t[phase]["metrics"][field] for t in trials)
@@ -235,7 +259,7 @@ def report(rows, out, scale):
         ]
     latency_ok = all(
         facts["candidate"][metric]["p95"] <= facts["baseline"][metric]["p95"] + 16.7
-        for metric in ("edge_under_burst_ms","first_symbol_readback_upper_ms"))
+        for metric in ("edge_request_to_present_under_burst_upper_ms","first_symbol_readback_upper_ms"))
     residency_ok = all(
         t[phase]["metrics"]["pss_kib_median_sampled"] <= 20*1024
         for t in rows for phase in ("quiet_hidden","hidden_burst","visible_burst"))
@@ -258,6 +282,7 @@ def main():
     args.out.mkdir(parents=True,exist_ok=False)
     bench.write_json(args.out/"metadata.json",dict(
         scope="Real Sway/Pixman Wayland, isolated Hyprland IPC replay; no physical GPU or compositor benchmark.",
+        edge_observer="True first visible compositor-presented sequence. Request-to-present is an upper bound; actual entry separately reported only when attested.",
         events=EVENTS, roles=ROLES, sway=bench.command_text("sway","--version"),
         full_whole_tree_cpu_and_rss=True,
     ))
