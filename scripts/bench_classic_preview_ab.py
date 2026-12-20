@@ -43,6 +43,21 @@ def compact(item):
     return result
 
 
+def stable_preview_pixels(directory, *, one_shot=False):
+    """Decode real solid fixture snapshots, not timings or synthetic images."""
+    states = ("a",) if one_shot else ("a", "b")
+    result = {}
+    for state in states:
+        rows = bench.decode_png((directory / f"preview-color-{state}.png").read_bytes())
+        h, w = len(rows), len(rows[0])
+        assert all(len(row) == w for row in rows)
+        digest = hashlib.sha256()
+        for row in rows:
+            digest.update(bytes(channel for pixel in row for channel in pixel[:3]))
+        result[state] = dict(width=w, height=h, sha256_rgb=digest.hexdigest())
+    return result
+
+
 def compare(rows,blocks):
     assert [r["block"] for r in rows]==[block for block in range(1,blocks+1) for _ in ROLES]
     expected_order=[role for block in range(1,blocks+1)
@@ -65,6 +80,12 @@ def compare(rows,blocks):
             "counts":[[r["source_update_count"],r["rendered_observation_count"]] for r in cohort]}
     a,b=(compared[r] for r in ROLES)
     reasons=[]
+    exact_frames = [
+        a_row["stable_preview_pixels"] == b_row["stable_preview_pixels"]
+        for a_row,b_row in zip(group["baseline"],group["candidate"])
+    ]
+    if not all(exact_frames):
+        reasons.append("real stable A or B preview crop changed RGB pixels")
     if b["first_hover_to_thumbnail_readback_ms"]["p95"] > a["first_hover_to_thumbnail_readback_ms"]["p95"] + 16.7:
         reasons.append("candidate first thumbnail p95 worsened by more than one 60 Hz frame (limited samples)")
     if b["sampled_change_to_readback_ms"]["p95"] > a["sampled_change_to_readback_ms"]["p95"] + 16.7:
@@ -77,6 +98,7 @@ def compare(rows,blocks):
         100*(b_row["active"]["cpu_tree_cores"]-a_row["active"]["cpu_tree_cores"])
         for a_row,b_row in zip(group["baseline"],group["candidate"]))
     return {"pass":not reasons,"reasons":reasons,"roles":compared,
+        "stable_preview_pair_rgb_exact":exact_frames,
         "latency_basis":"real changed preview pixels via screenshot upper bound, not scanout or GPU timing",
         "paired_delta_candidate_minus_baseline_one_core_percent_points":paired_delta}
 
@@ -114,7 +136,9 @@ def main():
                                        preview_target=args.preview_target, profile_threads=args.profile_threads)
                 try:
                     feature_run(cli,cfg,"preview",scale)
-                    row=compact(data(destination/str(scale)/"preview"/"result.json"))
+                    evidence=destination/str(scale)/"preview"
+                    row=compact(data(evidence/"result.json"))
+                    row["stable_preview_pixels"]=stable_preview_pixels(evidence)
                     assert row["source_rect"]==[960,360] and row["target_loss"] and row["card_focus_and_close_request"]
                 except Exception as exc:
                     row={"error":f"{type(exc).__name__}: {exc}"}
@@ -127,13 +151,17 @@ def main():
             cli=argparse.Namespace(out=destination,pointer=args.pointer,keyboard=args.keyboard,preview_target=args.preview_target)
             try:
                 feature_run(cli,cfg,"preview-static",scale)
-                row=data(destination/str(scale)/"preview-static"/"result.json")
+                evidence=destination/str(scale)/"preview-static"
+                row=data(evidence/"result.json")
+                row["stable_preview_pixels"]=stable_preview_pixels(evidence, one_shot=True)
                 assert row["snapshot"] and row["no_recapture"] and row["short_hover_no_capture"]
             except Exception as exc:
                 row={"error":f"{type(exc).__name__}: {exc}"}
             static.append(dict(role=role,**row))
         result=compare(rows,args.blocks)
         result["static_rules_pass"]=all("error" not in r for r in static)
+        if result["static_rules_pass"]:
+            result["static_rules_pass"]=static[0]["stable_preview_pixels"] == static[1]["stable_preview_pixels"]
         bench.write_json(dir/"result.json",{"scenarios":rows,"static":static,**result})
         status[str(scale)]={k:result.get(k) for k in (
             "pass","static_rules_pass","reasons","paired_delta_candidate_minus_baseline_one_core_percent_points")}

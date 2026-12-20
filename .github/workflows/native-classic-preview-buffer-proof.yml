@@ -1,8 +1,8 @@
-name: Native Classic pixel-exact thumbnail canvas crossover
+name: Native Classic pixel-exact SSE2 preview resize crossover
 on:
   push:
     branches:
-      - 'ci-lab/native-preview-thread-profile-*'
+      - ci-lab/native-preview-thread-profile-simd-v1
 permissions:
   contents: read
 jobs:
@@ -11,7 +11,7 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: "0"
-      BASE_SHA: 3f553a38372dbde9b0638395caa4643b7ca46b1d
+      BASE_SHA: 4ed11e0d0ffc9547b30bb2553aa49f2b5df9ef59
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -62,7 +62,7 @@ jobs:
           base="$(readlink -f "$RUNNER_TEMP/preview-baseline/bin/start-menu")"
           candidate="$(readlink -f "$RUNNER_TEMP/preview-candidate/bin/start-menu")"
           sha256sum "$base" "$candidate" > "$out/native-executables.sha256"
-          test "$(sha256sum "$base" | cut -d' ' -f1)" = 636cc9bfd7fa15f3c2fd59c4a92bcc1f3a2850b966bda4417bbd8857b3e560b2
+          test "$(sha256sum "$base" | cut -d' ' -f1)" = 6cbb55ae98a472a5e6f6d4a38cd262ef2ad56e96794376af5fc316e3df7905e1
           test "$(sha256sum "$base" | cut -d' ' -f1)" != "$(sha256sum "$candidate" | cut -d' ' -f1)"
       - name: Real changing preview on one VM, alternating arms at 100 and 125 percent
         shell: bash
@@ -81,7 +81,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: native-classic-preview-canvas-ab
+          name: native-classic-preview-simd-ab
           path: .classic-preview-buffers/
           include-hidden-files: true
           if-no-files-found: warn
