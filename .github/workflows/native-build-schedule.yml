@@ -1,0 +1,39 @@
+name: Native Nix build scheduling and reproducibility
+on:
+  push:
+    branches:
+      - 'ci-lab/native-build-schedule-*'
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: a3adc77cc0cc66a6ffb15cb73ee8c6c89a0bcbfb
+          path: .schedule-base
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 1a3df92f4e0f2164b8225fed3470d2585611c940
+          path: .schedule-candidate
+          persist-credentials: false
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Replay exact Nix packages with shared warmed dependencies in one VM
+        run: >-
+          python3 -B scripts/native_build_schedule.py
+          --baseline "$GITHUB_WORKSPACE/.schedule-base"
+          --candidate "$GITHUB_WORKSPACE/.schedule-candidate"
+          --out "$GITHUB_WORKSPACE/.native-build-schedule"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: native-build-schedule
+          path: .native-build-schedule/
+          include-hidden-files: true
+          retention-days: 30
