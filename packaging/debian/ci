@@ -50,13 +50,29 @@ build)
 test)
     apt_get binutils
     useradd --create-home builder
-    apt-get install -y --no-install-recommends /evidence/rshell_*_amd64.deb
+    # The official container's distro-wide filter omits man pages and most
+    # documentation. Keep that filter; exercise the two paths that regular
+    # Debian installs keep, and separately require them in the actual archive.
+    shopt -s nullglob
+    packs=(/evidence/rshell_*_amd64.deb)
+    [[ "${#packs[@]}" == 1 ]]
+    dpkg-deb --contents "${packs[0]}" > /evidence/archive-files.txt
+    grep -Eq ' [.]?/usr/share/man/man1/start-menu[.]1[.]gz$' /evidence/archive-files.txt
+    grep -Eq ' [.]?/usr/share/doc/rshell/Geist-OFL[.]txt$' /evidence/archive-files.txt
+    install -d /etc/dpkg/dpkg.cfg.d
+    cat > /etc/dpkg/dpkg.cfg.d/zz-rshell-ci-docs <<'DPKG'
+path-include=/usr/share/doc/rshell/Geist-OFL.txt
+path-include=/usr/share/man/man1/start-menu.1.gz
+DPKG
+    apt-get install -y --no-install-recommends "${packs[0]}"
     dpkg-query -L rshell > /evidence/installed-files.txt
     runuser -u builder -- /recipe/check-installed /usr/bin/start-menu /tmp/rshell-cli
     cp -r /tmp/rshell-cli /evidence/cli
     grep -Fx 'Exec=start-menu show' /usr/share/applications/rshell-start-menu.desktop
     test -f /usr/share/man/man1/start-menu.1.gz
     cmp /usr/share/doc/rshell/Geist-OFL.txt /recipe/Geist-OFL.txt
+    gzip -dc /usr/share/man/man1/start-menu.1.gz | cmp - /recipe/start-menu.1
+    printf 'Installed man page and matching Geist OFL notice\n' > /evidence/docs-verified.txt
     # Compositor installs only AFTER checking that package dependencies suffice.
     apt_get sway grim dbus python3
     install -d -o builder -g builder /tmp/rshell-wayland
