@@ -52,7 +52,7 @@ nix build
 
 `еуд` → `tel` → Telegram. Results appear as you type, with app details to the right.
 Use the arrow keys to select a result, <kbd>Enter</kbd> to launch it, or <kbd>Esc</kbd>
-to clear the query. Existing pins and folders are shown; drag editing is still part of the GPUI opt-in.
+to clear the query. Drag pinned apps to edit their order or create a folder; the order persists after restart.
 
 [![The RSHELL search field contains «еуд», with Telegram as the best match and its details open](showcase/search.webp)](showcase/search.gif)
 
@@ -95,7 +95,7 @@ controls use Hyprland 0.57's Lua API.
 
 ## Performance and known gaps
 
-See the Russian README's [paired measurements](../README.md#память-и-отклик) for process-tree PSS/RSS, 10-second CPU windows and actual presentation latency. The tested native build supports hover previews, Wayland IME/Compose, keyboard navigation in nested SNI menus, and the unread/DND integration provided by Noctalia. It is not pixel-identical to GPUI, whose music strip and persistent pin drag editing remain separate. Off-screen capture, display hotplug and arbitrary third-party IMEs were not part of this test. The [manual GPUI rollback and return](https://github.com/krimax409/RSHELL/actions/runs/50548161648/artifacts/17334615295) passed in the same private Wayland session.
+See the Russian README's [paired measurements](../README.md#память-и-отклик) for process-tree PSS/RSS, 10-second CPU windows and actual presentation latency. The tested native build supports hover previews, Wayland IME/Compose, keyboard navigation in nested SNI menus, and the unread/DND integration provided by Noctalia. It is not pixel-identical to GPUI, whose music strip remains separate. A second same-runner Native Classic A/B measured 7.52–7.55 MiB warm hidden PSS and 18.38–19.70 ms p95 Wayland edge presentation; see the linked Russian README for conditions, full tables and the active-preview tradeoff. Off-screen capture, display hotplug and arbitrary third-party IMEs were not part of this test. The [manual GPUI rollback and return](https://github.com/krimax409/RSHELL/actions/runs/50548161648/artifacts/17334615295) passed in the same private Wayland session.
 
 ## Development
 
