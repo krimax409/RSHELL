@@ -2,11 +2,14 @@
 
 import contextlib
 import io
+import random
+import struct
+import zlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from gridlines import Ink, bar_report, optical, read_png, soft_lines, stable_region, write_png
+from gridlines import Ink, bar_report, decode_png, optical, read_png, soft_lines, stable_region, write_png
 
 BLACK = (0, 0, 0)
 WHITE = (255, 255, 255)
@@ -18,6 +21,45 @@ def sample(centres=(16, 44, 72)):
         for y in range(14, 26):
             rows[y][x - 6:x + 6] = [WHITE] * 12
     return rows
+
+
+class PngDecoderTest(unittest.TestCase):
+    def test_all_scanline_filters_rgb_and_rgba_including_single_pixel_rows(self):
+        def chunk(name, body):
+            return struct.pack(">I", len(body)) + name + body + struct.pack(">I", zlib.crc32(name + body))
+
+        def paeth(left, above, diagonal):
+            estimate = left + above - diagonal
+            return min((left, above, diagonal), key=lambda x: abs(estimate - x))
+
+        rng = random.Random(42)
+        for width in (1, 2, 17):
+            for bpp in (3, 4):
+                for filters in ((0, 1, 2, 3, 4), (4, 3, 2, 1, 0), (2, 4, 4, 0, 3)):
+                    with self.subTest(width=width, bpp=bpp, filters=filters):
+                        stride = width * bpp
+                        previous = bytes(stride)
+                        raw, expected = bytearray(), []
+                        for f in filters:
+                            line = rng.randbytes(stride)
+                            raw.append(f)
+                            for x, value in enumerate(line):
+                                left = line[x - bpp] if x >= bpp else 0
+                                diagonal = previous[x - bpp] if x >= bpp else 0
+                                above = previous[x]
+                                predictor = (0, left, above, (left + above) // 2,
+                                             paeth(left, above, diagonal))[f]
+                                raw.append((value - predictor) % 256)
+                            expected.append([tuple(line[x:x+3]) for x in range(0, stride, bpp)])
+                            previous = line
+                        header = struct.pack(">IIBBBBB", width, len(filters), 8,
+                                             2 if bpp == 3 else 6, 0, 0, 0)
+                        packed = zlib.compress(raw)
+                        split = len(packed)//2
+                        png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+                               + chunk(b"IDAT", packed[:split]) + chunk(b"IDAT", packed[split:])
+                               + chunk(b"IEND", b""))
+                        self.assertEqual(decode_png(png), expected)
 
 
 class GridlinesTest(unittest.TestCase):

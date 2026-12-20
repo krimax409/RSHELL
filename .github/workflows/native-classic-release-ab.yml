@@ -31,6 +31,7 @@ jobs:
           test "$(git rev-parse HEAD:crates)" = "$CANDIDATE_TREE"
           test "$(git -C .native-release-control rev-parse HEAD)" = "$BASE_SHA"
           test "$(git -C .native-release-control rev-parse HEAD:crates)" = "$BASE_TREE"
+          python3 -B scripts/test_gridlines.py
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev \
             libwayland-bin pkg-config dbus-daemon fonts-dejavu-core mesa-vulkan-drivers
@@ -89,6 +90,8 @@ jobs:
             grep -F '(NEEDED)' "$OUT/$role-elf.txt" | sed 's/^[[:space:]]*//' | sort > "$OUT/$role-needed.txt"
             ldd "$executable" > "$OUT/$role-shared-libs.txt"
           done
+          test "$(cut -d' ' -f1 "$OUT/base-elf.sha256")" = 856bf63db83bbc72edc562f8a2382c4c3076f9ec4e2c332d564807e5ab66a0e7
+          test "$(cut -d' ' -f1 "$OUT/candidate-elf.sha256")" = b87afc0515c2352989ca8adaf930ab22f59d418a2e9adde05d689bbe85776be8
           cmp "$OUT/base-interpreter.txt" "$OUT/candidate-interpreter.txt"
           comm -13 "$OUT/base-needed.txt" "$OUT/candidate-needed.txt" > "$OUT/new-needed.txt"
           test ! -s "$OUT/new-needed.txt"
