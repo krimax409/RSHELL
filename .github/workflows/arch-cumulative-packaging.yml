@@ -1,0 +1,43 @@
+name: Native Classic cumulative Arch x86_64 proof
+on:
+  push:
+    branches: ['packaging/arch-cumulative-ci-*', 'packaging/debian-ci-cumulative-*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  arch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      APP_SHA: 1a3df92f4e0f2164b8225fed3470d2585611c940
+      CRATES_TREE: 95b0bf4ed07ef54398871796d154f75c35795397
+      IMAGE: docker.io/library/archlinux@sha256:77c25013573c376b92eb96021aa0e2920d7430c0cb81c44dcfe98838d4b05b4a
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ env.APP_SHA }}
+          path: application
+          persist-credentials: false
+      - name: Build and verify the exact native package on Arch
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C application rev-parse HEAD)" = "$APP_SHA"
+          test "$(git -C application rev-parse HEAD:crates)" = "$CRATES_TREE"
+          export SOURCE_DATE_EPOCH="$(git -C application show -s --format=%ct HEAD)"
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("application/crates/rshell-native-shm-spike/Cargo.toml","rb"))["package"]["version"])')"
+          packaging/arch/make-release-source "$version" "$APP_SHA" release-evidence "$PWD/application"
+          printf 'app=%s\ncrates=%s\nworkflow=%s\nimage=%s\nepoch=%s\n' \
+              "$APP_SHA" "$CRATES_TREE" "$GITHUB_SHA" "$IMAGE" "$SOURCE_DATE_EPOCH" > release-evidence/CI-SOURCE
+          docker run --rm --platform linux/amd64 --env GITHUB_ACTIONS --env RUNNER_ENVIRONMENT \
+            --env SOURCE_DATE_EPOCH -v "$PWD/application:/candidate:ro" -v "$PWD/packaging:/recipe:ro" \
+            -v "$PWD/release-evidence:/release:rw" "$IMAGE" /recipe/arch/ci-container
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: native-classic-cumulative-arch
+          path: release-evidence/

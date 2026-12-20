@@ -10,8 +10,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     env:
-      APP_SHA: a3adc77cc0cc66a6ffb15cb73ee8c6c89a0bcbfb
-      CRATES_TREE: 97a52d3fafc684559fa53b065f832f6788214f49
+      APP_SHA: 1a3df92f4e0f2164b8225fed3470d2585611c940
+      CRATES_TREE: 95b0bf4ed07ef54398871796d154f75c35795397
       BUILDER: docker.io/library/rust@sha256:6014030547c3168bb80e700b7aaf653fbb92e5ac1e2712c49a1c9ec1beea49d8
       RUNTIME: docker.io/library/debian@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea
     steps:

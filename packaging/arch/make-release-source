@@ -2,8 +2,8 @@
 # Materialize the exact source archive + PKGBUILD without network or Git writes.
 set -euo pipefail
 
-if [[ $# != 3 ]]; then
-    echo "usage: $0 VERSION FULL_SOURCE_SHA OUTPUT_DIR" >&2
+if [[ $# != 3 && $# != 4 ]]; then
+    echo "usage: $0 VERSION FULL_SOURCE_SHA OUTPUT_DIR [EXACT_SOURCE_REPOSITORY]" >&2
     exit 2
 fi
 version=$1
@@ -11,10 +11,9 @@ commit=$2
 dest=$3
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
-repo="$(git rev-parse --show-toplevel)"
+recipe="$(cd "$(dirname "$0")/.." && pwd)"
+repo="${4:-$(git rev-parse --show-toplevel)}"
 [[ "$(git -C "$repo" rev-parse --verify "$commit^{commit}")" == "$commit" ]]
-# Don't generate a recipe for a pre-packaging SHA that can't supply its desktop file.
-git -C "$repo" cat-file -e "$commit:packaging/share/rshell-start-menu.desktop"
 git -C "$repo" cat-file -e "$commit:crates/rshell-native-shm-spike/Cargo.lock"
 git -C "$repo" cat-file -e "$commit:crates/start-menu/assets/fonts/OFL.txt"
 mkdir -p "$dest"
@@ -24,13 +23,36 @@ archive="rshell-$version-$commit.tar.gz"
 git -C "$repo" -c tar.umask=0022 archive --format=tar --prefix="rshell-$commit/" "$commit" |
     gzip -n > "$work/$archive"
 sha="$(sha256sum "$work/$archive" | cut -d ' ' -f1)"
-git -C "$repo" show "$commit:packaging/arch/PKGBUILD.in" |
-    sed -e "s/@VERSION@/$version/g" -e "s/@COMMIT@/$commit/g" -e "s/@SHA256@/$sha/g" > "$work/PKGBUILD"
-printf '%s  %s\n' "$sha" "$archive" > "$work/SHA256SUMS"
+desktop=packaging/share/rshell-start-menu.desktop
+font=crates/start-menu/assets/fonts/OFL.txt
+sidecars=()
+sources=
+hashes=
+if [[ $# == 4 ]]; then
+    # Application archive remains git archive of the exact app commit.
+    # These are separately hashed, unchanged packaging metadata, not overlays.
+    cp "$recipe/share/rshell-start-menu.desktop" "$work/"
+    cp "$recipe/debian/Geist-OFL.txt" "$work/"
+    desktop='$srcdir/rshell-start-menu.desktop'
+    font='$srcdir/Geist-OFL.txt'
+    sidecars=(rshell-start-menu.desktop Geist-OFL.txt)
+    (cd "$work" && sha256sum "${sidecars[@]}") > "$work/sidecars.sha256"
+    sources=" 'rshell-start-menu.desktop' 'Geist-OFL.txt'"
+    while read -r hash _; do hashes+=" '$hash'"; done < "$work/sidecars.sha256"
+    template="$recipe/arch/PKGBUILD.in"
+else
+    git -C "$repo" cat-file -e "$commit:$desktop"
+    git -C "$repo" show "$commit:packaging/arch/PKGBUILD.in" > "$work/PKGBUILD.in"
+    template="$work/PKGBUILD.in"
+fi
+sed -e "s|@VERSION@|$version|g" -e "s|@COMMIT@|$commit|g" -e "s|@SHA256@|$sha|g" \
+    -e "s|@EXTRA_SOURCES@|$sources|g" -e "s|@EXTRA_HASHES@|$hashes|g" \
+    -e "s|@DESKTOP@|$desktop|g" -e "s|@FONT_NOTICE@|$font|g" "$template" > "$work/PKGBUILD"
+(cd "$work" && sha256sum "$archive" "${sidecars[@]}") > "$work/SHA256SUMS"
 cargo_lock_sha="$(git -C "$repo" show "$commit:crates/rshell-native-shm-spike/Cargo.lock" |
     sha256sum | cut -d ' ' -f1)"
 printf 'version=%s\nsource=%s\nsha256=%s\nnative_cargo_lock_sha256=%s\n' \
     "$version" "$commit" "$sha" "$cargo_lock_sha" > "$work/SOURCE"
-for f in PKGBUILD SHA256SUMS SOURCE "$archive"; do
+for f in PKGBUILD SHA256SUMS SOURCE "$archive" "${sidecars[@]}"; do
     mv -- "$work/$f" "$dest/$f"
 done

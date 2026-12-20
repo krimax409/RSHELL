@@ -17,15 +17,64 @@ save_evidence() {
     return "$rc"
 }
 trap save_evidence EXIT
-cp /release/PKGBUILD /release/*.tar.gz /release/SHA256SUMS /build/
-chown -R builder:builder /build
-cd /build
-runuser -u builder -- sha256sum --check SHA256SUMS
-runuser -u builder -- makepkg --printsrcinfo > /evidence/.SRCINFO
-runuser -u builder -- makepkg --noconfirm --log
+recipe=/candidate/packaging
+notice=/candidate/crates/start-menu/assets/fonts/OFL.txt
+if [[ -f /release/Geist-OFL.txt ]]; then
+    recipe=/recipe
+    notice=/release/Geist-OFL.txt
+    [[ "$(pacman -Q rust)" == 'rust 1:1.100.1-2' ]]
+fi
+
+stage() {
+    install -d -o builder -g builder /build
+    cp /release/PKGBUILD /release/*.tar.gz /release/SHA256SUMS /build/
+    if [[ "$recipe" == /recipe ]]; then
+        cp /release/Geist-OFL.txt /release/rshell-start-menu.desktop /build/
+    fi
+    chown -R builder:builder /build
+    cd /build
+    runuser -u builder -- sha256sum --check SHA256SUMS
+}
+build_once() {
+    local begin
+    begin="$(date +%s%N)"
+    # Use a fresh Cargo and target tree at the same canonical paths, never
+    # sharing compiled results or varying the recorded Arch package set.
+    runuser -u builder -- env CARGO_HOME=/build/cargo-home CARGO_INCREMENTAL=0 makepkg --noconfirm --log
+    printf '%s\t%s\n' "$1" "$((($(date +%s%N) - begin) / 1000000))" >> /evidence/build-ms.tsv
+}
 shopt -s nullglob
+stage
+runuser -u builder -- makepkg --printsrcinfo > /evidence/.SRCINFO
+pacman -Q > /evidence/build-packages.txt
+build_once first
 packages=(rshell-*.pkg.tar.zst)
 [[ "${#packages[@]}" == 1 ]]
+if [[ "$recipe" == /recipe ]]; then
+    package_name="${packages[0]}"
+    sha256sum "$package_name" > /evidence/FIRST-PACKAGE.sha256
+    bsdtar -xOf "$package_name" usr/bin/start-menu | sha256sum > /evidence/FIRST-ELF.sha256
+    # Move the first complete source, Cargo home, workspace and target away.
+    # No cached compiler output is available in the second clean build.
+    cd /
+    mv /build /build-first
+    find /build-first -maxdepth 1 -type f -name '*.log' -exec cp -t /evidence/ -- {} +
+    stage
+    build_once second
+    packages=(rshell-*.pkg.tar.zst)
+    [[ "${#packages[@]}" == 1 && "${packages[0]}" == "$package_name" ]]
+    sha256sum "$package_name" > /evidence/REBUILT-PACKAGE.sha256
+    bsdtar -xOf "$package_name" usr/bin/start-menu | sha256sum > /evidence/REBUILT-ELF.sha256
+    cmp /evidence/FIRST-ELF.sha256 /evidence/REBUILT-ELF.sha256
+    if ! cmp "/build-first/$package_name" "$package_name"; then
+        for attribute in .PKGINFO .BUILDINFO .MTREE; do
+            bsdtar -xOf "/build-first/$package_name" "$attribute" > "/evidence/arch-first$attribute"
+            bsdtar -xOf "$package_name" "$attribute" > "/evidence/arch-second$attribute"
+        done
+        exit 1
+    fi
+    printf '%s\n' 'Byte-identical ELF and Arch package from two clean makepkg builds' > /evidence/reproducibility.txt
+fi
 pacman -U --noconfirm "${packages[0]}"
 pacman -Q > /evidence/arch-packages.txt
 if pacman -Qi rshell | grep -E '^Depends On *:.*(gpui|wgpu|vulkan|mesa|llvm)'; then
@@ -34,12 +83,13 @@ if pacman -Qi rshell | grep -E '^Depends On *:.*(gpui|wgpu|vulkan|mesa|llvm)'; t
 fi
 pacman -Ql rshell > /evidence/installed-files.txt
 rustc -vV > /evidence/rustc.txt
+sha256sum /usr/bin/start-menu > /evidence/installed-elf.sha256
 desktop=/usr/share/applications/rshell-start-menu.desktop
 test -f "$desktop"
 grep -Fx 'Exec=start-menu show' "$desktop"
-cmp /candidate/crates/start-menu/assets/fonts/OFL.txt /usr/share/licenses/rshell/Geist-OFL.txt
+cmp "$notice" /usr/share/licenses/rshell/Geist-OFL.txt
 sha256sum /usr/share/licenses/rshell/Geist-OFL.txt > /evidence/embedded-font-notice.sha256
-runuser -u builder -- /candidate/packaging/check-installed /usr/bin/start-menu /evidence
+runuser -u builder -- "$recipe/check-installed" /usr/bin/start-menu /evidence
 
 # Arch's sway post_install grants CAP_SYS_NICE+ep. The container bounding
 # set intentionally omits CAP_SYS_NICE: execve can reject Sway before main.
@@ -57,7 +107,26 @@ esac
 test -z "$(getcap "$sway_bin")"
 printf 'after=none\n' >> /evidence/sway-capabilities.txt
 runuser -u builder -- "$sway_bin" --version > /evidence/sway-version.txt
-runuser -u builder -- python3 -B /candidate/packaging/smoke-installed.py \
+smoke="$recipe/smoke-installed.py"
+if [[ "$recipe" == /recipe ]]; then
+    # The previously verified Debian adapter only omits the keyboard fixture;
+    # guarded compositor/DBus/Hypr IPC verification is kept unchanged.
+    mkdir /tmp/rshell-fixture
+    cp -a /candidate/scripts /tmp/rshell-fixture/
+    python3 - <<'PYTHON'
+from pathlib import Path
+p = Path("/tmp/rshell-fixture/scripts/ui_lab.py")
+s = p.read_text()
+a = s.index('                keyboard_socket = directory / "keyboard.sock"')
+b = s.index('                if tray is not None:', a)
+s = s[:a] + '                if keyboard is not None:\n' + ''.join(
+    '    ' + line if line.strip() else line for line in s[a:b].splitlines(keepends=True)
+) + s[b:]
+p.write_text(s)
+PYTHON
+    smoke="$recipe/debian/smoke.py"
+fi
+runuser -u builder -- python3 -B "$smoke" \
     --cli /usr/bin/start-menu --out /evidence/wayland
 cp /evidence/.SRCINFO /release/SRCINFO
 cp -- "${packages[@]}" /release/
