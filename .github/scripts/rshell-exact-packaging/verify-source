@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+repo="${1:?product checkout}"
+dest="${2:?source evidence file}"
+expected=50d9cfadfa948c403a5c7713474810e9745afd97
+tree=83914492d679143bf29bcb961bc01ba558626fd0
+app=d6107058cdc05a96a31d5f19881003615d5e3008
+[[ "${PRODUCT_SHA:-}" =~ ^[0-9a-f]{40}$ ]]
+[[ "${GITHUB_WORKFLOW_SHA:-}" =~ ^[0-9a-f]{40}$ ]]
+[[ "${PRODUCT_PUBLIC_SHA:-}" =~ ^[0-9a-f]{40}$ ]]
+actual="$(git -C "$repo" rev-parse HEAD)"
+[[ "$actual" = "$PRODUCT_SHA" && "$actual" = "$expected" ]]
+[[ "$(git -C "$repo" rev-parse HEAD^{tree})" = "$tree" ]]
+[[ "$(git -C "$repo" rev-parse HEAD:crates)" = "$app" ]]
+[[ -z "$(git -C "$repo" status --porcelain --untracked-files=all)" ]]
+mode=exact
+[[ "$actual" = "$PRODUCT_PUBLIC_SHA" ]] || mode=exact-restored-from-tree-equivalent
+printf 'expected_commit=%s\ncheckout_commit=%s\npublic_commit=%s\nworkflow_commit=%s\nmode=%s\nproduct_tree=%s\napp_tree=%s\n' \
+   "$expected" "$actual" "$PRODUCT_PUBLIC_SHA" "$GITHUB_WORKFLOW_SHA" "$mode" "$tree" "$app" | tee "$dest"
