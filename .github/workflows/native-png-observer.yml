@@ -1,0 +1,45 @@
+name: Exact PNG observer speed and fidelity
+on:
+  push:
+    branches: ['ci-lab/native-png-observer-*']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      BASE: 1a3df92f4e0f2164b8225fed3470d2585611c940
+      ARTIFACT: "17341104571"
+      RUN: "50563489416"
+      ARCHIVE_SHA: 4cf10e8ef697d93f638247ef894456b4e8daf0f67832d20fa158ecc28403464d
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Replay exact archived output through both decoders on one VM
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = krimax409/RSHELL
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD:crates)" = 95b0bf4ed07ef54398871796d154f75c35795397
+          git fetch --no-tags --depth=1 origin "$BASE"
+          git diff --exit-code "$BASE" HEAD -- crates flake.nix flake.lock
+          mkdir -p .png-observer-evidence
+          git show "$BASE:scripts/gridlines.py" > "$RUNNER_TEMP/old-gridlines.py"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT" --jq .workflow_run.id)" = "$RUN"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT/zip" > "$RUNNER_TEMP/native-paired.zip"
+          echo "$ARCHIVE_SHA  $RUNNER_TEMP/native-paired.zip" | sha256sum --check
+          lscpu > .png-observer-evidence/lscpu.txt
+          python3 -B scripts/test_gridlines.py
+          python3 -B scripts/check_png_observer.py "$RUNNER_TEMP/old-gridlines.py"             "$RUNNER_TEMP/native-paired.zip" .png-observer-evidence/result.json
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: native-exact-png-observer
+          path: .png-observer-evidence/
+          include-hidden-files: true
+          retention-days: 30
