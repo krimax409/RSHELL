@@ -1,0 +1,108 @@
+name: Native Classic optional Arabic and CJK font fallback
+on:
+  push:
+    branches:
+      - ci-lab/native-optional-font-fallback-v1
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      BASE_SHA: 7dc74d76b138cf703ca1dfffd71fd1031e633bbd
+      BASE_APP: 430b8d2382c14cc4a8a7a5aebecbe43027973b21
+      CANDIDATE_APP: fcdb52f1a42cb6346235a9526e952db89dc78ff5
+      ARABIC_FONT: /usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf
+      CJK_FONT: /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
+      OUT: .native-optional-font-fallback
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 7dc74d76b138cf703ca1dfffd71fd1031e633bbd
+          path: .optional-font-control
+          persist-credentials: false
+      - name: Pin both apps, runner and test-only font data
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD:crates)" = "$CANDIDATE_APP"
+          test "$(git -C .optional-font-control rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C .optional-font-control rev-parse HEAD:crates)" = "$BASE_APP"
+          git fetch --no-tags --depth=1 ./.optional-font-control "$BASE_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$BASE_SHA"
+          expected=$'crates/rshell-native-shm-spike/classic_painter.rs\ncrates/rshell-native-shm-spike/classic_text.rs\ncrates/rshell-native-shm-spike/classic_wayland.rs'
+          test "$(git diff --name-only "$BASE_SHA" HEAD -- crates)" = "$expected"
+          git diff --exit-code "$BASE_SHA" HEAD -- Cargo.lock flake.nix flake.lock rust-toolchain.toml
+          mkdir -p "$OUT"
+          lscpu > "$OUT/lscpu.txt"; uname -a > "$OUT/uname.txt"
+          printf 'base=%s\ncandidate=%s\nbase_crates=%s\ncandidate_crates=%s\n' \
+            "$BASE_SHA" "$GITHUB_SHA" "$BASE_APP" "$CANDIDATE_APP" > "$OUT/sources.txt"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev dbus-daemon \
+            fonts-dejavu-core fonts-noto-core fonts-noto-cjk
+          test -f "$ARABIC_FONT" && test -f "$CJK_FONT"
+          dpkg-query -W fonts-noto-core fonts-noto-cjk > "$OUT/font-packages.txt"
+          sha256sum "$ARABIC_FONT" "$CJK_FONT" > "$OUT/test-fonts.sha256"
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build exact installed packages and the same private input clients
+        id: build
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/native-optional-font-input"
+          (
+            cargo build --jobs 2 --locked --release --example vpointer --example vkeyboard \
+              --manifest-path scripts/fixtures/classic-rust/Cargo.toml --target-dir "$tools"
+          ) > "$OUT/helpers.log" 2>&1 &
+          fixture_pid=$!
+          scripts/build_native_release_pair.sh "path:$GITHUB_WORKSPACE/.optional-font-control" . "$RUNNER_TEMP/optional-font" "$OUT" \
+            > "$OUT/nix.log" 2>&1 &
+          pair_pid=$!
+          rc=0
+          wait "$fixture_pid" || rc=1
+          wait "$pair_pid" || rc=1
+          if [[ "$rc" != 0 ]]; then
+            tail -80 "$OUT/helpers.log" "$OUT/nix.log"; exit 1
+          fi
+          for role in base candidate; do
+            cli="$(readlink -f "$RUNNER_TEMP/optional-font-$role")/bin/start-menu"
+            executable="$(readlink -f "$cli")"
+            sha256sum "$executable" > "$OUT/$role-elf.sha256"
+            readelf -W -l -d "$executable" > "$OUT/$role-readelf.txt"
+            grep -E 'NEEDED|Requesting program interpreter' "$OUT/$role-readelf.txt" | sed 's/^[[:space:]]*//' | sort > "$OUT/$role-loader.txt"
+            printf '%s_ALIAS=%s\n' "${role^^}" "$cli" >> "$GITHUB_ENV"
+          done
+          test "$(cut -d' ' -f1 "$OUT/base-elf.sha256")" = ff47a19697dfb7d80b41a678cb88688b6ff54eead83aa0f8cc561e1ae63742ec
+          test "$(cut -d' ' -f1 "$OUT/base-elf.sha256")" != "$(cut -d' ' -f1 "$OUT/candidate-elf.sha256")"
+          cmp "$OUT/base-loader.txt" "$OUT/candidate-loader.txt"
+          printf 'HELPERS=%s\n' "$tools/release/examples" >> "$GITHUB_ENV"
+          pin="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          printf 'LAB_PKGS=github:NixOS/nixpkgs/%s\n' "$pin" >> "$GITHUB_ENV"
+      - name: Verify genuine multilingual label frames and release of font maps when hidden
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          nix shell --max-jobs 0 "$LAB_PKGS#sway" "$LAB_PKGS#grim" "$LAB_PKGS#wayland-utils" --command \
+            python3 -B scripts/ui_classic_optional_fonts.py --baseline "$BASE_ALIAS" --candidate "$CANDIDATE_ALIAS" \
+              --pointer "$HELPERS/vpointer" --keyboard "$HELPERS/vkeyboard" \
+              --arabic "$ARABIC_FONT" --cjk "$CJK_FONT" --out "$OUT/scenes"
+      - name: Test actual Arabic shaping and CJK coverage in the pinned app
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          export RSHELL_TEXT_FALLBACK="$ARABIC_FONT" RSHELL_TEXT_CJK_FALLBACK="$CJK_FONT"
+          cargo test --locked --manifest-path crates/rshell-native-shm-spike/Cargo.toml \
+            --target-dir "$RUNNER_TEMP/native-optional-font-tests" classic_text::tests -- --include-ignored --test-threads=1 \
+            2>&1 | tee "$OUT/unit.log"
+      - name: Preserve actual label pixels, memory maps and diagnostic results
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-classic-optional-font-fallback
+          path: .native-optional-font-fallback/
+          include-hidden-files: true
+          retention-days: 30

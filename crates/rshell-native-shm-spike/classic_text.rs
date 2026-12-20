@@ -106,6 +106,10 @@ pub struct ClassicText {
     images: HashMap<CacheKey, Option<SwashImage>>,
     fifo: VecDeque<CacheKey>,
     fallback_paths: Vec<PathBuf>,
+    configured_paths: Vec<PathBuf>,
+    next_fallback: usize,
+    unusable_fallbacks: u8,
+    configured_fallback_loaded: bool,
     stats: CacheStats,
     opacity: Palette,
 }
@@ -122,15 +126,34 @@ impl Default for ClassicText {
     }
 }
 
+fn embedded_fonts() -> FontSystem {
+    let mut db = fontdb::Database::new();
+    for bytes in FONTS {
+        db.load_font_source(fontdb::Source::Binary(Arc::new(bytes)));
+    }
+    FontSystem::new_with_locale_and_db("en-US".into(), db)
+}
+
+fn valid_font_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ["ttf", "ttc", "otf", "otc"]
+                    .iter()
+                    .any(|typ| ext.eq_ignore_ascii_case(typ))
+            })
+}
+
 impl ClassicText {
     pub fn new() -> Self {
-        let mut db = fontdb::Database::new();
-        for bytes in FONTS {
-            db.load_font_source(fontdb::Source::Binary(Arc::new(bytes)));
-        }
-        let fonts = FontSystem::new_with_locale_and_db("en-US".into(), db);
+        Self::with_fallback_paths(std::iter::empty())
+    }
+
+    pub(crate) fn with_fallback_paths(paths: impl IntoIterator<Item = PathBuf>) -> Self {
         Self {
-            fonts,
+            fonts: embedded_fonts(),
             shape: ShapeBuffer::default(),
             #[cfg(test)]
             shape_calls: 0,
@@ -138,6 +161,14 @@ impl ClassicText {
             images: HashMap::new(),
             fifo: VecDeque::new(),
             fallback_paths: Vec::new(),
+            configured_paths: paths
+                .into_iter()
+                .filter(|path| valid_font_path(path))
+                .take(LIMIT_FALLBACK_FILES)
+                .collect(),
+            next_fallback: 0,
+            unusable_fallbacks: 0,
+            configured_fallback_loaded: false,
             stats: CacheStats::default(),
             opacity: Palette::default(),
         }
@@ -182,6 +213,34 @@ impl ClassicText {
         self.fallback_paths.push(path);
         // Existing cached face/glyph IDs remain valid: new IDs are additive.
         Ok(kept)
+    }
+
+    /// The one painter is owned by the UI loop. Drop font mappings only
+    /// after all its surfaces are hidden and no prepared glyphs can be live.
+    pub(crate) fn release_configured_faces(&mut self) -> bool {
+        if !self.configured_fallback_loaded {
+            return false;
+        }
+        self.fonts = embedded_fonts();
+        self.scaler = SwashCache::new();
+        self.images.clear();
+        self.fifo.clear();
+        self.shape = ShapeBuffer::default();
+        self.fallback_paths.clear();
+        self.stats.image_bytes = 0;
+        self.stats.entries = 0;
+        self.stats.fallback_faces = 0;
+        self.next_fallback = 0;
+        self.configured_fallback_loaded = false;
+        true
+    }
+
+    pub(crate) fn loaded_configured_faces(&self) -> usize {
+        if self.configured_fallback_loaded {
+            self.stats.fallback_faces
+        } else {
+            0
+        }
     }
 
     pub fn stats(&self) -> CacheStats {
@@ -271,6 +330,28 @@ impl ClassicText {
     }
 
     fn layout(&mut self, text: &str, style: TextStyle) -> (LineMetrics, Option<LayoutLine>) {
+        let mut shaped = self.layout_once(text, style);
+        while shaped.0.missing_glyphs > 0 && self.next_fallback < self.configured_paths.len() {
+            let index = self.next_fallback;
+            self.next_fallback += 1;
+            let flag = 1 << index;
+            if self.unusable_fallbacks & flag != 0 {
+                continue;
+            }
+            let path = self.configured_paths[index].clone();
+            match self.add_fallback(&path) {
+                Ok(0) => {}
+                Ok(_) => {
+                    self.configured_fallback_loaded = true;
+                    shaped = self.layout_once(text, style);
+                }
+                Err(_) => self.unusable_fallbacks |= flag,
+            }
+        }
+        shaped
+    }
+
+    fn layout_once(&mut self, text: &str, style: TextStyle) -> (LineMetrics, Option<LayoutLine>) {
         if !(4.0..=96.0).contains(&style.px) {
             return (LineMetrics::default(), None);
         }
@@ -518,6 +599,81 @@ mod tests {
     }
 
     #[test]
+    fn lazy_configured_paths_do_not_touch_files_for_embedded_text() {
+        let mut engine = ClassicText::with_fallback_paths([
+            PathBuf::from("relative.ttf"),
+            PathBuf::from("/nonexistent/rshell-test.ttf"),
+            PathBuf::from("/nonexistent/rshell-test.txt"),
+        ]);
+        assert_eq!(engine.configured_paths.len(), 1);
+        assert_eq!(engine.next_fallback, 0);
+        assert_eq!(
+            engine
+                .measure_line("Файл Telegram", TextStyle::default())
+                .missing_glyphs,
+            0
+        );
+        assert_eq!(engine.next_fallback, 0);
+        assert!(!engine.release_configured_faces());
+        assert!(
+            engine
+                .measure_line("سلام", TextStyle::default())
+                .missing_glyphs
+                > 0
+        );
+        assert_eq!(engine.next_fallback, 1);
+        assert_eq!(engine.unusable_fallbacks, 1);
+        assert!(!engine.release_configured_faces());
+    }
+
+    fn verify_contextual_arabic(engine: &mut ClassicText, style: TextStyle) {
+        let (metrics, joined) = engine.layout("سلام", style);
+        assert!(
+            metrics.rtl && metrics.advance_px > 0.0 && metrics.missing_glyphs == 0,
+            "{metrics:?}"
+        );
+        let mut isolated = Vec::new();
+        for letter in ["س", "ل", "ا", "م"] {
+            let (_, line) = engine.layout(letter, style);
+            isolated.extend(line.unwrap().glyphs.iter().map(|g| (g.font_id, g.glyph_id)));
+        }
+        // Some real Arabic fonts use a single lam-alef ligature, others
+        // change contextual glyph IDs without reducing the glyph count.
+        assert!(
+            joined
+                .unwrap()
+                .glyphs
+                .iter()
+                .any(|g| !isolated.contains(&(g.font_id, g.glyph_id)))
+        );
+    }
+
+    #[test]
+    #[ignore = "set RSHELL_TEXT_FALLBACK and RSHELL_TEXT_CJK_FALLBACK to trusted installed fonts"]
+    fn configured_fallback_is_lazy_and_can_unload_both_scripts() {
+        let arabic = PathBuf::from(std::env::var_os("RSHELL_TEXT_FALLBACK").unwrap());
+        let cjk = PathBuf::from(std::env::var_os("RSHELL_TEXT_CJK_FALLBACK").unwrap());
+        let mut engine = ClassicText::with_fallback_paths([arabic, cjk]);
+        let s = TextStyle::default();
+        let base = engine.measure_line("Файл Telegram", s);
+        assert_eq!(engine.loaded_configured_faces(), 0);
+        verify_contextual_arabic(&mut engine, s);
+        assert_eq!(engine.next_fallback, 1);
+        let han = engine.measure_line("日本語 中文 한글", s);
+        assert_eq!(han.missing_glyphs, 0, "{han:?}");
+        assert_eq!(engine.next_fallback, 2);
+        assert_eq!(engine.measure_line("Файл Telegram", s), base);
+        assert!(engine.release_configured_faces());
+        assert_eq!(engine.loaded_configured_faces(), 0);
+        assert_eq!(engine.next_fallback, 0);
+        assert_eq!(engine.stats().image_bytes, 0);
+        assert_eq!(engine.measure_line("Файл Telegram", s), base);
+        assert_eq!(engine.measure_line("日本語 中文 한글", s).missing_glyphs, 0);
+        assert!(engine.release_configured_faces());
+        assert!(!engine.release_configured_faces());
+    }
+
+    #[test]
     #[ignore = "set RSHELL_TEXT_FALLBACK to a trusted installed Arabic font"]
     fn explicit_fallback_shapes_real_arabic_in_rtl_order() -> io::Result<()> {
         let path = std::env::var_os("RSHELL_TEXT_FALLBACK").expect("Arabic fallback font path");
@@ -527,13 +683,7 @@ mod tests {
         assert!(missing.missing_glyphs > 0);
         assert!(engine.add_fallback(Path::new(&path))? > 0);
         assert_eq!(engine.add_fallback(Path::new(&path))?, 0);
-        let shaped = engine.measure_line("سلام", style);
-        assert!(shaped.rtl && shaped.advance_px > 0.0);
-        assert_eq!(shaped.missing_glyphs, 0);
-        assert!(
-            shaped.glyphs < 4,
-            "expected joined Arabic lam-alef: {shaped:?}"
-        );
+        verify_contextual_arabic(&mut engine, style);
         Ok(())
     }
 }

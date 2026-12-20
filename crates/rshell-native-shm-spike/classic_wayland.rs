@@ -4335,7 +4335,10 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
         repeat: None,
         peek_until: None,
         blank,
-        painter: Painter::new(),
+        painter: std::env::var_os("RSHELL_CLASSIC_FONT_FALLBACKS")
+            .map_or_else(Painter::new, |files| {
+                Painter::with_fallback_paths(std::env::split_paths(&files))
+            }),
         icons: None,
         icons_resolve_started: lab,
         tray: ClassicTray::new(bus)?,
@@ -4423,7 +4426,25 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
         }
         st.update(Instant::now());
         st.update_preview(&qh);
+        let font_faces = st.painter.fallback_face_count();
         st.draw(&qh)?;
+        let new_font_faces = st.painter.fallback_face_count();
+        if st.lab && new_font_faces != font_faces {
+            println!("classic-optional-fonts faces={new_font_faces}");
+        }
+        // Keep normal glyph caches hot, but do not retain loaded system
+        // fonts after the final window and visible bar have gone away.
+        if new_font_faces != 0
+            && st.menu.is_none()
+            && st.popup.is_none()
+            && st.pending_popup.is_none()
+            && !st.outputs.values().any(|o| o.visibility.shown)
+        {
+            let released = st.painter.release_fallbacks();
+            if released && st.lab {
+                println!("classic-optional-fonts faces=0");
+            }
+        }
         st.ime.sync(st.menu.as_mut());
         // Do not start filesystem icon work ahead of the submitted first frame.
         match conn.flush() {

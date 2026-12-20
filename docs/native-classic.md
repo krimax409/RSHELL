@@ -41,7 +41,15 @@ Wayland text-input-v3 IME (with XKB Compose fallback), SNI left/middle activatio
 and nested DBusMenu through keyboard or pointer. The context menu scopes keyboard
 focus to its own bar and never reuses a stale Wayland grab serial. Native previews
 wait for a 400 ms task hover, track a real compositor window, and stop on departure
-or source loss. Unread and DND are tied to the Noctalia notification provider;
+or source loss. Native uses the embedded Geist Mono fonts by default. To cover
+additional scripts without scanning system font directories, start the daemon
+with RSHELL_CLASSIC_FONT_FALLBACKS set to a colon-separated list of up to four
+trusted absolute TTF, TTC, OTF or OTC paths. It opens those files only when
+the renderer encounters an unsupported glyph, and releases their font data
+once the launcher, popups and all bars are hidden. This explicit option
+does not guarantee automatic desktop font discovery or color emoji.
+
+Unread and DND are tied to the Noctalia notification provider;
 they are not system-wide history.
 
 Classic reads existing state conservatively. It preserves compatible

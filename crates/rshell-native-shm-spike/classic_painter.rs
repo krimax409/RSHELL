@@ -42,8 +42,20 @@ impl Painter {
         }
     }
 
-    pub fn load_fallback(&mut self, path: &Path) {
-        let _ = self.text.add_fallback(path);
+    pub fn with_fallback_paths(paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        Self {
+            text: ClassicText::with_fallback_paths(paths),
+            icons: IconCache::default(),
+            needs: Vec::new(),
+        }
+    }
+
+    pub fn release_fallbacks(&mut self) -> bool {
+        self.text.release_configured_faces()
+    }
+
+    pub fn fallback_face_count(&self) -> usize {
+        self.text.loaded_configured_faces()
     }
 
     fn style(
