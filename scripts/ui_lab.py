@@ -99,7 +99,7 @@ def lab_env(directory, runtime):
 
 
 def make_fixtures(directory, width, height, fixture, bar, menu, *, extra_apps=None, events=None, output_scale=1,
-                  second_output=False):
+                  second_output=False, secondary_scale=None):
     apps = directory / "data/applications"
     apps.mkdir(parents=True)
     colors = {"telegram": "#08f582", "notes": "#a8a0ed", "terminal": "#68b9e8"}
@@ -132,6 +132,9 @@ def make_fixtures(directory, width, height, fixture, bar, menu, *, extra_apps=No
     if second_output:
         other = dict(contents["monitors"][0], id=1, name="HEADLESS-2",
                      x=width, focused=False, activeWorkspace={"id": 100, "name": "100"})
+        if secondary_scale is not None:
+            other.update(width=round(width * secondary_scale),
+                         height=round(height * secondary_scale), scale=secondary_scale)
         contents["monitors"].append(other)
         contents["workspaces"].append(
             {"id": 100, "name": "100", "monitor": "HEADLESS-2", "windows": 0})
@@ -206,7 +209,7 @@ class Lab:
 def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=None,
              pointer, keyboard, tray=None, tray_count=4, artifacts=None,
              defer_daemon=False, extra_apps=None, events=None, output_scale=1,
-             second_output=False, prepare_fixture=None):
+             second_output=False, prepare_fixture=None, secondary_scale=None):
     if os.getuid() == 0:
         raise RuntimeError("run as a regular user; sway will not run as root")
     for tool in (binary, "sway", "grim", "dbus-daemon", pointer, keyboard, tray):
@@ -229,7 +232,7 @@ def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=N
             width, height = size
             mock = make_fixtures(directory, width, height, fixture, bar or {}, menu or {},
                                  extra_apps=extra_apps, events=events, output_scale=output_scale,
-                                 second_output=second_output)
+                                 second_output=second_output, secondary_scale=secondary_scale)
             bus = directory / "dbus.conf"
             bus.write_text(f"""<busconfig>
   <type>session</type>
@@ -246,7 +249,9 @@ def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=N
                 config += f"output HEADLESS-1 scale {output_scale} pos 0 0\n"
             if second_output:
                 env["WLR_HEADLESS_OUTPUTS"] = "2"
-                config += f"output HEADLESS-2 mode {mode} scale {output_scale} pos {width} 0\n"
+                second_scale = output_scale if secondary_scale is None else secondary_scale
+                mode2 = f"{round(width * second_scale)}x{round(height * second_scale)}"
+                config += f"output HEADLESS-2 mode {mode2} scale {second_scale} pos {width} 0\n"
             sway.write_text(config)
             with ExitStack() as stack:
                 lab = Lab(directory, env, stack, binary, size)
@@ -275,7 +280,9 @@ def open_lab(binary, *, size=(1152, 800), fixture="bar-normal", bar=None, menu=N
                         return None
                     return outputs if all(
                         o["rect"]["width"] == width and o["rect"]["height"] == height
-                        and abs(o["scale"] - output_scale) < 0.01 for o in outputs
+                        and abs(o["scale"] - (
+                            secondary_scale if o["name"] == "HEADLESS-2" and secondary_scale is not None
+                            else output_scale)) < 0.01 for o in outputs
                     ) else None
 
                 active_outputs = lab.wait("configured private Sway outputs", configured_outputs)

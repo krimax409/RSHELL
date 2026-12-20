@@ -969,12 +969,31 @@ fn trace_frame(
     );
 }
 
-fn scale_120(layer: &Layer, integer: u32) -> u32 {
-    if layer.viewport.is_some() {
-        layer.preferred.unwrap_or(120 * integer)
+fn effective_scale_120(viewport: bool, preferred: Option<u32>, integer: u32) -> u32 {
+    if viewport {
+        preferred.unwrap_or(120 * integer)
     } else {
         120 * integer
     }
+}
+
+fn scale_120(layer: &Layer, integer: u32) -> u32 {
+    effective_scale_120(layer.viewport.is_some(), layer.preferred, integer)
+}
+
+/// A layer's fractional preference, if usable, overrides an integer event.
+/// Scope repaint to the output owning this surface, never the focused output.
+fn integer_scale_changes_surface(
+    owner: Option<u32>,
+    output: u32,
+    viewport: bool,
+    preferred: Option<u32>,
+    previous: u32,
+    next: u32,
+) -> bool {
+    owner == Some(output)
+        && effective_scale_120(viewport, preferred, previous)
+            != effective_scale_120(viewport, preferred, next)
 }
 
 /// Hyprland reports client rectangles in global logical pixels.
@@ -3469,13 +3488,28 @@ impl Dispatch<wl_output::WlOutput, u32> for Classic {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let mark_bound_menu = |st: &mut Classic, previous, next| {
+            if let Some(m) = st.menu.as_mut().filter(|m| {
+                integer_scale_changes_surface(
+                    m.output,
+                    *id,
+                    m.layer.viewport.is_some(),
+                    m.layer.preferred,
+                    previous,
+                    next,
+                )
+            }) {
+                m.dirty = true;
+            }
+        };
         if let Some(bare) = &mut st.bare_outputs {
             let Some(o) = bare.get_mut(id) else { return };
             match ev {
                 wl_output::Event::Scale { factor } if (1..=4).contains(&factor) => {
-                    o.integer_scale = factor as u32;
-                    if let Some(m) = st.menu.as_mut().filter(|m| m.output == Some(*id)) {
-                        m.dirty = true;
+                    let next = factor as u32;
+                    let previous = std::mem::replace(&mut o.integer_scale, next);
+                    if previous != next {
+                        mark_bound_menu(st, previous, next);
                     }
                 }
                 wl_output::Event::Name { name } => o.name = name,
@@ -3488,8 +3522,22 @@ impl Dispatch<wl_output::WlOutput, u32> for Classic {
         };
         match ev {
             wl_output::Event::Scale { factor } if (1..=4).contains(&factor) => {
-                o.integer_scale = factor as u32;
-                o.dirty = true;
+                let next = factor as u32;
+                let previous = std::mem::replace(&mut o.integer_scale, next);
+                if previous == next {
+                    return;
+                }
+                let paint_scale_changed =
+                    scale_120(&o.layer, previous) != scale_120(&o.layer, next);
+                if paint_scale_changed {
+                    o.dirty = true;
+                    // Popup buffers use this same owner layer's paint scale.
+                    if let Some(p) = st.popup.as_mut().filter(|p| p.output == *id) {
+                        p.dirty = true;
+                    }
+                }
+                // The menu has its own independent surface-scale preference.
+                mark_bound_menu(st, previous, next);
             }
             wl_output::Event::Name { name } => {
                 o.name = name;
@@ -4460,6 +4508,22 @@ mod tests {
         );
         assert_eq!(presentation_ns(0, 0, 1_000_000_000), None);
     }
+    #[test]
+    fn integer_scale_only_invalidates_owned_surfaces_with_changed_effective_scale() {
+        let changes = |owner, viewport, preferred, old, new| {
+            integer_scale_changes_surface(owner, 42, viewport, preferred, old, new)
+        };
+        assert!(changes(Some(42), false, None, 1, 2));
+        assert!(changes(Some(42), false, Some(150), 1, 2));
+        assert!(changes(Some(42), true, None, 1, 2));
+        assert!(!changes(Some(42), true, Some(150), 1, 2));
+        assert!(!changes(Some(42), false, None, 2, 2));
+        assert!(!changes(Some(43), false, None, 1, 2));
+        assert!(!changes(None, false, None, 1, 2));
+        assert_eq!(pixels(360, effective_scale_120(false, None, 2)), 720);
+        assert_eq!(pixels(360, effective_scale_120(true, Some(150), 2)), 450);
+    }
+
     #[test]
     fn real_fractional_buffers_do_not_round_output_scale_up() {
         assert_eq!(pixels(1152, 150), 1440);

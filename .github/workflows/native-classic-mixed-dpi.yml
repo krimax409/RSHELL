@@ -1,0 +1,103 @@
+name: Native Classic mixed DPI and integer fallback
+on:
+  push:
+    branches:
+      - ci-lab/native-mixed-dpi-v1
+permissions:
+  contents: read
+jobs:
+  dpi:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      BASE_SHA: 1a3df92f4e0f2164b8225fed3470d2585611c940
+      BASE_TREE: 95b0bf4ed07ef54398871796d154f75c35795397
+      LEGACY_SWAY: github:NixOS/nixpkgs/380be19fbd2d9079f677978361792cb25e8a3635#sway
+      OUT: .native-mixed-dpi
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 1a3df92f4e0f2164b8225fed3470d2585611c940
+          path: .dpi-control
+          persist-credentials: false
+      - name: Pin both app trees and provide only private Wayland tooling
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C .dpi-control rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C .dpi-control rev-parse HEAD:crates)" = "$BASE_TREE"
+          # The comparison checkout has its own shallow object store.
+          git fetch --no-tags --depth=1 ./.dpi-control "$BASE_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$BASE_SHA"
+          test "$(git diff --name-only "$BASE_SHA" HEAD -- crates)" = crates/rshell-native-shm-spike/classic_wayland.rs
+          git diff --exit-code "$BASE_SHA" HEAD -- flake.nix flake.lock rust-toolchain.toml
+          mkdir -p "$OUT"
+          git rev-parse "$BASE_SHA" HEAD "$BASE_SHA:crates" HEAD:crates > "$OUT/sources.txt"
+          lscpu > "$OUT/lscpu.txt"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev dbus-daemon fonts-dejavu-core
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build exact installed entrypoints and shared Wayland clients
+        id: build
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/native-dpi-helpers"
+          (
+            cargo build --jobs 2 --locked --release --example vpointer --example vkeyboard               --manifest-path scripts/fixtures/classic-rust/Cargo.toml --target-dir "$tools"
+          ) > "$OUT/helpers.log" 2>&1 &
+          helpers=$!
+          (
+            nix build --no-write-lock-file --max-jobs 2 --cores 2               --out-link "$RUNNER_TEMP/dpi-base" "path:$GITHUB_WORKSPACE/.dpi-control#default"
+            nix build --no-write-lock-file --max-jobs 2 --cores 2               --out-link "$RUNNER_TEMP/dpi-candidate" .#default
+          ) > "$OUT/packages.log" 2>&1 &
+          packages=$!
+          rc=0
+          wait "$helpers" || rc=1
+          wait "$packages" || rc=1
+          if [[ "$rc" != 0 ]]; then
+            tail -80 "$OUT/helpers.log" "$OUT/packages.log"; exit 1
+          fi
+          for role in base candidate; do
+            cli="$RUNNER_TEMP/dpi-$role/bin/start-menu"
+            test -x "$cli"
+            sha256sum "$(readlink -f "$cli")" > "$OUT/$role-elf.sha256"
+          done
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          echo "DPI_NIXPKGS=github:NixOS/nixpkgs/$rev" >> "$GITHUB_ENV"
+      - name: Modern mixed 100 and 125 percent with actual Wayland input
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          helpers="$RUNNER_TEMP/native-dpi-helpers/release/examples"
+          rc=0
+          for role in base candidate; do
+            nix shell --max-jobs 0 "$DPI_NIXPKGS#sway" "$DPI_NIXPKGS#grim" "$DPI_NIXPKGS#wayland-utils" --command               python3 -B scripts/ui_classic_mixed_dpi.py --cli "$RUNNER_TEMP/dpi-$role/bin/start-menu"                 --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --out "$OUT/modern-$role" || rc=1
+          done
+          exit "$rc"
+      - name: Real old compositor with no fractional manager, without building it
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          helpers="$RUNNER_TEMP/native-dpi-helpers/release/examples"
+          if ! nix build --no-link --no-write-lock-file --max-jobs 0 --option builders ""                 --print-out-paths "$LEGACY_SWAY" > "$OUT/legacy-store.txt" 2> "$OUT/legacy-store.log"; then
+            cat "$OUT/legacy-store.log"
+            echo "Legacy compositor unavailable from the pinned cache; integer Wayland lane not proven."
+            exit 1
+          fi
+          for role in base candidate; do
+            rc=0
+            nix shell --max-jobs 0 "$LEGACY_SWAY" "$DPI_NIXPKGS#grim" "$DPI_NIXPKGS#wayland-utils" --command               python3 -B scripts/ui_classic_mixed_dpi.py --cli "$RUNNER_TEMP/dpi-$role/bin/start-menu" --integer                 --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --out "$OUT/integer-$role" || rc=$?
+            printf '%s\n' "$rc" > "$OUT/integer-$role.exit"
+            if [[ "$role" == candidate && "$rc" != 0 ]]; then exit "$rc"; fi
+          done
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: native-classic-mixed-dpi
+          path: .native-mixed-dpi/
+          include-hidden-files: true
+          retention-days: 30
