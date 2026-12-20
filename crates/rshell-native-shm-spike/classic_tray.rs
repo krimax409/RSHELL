@@ -72,12 +72,12 @@ struct TrayModel {
 impl ClassicTray {
     /// Start the full RSHELL SNI backend on an already authenticated fd, without
     /// consulting environment variables, resolving the session bus or reconnecting.
-    pub fn new(stream: UnixStream) -> io::Result<Self> {
+    pub fn new(stream: UnixStream, observe_typed_pixmaps: bool) -> io::Result<Self> {
         let (wake, send) = UnixDatagram::pair()?;
         wake.set_nonblocking(true)?;
         send.set_nonblocking(true)?;
         let (events, rx) = unbounded();
-        let tx = tray::spawn_private(events, stream, move || {
+        let tx = tray::spawn_private_traced(events, stream, observe_typed_pixmaps, move || {
             // A full wake buffer is already readable. The actual events remain queued.
             let _ = send.send(&[1]);
         });

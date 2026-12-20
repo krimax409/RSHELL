@@ -548,8 +548,61 @@ fn publish(out: &Mutex<PublishedBarData>, notify: &UnixDatagram, value: &BarSnap
     }
 }
 
-fn refresh(endpoint: &Endpoint, snap: &mut BarSnapshot) {
-    if let Some(value) = hypr::Snapshot::read_with(|cmd| endpoint.request(cmd)) {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum RefreshKind {
+    #[default]
+    None,
+    Titles,
+    Full,
+}
+
+/// Compare all tracked fields except the title, including order and membership.
+/// Move the Strings out and back: don't allocate or forget newly added fields.
+fn same_except_titles(old: &mut [hypr::Client], new: &mut [hypr::Client]) -> bool {
+    old.len() == new.len()
+        && old.iter_mut().zip(new).all(|(a, b)| {
+            if a == b {
+                return true;
+            }
+            let old_title = std::mem::take(&mut a.title);
+            let new_title = std::mem::take(&mut b.title);
+            let equal = a == b;
+            a.title = old_title;
+            b.title = new_title;
+            equal
+        })
+}
+
+fn refresh(
+    snap: &mut BarSnapshot,
+    kind: RefreshKind,
+    request: &mut impl FnMut(&str) -> io::Result<String>,
+) {
+    let candidate = match kind {
+        RefreshKind::None => return,
+        RefreshKind::Titles if snap.connected => {
+            let Some(mut clients) = hypr::Snapshot::read_clients_with(&mut *request) else {
+                // In the old full refresh the initial j/clients failure also
+                // stopped immediately and kept the last valid snapshot.
+                snap.connected = false;
+                return;
+            };
+            // Use the canonical client JSON, not the event's title payload.
+            // A title-triggered rule can also change the layout, visibility or
+            // fullscreen: finish the ordinary full refresh in that case.
+            if same_except_titles(&mut snap.hypr.clients, &mut clients) {
+                for (current, new) in snap.hypr.clients.iter_mut().zip(clients) {
+                    if current.title != new.title {
+                        current.title = new.title;
+                    }
+                }
+                return;
+            }
+            hypr::Snapshot::read_with_clients(clients, request)
+        }
+        RefreshKind::Titles | RefreshKind::Full => hypr::Snapshot::read_with(request),
+    };
+    if let Some(value) = candidate {
         snap.connected = true;
         snap.hypr = value;
         snap.urgent.retain(|address| {
@@ -567,22 +620,32 @@ struct ToastBurst {
     opened: u8,
 }
 
-fn event_line(line: &[u8], snap: &mut BarSnapshot, toasts: &mut ToastBurst) -> bool {
+fn event_line(line: &[u8], snap: &mut BarSnapshot, toasts: &mut ToastBurst) -> RefreshKind {
     let Ok(line) = std::str::from_utf8(line) else {
-        return false;
+        return RefreshKind::None;
     };
-    match hypr::parse_event(line.trim_end_matches('\r')) {
-        Some(hypr::Event::Changed) => true,
+    let line = line.trim_end_matches('\r');
+    if let Some((addr, _)) = line
+        .strip_prefix("windowtitlev2>>")
+        .and_then(|v| v.split_once(','))
+    {
+        let addr = addr.strip_prefix("0x").unwrap_or(addr);
+        if !addr.is_empty() && addr.len() <= 16 && addr.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return RefreshKind::Titles;
+        }
+    }
+    match hypr::parse_event(line) {
+        Some(hypr::Event::Changed) => RefreshKind::Full,
         Some(hypr::Event::Layer { namespace, open }) if namespace.starts_with("noctalia") => {
             toasts.refresh_dnd = true;
             if open && namespace == "noctalia-notification" {
                 toasts.opened = toasts.opened.saturating_add(1);
             }
-            false
+            RefreshKind::None
         }
         Some(hypr::Event::Layout(map)) => {
             snap.hypr.keymap = map;
-            false
+            RefreshKind::None
         }
         Some(hypr::Event::Urgent(addr)) if valid_address(&addr) => {
             if snap.hypr.clients.iter().any(|c| c.address == addr)
@@ -590,9 +653,9 @@ fn event_line(line: &[u8], snap: &mut BarSnapshot, toasts: &mut ToastBurst) -> b
             {
                 snap.urgent.insert(addr);
             }
-            false
+            RefreshKind::None
         }
-        _ => false,
+        _ => RefreshKind::None,
     }
 }
 
@@ -600,8 +663,8 @@ fn collect_events(
     events: &mut UnixStream,
     pending: &mut Vec<u8>,
     snap: &mut BarSnapshot,
-) -> io::Result<(bool, ToastBurst)> {
-    let mut refresh = false;
+) -> io::Result<(RefreshKind, ToastBurst)> {
+    let mut kind = RefreshKind::None;
     let mut toasts = ToastBurst::default();
     let mut buf = [0; 8192];
     // Service at most one bounded burst before queued actions get a turn.
@@ -619,12 +682,12 @@ fn collect_events(
             }
             pending.extend_from_slice(part);
             if pending.last() == Some(&b'\n') {
-                refresh |= event_line(&pending[..pending.len() - 1], snap, &mut toasts);
+                kind = kind.max(event_line(&pending[..pending.len() - 1], snap, &mut toasts));
                 pending.clear();
             }
         }
     }
-    Ok((refresh, toasts))
+    Ok((kind, toasts))
 }
 
 fn worker(
@@ -639,7 +702,8 @@ fn worker(
 ) {
     let mut snap = BarSnapshot::default();
     let mut pending = Vec::new();
-    refresh(&endpoint, &mut snap);
+    let mut request = |cmd: &str| endpoint.request(cmd);
+    refresh(&mut snap, RefreshKind::Full, &mut request);
     publish(&out, &notify, &snap);
     snap.notifications.dnd = noctalia.query();
     publish(&out, &notify, &snap);
@@ -672,10 +736,8 @@ fn worker(
         }
         if fds[0].revents & libc::POLLIN != 0 {
             match collect_events(&mut events, &mut pending, &mut snap) {
-                Ok((needs_refresh, toasts)) => {
-                    if needs_refresh {
-                        refresh(&endpoint, &mut snap);
-                    }
+                Ok((kind, toasts)) => {
+                    refresh(&mut snap, kind, &mut request);
                     if toasts.refresh_dnd {
                         snap.notifications.dnd = noctalia.query();
                     }
@@ -721,6 +783,132 @@ fn worker(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    const REFRESH_COMMANDS: &[&str] = &[
+        "j/clients",
+        "j/monitors",
+        "j/workspaces",
+        "j/activewindow",
+        "j/devices",
+        "j/getoption input:kb_layout",
+    ];
+
+    fn title_reply(title: &str, x: i32) -> String {
+        json!([{
+            "address": "0xabc", "mapped": true, "title": title,
+            "workspace": {"id": 7, "name": "7"}, "monitor": 8, "at": [x, 0],
+        }])
+        .to_string()
+    }
+
+    fn refresh_with_fixture(snap: &mut BarSnapshot, kind: RefreshKind, reply: &str) -> Vec<String> {
+        let mut calls = Vec::new();
+        refresh(snap, kind, &mut |cmd| {
+            calls.push(cmd.to_string());
+            Ok(match cmd {
+                "j/clients" => reply,
+                "j/monitors" | "j/workspaces" => "[]",
+                "j/activewindow" => r#"{"address":"0xabc"}"#,
+                "j/devices" | "j/getoption input:kb_layout" => "{}",
+                _ => panic!("unexpected command: {cmd}"),
+            }
+            .to_string())
+        });
+        calls
+    }
+
+    #[test]
+    fn title_only_replies_use_one_read_and_keep_the_canonical_title() {
+        let mut snap = BarSnapshot::default();
+        assert_eq!(
+            refresh_with_fixture(&mut snap, RefreshKind::Full, &title_reply("old", 0)),
+            REFRESH_COMMANDS
+        );
+        assert!(snap.connected);
+        snap.hypr.keymap = "Russian".into();
+        assert_eq!(
+            refresh_with_fixture(
+                &mut snap,
+                RefreshKind::Titles,
+                &title_reply("新, título", 0)
+            ),
+            ["j/clients"]
+        );
+        assert_eq!(snap.hypr.clients[0].title, "新, título");
+        assert_eq!(snap.hypr.keymap, "Russian");
+        assert_eq!(snap.hypr.active_window, "0xabc");
+
+        // A title-triggered change in geometry must check the other state too,
+        // reusing the completed client read exactly once.
+        assert_eq!(
+            refresh_with_fixture(&mut snap, RefreshKind::Titles, &title_reply("next", 16)),
+            REFRESH_COMMANDS
+        );
+        assert_eq!(snap.hypr.clients[0].title, "next");
+        assert_eq!(snap.hypr.clients[0].at, [16, 0]);
+        assert!(snap.hypr.keymap.is_empty());
+    }
+
+    #[test]
+    fn malformed_client_reply_preserves_last_good_state_then_requires_full_recovery() {
+        let mut snap = BarSnapshot::default();
+        refresh_with_fixture(&mut snap, RefreshKind::Full, &title_reply("old", 0));
+        assert_eq!(
+            refresh_with_fixture(&mut snap, RefreshKind::Titles, "!"),
+            ["j/clients"]
+        );
+        assert!(!snap.connected);
+        assert_eq!(snap.hypr.clients[0].title, "old");
+        assert_eq!(
+            refresh_with_fixture(&mut snap, RefreshKind::Titles, &title_reply("new", 0)),
+            REFRESH_COMMANDS
+        );
+        assert!(snap.connected);
+        assert_eq!(snap.hypr.clients[0].title, "new");
+    }
+
+    #[test]
+    fn title_events_are_narrow_only_when_well_formed_and_never_beat_a_full_event() -> io::Result<()>
+    {
+        let mut snap = BarSnapshot::default();
+        let mut toasts = ToastBurst::default();
+        for line in [
+            b"windowtitlev2>>abc,title, with comma".as_slice(),
+            b"windowtitlev2>>0xabc,",
+        ] {
+            assert_eq!(
+                event_line(line, &mut snap, &mut toasts),
+                RefreshKind::Titles
+            );
+        }
+        for line in [
+            b"windowtitlev2>>abc".as_slice(),
+            b"windowtitlev2>>bogus,title",
+            b"fullScreen>>1",
+        ] {
+            if line == b"fullScreen>>1" {
+                assert_eq!(event_line(line, &mut snap, &mut toasts), RefreshKind::None);
+            } else {
+                assert_eq!(event_line(line, &mut snap, &mut toasts), RefreshKind::Full);
+            }
+        }
+        let (mut client, mut peer) = UnixStream::pair()?;
+        client.set_nonblocking(true)?;
+        let mut pending = Vec::new();
+        peer.write_all(b"windowtitlev2>>abc,example\n")?;
+        assert_eq!(
+            collect_events(&mut client, &mut pending, &mut snap)?.0,
+            RefreshKind::Titles
+        );
+        peer.write_all(
+            b"windowtitlev2>>abc,example\nactivewindowv2>>abc\nwindowtitlev2>>abc,other\n",
+        )?;
+        assert_eq!(
+            collect_events(&mut client, &mut pending, &mut snap)?.0,
+            RefreshKind::Full
+        );
+        Ok(())
+    }
 
     #[test]
     fn notification_only_publications_do_not_invalidate_tasks() {
@@ -879,10 +1067,16 @@ mod tests {
         let mut snap = sample();
         let mut pending = Vec::new();
         server.write_all(b"activelayout>>keyboard,English (")?;
-        assert!(!collect_events(&mut client, &mut pending, &mut snap)?.0);
+        assert_eq!(
+            collect_events(&mut client, &mut pending, &mut snap)?.0,
+            RefreshKind::None
+        );
         assert_eq!(snap.current_layout(), "RU");
         server.write_all(b"US)\nurgent>>abc\nwindowtitlev2>>abc,title\n")?;
-        assert!(collect_events(&mut client, &mut pending, &mut snap)?.0);
+        assert_eq!(
+            collect_events(&mut client, &mut pending, &mut snap)?.0,
+            RefreshKind::Titles
+        );
         assert_eq!(snap.current_layout(), "EN");
         assert!(snap.urgent.contains("0xabc"));
         assert!(pending.is_empty());
