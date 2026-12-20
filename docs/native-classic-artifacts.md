@@ -29,6 +29,15 @@ A/B — сценарии и фактические окна простоя.
 точных ELF и клиенты стенда за 4:27; в него не входят измерительные окна.
 [Сырые данные планировщика][schedule] · [Компактная сводка](../benchmarks/native-nix-build-scheduling.json).
 
+Ещё одна часть CI — чтение PNG со стенда. На той же VM старый и новый
+наблюдатели декодировали по восемь одних и тех же кадров на масштаб,
+шесть пачек на вариант с чередованием. RGB совпал полностью:
+медиана пачки **3,58 → 1,48 с** на 100% и **5,70 → 2,36 с** на 125%.
+Ускорен только Python-наблюдатель, не RSHELL. Времена от запроса до
+снимка, полученные разными наблюдателями, нельзя сравнивать напрямую;
+фактические метки показа Wayland от декодера не зависят.
+[Парная проверка PNG][observer] · [Компактные квитанции](../benchmarks/native-classic-ci-observer-receipts.json).
+
 Точные SHA-256 файлов из пакетов:
 
 ```text
@@ -52,4 +61,5 @@ native → GPUI → native][rollback] на одном приватном Wayland
 [ubuntu]: https://github.com/krimax409/RSHELL/actions/runs/50569197304/artifacts/17342193510
 [schedule]: https://github.com/krimax409/RSHELL/actions/runs/50568068684/artifacts/17343200798
 [integration]: https://github.com/krimax409/RSHELL/actions/runs/50570533317/artifacts/17342544593
+[observer]: https://github.com/krimax409/RSHELL/actions/runs/50571264151/artifacts/17343222482
 [rollback]: https://github.com/krimax409/RSHELL/actions/runs/50569876279/artifacts/17342814310

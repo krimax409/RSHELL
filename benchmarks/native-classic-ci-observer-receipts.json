@@ -1,0 +1,711 @@
+{
+  "preview_stage": {
+    "run_id": 50571047871,
+    "artifact_id": 17343274065,
+    "artifact_sha256": "9d802cfff9fb2cb843c0a166ce17a66e600e7709a58202be4973acc2e510ae60",
+    "source": "15713459a952017a8ccf92ed297ee1005bb81b57 (lab-only instrumentation on 1a3df92)",
+    "runner": "Intel Xeon 6975P-C, 4 vCPU, private Sway/Pixman",
+    "result": {
+      "scope": "instrumented native CPU preview; private Sway/Pixman; four samples, no p95",
+      "scales": {
+        "1.0": {
+          "samples": [
+            {
+              "actual_hover_to_present_ms": 410.203028,
+              "requested_hover_to_present_ms": 410.634716,
+              "hover_to_intent_ms": 0.0143,
+              "intent_dwell_ms": 400.88598,
+              "deadline_to_connection_attempt_ms": 0.132954,
+              "connection_and_peer_checks_ms": 0.055325,
+              "first_source_capture_and_resize_ms": 7.30691,
+              "worker_to_app_ms": 0.030979,
+              "popup_prepare_and_commit_ms": 1.517336,
+              "popup_commit_to_present_ms": 0.259244,
+              "present_to_confirming_screenshot_capture_end_ms": 117.006344,
+              "negative_capture_count": 3,
+              "observer_negative_png_decode_ms": 423.598744
+            },
+            {
+              "actual_hover_to_present_ms": 410.858554,
+              "requested_hover_to_present_ms": 411.421384,
+              "hover_to_intent_ms": 0.019947,
+              "intent_dwell_ms": 400.893789,
+              "deadline_to_connection_attempt_ms": 0.313395,
+              "connection_and_peer_checks_ms": 0.081753,
+              "first_source_capture_and_resize_ms": 7.090374,
+              "worker_to_app_ms": 0.040513,
+              "popup_prepare_and_commit_ms": 2.216904,
+              "popup_commit_to_present_ms": 0.201879,
+              "present_to_confirming_screenshot_capture_end_ms": 120.932328,
+              "negative_capture_count": 3,
+              "observer_negative_png_decode_ms": 427.273493
+            },
+            {
+              "actual_hover_to_present_ms": 410.924127,
+              "requested_hover_to_present_ms": 411.358601,
+              "hover_to_intent_ms": 0.020738,
+              "intent_dwell_ms": 401.035913,
+              "deadline_to_connection_attempt_ms": 0.166027,
+              "connection_and_peer_checks_ms": 0.067654,
+              "first_source_capture_and_resize_ms": 7.714357,
+              "worker_to_app_ms": 0.04309,
+              "popup_prepare_and_commit_ms": 1.570128,
+              "popup_commit_to_present_ms": 0.30622,
+              "present_to_confirming_screenshot_capture_end_ms": 124.224917,
+              "negative_capture_count": 3,
+              "observer_negative_png_decode_ms": 428.559108
+            },
+            {
+              "actual_hover_to_present_ms": 411.199717,
+              "requested_hover_to_present_ms": 411.624088,
+              "hover_to_intent_ms": 0.018387,
+              "intent_dwell_ms": 401.075523,
+              "deadline_to_connection_attempt_ms": 0.341267,
+              "connection_and_peer_checks_ms": 0.080301,
+              "first_source_capture_and_resize_ms": 7.174727,
+              "worker_to_app_ms": 0.048954,
+              "popup_prepare_and_commit_ms": 2.257211,
+              "popup_commit_to_present_ms": 0.203347,
+              "present_to_confirming_screenshot_capture_end_ms": 119.603825,
+              "negative_capture_count": 3,
+              "observer_negative_png_decode_ms": 426.384631
+            }
+          ],
+          "summary": {
+            "actual_hover_to_present_ms": {
+              "median": 410.8913405,
+              "max": 411.199717
+            },
+            "requested_hover_to_present_ms": {
+              "median": 411.3899925,
+              "max": 411.624088
+            },
+            "hover_to_intent_ms": {
+              "median": 0.019167,
+              "max": 0.020738
+            },
+            "intent_dwell_ms": {
+              "median": 400.964851,
+              "max": 401.075523
+            },
+            "deadline_to_connection_attempt_ms": {
+              "median": 0.239711,
+              "max": 0.341267
+            },
+            "connection_and_peer_checks_ms": {
+              "median": 0.0739775,
+              "max": 0.081753
+            },
+            "first_source_capture_and_resize_ms": {
+              "median": 7.2408185,
+              "max": 7.714357
+            },
+            "worker_to_app_ms": {
+              "median": 0.041801500000000005,
+              "max": 0.048954
+            },
+            "popup_prepare_and_commit_ms": {
+              "median": 1.893516,
+              "max": 2.257211
+            },
+            "popup_commit_to_present_ms": {
+              "median": 0.2312955,
+              "max": 0.30622
+            },
+            "present_to_confirming_screenshot_capture_end_ms": {
+              "median": 120.2680765,
+              "max": 124.224917
+            },
+            "negative_capture_count": {
+              "median": 3.0,
+              "max": 3
+            },
+            "observer_negative_png_decode_ms": {
+              "median": 426.829062,
+              "max": 428.559108
+            }
+          },
+          "errors": []
+        },
+        "1.25": {
+          "samples": [
+            {
+              "actual_hover_to_present_ms": 411.20276,
+              "requested_hover_to_present_ms": 411.544251,
+              "hover_to_intent_ms": 0.014844,
+              "intent_dwell_ms": 401.28095,
+              "deadline_to_connection_attempt_ms": 0.161456,
+              "connection_and_peer_checks_ms": 0.093465,
+              "first_source_capture_and_resize_ms": 7.622572,
+              "worker_to_app_ms": 0.033994,
+              "popup_prepare_and_commit_ms": 1.615429,
+              "popup_commit_to_present_ms": 0.38005,
+              "present_to_confirming_screenshot_capture_end_ms": 144.953463,
+              "negative_capture_count": 2,
+              "observer_negative_png_decode_ms": 437.156512
+            },
+            {
+              "actual_hover_to_present_ms": 410.793569,
+              "requested_hover_to_present_ms": 411.161793,
+              "hover_to_intent_ms": 0.017084,
+              "intent_dwell_ms": 401.055175,
+              "deadline_to_connection_attempt_ms": 0.136482,
+              "connection_and_peer_checks_ms": 0.059799,
+              "first_source_capture_and_resize_ms": 7.555503,
+              "worker_to_app_ms": 0.039362,
+              "popup_prepare_and_commit_ms": 1.555535,
+              "popup_commit_to_present_ms": 0.374629,
+              "present_to_confirming_screenshot_capture_end_ms": 147.055849,
+              "negative_capture_count": 2,
+              "observer_negative_png_decode_ms": 438.853305
+            },
+            {
+              "actual_hover_to_present_ms": 410.883985,
+              "requested_hover_to_present_ms": 411.190362,
+              "hover_to_intent_ms": 0.020135,
+              "intent_dwell_ms": 400.860884,
+              "deadline_to_connection_attempt_ms": 0.179669,
+              "connection_and_peer_checks_ms": 0.070273,
+              "first_source_capture_and_resize_ms": 7.711418,
+              "worker_to_app_ms": 0.040584,
+              "popup_prepare_and_commit_ms": 1.612598,
+              "popup_commit_to_present_ms": 0.388424,
+              "present_to_confirming_screenshot_capture_end_ms": 150.421039,
+              "negative_capture_count": 2,
+              "observer_negative_png_decode_ms": 441.387675
+            },
+            {
+              "actual_hover_to_present_ms": 410.574233,
+              "requested_hover_to_present_ms": 411.11082,
+              "hover_to_intent_ms": 0.016939,
+              "intent_dwell_ms": 400.699319,
+              "deadline_to_connection_attempt_ms": 0.147917,
+              "connection_and_peer_checks_ms": 0.061918,
+              "first_source_capture_and_resize_ms": 7.008306,
+              "worker_to_app_ms": 0.040082,
+              "popup_prepare_and_commit_ms": 2.336773,
+              "popup_commit_to_present_ms": 0.262979,
+              "present_to_confirming_screenshot_capture_end_ms": 146.436682,
+              "negative_capture_count": 2,
+              "observer_negative_png_decode_ms": 438.74475
+            }
+          ],
+          "summary": {
+            "actual_hover_to_present_ms": {
+              "median": 410.838777,
+              "max": 411.20276
+            },
+            "requested_hover_to_present_ms": {
+              "median": 411.1760775,
+              "max": 411.544251
+            },
+            "hover_to_intent_ms": {
+              "median": 0.0170115,
+              "max": 0.020135
+            },
+            "intent_dwell_ms": {
+              "median": 400.9580295,
+              "max": 401.28095
+            },
+            "deadline_to_connection_attempt_ms": {
+              "median": 0.1546865,
+              "max": 0.179669
+            },
+            "connection_and_peer_checks_ms": {
+              "median": 0.0660955,
+              "max": 0.093465
+            },
+            "first_source_capture_and_resize_ms": {
+              "median": 7.5890375,
+              "max": 7.711418
+            },
+            "worker_to_app_ms": {
+              "median": 0.039722,
+              "max": 0.040584
+            },
+            "popup_prepare_and_commit_ms": {
+              "median": 1.6140135,
+              "max": 2.336773
+            },
+            "popup_commit_to_present_ms": {
+              "median": 0.3773395,
+              "max": 0.388424
+            },
+            "present_to_confirming_screenshot_capture_end_ms": {
+              "median": 146.7462655,
+              "max": 150.421039
+            },
+            "negative_capture_count": {
+              "median": 2.0,
+              "max": 2
+            },
+            "observer_negative_png_decode_ms": {
+              "median": 438.79902749999997,
+              "max": 441.387675
+            }
+          },
+          "errors": []
+        }
+      },
+      "pass": true
+    }
+  },
+  "png_observer": {
+    "run_id": 50571264151,
+    "artifact_id": 17343222482,
+    "artifact_sha256": "07a8141790fad25405a9fc40c97dcc30a61116053f4577518f609052a84365e3",
+    "source": "dc356972ece0c6dd6aa119871c7efb753656c4ea (observer only)",
+    "runner": "Intel Xeon Platinum 8573C, 4 vCPU",
+    "result": {
+      "scope": "hosted exact PNG observer replay, not RSHELL performance",
+      "source_archive_sha256": "4cf10e8ef697d93f638247ef894456b4e8daf0f67832d20fa158ecc28403464d",
+      "groups": {
+        "1.0": {
+          "paths": [
+            "scale-1.0/block-001/native_candidate/pair-bar-0.png",
+            "scale-1.0/block-001/native_candidate/pair-home-0.png",
+            "scale-1.0/block-001/native_candidate/pair-search-0.png",
+            "scale-1.0/block-002/native_candidate/pair-bar-0.png",
+            "scale-1.0/block-002/native_candidate/pair-home-0.png",
+            "scale-1.0/block-002/native_candidate/pair-search-0.png",
+            "active-preview/scale-1.0/block-001/candidate/1.0/preview/preview-color-a.png",
+            "active-preview/scale-1.0/block-001/candidate/1.0/preview/preview-color-b.png"
+          ],
+          "images": 8,
+          "identical_rgb": true,
+          "same_vm_batch_ms": {
+            "base": [
+              3577.631608,
+              3574.997803,
+              3570.484773,
+              3574.339181,
+              3605.81092,
+              3584.985913
+            ],
+            "candidate": [
+              1477.79057,
+              1479.081853,
+              1482.770258,
+              1475.326851,
+              1476.120998,
+              1488.919038
+            ]
+          },
+          "median_ms": {
+            "base": 3576.3147055,
+            "candidate": 1478.4362115
+          },
+          "speedup": 2.418984787900672
+        },
+        "1.25": {
+          "paths": [
+            "scale-1.25/block-001/native_candidate/pair-bar-0.png",
+            "scale-1.25/block-001/native_candidate/pair-home-0.png",
+            "scale-1.25/block-001/native_candidate/pair-search-0.png",
+            "scale-1.25/block-002/native_candidate/pair-bar-0.png",
+            "scale-1.25/block-002/native_candidate/pair-home-0.png",
+            "scale-1.25/block-002/native_candidate/pair-search-0.png",
+            "active-preview/scale-1.25/block-001/candidate/1.25/preview/preview-color-a.png",
+            "active-preview/scale-1.25/block-001/candidate/1.25/preview/preview-color-b.png"
+          ],
+          "images": 8,
+          "identical_rgb": true,
+          "same_vm_batch_ms": {
+            "base": [
+              5647.582857,
+              5669.139221,
+              5666.870831,
+              5774.369452,
+              5779.351167,
+              5738.322615
+            ],
+            "candidate": [
+              2349.865695,
+              2355.3483,
+              2352.290835,
+              2368.469478,
+              2387.39281,
+              2392.812752
+            ]
+          },
+          "median_ms": {
+            "base": 5703.730918,
+            "candidate": 2361.9088890000003
+          },
+          "speedup": 2.414881854487995
+        }
+      },
+      "pass": true
+    }
+  },
+  "warm_f10": {
+    "run_id": 50569012978,
+    "artifact_id": 17343219368,
+    "artifact_sha256": "b8d97d5da419e287bec9c03e42d9381282ed182edc35c77a2bf218a62e53b232",
+    "baseline": "a3adc77cc0cc66a6ffb15cb73ee8c6c89a0bcbfb",
+    "candidate": "1a3df92f4e0f2164b8225fed3470d2585611c940",
+    "harness": "b07c716451c47ad69e4c1d215dbf198c048f3d42",
+    "runner": "AMD EPYC 9V74, 4 vCPU, private Sway/Pixman, one output at 125%",
+    "result": {
+      "timing_scope": "virtual F10 submission to wp_presentation; glyph is screenshot upper bound",
+      "sample_scope": "two AB/BA observations of each pause per arm; no p95",
+      "pauses": {
+        "1": {
+          "baseline": {
+            "f10_submission_to_present_ms": {
+              "values": [
+                22.815783,
+                22.265062
+              ],
+              "max": 22.815783,
+              "n": 2
+            },
+            "key_submission_to_glyph_capture_upper_ms": {
+              "values": [
+                26.904299,
+                25.685071
+              ],
+              "max": 26.904299,
+              "n": 2
+            },
+            "hidden_pss_kib": [
+              8447.0,
+              8379.0
+            ],
+            "hidden_rss_kib": [
+              10328.0,
+              10256.0
+            ],
+            "hidden_cpu_one_core_pct": [
+              0.0,
+              0.0
+            ],
+            "f10_to_first_key_submission_ms": [
+              50.082169,
+              50.074926
+            ]
+          },
+          "candidate": {
+            "f10_submission_to_present_ms": {
+              "values": [
+                22.015033,
+                22.292739
+              ],
+              "max": 22.292739,
+              "n": 2
+            },
+            "key_submission_to_glyph_capture_upper_ms": {
+              "values": [
+                25.71741,
+                25.65976
+              ],
+              "max": 25.71741,
+              "n": 2
+            },
+            "hidden_pss_kib": [
+              7480.0,
+              7470.0
+            ],
+            "hidden_rss_kib": [
+              9348.0,
+              9352.0
+            ],
+            "hidden_cpu_one_core_pct": [
+              0.0,
+              0.0
+            ],
+            "f10_to_first_key_submission_ms": [
+              50.081648,
+              50.076037
+            ]
+          }
+        },
+        "10": {
+          "baseline": {
+            "f10_submission_to_present_ms": {
+              "values": [
+                23.83554,
+                22.279838
+              ],
+              "max": 23.83554,
+              "n": 2
+            },
+            "key_submission_to_glyph_capture_upper_ms": {
+              "values": [
+                29.097015,
+                25.60515
+              ],
+              "max": 29.097015,
+              "n": 2
+            },
+            "hidden_pss_kib": [
+              8551.0,
+              8467.0
+            ],
+            "hidden_rss_kib": [
+              10432.0,
+              10344.0
+            ],
+            "hidden_cpu_one_core_pct": [
+              0.0,
+              0.0
+            ],
+            "f10_to_first_key_submission_ms": [
+              50.080363,
+              50.076726
+            ]
+          },
+          "candidate": {
+            "f10_submission_to_present_ms": {
+              "values": [
+                22.379989,
+                22.399091
+              ],
+              "max": 22.399091,
+              "n": 2
+            },
+            "key_submission_to_glyph_capture_upper_ms": {
+              "values": [
+                25.774424,
+                26.05497
+              ],
+              "max": 26.05497,
+              "n": 2
+            },
+            "hidden_pss_kib": [
+              7572.0,
+              7570.0
+            ],
+            "hidden_rss_kib": [
+              9440.0,
+              9452.0
+            ],
+            "hidden_cpu_one_core_pct": [
+              0.0,
+              0.0
+            ],
+            "f10_to_first_key_submission_ms": [
+              50.073433,
+              50.073281
+            ]
+          }
+        },
+        "60": {
+          "baseline": {
+            "f10_submission_to_present_ms": {
+              "values": [
+                22.99409,
+                22.760432
+              ],
+              "max": 22.99409,
+              "n": 2
+            },
+            "key_submission_to_glyph_capture_upper_ms": {
+              "values": [
+                27.454838,
+                26.119404
+              ],
+              "max": 27.454838,
+              "n": 2
+            },
+            "hidden_pss_kib": [
+              8551.0,
+              8467.0
+            ],
+            "hidden_rss_kib": [
+              10432.0,
+              10344.0
+            ],
+            "hidden_cpu_one_core_pct": [
+              0.0,
+              0.0
+            ],
+            "f10_to_first_key_submission_ms": [
+              50.08633,
+              50.077017
+            ]
+          },
+          "candidate": {
+            "f10_submission_to_present_ms": {
+              "values": [
+                22.558731,
+                22.529022
+              ],
+              "max": 22.558731,
+              "n": 2
+            },
+            "key_submission_to_glyph_capture_upper_ms": {
+              "values": [
+                25.89488,
+                26.028609
+              ],
+              "max": 26.028609,
+              "n": 2
+            },
+            "hidden_pss_kib": [
+              7576.0,
+              7570.0
+            ],
+            "hidden_rss_kib": [
+              9444.0,
+              9452.0
+            ],
+            "hidden_cpu_one_core_pct": [
+              0.0,
+              0.0
+            ],
+            "f10_to_first_key_submission_ms": [
+              50.076872,
+              50.081351
+            ]
+          }
+        },
+        "300": {
+          "baseline": {
+            "f10_submission_to_present_ms": {
+              "values": [
+                22.713499,
+                22.766388
+              ],
+              "max": 22.766388,
+              "n": 2
+            },
+            "key_submission_to_glyph_capture_upper_ms": {
+              "values": [
+                26.122432,
+                26.113649
+              ],
+              "max": 26.122432,
+              "n": 2
+            },
+            "hidden_pss_kib": [
+              8551.0,
+              8467.0
+            ],
+            "hidden_rss_kib": [
+              10432.0,
+              10344.0
+            ],
+            "hidden_cpu_one_core_pct": [
+              0.0,
+              0.0
+            ],
+            "f10_to_first_key_submission_ms": [
+              50.079039,
+              50.079941
+            ]
+          },
+          "candidate": {
+            "f10_submission_to_present_ms": {
+              "values": [
+                22.556185,
+                22.662889
+              ],
+              "max": 22.662889,
+              "n": 2
+            },
+            "key_submission_to_glyph_capture_upper_ms": {
+              "values": [
+                26.239219,
+                26.283525
+              ],
+              "max": 26.283525,
+              "n": 2
+            },
+            "hidden_pss_kib": [
+              7580.0,
+              7594.0
+            ],
+            "hidden_rss_kib": [
+              9448.0,
+              9476.0
+            ],
+            "hidden_cpu_one_core_pct": [
+              0.0,
+              0.0
+            ],
+            "f10_to_first_key_submission_ms": [
+              50.078882,
+              50.082689
+            ]
+          }
+        }
+      },
+      "physical_input_or_gpu_measured": false
+    },
+    "hidden_frame_observations": {
+      "block-1/baseline": [
+        {
+          "pause_s": 1,
+          "hidden_commits": 0
+        },
+        {
+          "pause_s": 10,
+          "hidden_commits": 0
+        },
+        {
+          "pause_s": 60,
+          "hidden_commits": 0
+        },
+        {
+          "pause_s": 300,
+          "hidden_commits": 0
+        }
+      ],
+      "block-1/candidate": [
+        {
+          "pause_s": 1,
+          "hidden_commits": 0
+        },
+        {
+          "pause_s": 10,
+          "hidden_commits": 0
+        },
+        {
+          "pause_s": 60,
+          "hidden_commits": 0
+        },
+        {
+          "pause_s": 300,
+          "hidden_commits": 0
+        }
+      ],
+      "block-2/baseline": [
+        {
+          "pause_s": 1,
+          "hidden_commits": 0
+        },
+        {
+          "pause_s": 10,
+          "hidden_commits": 0
+        },
+        {
+          "pause_s": 60,
+          "hidden_commits": 0
+        },
+        {
+          "pause_s": 300,
+          "hidden_commits": 0
+        }
+      ],
+      "block-2/candidate": [
+        {
+          "pause_s": 1,
+          "hidden_commits": 0
+        },
+        {
+          "pause_s": 10,
+          "hidden_commits": 0
+        },
+        {
+          "pause_s": 60,
+          "hidden_commits": 0
+        },
+        {
+          "pause_s": 300,
+          "hidden_commits": 0
+        }
+      ]
+    }
+  }
+}

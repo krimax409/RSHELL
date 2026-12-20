@@ -46,14 +46,16 @@ they are not system-wide history.
 
 Classic reads existing state conservatively. It preserves compatible
 pinned data and updates compatible writable recent history without rewriting
-unrecognised, corrupted, or managed state. Pin edits are still session-local
-or available in GPUI, not claimed as native persistent drag/reorder. Tray
-Hide/Show and taskbar option changes are session-local. The private UI lab
+unrecognised, corrupted, or managed state. The measured Native Classic
+release candidate supports native pin drag/reorder and creating a group,
+with the changed order surviving a restart on the tested 100% and 125%
+scales. The existing managed-state guard remains. Tray Hide/Show and
+taskbar option changes are session-local. The private UI lab
 cannot invoke desktop power/control commands.
 
-The tested scope is not complete GPUI parity. Persistent pin drag/reorder/rename,
-the bar music strip, pixel-for-pixel rendering, off-screen previews, display
-hotplug/lifecycle and broader IME compatibility remain separate. No live
+The tested scope is not complete GPUI parity. Pin group renaming, Spotify
+controls in the task-hover preview, pixel-for-pixel rendering, off-screen
+previews, display hotplug/lifecycle and broader IME compatibility remain separate. No live
 Hyprland/RTX, physical GPU/VRAM or laptop battery test is inferred from Sway.
 The IME uses a real protocol peer, while the verified notification-command fixture
 does not claim compatibility with other notification daemons.
