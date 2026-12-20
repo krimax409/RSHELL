@@ -1,8 +1,8 @@
-name: Native Classic rename group on private Wayland
+name: Native Classic folder IME epoch isolation
 on:
   push:
     branches:
-      - 'ci-lab/native-folder-rename-*'
+      - 'ci-lab/native-folder-rename-ime-epoch-*'
 permissions:
   contents: read
 jobs:
@@ -26,6 +26,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD:crates)" = 430b8d2382c14cc4a8a7a5aebecbe43027973b21
           test "$(git -C .folder-rename-control rev-parse HEAD)" = "$BASE"
           test "$(git -C .folder-rename-control rev-parse HEAD:crates)" = 95b0bf4ed07ef54398871796d154f75c35795397
           mkdir -p "$OUT"
@@ -76,6 +77,7 @@ jobs:
             printf '%s_ALIAS=%s\n' "${role^^}" "$bin" >> "$GITHUB_ENV"
           done
           test "$(cut -d' ' -f1 "$OUT/base-elf.sha256")" = b87afc0515c2352989ca8adaf930ab22f59d418a2e9adde05d689bbe85776be8
+          test "$(cut -d' ' -f1 "$OUT/candidate-elf.sha256")" = ff47a19697dfb7d80b41a678cb88688b6ff54eead83aa0f8cc561e1ae63742ec
           cmp "$OUT/base-needed.txt" "$OUT/candidate-needed.txt"
           sha256sum "$helpers/ime-peer" "$helpers/release/examples/"{vpointer,vkeyboard} > "$OUT/fixture-elf.sha256"
           echo "HELPERS=$helpers" >> "$GITHUB_ENV"
@@ -88,13 +90,13 @@ jobs:
             nix shell --max-jobs 0 "$p#sway" "$p#grim" "$p#wayland-utils" --command \
               python3 -B scripts/ui_classic_folder_rename.py --baseline "$BASE_ALIAS" --cli "$CANDIDATE_ALIAS" \
                 --pointer "$HELPERS/release/examples/vpointer" --keyboard "$HELPERS/release/examples/vkeyboard" \
-                --ime-peer "$HELPERS/ime-peer" --out "$OUT/scenes" --scale "$scale"
+                --ime-peer "$HELPERS/ime-peer" --out "$OUT/scenes" --scale "$scale" --ime-epoch
           done
       - name: Preserve source, screenshot and real input/state receipts
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: native-classic-folder-rename
+          name: native-classic-folder-ime-epoch
           path: .native-folder-rename/
           include-hidden-files: true
           retention-days: 30

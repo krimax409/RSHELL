@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import time
 
 import bench_github as bench
 import bench_input
@@ -186,6 +187,32 @@ def run(args, scale):
             changed(idle)
             if contents()!=empty:
                 raise RuntimeError("IME preedit wrote a draft")
+            old_serial=None
+            if args.ime_epoch:
+                os.write(fd,b"hold-epoch\n")
+                held=lab.wait("saved fixture epoch for the folder editor",lambda:re.search(
+                    r"^held epoch=(\d+)$",peer.read_text(),re.M))
+                old_serial=int(held[1])
+                mark=len(log.read_text())
+                key("Escape")
+                receipt(r"^classic-search-frame query_empty=true ",mark)
+                def fresh_epoch():
+                    active = re.findall(r"^active=([01]) serial=(\d+)$",peer.read_text(),re.M)
+                    return active and active[-1][0]=="1" and int(active[-1][1])>old_serial
+                lab.wait("separate Wayland input-method epoch after cancelling preedit",fresh_epoch)
+                mark=len(log.read_text())
+                os.write(fd,b"delayed-commit\n")
+                lab.wait("fixture flushed delayed commit from the old epoch",lambda:re.search(
+                    rf"^sent delayed epoch old={old_serial} current=(\d+)$",peer.read_text(),re.M))
+                time.sleep(.15)
+                assert_no_launch_or_search(log.read_text()[mark:])
+                if contents()!=empty:
+                    raise RuntimeError("cancelled IME epoch changed persisted pins")
+                if re.search(r"^classic-ime-done committed=true",log.read_text()[mark:],re.M):
+                    raise RuntimeError("the delayed folder IME commit entered the search")
+                enter_edit("F2")
+                key(*(["BackSpace"]*len("Папка")))
+                lab.wait("fresh rename method is active",fresh_epoch)
             mark=len(log.read_text())
             os.write(fd,b"unicode\n")
             receipt(r"^classic-folder-ime committed=true deleted=false$",mark)
@@ -226,9 +253,10 @@ def run(args, scale):
             bench.write_json(out/"result.json",{"scale":scale,"entrypoints":[first_route,"F10"],
                 "escape_kept_original":True,"empty_fallback":"Папка","ime_saved":"т",
                 "state_and_extra_fields_survived_restart":True,"stale_save_rejected":True,
-                "launches":0,"accidental_query":False,
-                "limitations":["managed file policy not separately exercised","no stale IME-serial injection",
-                               "BackSpace used: existing virtual keyboard has no modifier chords"]})
+                "launches":0,"accidental_query":False,"cancelled_ime_epoch_isolated":bool(args.ime_epoch),
+                "limitations":["managed file policy not separately exercised",
+                               "BackSpace used: existing virtual keyboard has no modifier chords",
+                               "actual compositor may reject old IME commit before the launcher"]})
         finally:
             os.close(fd)
     return shown
@@ -249,6 +277,7 @@ def main():
         parser.add_argument("--"+name,type=Path,required=True)
     parser.add_argument("--scale",type=float,choices=(1.,1.25))
     parser.add_argument("--baseline",type=Path)
+    parser.add_argument("--ime-epoch",action="store_true")
     args=parser.parse_args()
     bench.hosted_only()
     for scale in ((args.scale,) if args.scale is not None else (1.,1.25)):

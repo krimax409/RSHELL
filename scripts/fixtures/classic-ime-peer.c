@@ -13,6 +13,8 @@ static struct zwp_input_method_manager_v2 *manager;
 static struct zwp_input_method_v2 *method;
 static bool pending, active, unavailable;
 static uint32_t serial;
+static uint32_t held_serial;
+static bool held;
 static void activate(void *d, struct zwp_input_method_v2 *m) { (void)d; (void)m; pending = true; }
 static void deactivate(void *d, struct zwp_input_method_v2 *m) { (void)d; (void)m; pending = false; }
 static void surrounding(void *d, struct zwp_input_method_v2 *m, const char *s, uint32_t c, uint32_t a) {
@@ -80,6 +82,25 @@ int main(int argc, char **argv) {
         if (!strcmp(cmd, "quit\n")) break;
         if (!active && !strcmp(cmd, "inactive\n")) { puts("inactive confirmed"); continue; }
         if (!active) return 8;
+        if (!strcmp(cmd, "hold-epoch\n")) {
+            held_serial = serial;
+            held = true;
+            printf("held epoch=%u\n", held_serial);
+            continue;
+        }
+        // Delayed response from the input-method peer across a normal
+        // text-input change. This command exists only in the authenticated
+        // private lab fixture.
+        if (!strcmp(cmd, "delayed-commit\n")) {
+            if (!held || serial == held_serial) return 13;
+            uint32_t current_serial = serial;
+            zwp_input_method_v2_commit_string(method, "discarded-epoch");
+            zwp_input_method_v2_commit(method, held_serial);
+            if (wl_display_roundtrip(d) < 0) return 10;
+            printf("sent delayed epoch old=%u current=%u\n", held_serial, current_serial);
+            held = false;
+            continue;
+        }
         if (!strcmp(cmd, "preedit\n")) zwp_input_method_v2_set_preedit_string(method, "т", 2, 2);
         else if (!strcmp(cmd, "unicode\n")) zwp_input_method_v2_commit_string(method, "т");
         else if (!strcmp(cmd, "replace\n")) {
