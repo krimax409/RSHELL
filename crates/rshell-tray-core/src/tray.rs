@@ -215,9 +215,20 @@ pub fn spawn_private(
     socket: std::os::unix::net::UnixStream,
     wake: impl Fn() + Send + Sync + 'static,
 ) -> UnboundedSender<TrayCmd> {
+    spawn_private_traced(events, socket, false, wake)
+}
+
+/// The authenticated private transport with explicit typed-pixmap observation.
+/// The caller must restrict observation to its verified lab endpoint.
+pub fn spawn_private_traced(
+    events: UnboundedSender<TrayEvent>,
+    socket: std::os::unix::net::UnixStream,
+    observe_typed_pixmaps: bool,
+    wake: impl Fn() + Send + Sync + 'static,
+) -> UnboundedSender<TrayCmd> {
     spawn_backend(
         Events { tx: events, wake: Some(Arc::new(wake)) },
-        Bus::Private(Some(socket)),
+        Bus::Private(Some(socket), observe_typed_pixmaps),
     )
 }
 
@@ -260,7 +271,7 @@ impl Events {
 
 enum Bus {
     Session,
-    Private(Option<std::os::unix::net::UnixStream>),
+    Private(Option<std::os::unix::net::UnixStream>, bool),
     PrivatePixmaps(Option<std::os::unix::net::UnixStream>),
 }
 
@@ -510,7 +521,7 @@ impl Backend {
     }
 
     fn trace_private(&self, message: std::fmt::Arguments<'_>) {
-        if matches!(self.bus, Bus::Private(_)) {
+        if matches!(self.bus, Bus::Private(..)) {
             eprintln!("sni-private {message}");
         }
     }
@@ -520,7 +531,7 @@ impl Backend {
         let source = async {
             match &mut self.bus {
                 Bus::Session => Connection::session().await,
-                Bus::Private(socket) | Bus::PrivatePixmaps(socket) => {
+                Bus::Private(socket, _) | Bus::PrivatePixmaps(socket) => {
                     let stream = socket.take().ok_or_else(|| zbus::Error::Failure("private bus already closed".into()))?;
                     zbus::connection::Builder::async_io_unix_stream(stream)
                         .auth_mechanism(zbus::AuthMechanism::External).build().await
@@ -709,7 +720,8 @@ impl Backend {
         self.reads
             .push(Box::pin({
                 let pixmaps_only = matches!(self.bus, Bus::PrivatePixmaps(_));
-                async move { read_item(conn, key, generation, pixmaps_only).await }
+                let observe_typed_pixmaps = matches!(self.bus, Bus::Private(_, true));
+                async move { read_item(conn, key, generation, pixmaps_only, observe_typed_pixmaps).await }
             }));
     }
 
@@ -1332,7 +1344,10 @@ async fn fetch_watcher_owner(conn: &Connection) -> Option<String> {
     }
 }
 
-async fn read_item(conn: Connection, key: String, generation: u64, pixmaps_only: bool) -> ReadOutcome {
+async fn read_item(
+    conn: Connection, key: String, generation: u64, pixmaps_only: bool,
+    observe_typed_pixmaps: bool,
+) -> ReadOutcome {
     let read = async {
         let Some((bus, path)) = split_service(&key) else {
             return ReadKind::Gone;
@@ -1350,9 +1365,9 @@ async fn read_item(conn: Connection, key: String, generation: u64, pixmaps_only:
             // The borrowed slices never outlive this Body or cross another
             // await. A malformed typed property falls back on the same reply.
             if let Ok(properties) = read_properties(&body) {
-                if pixmaps_only && (properties.regular.is_some() || properties.attention.is_some()) {
-                    // Only the authenticated private Pixmaps lab verifies the
-                    // actual typed path. No timing/logging on the production bus.
+                if observe_typed_pixmaps && (properties.regular.is_some() || properties.attention.is_some()) {
+                    // The authenticated lab can observe this independently
+                    // of whether the renderer supports named theme icons.
                     eprintln!("sni-private typed-pixmaps-body");
                 }
                 return ReadKind::Found(Box::new(entry_from_properties(
@@ -2519,7 +2534,7 @@ mod tests {
     fn disconnected_private_bus_has_no_reconnect_timer() {
         let (tx, _rx) = unbounded();
         let mut backend = Backend::new(tx);
-        backend.bus = Bus::Private(None);
+        backend.bus = Bus::Private(None, false);
         backend.disconnect();
         assert_eq!(backend.next_deadline(), None);
     }
@@ -2538,7 +2553,7 @@ mod tests {
     fn private_reads_publish_known_items_without_scheduling_failed_retries() {
         let (tx, mut rx) = unbounded();
         let mut backend = Backend::new(tx);
-        backend.bus = Bus::Private(None);
+        backend.bus = Bus::Private(None, false);
         backend.retry_at = None;
         backend.order = vec!["k".into()];
 

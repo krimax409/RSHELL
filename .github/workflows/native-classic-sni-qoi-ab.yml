@@ -13,7 +13,7 @@ jobs:
       CARGO_INCREMENTAL: "0"
       BASE_SHA: 65fa0b36d5e94f3bc68a3b0c86228fe43f58c68d
       BASE_TREE: 95b0bf4ed07ef54398871796d154f75c35795397
-      EXPECTED_CRATES: 73471f284cf1d862b0b6399e3980bdca7de0b5e9
+      EXPECTED_CRATES: b3317fafb0f553213e98c7c8a0f853071df26e39
       OUT: .native-sni-typed-body-ab
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd

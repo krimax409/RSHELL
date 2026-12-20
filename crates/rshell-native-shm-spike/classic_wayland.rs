@@ -4229,7 +4229,10 @@ pub(crate) fn run_with_options(endpoint: Endpoint, mut show_now: bool, no_bar: b
         painter: Painter::new(),
         icons: None,
         icons_resolve_started: lab,
-        tray: ClassicTray::new(bus)?,
+        tray: ClassicTray::new(
+            bus,
+            lab && std::env::var_os("RSHELL_CLASSIC_LAB_TRACE").is_some_and(|v| v == "1"),
+        )?,
         data: bar,
         catalog,
         settings,
