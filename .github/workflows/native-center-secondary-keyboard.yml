@@ -1,0 +1,80 @@
+name: Exact Native Center secondary and packaged keyboard smoke
+on:
+  push:
+    branches:
+      - ci-lab/center-secondary-exact-v1
+permissions:
+  contents: read
+concurrency:
+  group: center-secondary-exact-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - name: Pin original product, archive before any QA change, verify trace fixtures
+        run: bash .github/qa/center-secondary/stages.sh prepare
+      - name: Install only ephemeral runner dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libwayland-bin dbus-daemon fonts-dejavu-core
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build exact installed Native alias and private peers
+        id: build
+        run: bash .github/qa/center-secondary/stages.sh build
+      - name: F10 from focused Center, genuine early symbol and IME on secondary 125%
+        id: input
+        run: bash .github/qa/center-secondary/stages.sh input
+      - name: Publish early secondary evidence including failed attempts
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: exact-secondary-125-early-input
+          path: .center-secondary-public/input.json
+          if-no-files-found: warn
+          include-hidden-files: true
+          retention-days: 14
+      - name: Real private preview and tray transition into Center
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        run: bash .github/qa/center-secondary/stages.sh transitions
+      - name: Publish preview and tray popup handoff evidence
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: exact-center-popup-handoff
+          path: .center-secondary-public/transitions.json
+          if-no-files-found: warn
+          include-hidden-files: true
+          retention-days: 14
+      - name: Real installed native normal cold no-bar via explicit keyboard
+        id: package
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        run: bash .github/qa/center-secondary/stages.sh package
+      - name: Publish normal cold and launcher-only evidence
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: exact-packaged-native-keyboard
+          path: .center-secondary-public/package.json
+          if-no-files-found: warn
+          include-hidden-files: true
+          retention-days: 14
+      - name: Build exact GPUI fallback then same-socket Native GPUI Native with keyboard
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        run: bash .github/qa/center-secondary/stages.sh rollback
+      - name: Publish same-socket rollback evidence only
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: exact-packaged-native-gpui-rollback
+          path: .center-secondary-public/rollback.json
+          if-no-files-found: warn
+          include-hidden-files: true
+          retention-days: 14
