@@ -87,6 +87,15 @@ enum SurfaceId {
     Popup(PopupId),
 }
 
+fn cancel_menu_press_on(left: &mut Option<(SurfaceId, f64, f64)>, generation: u64) -> bool {
+    if left.is_some_and(|(id, _, _)| id == SurfaceId::Menu(generation)) {
+        *left = None;
+        true
+    } else {
+        false
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DrawBuffer {
     Blank,
@@ -1620,6 +1629,15 @@ impl Classic {
         }
     }
 
+    fn invalidate_menu_press(&mut self, generation: u64) {
+        if cancel_menu_press_on(&mut self.left_down, generation)
+            && let Some(m) = self.menu.as_mut().filter(|m| m.generation == generation)
+            && m.animation.model.set_pressed(None, Instant::now())
+        {
+            m.animation.changed("active");
+        }
+    }
+
     fn cancel_pin_drag(&mut self, id: SurfaceId) -> bool {
         let Some(m) = self
             .menu
@@ -1632,7 +1650,8 @@ impl Classic {
             return false;
         };
         m.dirty |= drag.active;
-        self.left_down = None;
+        let generation = m.generation;
+        self.invalidate_menu_press(generation);
         true
     }
 
@@ -1873,21 +1892,31 @@ impl Classic {
         let Some(app) = self.catalog.entries().get(index) else { return };
         m.context = Some(Box::new(MenuContext::new(app.id.clone(), x, y, keyboard)));
         m.dirty = true;
+        let generation = m.generation;
         if self.lab {
             println!("classic-menu-context-open app={}", app.id);
         }
+        // A button pressed against the previous scene cannot activate a row
+        // in the layer that has just appeared.
+        self.invalidate_menu_press(generation);
     }
 
     fn menu_context_action(&mut self, action: Option<ContextAction>) {
         let Some(m) = self.menu.as_mut() else { return };
         let Some(context) = m.context.take() else { return };
         m.dirty = true;
+        let generation = m.generation;
+        // Escape or RMB may dismiss a flyout while LMB is still held.
+        // Consume that pending release before it can hit an app underneath.
+        self.invalidate_menu_press(generation);
         let Some(action) = action else { return };
         let Some(index) = self.catalog.entries().iter().position(|app| app.id == context.app_id) else { return };
         match action {
             ContextAction::Open => self.action(Action::Launch(index)),
             ContextAction::Pin => {
-                if self.catalog.toggle_classic_pin(index) {
+                if self.catalog.toggle_classic_pin(index)
+                    && let Some(m) = self.menu.as_mut()
+                {
                     m.state.refresh_pins(&self.catalog);
                     if self.lab {
                         println!("classic-menu-context-pin app={}", context.app_id);
@@ -1898,12 +1927,13 @@ impl Classic {
     }
 
     fn input_key(&mut self, key: Key) {
-        if let Some(m) = &self.menu
-            && m.focused
-            && m.drag.is_some()
-        {
+        if let Some(m) = self.menu.as_ref().filter(|m| m.focused) {
+            let generation = m.generation;
             let active = m.drag.as_ref().is_some_and(|d| d.active);
-            let cancelled = self.cancel_pin_drag(SurfaceId::Menu(m.generation));
+            // Key-driven scene changes (including Escape clearing search) can
+            // also expose a different target under an unfinished mouse press.
+            self.invalidate_menu_press(generation);
+            let cancelled = self.cancel_pin_drag(SurfaceId::Menu(generation));
             if cancelled && active && matches!(key, Key::Escape) {
                 return;
             }
@@ -5656,6 +5686,18 @@ mod preview_slot_tests {
 mod pin_drag_tests {
     use super::*;
     use classic_menu_model::Item;
+
+    #[test]
+    fn keyboard_cancellation_consumes_only_this_menu_generation_press() {
+        let mut down = Some((SurfaceId::Menu(7), 100., 185.));
+        assert!(!cancel_menu_press_on(&mut down, 8));
+        assert!(down.is_some());
+        assert!(cancel_menu_press_on(&mut down, 7));
+        assert!(down.is_none());
+        let mut bar = Some((SurfaceId::Bar(7), 100., 185.));
+        assert!(!cancel_menu_press_on(&mut bar, 7));
+        assert!(bar.is_some());
+    }
 
     #[test]
     fn folder_drop_zones_choose_halves_and_reject_folders_and_self() {
