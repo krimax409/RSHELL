@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Hosted-only native Center Audio/Media/Power smoke; never uses host services."""
 import argparse
+import json
 from pathlib import Path
 import re
 import time
@@ -131,6 +132,29 @@ def run(args, scale, output):
         click(presented_hit("Media", "tab-power"))
         choose = presented_hit("Power", "power-choose-sleep", mark, y_fraction=.20)
         capture("center-power")
+        # A genuine held confirmation key opens a prompt but does not endorse
+        # it. The fixture never contacts logind or calls systemctl.
+        bench_input.key(lab, keys=["Down"])
+        mark = len(log.read_text())
+        bench.require_ack(lab.directory / "keyboard.sock",
+                          json.dumps({"hold": "Return", "hold_ms": 750}))
+        presented_hit("Power", "power-confirm-sleep", mark)
+        if "classic-center-mock-power action=" in log.read_text():
+            raise RuntimeError("holding Enter dispatched a power action")
+        # Escape cancels the question without closing the Power page.
+        mark = len(log.read_text())
+        bench_input.key(lab, keys=["Escape"])
+        choose = presented_hit("Power", "power-choose-sleep", mark, y_fraction=.20)
+        # Changing tabs also invalidates the question.
+        mark = len(log.read_text())
+        click(choose)
+        presented_hit("Power", "power-confirm-sleep", mark)
+        mark = len(log.read_text())
+        click(presented_hit("Power", "tab-system"))
+        presented_hit("System", "tab-power", mark)
+        mark = len(log.read_text())
+        click(presented_hit("System", "tab-power"))
+        choose = presented_hit("Power", "power-choose-sleep", mark, y_fraction=.20)
         mark = len(log.read_text())
         click(choose)
         confirm = presented_hit("Power", "power-confirm-sleep", mark)

@@ -470,6 +470,7 @@ struct CenterPopup {
     system_attempted: bool,
     pages: Pages,
     max_scroll: f32,
+    power_key: crate::classic_center_power::ActivationKey,
 }
 
 impl CenterPopup {
@@ -1670,18 +1671,30 @@ impl Classic {
         }
     }
 
-    fn center_key(&mut self, key: &Key) -> bool {
+    fn center_key(&mut self, key: &Key, raw: u32) -> bool {
         let Some(p) = self.popup.as_mut().filter(|p| p.keyboard_focused) else {
             return false;
         };
         let PopupView::Center(center) = &mut p.view else {
             return false;
         };
+        let current_tab = center.view.tab;
         if matches!(key, Key::Escape) {
-            self.close_popup();
+            if current_tab == center::Tab::Power && center.pages.cancel_power_question() {
+                center.view.focus = None;
+                p.hover = None;
+                p.dirty = true;
+            } else {
+                self.close_popup();
+            }
             return true;
         }
-        let current_tab = center.view.tab;
+        if current_tab == center::Tab::Power
+            && (matches!(key, Key::Enter) || matches!(key, Key::Text(t) if t == " "))
+            && !center.power_key.press(raw)
+        {
+            return true;
+        }
         let id = p.id;
         let target = match key {
             Key::Tab | Key::Left | Key::Right => {
@@ -1719,8 +1732,11 @@ impl Classic {
                         .filter(|&i| i < rows.len())
                 };
                 if next.is_none() {
-                    p.scroll = (p.scroll + if matches!(key, Key::Up) { -28. } else { 28. })
-                        .clamp(0., center.max_scroll);
+                    p.scroll = center::tasks_keyboard_scroll(
+                        p.scroll,
+                        matches!(key, Key::Up),
+                        center.max_scroll,
+                    );
                     p.dirty = true;
                 }
                 next.and_then(|i| rows.get(i))
@@ -1735,6 +1751,19 @@ impl Classic {
                         _ => None,
                     })
                     .collect::<Vec<_>>();
+                if current_tab == center::Tab::Media
+                    && let Some(next) = center::media_keyboard_scroll(
+                        &rows,
+                        center.view.focus,
+                        matches!(key, Key::Up),
+                        p.scroll,
+                        center.max_scroll,
+                    )
+                {
+                    p.scroll = next;
+                    p.dirty = true;
+                    return true;
+                }
                 let current = rows
                     .iter()
                     .position(|target| Some(*target) == center.view.focus);
@@ -4019,12 +4048,26 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Classic {
                     map.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
                 }
             }
-            wl_keyboard::Event::Enter { surface, .. } => {
+            wl_keyboard::Event::Enter { surface, keys, .. } => {
                 if st.tray_focus_surface(&surface)
                     && let Some(p) = st.popup.as_mut()
                 {
                     p.keyboard_focused = true;
                     p.keyboard_lost = false;
+                    if let PopupView::Center(center) = &mut p.view {
+                        let pressed = st.xkb.as_ref().and_then(|keyboard| {
+                            keys.as_chunks::<4>().0.iter().find_map(|&bytes| {
+                                let key = u32::from_ne_bytes(bytes);
+                                classic_key(keyboard, key)
+                                    .filter(|k| {
+                                        matches!(k, Key::Enter)
+                                            || matches!(k, Key::Text(t) if t == " ")
+                                    })
+                                    .map(|_| key)
+                            })
+                        });
+                        center.power_key.sync_focus(pressed);
+                    }
                     if st.lab {
                         println!("classic-tray-keyboard focused=true");
                     }
@@ -4051,6 +4094,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Classic {
                 {
                     p.keyboard_lost |= p.keyboard_focused;
                     p.keyboard_focused = false;
+                    if let PopupView::Center(center) = &mut p.view {
+                        center.power_key.sync_focus(None);
+                    }
                 }
                 if st.menu.as_ref().is_some_and(|m| m.layer.surface == surface) {
                     st.keyboard_departed();
@@ -4078,7 +4124,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Classic {
                 let direct = st.xkb.as_ref().and_then(|map| classic_key(map, key));
                 if direct
                     .as_ref()
-                    .is_some_and(|decoded| st.center_key(decoded) || st.tray_key(decoded))
+                    .is_some_and(|decoded| st.center_key(decoded, key) || st.tray_key(decoded))
                 {
                     return;
                 }
@@ -4127,6 +4173,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Classic {
                 state: WEnum::Value(wl_keyboard::KeyState::Released),
                 ..
             } => {
+                if let Some(p) = st.popup.as_mut()
+                    && let PopupView::Center(center) = &mut p.view
+                {
+                    center.power_key.release(key);
+                }
                 if st.repeat.is_some_and(|(active, _, _)| active == key) {
                     st.repeat = None;
                 }

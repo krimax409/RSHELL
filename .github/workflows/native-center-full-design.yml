@@ -1,0 +1,96 @@
+name: Native RSHELL Center complete opt-in design
+on:
+  push:
+    branches:
+      - 'ci-lab/center-pult-full-*'
+permissions:
+  contents: read
+jobs:
+  visual_and_controls:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev dbus-daemon fonts-dejavu-core
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build exact installed Center and standalone private clients
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=.center-full-design
+          mkdir -p "$out/png"
+          git rev-parse HEAD HEAD:crates > "$out/png/source.txt"
+          target="$RUNNER_TEMP/center-full-design-helpers"
+          (
+            cargo build --jobs 2 --locked --release --example vpointer --example vkeyboard \
+              --manifest-path scripts/fixtures/classic-rust/Cargo.toml --target-dir "$target"
+            cargo build --jobs 2 --locked --release --example classic-center-mpris-peer \
+              -p rshell-tray-core --target-dir "$target"
+            if "$target/release/examples/classic-center-mpris-peer"; then
+              echo "MPRIS fixture accepted an unverified session" >&2
+              exit 1
+            fi
+          ) > "$out/fixtures.log" 2>&1 &
+          fixtures=$!
+          nix build --no-write-lock-file --out-link "$RUNNER_TEMP/center-full-package" .#default \
+            > "$out/package.log" 2>&1 &
+          package=$!
+          ok=0
+          wait "$fixtures" || ok=1
+          wait "$package" || ok=1
+          if [[ "$ok" != 0 ]]; then
+            tail -80 "$out/fixtures.log" "$out/package.log"
+            exit 1
+          fi
+          sha256sum "$(readlink -f "$RUNNER_TEMP/center-full-package/bin/start-menu")" > "$out/png/executable.sha256"
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          printf 'CENTER_SWAY=github:NixOS/nixpkgs/%s\n' "$rev" >> "$GITHUB_ENV"
+      - name: Real gallery at 100 and 125 percent from the isolated compositor
+        id: gallery
+        shell: bash
+        run: |
+          set -euo pipefail
+          helpers="$RUNNER_TEMP/center-full-design-helpers/release/examples"
+          for scale in 1.0 1.25; do
+            nix shell --max-jobs 0 "$CENTER_SWAY#sway" "$CENTER_SWAY#grim" "$CENTER_SWAY#wayland-utils" --command \
+              python3 -B scripts/ui_classic_center_gallery.py --fast --scale "$scale" \
+                --cli "$RUNNER_TEMP/center-full-package/bin/start-menu" --pointer "$helpers/vpointer" \
+                --keyboard "$helpers/vkeyboard" --mpris-peer "$helpers/classic-center-mpris-peer" \
+                --out ".center-full-design/png/scale-$scale"
+          done
+      - name: Publish real gallery before the control checks
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-center-full-design-gallery
+          path: .center-full-design/png/
+          include-hidden-files: true
+          retention-days: 30
+      - name: Privately exercise media, audio and deliberate power confirmation
+        if: always() && steps.gallery.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          helpers="$RUNNER_TEMP/center-full-design-helpers/release/examples"
+          nix shell --max-jobs 0 "$CENTER_SWAY#sway" "$CENTER_SWAY#grim" "$CENTER_SWAY#wayland-utils" --command \
+            python3 -B scripts/ui_classic_center_extras_smoke.py \
+              --cli "$RUNNER_TEMP/center-full-package/bin/start-menu" --pointer "$helpers/vpointer" \
+              --keyboard "$helpers/vkeyboard" --mpris-peer "$helpers/classic-center-mpris-peer" \
+              --out .center-full-design/actions
+      - name: Publish exact controls evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-center-full-controls
+          path: |
+            .center-full-design/actions/
+            .center-full-design/*.log
+          include-hidden-files: true
+          retention-days: 30

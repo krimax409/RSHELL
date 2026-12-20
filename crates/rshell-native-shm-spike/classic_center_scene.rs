@@ -227,38 +227,6 @@ fn label(
     p.label(c, r, Align::Left, &text, size, weight, ink, 0.);
 }
 
-fn field(
-    p: &mut Painter,
-    c: &mut Canvas<'_>,
-    layout: &mut Layout,
-    v: View,
-    bounds: Rect,
-    r: Rect,
-    t: Target,
-    name: &str,
-    active: bool,
-) {
-    let r = r.intersection(bounds);
-    layout.push(r, bounds, t);
-    if active || v.hover == Some(t) {
-        c.fill(r, g::HOVER);
-    }
-    if v.focus == Some(t) {
-        c.frame(r, 1., g::ACCENT);
-    } else if active {
-        c.fill(Rect::new(r.x, r.bottom() - 2., r.w, 2.), g::ACCENT);
-    }
-    label(
-        p,
-        c,
-        Rect::new(r.x + 7., r.y, (r.w - 14.).max(0.), r.h),
-        name,
-        12.,
-        active,
-        g::INK,
-    );
-}
-
 fn status(loading: bool) -> &'static str {
     if loading {
         "Sampling…"
@@ -684,52 +652,135 @@ pub(crate) fn ordered(m: &Model, sort: Sort, descending: bool) -> Vec<&TaskRow> 
     rows
 }
 
+pub(crate) const TASK_ROW: f32 = 34.;
+const TASK_COLUMNS: [(f32, &str, Sort); 4] = [
+    (250., "Name", Sort::Name),
+    (70., "PID", Sort::Pid),
+    (80., "CPU", Sort::Cpu),
+    (120., "Memory", Sort::Memory),
+];
+
+fn task_text(
+    p: &mut Painter,
+    c: &mut Canvas<'_>,
+    r: Rect,
+    text: &str,
+    size: f32,
+    weight: Weight,
+    align: Align,
+    color: Color,
+) {
+    if !c.painting(r) {
+        return;
+    }
+    let text = p.ellipsis(c, text, r.w, size, weight, 0.);
+    p.label(c, r, align, &text, size, weight, color, 0.);
+}
+
+fn task_columns(r: Rect) -> impl Iterator<Item = (Rect, &'static str, Sort)> {
+    let mut left = r.x;
+    TASK_COLUMNS.into_iter().map(move |(width, label, sort)| {
+        let w = r.w * width / 520.;
+        let rect = Rect::new(left, r.y, w, r.h);
+        left += w;
+        (rect, label, sort)
+    })
+}
+
+fn task_cell(r: Rect) -> Rect {
+    Rect::new(r.x + 8., r.y, (r.w - 16.).max(0.), r.h)
+}
+
 fn table(p: &mut Painter, c: &mut Canvas<'_>, layout: &mut Layout, body: Rect, m: &Model, v: View) {
-    let hdr = Rect::new(body.x, body.y, body.w, ROW).intersection(body);
-    let view =
-        Rect::new(body.x, body.y + ROW, body.w, (body.h - 2. * ROW).max(0.)).intersection(body);
+    let title = Rect::new(body.x, body.y, body.w, 28.).intersection(body);
+    label(p, c, title, "Tasks", 22., true, CENTER_INK);
+    let note = if !m.tasks_available {
+        Some(status(v.loading))
+    } else if m.tasks.is_empty() {
+        Some("No processes")
+    } else if m.tasks_truncated {
+        Some("Limited sample")
+    } else {
+        None
+    };
+    if let Some(note) = note {
+        task_text(
+            p,
+            c,
+            Rect::new(title.mid_x(), title.y, title.w / 2., title.h),
+            note,
+            12.,
+            Weight::Regular,
+            Align::Right,
+            CENTER_MUTED,
+        );
+    }
+
+    let hdr = Rect::new(body.x, body.y + 35., body.w, 29.).intersection(body);
+    let view = Rect::new(
+        body.x,
+        hdr.bottom(),
+        body.w,
+        (body.bottom() - hdr.bottom()).max(0.),
+    );
     layout.viewport = view;
-    c.fill(view, CARD);
-    let columns = [
-        (0., 0.46, "Process", Sort::Name),
-        (0.46, 0.16, "PID", Sort::Pid),
-        (0.62, 0.18, "CPU", Sort::Cpu),
-        (0.80, 0.20, "RSS", Sort::Memory),
-    ];
-    for (left, width, name, sort) in columns {
-        let r = Rect::new(hdr.x + hdr.w * left, hdr.y, hdr.w * width, hdr.h);
-        let tag = if v.sort == sort {
-            format!("{name} {}", if v.descending { "↓" } else { "↑" })
+    c.fill(Rect::new(hdr.x, hdr.bottom() - 1., hdr.w, 1.), CENTER_RULE);
+    for (r, name, sort) in task_columns(hdr) {
+        let t = Target::Sort(sort);
+        layout.push(r, hdr, t);
+        if v.hover == Some(t) {
+            c.fill(r, g::HOVER);
+        }
+        let sorted = v.sort == sort;
+        let marker = if v.descending { "↓" } else { "↑" };
+        let tag = if sorted && sort != Sort::Name {
+            format!("{marker}  {name}")
+        } else if sorted {
+            format!("{name}  {marker}")
         } else {
             name.into()
         };
-        field(
+        task_text(
             p,
             c,
-            layout,
-            v,
-            hdr,
-            r,
-            Target::Sort(sort),
+            task_cell(r),
             &tag,
-            v.sort == sort,
+            12.,
+            Weight::Semibold,
+            if sort == Sort::Name {
+                Align::Left
+            } else {
+                Align::Right
+            },
+            if sorted { CENTER_INK } else { CENTER_MUTED },
         );
+        if v.focus == Some(t) {
+            c.frame(r, 2., CENTER_FOCUS);
+        }
     }
+
     let rows = ordered(m, v.sort, v.descending);
-    layout.max_scroll = (rows.len() as f32 * ROW - view.h).max(0.);
+    layout.max_scroll = (rows.len() as f32 * TASK_ROW - view.h).max(0.);
     let scroll = if v.scroll.is_finite() {
         v.scroll.clamp(0., layout.max_scroll)
     } else {
         0.
     };
-    let start = (scroll / ROW).floor() as usize;
+    let start = (scroll / TASK_ROW).floor() as usize;
     let end = if view.h > 0. {
-        ((scroll + view.h) / ROW).ceil() as usize
+        ((scroll + view.h) / TASK_ROW).ceil() as usize
     } else {
         start
     };
+    let clip = c.clip;
+    c.clip = c.clip.intersection(view);
     for (i, row) in rows.iter().enumerate().take(end).skip(start) {
-        let r = Rect::new(body.x, view.y + i as f32 * ROW - scroll, view.w, ROW);
+        let r = Rect::new(
+            view.x,
+            view.y + i as f32 * TASK_ROW - scroll,
+            view.w,
+            TASK_ROW,
+        );
         let hit = r.intersection(view);
         let t = Target::Task(row.id);
         layout.push(hit, view, t);
@@ -737,44 +788,50 @@ fn table(p: &mut Painter, c: &mut Canvas<'_>, layout: &mut Layout, body: Rect, m
             continue;
         }
         if v.selected == Some(row.id) || v.hover == Some(t) {
-            c.fill(hit, g::HOVER);
+            c.fill(r, g::HOVER);
+        }
+        c.fill(Rect::new(r.x, r.bottom() - 1., r.w, 1.), CENTER_RULE);
+        let usage = row
+            .cpu_percent
+            .filter(|x| x.is_finite())
+            .map(|x| format!("{x:.1}%"));
+        let memory = row.rss_bytes.map(bytes);
+        let pid = row.id.pid.to_string();
+        let values = [
+            Some(row.name.as_str()),
+            Some(pid.as_str()),
+            usage.as_deref(),
+            memory.as_deref(),
+        ];
+        for ((cell, _, sort), value) in task_columns(r).zip(values) {
+            task_text(
+                p,
+                c,
+                task_cell(cell),
+                value.unwrap_or("—"),
+                13.,
+                Weight::Regular,
+                if sort == Sort::Name {
+                    Align::Left
+                } else {
+                    Align::Right
+                },
+                if value.is_some() {
+                    CENTER_INK
+                } else {
+                    CENTER_MUTED
+                },
+            );
         }
         if v.focus == Some(t) {
-            c.frame(hit, 1., g::ACCENT);
+            c.frame(r, 2., CENTER_FOCUS);
         }
-        let edge = Rect::new(r.x, r.bottom() - 1., r.w, 1.).intersection(view);
-        c.fill(edge, g::RULE);
-        let texts = [
-            row.name.clone(),
-            row.id.pid.to_string(),
-            row.cpu_percent
-                .filter(|x| x.is_finite())
-                .map_or_else(|| "—".into(), |x| format!("{x:.1}%")),
-            row.rss_bytes.map_or_else(|| "—".into(), bytes),
-        ];
-        let old_clip = c.clip;
-        c.clip = c.clip.intersection(view);
-        for ((left, width, _, _), text) in columns.into_iter().zip(texts) {
-            let cell = Rect::new(r.x + r.w * left + 7., r.y, (r.w * width - 14.).max(0.), r.h);
-            label(p, c, cell, &text, 12., false, g::INK);
-        }
-        c.clip = old_clip;
     }
-    let note = if !m.tasks_available {
-        status(v.loading).into()
-    } else {
-        format!(
-            "{} sampled process rows{}",
-            rows.len(),
-            if m.tasks_truncated {
-                " · limited sample"
-            } else {
-                ""
-            }
-        )
-    };
-    let foot = Rect::new(body.x, view.bottom(), body.w, ROW).intersection(body);
-    label(p, c, foot, &note, 11., false, g::INK2);
+    c.clip = clip;
+}
+
+pub(crate) fn tasks_keyboard_scroll(scroll: f32, up: bool, max_scroll: f32) -> f32 {
+    (scroll + if up { -TASK_ROW } else { TASK_ROW }).clamp(0., max_scroll)
 }
 
 // Paint and hit-test through the same clip. Disabled controls are deliberately
@@ -1220,6 +1277,86 @@ fn audio_page(
     c.clip = outer_clip;
 }
 
+fn media_name(player: &media::Player) -> &str {
+    player
+        .key
+        .bus_name
+        .strip_prefix("org.mpris.MediaPlayer2.")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&player.key.bus_name)
+}
+
+fn media_triangle(c: &mut Canvas<'_>, x: f32, y: f32, left: bool, ink: Color) {
+    for step in 0..8 {
+        let i = if left { 7 - step } else { step };
+        let h = 14. - 1.75 * i as f32;
+        c.fill(Rect::new(x + step as f32 * 1.25, y - h / 2., 1.25, h), ink);
+    }
+}
+
+fn media_control(
+    c: &mut Canvas<'_>,
+    l: &mut Layout,
+    v: View,
+    bounds: Rect,
+    r: Rect,
+    target: Option<Target>,
+    command: Command,
+    playing: bool,
+) {
+    let hit = r.intersection(bounds);
+    if hit.w <= 0. || hit.h <= 0. {
+        return;
+    }
+    if let Some(t) = target {
+        l.push(hit, bounds, t);
+    }
+    let old = c.clip;
+    c.clip = c.clip.intersection(bounds);
+    if target.is_some() && target == v.hover {
+        c.fill(r, g::HOVER);
+    }
+    c.frame(r, 1., CENTER_RULE);
+    if target.is_some() && target == v.focus {
+        c.frame(r, 2., CENTER_FOCUS);
+    }
+    let ink = if target.is_some() {
+        CENTER_INK
+    } else {
+        CENTER_MUTED
+    };
+    let (x, y) = (r.mid_x(), r.mid_y());
+    match command {
+        Command::PlayPause if playing => {
+            c.fill(Rect::new(x - 5., y - 7., 3., 14.), ink);
+            c.fill(Rect::new(x + 2., y - 7., 3., 14.), ink);
+        }
+        Command::PlayPause => media_triangle(c, x - 4., y, false, ink),
+        Command::Previous => {
+            c.fill(Rect::new(x - 7., y - 7., 2., 14.), ink);
+            media_triangle(c, x - 4., y, true, ink);
+        }
+        Command::Next => {
+            media_triangle(c, x - 7., y, false, ink);
+            c.fill(Rect::new(x + 4., y - 7., 2., 14.), ink);
+        }
+    }
+    c.clip = old;
+}
+
+fn media_note(c: &mut Canvas<'_>, r: Rect) {
+    c.fill(r, [0x27, 0x24, 0x21, 255]);
+    c.frame(r, 1., CENTER_RULE);
+    let (x, y) = (r.mid_x(), r.mid_y());
+    c.fill(Rect::new(x + 1., y - 13., 3., 21.), CENTER_MUTED);
+    c.fill(Rect::new(x + 3., y - 13., 10., 3.), CENTER_MUTED);
+    // Flat native vector, not a purported thumbnail. MPRIS intentionally
+    // drops artwork and URLs, so this path never loads a remote image.
+    for (dx, dy, w) in [(-6., 3., 8.), (-8., 5., 12.), (-8., 7., 12.), (-6., 9., 8.)] {
+        c.fill(Rect::new(x + dx, y + dy, w, 2.), CENTER_MUTED);
+    }
+}
+
 fn media_page(
     p: &mut Painter,
     c: &mut Canvas<'_>,
@@ -1228,153 +1365,237 @@ fn media_page(
     v: View,
     e: Extras<'_>,
 ) {
+    let old = c.clip;
+    c.clip = c.clip.intersection(body);
+    label(
+        p,
+        c,
+        Rect::new(body.x, body.y, body.w, 28.),
+        "Media",
+        22.,
+        true,
+        CENTER_INK,
+    );
+    let header = |c: &mut Canvas<'_>, p: &mut Painter, status, detail| {
+        label(
+            p,
+            c,
+            Rect::new(body.x, body.y + 44., body.w, 20.),
+            status,
+            14.,
+            true,
+            CENTER_INK,
+        );
+        label(
+            p,
+            c,
+            Rect::new(body.x, body.y + 68., body.w, 16.),
+            detail,
+            12.,
+            false,
+            CENTER_MUTED,
+        );
+    };
+
     let Some(s) = e.media.filter(|s| s.status == media::Status::Ready) else {
         let loading =
             e.media_loading || e.media.is_some_and(|s| s.status == media::Status::Loading);
-        absence(
-            p,
-            c,
-            body,
-            "Media",
-            if loading { "Loading…" } else { "Unavailable" },
-            if loading {
-                "Discovering MPRIS players."
-            } else {
-                "MPRIS data is not available."
-            },
-        );
+        if loading {
+            header(c, p, "Finding players…", "Looking for MPRIS players.");
+        } else {
+            header(c, p, "Media unavailable", "MPRIS data is not available.");
+        }
+        c.clip = old;
         return;
     };
-    let Some((index, player)) = s
+    let choice = s
         .players
         .iter()
         .enumerate()
-        .find(|(_, player)| Some(&player.key) == s.selected.as_ref())
-    else {
-        absence(
-            p,
-            c,
-            body,
-            "Media",
-            if s.players.is_empty() {
-                "No players"
-            } else {
-                "No player selected"
-            },
-            "MPRIS",
-        );
-        // Even when no player is selected, keep the list usable.
-        player_list(p, c, l, body, v, s, e.media_loading);
-        return;
-    };
-    let name = if player.state.title.is_empty() {
-        "Track title unavailable"
-    } else {
-        &player.state.title
-    };
-    let artist = if player.state.artist.is_empty() {
-        "Artist unavailable"
-    } else {
-        &player.state.artist
-    };
-    absence(
-        p,
-        c,
-        body,
-        if player.state.playing {
-            "Playing"
+        .find(|(_, player)| Some(&player.key) == s.selected.as_ref());
+    let list_top = if let Some((index, player)) = choice {
+        let top = body.y + 40.;
+        media_note(c, Rect::new(body.x, top, 64., 64.).intersection(body));
+        let x = body.x + 80.;
+        let w = (body.right() - x).max(0.);
+        let simple = |y, h| Rect::new(x, top + y, w, h);
+        let title = if player.state.title.is_empty() {
+            "Track title unavailable"
         } else {
-            "Not playing"
-        },
-        name,
-        artist,
-    );
-    for (slot, (command, text)) in [
-        (Command::Previous, "Previous"),
-        (
-            Command::PlayPause,
-            if player.state.playing {
-                "Pause"
-            } else {
-                "Play"
-            },
-        ),
-        (Command::Next, "Next"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let w = body.w / 3.;
-        let target = (!e.media_loading && player.available(command))
-            .then_some(Target::MediaControl { index, command });
-        control(
+            &player.state.title
+        };
+        let artist = if player.state.artist.is_empty() {
+            "Artist unavailable"
+        } else {
+            &player.state.artist
+        };
+        label(p, c, simple(0., 20.), title, 14., true, CENTER_INK);
+        label(p, c, simple(24., 16.), artist, 12., false, CENTER_MUTED);
+        let playing = player.state.playing;
+        let play_status = if playing { "Playing" } else { "Not playing" };
+        label(
             p,
             c,
-            l,
-            v,
-            body,
-            Rect::new(
-                body.x + slot as f32 * w,
-                body.y + 86.,
-                (w - 4.).max(0.),
-                29.,
-            ),
-            target,
-            text,
+            Rect::new(x, top + 48., 104_f32.min(w), 16.),
+            play_status,
+            12.,
+            true,
+            if playing { g::ACCENT } else { CENTER_MUTED },
         );
+        label(
+            p,
+            c,
+            Rect::new(x + 112., top + 48., (w - 112.).max(0.), 16.),
+            media_name(player),
+            12.,
+            false,
+            CENTER_MUTED,
+        );
+
+        let y = top + 76.;
+        for (off, width, command) in [
+            (0., 36., Command::Previous),
+            (44., 44., Command::PlayPause),
+            (96., 36., Command::Next),
+        ] {
+            let target = (!e.media_loading && player.available(command))
+                .then_some(Target::MediaControl { index, command });
+            media_control(
+                c,
+                l,
+                v,
+                body,
+                Rect::new(x + off, y + (44. - width) / 2., width, width),
+                target,
+                command,
+                playing,
+            );
+        }
+        y + 52.
+    } else {
+        if s.players.is_empty() {
+            header(c, p, "No players", "No MPRIS player has registered.");
+            c.clip = old;
+            return;
+        }
+        header(c, p, "No player selected", "Choose a player below.");
+        body.y + 100.
+    };
+
+    if s.players.len() > 1 || choice.is_none() {
+        media_players(p, c, l, body, list_top, v, s, e.media_loading);
     }
-    player_list(p, c, l, body, v, s, e.media_loading);
+    c.clip = old;
 }
 
-fn player_list(
+/// Keep the current focused player visible while exposing the next clipped
+/// item. Controls and other tabs retain their normal focus wrap.
+pub(crate) fn media_keyboard_scroll(
+    targets: &[Target],
+    focus: Option<Target>,
+    up: bool,
+    current: f32,
+    max: f32,
+) -> Option<f32> {
+    let edge = if up {
+        targets.iter().find(|t| matches!(t, Target::MediaSelect(_)))
+    } else {
+        targets
+            .iter()
+            .rev()
+            .find(|t| matches!(t, Target::MediaSelect(_)))
+    };
+    if edge.is_none() || focus.as_ref() != edge {
+        return None;
+    }
+    let next = if up {
+        (current - 28.).max(0.)
+    } else {
+        (current + 28.).min(max)
+    };
+    (next != current).then_some(next)
+}
+
+fn media_players(
     p: &mut Painter,
     c: &mut Canvas<'_>,
     l: &mut Layout,
     body: Rect,
+    top: f32,
     v: View,
     s: &media::Snapshot,
     busy: bool,
 ) {
-    if s.players.is_empty() {
-        return;
-    }
+    const PLAYER_ROW: f32 = 28.;
+    c.fill(Rect::new(body.x, top, body.w, 1.), CENTER_RULE);
     label(
         p,
         c,
-        Rect::new(body.x, body.y + 122., body.w, 22.).intersection(body),
+        Rect::new(body.x, top + 8., body.w, 20.),
         "Players",
-        12.,
+        14.,
         true,
-        g::INK2,
+        CENTER_INK,
     );
-    let view = Rect::new(body.x, body.y + 148., body.w, (body.h - 148.).max(0.)).intersection(body);
-    let off = scroll(l, v, view, s.players.len() as f32 * ROW);
-    let first = (off / ROW).floor() as usize;
-    let end = ((off + view.h) / ROW).ceil() as usize;
+    let view = Rect::new(
+        body.x,
+        top + 32.,
+        body.w,
+        (body.bottom() - top - 32.).max(0.),
+    )
+    .intersection(body);
+    let off = scroll(l, v, view, s.players.len() as f32 * PLAYER_ROW);
+    let first = (off / PLAYER_ROW).floor() as usize;
+    let end = ((off + view.h) / PLAYER_ROW).ceil() as usize;
+    let old = c.clip;
+    c.clip = c.clip.intersection(view);
     for (index, player) in s.players.iter().enumerate().take(end).skip(first) {
-        let r = Rect::new(view.x, view.y + index as f32 * ROW - off, view.w, ROW - 2.);
-        let name = player
-            .key
-            .bus_name
-            .strip_prefix("org.mpris.MediaPlayer2.")
-            .unwrap_or(&player.key.bus_name);
+        let r = Rect::new(
+            view.x,
+            view.y + index as f32 * PLAYER_ROW - off,
+            view.w,
+            PLAYER_ROW,
+        );
+        let h = r.intersection(view);
         let selected = Some(&player.key) == s.selected.as_ref();
-        let name = if selected {
-            format!("Active · {name}")
-        } else {
-            name.into()
-        };
-        control(
+        let target = Target::MediaSelect(index);
+        if !busy && !selected && h.h >= 16. && h.w >= 16. {
+            l.push(h, view, target);
+            if v.hover == Some(target) {
+                c.fill(r, g::HOVER);
+            }
+            if v.focus == Some(target) {
+                c.frame(r, 2., CENTER_FOCUS);
+            }
+        }
+        c.fill(Rect::new(r.x, r.bottom() - 1., r.w, 1.), CENTER_RULE);
+        if selected {
+            c.fill(Rect::new(r.x, r.y + 4., 2., 20.), g::ACCENT);
+            label(
+                p,
+                c,
+                Rect::new(r.right() - 72., r.y, 72., r.h),
+                "Selected",
+                12.,
+                true,
+                g::ACCENT,
+            );
+        }
+        label(
             p,
             c,
-            l,
-            v,
-            view,
-            r,
-            (!busy && !selected).then_some(Target::MediaSelect(index)),
-            &name,
+            Rect::new(r.x + 8., r.y, (r.w - 88.).max(0.), r.h),
+            media_name(player),
+            14.,
+            selected,
+            if busy && !selected {
+                CENTER_MUTED
+            } else {
+                CENTER_INK
+            },
         );
     }
+    c.clip = old;
 }
 
 fn power_page(
@@ -1385,69 +1606,155 @@ fn power_page(
     v: View,
     e: Extras<'_>,
 ) {
+    let area = |x, y, w, h| Rect::new(body.x + x, body.y + y, w, h).intersection(body);
     if let Some(intent) = e.power_confirm {
         let allowed = e.power_available.contains(&intent);
-        absence(
+        let (question, detail) = match intent {
+            PowerIntent::Sleep => (
+                "Sleep this computer?",
+                "Your session will be available when the computer wakes.",
+            ),
+            PowerIntent::Restart => (
+                "Restart this computer?",
+                "Save your open work before restarting.",
+            ),
+            PowerIntent::Shutdown => (
+                "Shut down this computer?",
+                "Save your open work before shutting down.",
+            ),
+        };
+        label(
             p,
             c,
-            body,
-            "Power",
-            intent.label(),
+            area(0., 0., body.w, 28.),
+            question,
+            22.,
+            true,
+            CENTER_INK,
+        );
+        label(
+            p,
+            c,
+            area(0., 42., body.w, 24.),
             if allowed {
-                "Confirm to proceed. Save your open work first."
+                detail
             } else {
                 "This action is no longer available."
             },
+            14.,
+            false,
+            CENTER_MUTED,
         );
-        let w = body.w / 2.;
-        control(
-            p,
-            c,
-            l,
-            v,
-            body,
-            Rect::new(body.x, body.y + 101., (w - 4.).max(0.), 31.),
-            Some(Target::PowerCancel),
-            "Cancel",
-        );
-        control(
-            p,
-            c,
-            l,
-            v,
-            body,
-            Rect::new(body.x + w, body.y + 101., w, 31.),
-            allowed.then_some(Target::PowerConfirm(intent)),
-            intent.label(),
-        );
-    } else {
-        absence(
-            p,
-            c,
-            body,
-            "Power",
-            "Session actions",
-            "Each action requires confirmation.",
-        );
-        for (i, intent) in PowerIntent::ALL.into_iter().enumerate() {
-            control(
-                p,
-                c,
-                l,
-                v,
-                body,
-                // Every first-stage hit stays in the left half. A
-                // repeated click at the same coordinate can never confirm.
-                Rect::new(
-                    body.x,
-                    body.y + 88. + i as f32 * 36.,
-                    (body.w / 2. - 4.).max(0.),
-                    31.,
-                ),
-                e.power_available
-                    .contains(&intent)
-                    .then_some(Target::PowerChoose(intent)),
+        // All rows on the first screen end at 214 logical px. The
+        // confirmation buttons have disjoint positions, even at full width.
+        let bottom = (body.h - 58.).max(236.);
+        c.fill(area(0., bottom - 16., body.w, 1.), CENTER_RULE);
+        let confirm_w = (body.w / 2.).min(166.);
+        for (r, target, enabled, title, intent_action) in [
+            (
+                area(0., bottom, (body.w / 2.).min(128.), 42.),
+                Target::PowerCancel,
+                true,
+                "Cancel",
+                false,
+            ),
+            (
+                area(body.w - confirm_w, bottom, confirm_w, 42.),
+                Target::PowerConfirm(intent),
+                allowed,
                 intent.label(),
+                true,
+            ),
+        ] {
+            if enabled {
+                l.push(r, body, target);
+            }
+            if enabled && v.hover == Some(target) {
+                c.fill(r, g::HOVER);
+            }
+            c.frame(
+                r,
+                if v.focus == Some(target) { 2. } else { 1. },
+                if v.focus == Some(target) {
+                    CENTER_FOCUS
+                } else {
+                    CENTER_RULE
+                },
+            );
+            p.label(
+                c,
+                r,
+                Align::Center,
+                title,
+                14.,
+                Weight::Semibold,
+                if intent_action && enabled {
+                    g::ACCENT
+                } else {
+                    CENTER_INK
+                },
+                0.,
+            );
+        }
+        return;
+    }
+    label(
+        p,
+        c,
+        area(0., 0., body.w, 28.),
+        "Power",
+        22.,
+        true,
+        CENTER_INK,
+    );
+    for (i, intent) in PowerIntent::ALL.into_iter().enumerate() {
+        let y = 52. + i as f32 * 54.;
+        let r = area(0., y, body.w, 54.);
+        let target = Target::PowerChoose(intent);
+        let enabled = e.power_available.contains(&intent);
+        if enabled {
+            l.push(r, body, target);
+            if v.hover == Some(target) {
+                c.fill(r, g::HOVER);
+            }
+            if v.focus == Some(target) {
+                c.frame(r, 2., CENTER_FOCUS);
+            }
+        }
+        c.fill(area(0., y + 53., body.w, 1.), CENTER_RULE);
+        label(
+            p,
+            c,
+            area(12., y + 5., (body.w - 118.).max(0.), 22.),
+            intent.label(),
+            14.,
+            true,
+            if enabled { CENTER_INK } else { CENTER_MUTED },
+        );
+        let subtitle = match intent {
+            PowerIntent::Sleep => "Pause your session",
+            PowerIntent::Restart => "Close applications and restart",
+            PowerIntent::Shutdown => "Close applications and power off",
+        };
+        label(
+            p,
+            c,
+            area(12., y + 27., (body.w - 118.).max(0.), 19.),
+            if enabled { subtitle } else { "Unavailable" },
+            12.,
+            false,
+            CENTER_MUTED,
+        );
+        if enabled {
+            p.label(
+                c,
+                area(body.w - 42., y + 3., 28., 48.),
+                Align::Right,
+                "→",
+                14.,
+                Weight::Medium,
+                CENTER_MUTED,
+                0.,
             );
         }
     }
@@ -1599,16 +1906,65 @@ mod tests {
         assert!(a.max_scroll > 0.);
         assert_eq!(a.hits, b.hits);
         assert_eq!(a.hit(155., 30.), Some(Target::Tab(Tab::System)));
-        assert_eq!(a.hit(25., 81.), Some(Target::Sort(Sort::Name)));
+        assert_eq!(a.hit(25., 111.), Some(Target::Sort(Sort::Name)));
         let hits: Vec<_> = a
             .hits
             .iter()
             .filter(|(_, t)| matches!(t, Target::Task(_)))
             .collect();
         assert!(hits.len() < 15);
-        assert_eq!(hits[0].0.h, ROW - 15.5);
+        assert_eq!(hits[0].0.h, TASK_ROW - 15.5);
         assert!(hits.iter().all(|(r, _)| r.intersection(a.viewport) == *r));
         assert_eq!(a.hit(25., a.viewport.bottom().into()), None);
+    }
+
+    #[test]
+    fn tasks_uses_fixed_columns_no_empty_filler_and_one_row_keyboard_steps() {
+        let bounds = dimensions();
+        let mut m = tasks();
+        m.tasks.truncate(1);
+        m.tasks[0].name = "Очень длинное имя процесса для проверки обрезки ".repeat(9);
+        let id = m.tasks[0].id;
+        let draw = |m: &Model, focus| {
+            let mut px = vec![0; 560 * 470 * 4];
+            let mut c = Canvas::new(&mut px, 560, 470, 560., 470.).unwrap();
+            let layout = paint(
+                &mut Painter::new(),
+                &mut c,
+                bounds,
+                m,
+                View {
+                    tab: Tab::Tasks,
+                    focus,
+                    ..View::default()
+                },
+            );
+            (layout, px)
+        };
+        let (one, pixels) = draw(&m, None);
+        let (_, focused) = draw(&m, Some(Target::Task(id)));
+        let col: Vec<_> = one
+            .hits
+            .iter()
+            .filter_map(|(r, t)| matches!(t, Target::Sort(_)).then_some((r.x, r.w)))
+            .collect();
+        assert_eq!(col, [(20., 250.), (270., 70.), (340., 80.), (420., 120.)]);
+        let (row, _) = one
+            .hits
+            .iter()
+            .find(|(_, t)| *t == Target::Task(id))
+            .unwrap();
+        assert_eq!(row.h, TASK_ROW);
+        assert_ne!(pixels, focused);
+        let end = row.bottom() as usize * 560 * 4;
+        assert_eq!(pixels[end..], focused[end..]);
+        m.tasks.clear();
+        let (_, empty) = draw(&m, None);
+        assert_eq!(pixels[end..], empty[end..]);
+        assert_eq!(tasks_keyboard_scroll(8., false, 120.), 42.);
+        assert_eq!(tasks_keyboard_scroll(42., true, 120.), 8.);
+        assert_eq!(tasks_keyboard_scroll(4., true, 120.), 0.);
+        assert_eq!(tasks_keyboard_scroll(110., false, 120.), 120.);
     }
 
     #[test]
@@ -1987,5 +2343,152 @@ mod tests {
             ..Extras::default()
         });
         assert_ne!(unavailable, ready);
+    }
+
+    #[test]
+    fn media_many_players_have_ordered_clipped_targets_and_stable_focus_at_fractional_scale() {
+        let body = Rect::new(20., 68., 520., 382.);
+        let first = media::PlayerKey {
+            bus_name: "org.mpris.MediaPlayer2.first".into(),
+            owner: ":1.1".into(),
+        };
+        let mut players = vec![media::Player {
+            key: first.clone(),
+            can_control: true,
+            state: rshell_tray_core::media_state::State {
+                title: "Длинное название трека с кириллицей ".repeat(9),
+                artist: "Исполнитель с очень длинной подписью ".repeat(8),
+                playing: true,
+                can_previous: true,
+                can_pause: true,
+                can_next: true,
+                ..Default::default()
+            },
+        }];
+        players.extend((1..16).map(|i| media::Player {
+            key: media::PlayerKey {
+                bus_name: format!("org.mpris.MediaPlayer2.fixture.{i}"),
+                owner: format!(":1.{}", i + 1),
+            },
+            can_control: false,
+            state: Default::default(),
+        }));
+        let snap = media::Snapshot {
+            generation: 1,
+            status: media::Status::Ready,
+            selected: Some(first),
+            players,
+        };
+        let draw = |w: u32, h: u32, v: View| {
+            let mut px = vec![0; (w * h * 4) as usize];
+            let mut c = Canvas::new(&mut px, w, h, 560., 470.).unwrap();
+            let mut l = Layout {
+                viewport: body,
+                hits: Vec::new(),
+                max_scroll: 0.,
+            };
+            media_page(
+                &mut Painter::new(),
+                &mut c,
+                &mut l,
+                body,
+                v,
+                Extras {
+                    media: Some(&snap),
+                    ..Extras::default()
+                },
+            );
+            (l, px)
+        };
+        let (normal, normal_px) = draw(560, 470, View::default());
+        let next = Target::MediaControl {
+            index: 0,
+            command: Command::Next,
+        };
+        let (focus, focus_px) = draw(
+            560,
+            470,
+            View {
+                hover: Some(next),
+                focus: Some(next),
+                ..View::default()
+            },
+        );
+        let (scaled, _) = draw(700, 588, View::default());
+        assert_eq!(normal.hits, focus.hits);
+        assert_eq!(normal.hits, scaled.hits);
+        assert_ne!(normal_px, focus_px);
+        assert_eq!(
+            normal
+                .hits
+                .iter()
+                .take(3)
+                .map(|(r, t)| (r.w, *t))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    36.,
+                    Target::MediaControl {
+                        index: 0,
+                        command: Command::Previous
+                    }
+                ),
+                (
+                    44.,
+                    Target::MediaControl {
+                        index: 0,
+                        command: Command::PlayPause
+                    }
+                ),
+                (36., next),
+            ]
+        );
+        assert!(normal.hits.iter().take(3).all(|(r, _)| r.w == r.h));
+        assert_eq!(normal.hits[3].1, Target::MediaSelect(1));
+        let targets: Vec<_> = normal.hits.iter().map(|(_, target)| *target).collect();
+        let last = targets.last().copied();
+        assert_eq!(
+            media_keyboard_scroll(&targets, last, false, 0., normal.max_scroll),
+            Some(28.)
+        );
+        assert_eq!(
+            media_keyboard_scroll(
+                &targets,
+                Some(Target::MediaSelect(1)),
+                true,
+                28.,
+                normal.max_scroll
+            ),
+            Some(0.)
+        );
+        assert_eq!(
+            media_keyboard_scroll(&targets, last, false, normal.max_scroll, normal.max_scroll),
+            None
+        );
+        assert_eq!(
+            media_keyboard_scroll(&targets, Some(next), false, 0., normal.max_scroll),
+            None
+        );
+
+        assert!(normal.hits.iter().enumerate().all(|(i, (r, t))| {
+            (!matches!(t, Target::MediaSelect(_)) || normal.viewport.intersection(*r) == *r)
+                && normal.hits[i + 1..]
+                    .iter()
+                    .all(|(later, _)| !r.intersects(*later))
+        }));
+        assert!(normal.max_scroll > 0.);
+        let (end, _) = draw(
+            560,
+            470,
+            View {
+                scroll: f32::MAX,
+                ..View::default()
+            },
+        );
+        assert_eq!(
+            end.hits.last().map(|(_, t)| *t),
+            Some(Target::MediaSelect(15))
+        );
+        assert!(!end.hits.iter().any(|(_, t)| *t == Target::MediaSelect(1)));
     }
 }

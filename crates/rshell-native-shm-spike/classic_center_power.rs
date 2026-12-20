@@ -46,9 +46,49 @@ impl PowerGate {
     }
 }
 
+/// One physical activation per press, independent of the compositor's
+/// repeat policy. Keep it armed until the same raw key releases.
+#[derive(Default)]
+pub(crate) struct ActivationKey(Option<u32>);
+
+impl ActivationKey {
+    pub fn press(&mut self, code: u32) -> bool {
+        if self.0.is_some() {
+            return false;
+        }
+        self.0 = Some(code);
+        true
+    }
+
+    pub fn release(&mut self, code: u32) {
+        if self.0 == Some(code) {
+            self.0 = None;
+        }
+    }
+
+    pub fn sync_focus(&mut self, pressed: Option<u32>) {
+        self.0 = pressed;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activation_requires_release_of_the_same_physical_key() {
+        let mut latch = ActivationKey::default();
+        assert!(latch.press(28));
+        assert!(!latch.press(28));
+        latch.release(57);
+        assert!(!latch.press(57));
+        latch.release(28);
+        assert!(latch.press(57));
+        latch.sync_focus(Some(28));
+        assert!(!latch.press(28));
+        latch.sync_focus(None);
+        assert!(latch.press(28));
+    }
 
     #[test]
     fn cancel_dismissal_and_stale_confirmations_never_consume_new_actions() {

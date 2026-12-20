@@ -115,6 +115,12 @@ impl Pages {
             .unwrap_or(-1)
     }
 
+    pub fn cancel_power_question(&mut self) -> bool {
+        let pending = self.power.pending().is_some();
+        self.power.cancel();
+        pending
+    }
+
     pub fn drain(&mut self) -> bool {
         if let Some(page) = &mut self.audio {
             return page.drain();
