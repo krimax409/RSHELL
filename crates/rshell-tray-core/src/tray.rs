@@ -1361,19 +1361,24 @@ async fn read_item(
             let Ok(reply) = get_all(&conn, &bus, &path, interface).await else {
                 continue;
             };
-            let body = reply.body();
-            // The borrowed slices never outlive this Body or cross another
-            // await. A malformed typed property falls back on the same reply.
-            if let Ok(properties) = read_properties(&body) {
-                if observe_typed_pixmaps && (properties.regular.is_some() || properties.attention.is_some()) {
-                    // The authenticated lab can observe this independently
-                    // of whether the renderer supports named theme icons.
+            let entry = {
+                let body = reply.body();
+                // Borrow only for selection. A malformed typed property
+                // still falls back using this same valid reply.
+                let Ok(properties) = read_properties(&body) else {
+                    continue;
+                };
+                if observe_typed_pixmaps
+                    && (properties.regular.is_some() || properties.attention.is_some())
+                {
                     eprintln!("sni-private typed-pixmaps-body");
                 }
-                return ReadKind::Found(Box::new(entry_from_properties(
-                    key.clone(), bus, path, owner, properties, pixmaps_only,
-                )));
-            }
+                entry_from_properties(key.clone(), bus, path, owner, properties, pixmaps_only)
+            };
+            // The receiver may still have its own clone, but this consumer
+            // keeps neither the message nor competing pixmaps while encoding.
+            drop(reply);
+            return ReadKind::Found(Box::new(entry.finish()));
         }
         ReadKind::Failed
     };
@@ -1595,9 +1600,10 @@ fn choose_pixmap(mut pixmaps: Vec<PixmapData>) -> Option<ChosenPixmap> {
     let index = pixmap_index(&pixmaps)?;
     let (width, height, argb) = pixmaps.swap_remove(index);
     drop(pixmaps);
-    Some((width as u32, height as u32, argb_to_bgra(argb)))
+    Some((width as u32, height as u32, argb))
 }
 
+// Dimensions and owned, still-premultiplied network ARGB.
 type ChosenPixmap = (u32, u32, Vec<u8>);
 
 /// Searches an item's `IconThemePath` (usually a directory of PNGs shipped with the app).
@@ -1705,19 +1711,46 @@ fn resolve_icon_name_uncached(name: &str, theme_path: Option<&str>) -> Option<Pa
     crate::icons::resolve(&[name]).remove(name)
 }
 
+enum IncomingIcon {
+    None,
+    Path(PathBuf),
+    Pixmap(ChosenPixmap),
+}
+
+impl IncomingIcon {
+    fn finish(self) -> TrayIcon {
+        match self {
+            Self::None => TrayIcon::None,
+            Self::Path(path) => TrayIcon::Path(path),
+            Self::Pixmap((width, height, argb)) => TrayIcon::Pixmap(Arc::new(
+                crate::TrayPixels::new(width, height, argb_to_bgra(argb)),
+            )),
+        }
+    }
+}
+
+struct IncomingEntry {
+    entry: Entry,
+    icon: IncomingIcon,
+}
+
+impl IncomingEntry {
+    fn finish(mut self) -> Entry {
+        self.entry.item.icon = self.icon.finish();
+        self.entry
+    }
+}
+
 fn build_icon(
     name: Option<&str>,
     theme_path: Option<&str>,
     pixmaps_only: bool,
     pixmap: impl FnOnce() -> Option<ChosenPixmap>,
-) -> TrayIcon {
+) -> IncomingIcon {
     if !pixmaps_only && let Some(path) = name.and_then(|name| resolve_icon_name(name, theme_path)) {
-        return TrayIcon::Path(path);
+        return IncomingIcon::Path(path);
     }
-    if let Some((width, height, bgra)) = pixmap() {
-        return TrayIcon::Pixmap(Arc::new(crate::TrayPixels::new(width, height, bgra)));
-    }
-    TrayIcon::None
+    pixmap().map_or(IncomingIcon::None, IncomingIcon::Pixmap)
 }
 
 fn parse_status(raw: Option<&str>) -> Status {
@@ -1735,7 +1768,7 @@ fn entry_from_properties(
     owner: String,
     mut properties: Props<'_>,
     pixmaps_only: bool,
-) -> Entry {
+) -> IncomingEntry {
     let id = properties.string("Id").unwrap_or_default();
     let title = properties.string("Title").unwrap_or_default();
     let tooltip = properties.tooltip();
@@ -1754,7 +1787,7 @@ fn entry_from_properties(
             pixmaps_only,
             || properties.chosen_pixmap("AttentionIconPixmap"),
         );
-        if matches!(icon, TrayIcon::None) {
+        if matches!(icon, IncomingIcon::None) {
             regular_icon(&mut properties, theme_path.as_deref(), pixmaps_only)
         } else {
             icon
@@ -1763,25 +1796,32 @@ fn entry_from_properties(
         regular_icon(&mut properties, theme_path.as_deref(), pixmaps_only)
     };
 
-    Entry {
-        item: TrayItem {
-            key,
-            id,
-            title,
-            tooltip,
-            status,
-            icon,
-            has_menu: menu.is_some(),
-            item_is_menu,
+    IncomingEntry {
+        entry: Entry {
+            item: TrayItem {
+                key,
+                id,
+                title,
+                tooltip,
+                status,
+                icon: TrayIcon::None,
+                has_menu: menu.is_some(),
+                item_is_menu,
+            },
+            bus,
+            path,
+            owner,
+            menu,
         },
-        bus,
-        path,
-        owner,
-        menu,
+        icon,
     }
 }
 
-fn regular_icon(properties: &mut Props<'_>, theme_path: Option<&str>, pixmaps_only: bool) -> TrayIcon {
+fn regular_icon(
+    properties: &mut Props<'_>,
+    theme_path: Option<&str>,
+    pixmaps_only: bool,
+) -> IncomingIcon {
     let name = properties.string("IconName");
     build_icon(name.as_deref(), theme_path, pixmaps_only, || properties.chosen_pixmap("IconPixmap"))
 }
@@ -1892,7 +1932,7 @@ impl Props<'_> {
         };
         if let Some(typed) = typed {
             let (w, h, bytes) = &typed[pixmap_index(&typed)?];
-            return Some((*w as u32, *h as u32, argb_to_bgra(bytes.as_ref().to_vec())));
+            return Some((*w as u32, *h as u32, bytes.as_ref().to_vec()));
         }
         choose_pixmap(Vec::<PixmapData>::try_from(self.take(name)?).ok()?)
     }
@@ -2542,9 +2582,9 @@ mod tests {
     #[test]
     fn lightweight_icons_use_supplied_pixels_and_never_treat_a_name_as_pixels() {
         let named = Some("/proc/self/exe");
-        assert!(matches!(build_icon(named, None, false, || None), TrayIcon::Path(_)));
-        assert!(matches!(build_icon(named, None, true, || None), TrayIcon::None));
-        let icon = build_icon(named, None, true, || choose_pixmap(vec![(1, 1, vec![255, 7, 8, 9])]));
+        assert!(matches!(build_icon(named, None, false, || None).finish(), TrayIcon::Path(_)));
+        assert!(matches!(build_icon(named, None, true, || None).finish(), TrayIcon::None));
+        let icon = build_icon(named, None, true, || choose_pixmap(vec![(1, 1, vec![255, 7, 8, 9])])).finish();
         let TrayIcon::Pixmap(icon) = icon else { panic!("expected actual supplied pixmap"); };
         assert_eq!(icon.bgra().unwrap().as_ref(), [9, 8, 7, 255]);
     }
@@ -2881,12 +2921,16 @@ mod tests {
             (Value::from(vec![(16i32, 1i32, vec![255u8;63])]), 32, true),
             (Value::from("wrong type"), 32, false),
         ] {
-            let msg = typed_fixture("NeedsAttention", attention);
-            let body = msg.body();
-            assert_eq!(body.deserialize::<Props<'_>>().is_ok(), typed_success);
-            let props = read_properties(&body).unwrap();
-            let entry = entry_from_properties("key".into(), "bus".into(), "/Item".into(),
-                ":1.1".into(), props, true);
+            let incoming = {
+                let msg = typed_fixture("NeedsAttention", attention);
+                let body = msg.body();
+                assert_eq!(body.deserialize::<Props<'_>>().is_ok(), typed_success);
+                let props = read_properties(&body).unwrap();
+                entry_from_properties("key".into(), "bus".into(), "/Item".into(),
+                    ":1.1".into(), props, true)
+            };
+            // All wire storage has gone out of scope before materialization.
+            let entry = incoming.finish();
             assert_eq!(entry.item.title, "new title");
             assert_eq!(entry.item.status, Status::NeedsAttention);
             assert!(matches!(entry.item.icon, TrayIcon::Pixmap(icon) if icon.dimensions() == (expected, 1)));

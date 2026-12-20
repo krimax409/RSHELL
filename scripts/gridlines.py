@@ -74,21 +74,27 @@ def decode_png(data, *, label="frame"):
         f = raw[i]
         line = bytearray(raw[i + 1:i + 1 + stride])
         i += 1 + stride
-        for x in range(stride):
-            a = line[x - bpp] if x >= bpp else 0
-            b = prev[x]
-            c = prev[x - bpp] if x >= bpp else 0
-            if f == 1:
-                line[x] = (line[x] + a) & 255
-            elif f == 2:
-                line[x] = (line[x] + b) & 255
-            elif f == 3:
-                line[x] = (line[x] + (a + b) // 2) & 255
-            elif f == 4:
+        # Dispatch per scanline; filter 0 needs no reconstruction.
+        if f == 1:
+            for x in range(bpp, stride):
+                line[x] = (line[x] + line[x - bpp]) & 255
+        elif f == 2:
+            for x in range(stride):
+                line[x] = (line[x] + prev[x]) & 255
+        elif f == 3:
+            for x in range(bpp):
+                line[x] = (line[x] + prev[x] // 2) & 255
+            for x in range(bpp, stride):
+                line[x] = (line[x] + (line[x - bpp] + prev[x]) // 2) & 255
+        elif f == 4:
+            for x in range(bpp):
+                line[x] = (line[x] + prev[x]) & 255
+            for x in range(bpp, stride):
+                a, b, c = line[x - bpp], prev[x], prev[x - bpp]
                 p = a + b - c
                 pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
                 line[x] = (line[x] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
-        rows.append([tuple(line[x * bpp:x * bpp + 3]) for x in range(w)])
+        rows.append(list(zip(line[0::bpp], line[1::bpp], line[2::bpp])))
         prev = line
     return rows
 

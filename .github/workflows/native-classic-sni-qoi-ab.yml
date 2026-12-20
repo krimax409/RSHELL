@@ -1,8 +1,8 @@
-name: Native Classic borrowing plus bounded SNI codec
+name: Native Classic SNI with nonoverlapping wire and raster work
 on:
   push:
     branches:
-      - ci-lab/native-sni-typed-bounded-v1
+      - ci-lab/native-sni-deferred-raster-v1
 permissions:
   contents: read
 jobs:
@@ -13,8 +13,8 @@ jobs:
       CARGO_INCREMENTAL: "0"
       BASE_SHA: 65fa0b36d5e94f3bc68a3b0c86228fe43f58c68d
       BASE_TREE: 95b0bf4ed07ef54398871796d154f75c35795397
-      EXPECTED_CRATES: 9fad0553b28061879aeec22c7bfa5c1912b6117b
-      OUT: .native-sni-typed-bounded-ab
+      EXPECTED_CRATES: 068d5bbd220ba982cb5fd101259cec9a8bdcc70f
+      OUT: .native-sni-deferred-raster-ab
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -39,10 +39,12 @@ jobs:
           mkdir -p "$OUT"
           git rev-parse "$BASE_SHA" HEAD "$BASE_SHA:crates" HEAD:crates > "$OUT/sources.txt"
           lscpu > "$OUT/lscpu.txt"
+          python3 -B scripts/test_gridlines.py
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev dbus-daemon fonts-dejavu-core
       - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
       - name: Build exact installed packages and the same attested tray fixture
+        id: build
         run: |
           set -euo pipefail
           fixture="$RUNNER_TEMP/sni-fixture-source"
@@ -71,6 +73,7 @@ jobs:
           fi
           sha256sum "$tools/release/examples/"{vpointer,vkeyboard,gridlines_tray} > "$OUT/fixture-elf.sha256"
       - name: Same-runner ABBA at real 100 and 125 percent with matched tray payloads
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           set -euo pipefail
           tools="$RUNNER_TEMP/sni-qoi-fixtures/release/examples"
@@ -79,11 +82,23 @@ jobs:
           nix shell --max-jobs 0 "$p#sway" "$p#grim" "$p#wayland-utils" --command \
             python3 -B scripts/run_classic_sni_qoi_pair.py \
               --baseline "$RUNNER_TEMP/sni-qoi-base/bin/start-menu"               --candidate "$RUNNER_TEMP/sni-qoi-candidate/bin/start-menu"               --pointer "$tools/vpointer" --keyboard "$tools/vkeyboard" --tray "$tools/gridlines_tray"               --out "$OUT/paired"
+      - name: Check real START and first symbol under controlled SNI contention
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/sni-qoi-fixtures/release/examples"
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          p="github:NixOS/nixpkgs/$rev"
+          nix shell --max-jobs 0 "$p#sway" "$p#grim" "$p#wayland-utils" --command \
+            python3 -B scripts/ui_classic_sni_input_pressure.py \
+              --baseline "$RUNNER_TEMP/sni-qoi-base/bin/start-menu" --candidate "$RUNNER_TEMP/sni-qoi-candidate/bin/start-menu" \
+              --pointer "$tools/vpointer" --keyboard "$tools/vkeyboard" --tray "$tools/gridlines_tray" \
+              --out "$OUT/input-pressure"
       - name: Preserve raw pressure, timers, RGB, maps and failures
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: native-classic-sni-typed-bounded-ab
-          path: .native-sni-typed-bounded-ab/
+          name: native-classic-sni-deferred-raster-ab
+          path: .native-sni-deferred-raster-ab/
           include-hidden-files: true
           retention-days: 30
