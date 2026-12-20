@@ -346,6 +346,14 @@ def preview(lab, group, daemon, source, move, *, scale, one_shot=False, profile_
             "before": before, "static_live": static_live, "active": active, "after": after, "hidden_after": hidden_after}
 
 
+def capture_protocol_sizes(trace):
+    # C libwayland may print ANSI around the call, while the Rust backend
+    # prints inbound events as method, (args). Match the actual exact protocol.
+    trace = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", trace)
+    pattern = r"ext_image_copy_capture_session_v1[@#]\d+\.buffer_size(?:,\s*)?\((\d+),\s*(\d+)\)"
+    return [list(map(int,pair)) for pair in re.findall(pattern,trace)]
+
+
 def run(args, cfg, case, scale):
     output = args.out / str(scale) / case
     source = {}
@@ -404,10 +412,7 @@ def run(args, cfg, case, scale):
                 result = preview(lab, group, daemon, source, move, scale=scale, one_shot=case == "preview-static",
                              profile_threads=getattr(args, "profile_threads", False))
         if attest:
-            pattern = r"ext_image_copy_capture_session_v1[@#]\d+\.buffer_size\((\d+),\s*(\d+)\)"
-            # New libwayland may put ANSI escapes even between method and arguments.
-            trace = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", (lab.directory / "daemon.log").read_text())
-            protocol_sizes = [list(map(int, pair)) for pair in re.findall(pattern, trace)]
+            protocol_sizes = capture_protocol_sizes((lab.directory / "daemon.log").read_text())
             if protocol_sizes != [list(SOURCE_4K)]:
                 raise RuntimeError(f"capture protocol did not attest exactly one 3840×2160 session: {protocol_sizes}")
             result["capture_protocol_sizes"] = protocol_sizes
