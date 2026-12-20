@@ -1,0 +1,74 @@
+name: Native Classic private virtual output removal and replacement
+on:
+  push:
+    branches:
+      - ci-lab/native-virtual-hotplug-v1
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: "0"
+      EXPECT_APP: 430b8d2382c14cc4a8a7a5aebecbe43027973b21
+      EXPECT_ELF: ff47a19697dfb7d80b41a678cb88688b6ff54eead83aa0f8cc561e1ae63742ec
+      OUT: .native-virtual-hotplug
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Pin the unchanged native app and fixture prerequisites
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD:crates)" = "$EXPECT_APP"
+          mkdir -p "$OUT"
+          printf 'tested_repo=%s\ncrates=%s\nexpected_elf=%s\n' "$GITHUB_SHA" "$EXPECT_APP" "$EXPECT_ELF" > "$OUT/sources.txt"
+          lscpu > "$OUT/lscpu.txt"; uname -a > "$OUT/uname.txt"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev dbus-daemon fonts-dejavu-core
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Verify the exact installed native alias and Wayland input peers
+        run: |
+          set -euo pipefail
+          helpers="$RUNNER_TEMP/virtual-hotplug-fixtures"
+          (
+            cargo build --jobs 2 --locked --release --example vpointer --example vkeyboard \
+              --manifest-path scripts/fixtures/classic-rust/Cargo.toml --target-dir "$helpers"
+          ) > "$OUT/helpers.log" 2>&1 &
+          fixture_pid=$!
+          (
+            native="$(nix build --no-link --no-write-lock-file --cores 2 --max-jobs 2 --print-out-paths .#default)/bin/start-menu"
+            test -x "$native"
+            actual="$(sha256sum "$(readlink -f "$native")" | cut -d' ' -f1)"
+            test "$actual" = "$EXPECT_ELF"
+            printf 'NATIVE_ALIAS=%s\n' "$native" > "$OUT/native.env"
+            printf '%s\n' "$actual" > "$OUT/elf.sha256"
+          ) > "$OUT/package.log" 2>&1 &
+          package_pid=$!
+          rc=0
+          wait "$fixture_pid" || rc=1
+          wait "$package_pid" || rc=1
+          if [[ "$rc" != 0 ]]; then
+            tail -80 "$OUT/helpers.log" "$OUT/package.log"
+            exit 1
+          fi
+          cat "$OUT/native.env" >> "$GITHUB_ENV"
+          printf 'HELPERS=%s\n' "$helpers/release/examples" >> "$GITHUB_ENV"
+          p="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          printf 'LAB_PKGS=github:NixOS/nixpkgs/%s\n' "$p" >> "$GITHUB_ENV"
+      - name: Exercise genuine Wayland output removal, surviving focus and new first input
+        run: |
+          set -euo pipefail
+          nix shell --max-jobs 0 "$LAB_PKGS#sway" "$LAB_PKGS#grim" "$LAB_PKGS#wayland-utils" --command \
+            python3 -B scripts/ui_classic_virtual_hotplug.py --cli "$NATIVE_ALIAS" \
+              --pointer "$HELPERS/vpointer" --keyboard "$HELPERS/vkeyboard" --out "$OUT/scenes"
+      - name: Preserve output geometry, real frames and input receipts
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-classic-virtual-hotplug
+          path: .native-virtual-hotplug/
+          include-hidden-files: true
+          retention-days: 30
