@@ -1,0 +1,120 @@
+--- a/crates/rshell-tray-core/examples/gridlines_tray.rs
++++ b/crates/rshell-tray-core/examples/gridlines_tray.rs
+@@ -38,11 +38,19 @@
+     }
+ }
+
++#[derive(Clone, Copy)]
++enum Pressure {
++    Small,
++    Solid,
++    Color,
++}
++
+ struct Item {
+     index: usize,
+     changed: bool,
+     activations: u32,
+     menu_enabled: bool,
++    pressure: Option<Pressure>,
+ }
+
+ #[zbus::interface(name = "org.kde.StatusNotifierItem")]
+@@ -80,6 +88,40 @@
+         } else {
+             colors[self.index % colors.len()]
+         };
++        if let Some(pressure) = self.pressure {
++            eprintln!("sni-pressure-read item={}", self.index);
++            let side = match pressure {
++                Pressure::Small if self.index % 2 == 0 => 16,
++                Pressure::Small => 32,
++                _ => 512,
++            };
++            let mut pixels = Vec::with_capacity(side * side * 4);
++            let mut rng = (self.index + 1) as u32;
++            for y in 0..side {
++                for x in 0..side {
++                    // Keep a 5/8-side solid marker for exact-color proof
++                    // after 1x and fractional resampling; the remaining
++                    // 39/64 of the same 512² pixels carry deterministic RGB noise.
++                    if matches!(pressure, Pressure::Color)
++                        && (!(3 * side / 16..13 * side / 16).contains(&x)
++                            || !(3 * side / 16..13 * side / 16).contains(&y))
++                    {
++                        rng ^= rng << 13;
++                        rng ^= rng >> 17;
++                        rng ^= rng << 5;
++                        pixels.extend_from_slice(&[
++                            255,
++                            rng as u8,
++                            (rng >> 8) as u8,
++                            (rng >> 16) as u8,
++                        ]);
++                    } else {
++                        pixels.extend_from_slice(&[255, r, g, b]);
++                    }
++                }
++            }
++            return vec![(side as i32, side as i32, pixels)];
++        }
+         let pixels = (0_i32..256)
+             .flat_map(|i| {
+                 let (x, y) = ((2 * (i % 16) - 15).abs(), (2 * (i / 16) - 15).abs());
+@@ -115,6 +157,21 @@
+             .map_err(zbus::fdo::Error::ZBus)
+     }
+
++    fn bench_exit_pressure_owner(&self) -> zbus::fdo::Result<()> {
++        if self.pressure.is_none() {
++            return Err(zbus::fdo::Error::AccessDenied(
++                "pressure fixture only".into(),
++            ));
++        }
++        // Give the D-Bus reply time to flush. Process exit closes the socket
++        // normally, allowing the real Watcher NameOwnerChanged path.
++        std::thread::spawn(|| {
++            std::thread::sleep(std::time::Duration::from_millis(150));
++            std::process::exit(0);
++        });
++        Ok(())
++    }
++
+     #[zbus(signal)]
+     async fn new_icon(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+ }
+@@ -308,8 +365,25 @@
+     if stand_alone && !remaining.is_empty() {
+         return Err("--serve takes no additional arguments".into());
+     }
++    let pressure = match std::env::var("GRIDLINES_SNI_PRESSURE").ok().as_deref() {
++        None => None,
++        Some("small") => Some(Pressure::Small),
++        Some("solid") => Some(Pressure::Solid),
++        Some("color") => Some(Pressure::Color),
++        Some(_) => return Err("unsupported SNI pressure mode".into()),
++    };
+     let opt_in = std::env::var("GRIDLINES_DBUS_MENU_PID").ok();
+-    let mut builder = if let Some(pid) = opt_in.as_deref() {
++    let mut builder = if pressure.is_some() {
++        if count != 4 || !stand_alone || opt_in.is_some() {
++            return Err(
++                "pressure fixture needs exactly four items on an authenticated private lab bus"
++                    .into(),
++            );
++        }
++        let pid = std::env::var("GRIDLINES_SNI_PRESSURE_BUS_PID")?;
++        Builder::async_io_unix_stream(approved_menu_bus(&pid)?)
++            .auth_mechanism(zbus::AuthMechanism::External)
++    } else if let Some(pid) = opt_in.as_deref() {
+         if count != NAMES.len() || !stand_alone {
+             return Err("DBusMenu fixture requires all items and standalone private lab".into());
+         }
+@@ -331,6 +405,7 @@
+                 changed: false,
+                 activations: 0,
+                 menu_enabled: opt_in.is_some() && i == 0,
++                pressure,
+             },
+         )?;
+         keys.push(format!("{BUS}{path}"));

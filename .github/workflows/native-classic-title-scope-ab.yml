@@ -1,0 +1,298 @@
+name: "Packaged Native Classic A/B: title refresh and Nix input scope"
+on:
+  push:
+    branches:
+      - 'ci-lab/native-title-scope-ab-v1'
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 84
+    env:
+      CARGO_INCREMENTAL: "0"
+      BASE_SHA: 7dc74d76b138cf703ca1dfffd71fd1031e633bbd
+      BASE_TREE: 430b8d2382c14cc4a8a7a5aebecbe43027973b21
+      BASE_FULL_TREE: 76f0b703d4b44fbbd505f1e7c1a8b4f8aea39c0a
+      ORIGINAL_CANDIDATE_SHA: 28869d55f2cfa930712f11bebc08e3346edaf5e5
+      PRODUCT_TREE: e603fd3e712a885b094ee06016954e390cff1bc3
+      CANDIDATE_TREE: d6107058cdc05a96a31d5f19881003615d5e3008
+      STABLE_RESIZE_BLOB: 646cc5e7f8e53e31a75c0cccd77dda107eec0c4d
+      OUT: .native-release-title-scope-ab
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 7dc74d76b138cf703ca1dfffd71fd1031e633bbd
+          path: .native-release-control
+          persist-credentials: false
+      - name: Pin both app trees and prepare private lab dependencies
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          product="$(git rev-parse HEAD^)"
+          test "$(git rev-parse "$product^{tree}")" = "$PRODUCT_TREE"
+          test "$(git rev-parse HEAD:crates)" = "$CANDIDATE_TREE"
+          test "$(git -C .native-release-control rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C .native-release-control rev-parse HEAD^{tree})" = "$BASE_FULL_TREE"
+          test "$(git -C .native-release-control rev-parse HEAD:crates)" = "$BASE_TREE"
+          test "$(git rev-parse HEAD:crates/start-menu/src/capture/resample.rs)" = "$STABLE_RESIZE_BLOB"
+          git fetch --no-tags --depth=1 ./.native-release-control "$BASE_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$BASE_SHA"
+          printf '%s\n' crates/rshell-native-shm-spike/classic_bar_data.rs \
+            crates/start-menu/src/hypr.rs flake.nix > "$RUNNER_TEMP/narrow-product-paths.txt"
+          git diff --name-only "$BASE_SHA" "$product" | diff -u "$RUNNER_TEMP/narrow-product-paths.txt" -
+          printf '%s\n' .github/workflows/native-classic-title-scope-ab.yml \
+            scripts/bench_classic_hypr_title.py scripts/check_classic_nix_input_scope.sh \
+            scripts/fake-hyprland.py scripts/fixtures/classic-sni-pressure-fixture.patch \
+            scripts/run_classic_sni_qoi_pair.py scripts/test_classic_sni_routes.py \
+            scripts/ui_classic_sni_input_pressure.py scripts/ui_classic_sni_pressure.py > "$RUNNER_TEMP/narrow-fixture-paths.txt"
+          git diff --name-only "$product" HEAD | diff -u "$RUNNER_TEMP/narrow-fixture-paths.txt" -
+          test "$(git rev-parse HEAD:flake.nix)" = 7ce2f6bb778fdbc067b3bf8125dc4b0f2f12ad46
+          git diff --exit-code "$BASE_SHA" HEAD -- flake.lock rust-toolchain.toml Cargo.lock crates/rshell-native-shm-spike/Cargo.lock \
+            crates/rshell-tray-core crates/rshell-native-shm-spike/classic_tray.rs \
+            crates/rshell-native-shm-spike/classic_wayland.rs crates/start-menu/src/capture/resample.rs
+          printf 'baseline_sha=%s\nbaseline_tree=%s\noriginal_candidate_sha=%s\nproduct_sha=%s\nproduct_tree=%s\nproduct_crates=%s\nrunner_sha=%s\n' \
+            "$BASE_SHA" "$BASE_FULL_TREE" "$ORIGINAL_CANDIDATE_SHA" "$product" "$PRODUCT_TREE" "$CANDIDATE_TREE" "$GITHUB_SHA" > "$OUT/source.txt"
+          archive="$RUNNER_TEMP/native-title-scope-product"
+          mkdir "$archive"
+          git archive "$product" | tar -xf - -C "$archive"
+          printf 'PRODUCT_COMMIT=%s\nPRODUCT_ARCHIVE=%s\n' "$product" "$archive" >> "$GITHUB_ENV"
+          python3 -B scripts/test_gridlines.py
+          python3 -B scripts/test_ui_lab.py
+          python3 -B scripts/test_classic_sni_routes.py
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev \
+            libwayland-bin pkg-config dbus-daemon fonts-dejavu-core mesa-vulkan-drivers
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Run locked quick Native units before full package and UI testing
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT"
+          cargo test --jobs 2 --locked --manifest-path crates/rshell-native-shm-spike/Cargo.toml \
+            --target-dir "$RUNNER_TEMP/native-release-tests" 2>&1 | tee "$OUT/unit.log"
+      - name: Exact packaged aliases and small standalone input/fixture clients
+        id: build
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT"
+          helpers="$RUNNER_TEMP/native-release-helpers"
+          mkdir -p "$helpers"
+          (
+            cargo build --jobs 2 --locked --release --examples \
+              --manifest-path scripts/fixtures/classic-rust/Cargo.toml --target-dir "$helpers"
+            xml=scripts/fixtures/input-method-unstable-v2.xml
+            wayland-scanner client-header "$xml" "$helpers/input-method-v2.h"
+            wayland-scanner private-code "$xml" "$helpers/input-method-v2.c"
+            cc -Wall -Wextra -Werror -I"$helpers" scripts/fixtures/classic-ime-peer.c \
+              "$helpers/input-method-v2.c" $(pkg-config --cflags --libs wayland-client) -o "$helpers/ime-peer"
+          ) > "$OUT/helpers-build.log" 2>&1 &
+          fixtures=$!
+          scripts/build_native_release_pair.sh \
+            "path:$GITHUB_WORKSPACE/.native-release-control" "path:$PRODUCT_ARCHIVE" "$RUNNER_TEMP/native-release" "$OUT" \
+            > "$OUT/packages-build.log" 2>&1 &
+          packages=$!
+          ok=0
+          wait "$fixtures" || ok=1
+          wait "$packages" || ok=1
+          if [[ "$ok" != 0 ]]; then
+            tail -80 "$OUT/helpers-build.log" "$OUT/packages-build.log"
+            exit 1
+          fi
+          base="$(readlink -f "$RUNNER_TEMP/native-release-base")/bin/start-menu"
+          candidate="$(readlink -f "$RUNNER_TEMP/native-release-candidate")/bin/start-menu"
+          test -x "$base"
+          test -x "$candidate"
+          test "$(readlink -f "$base")" != "$(readlink -f "$candidate")"
+          for role in base candidate; do
+            cli="${!role}"
+            if timeout 4 "$cli" daemon --classic-lab > "$OUT/$role-rejected-unguarded.log" 2>&1; then
+              echo "unguarded CLI accepted" >&2; exit 1
+            else
+              test "$?" -ne 124
+            fi
+            timeout 4 "$cli" --help > "$OUT/$role-help.txt"
+            grep -F "Native Classic requires an authenticated Hyprland session." "$OUT/$role-help.txt"
+            nix path-info -rS "${cli%/bin/start-menu}" > "$OUT/$role-nix-closure.txt"
+            executable="$(readlink -f "$cli")"
+            sha256sum "$executable" > "$OUT/$role-elf.sha256"
+            readelf -W -l -h -d -V "$executable" > "$OUT/$role-elf.txt"
+            stat -c '%s %n' "$executable" > "$OUT/$role-elf-bytes.txt"
+            if grep -E 'NEEDED.*(gpui|wgpu|lib(GL|EGL|GLES|vulkan|LLVM|gallium|gbm))' "$OUT/$role-elf.txt" ||
+               grep -Ei '(^|[- /])(gpui|wgpu|mesa|libglvnd|vulkan-loader|llvm)([- ./]|$)' "$OUT/$role-nix-closure.txt"; then
+              echo "unexpected GPUI/GPU runtime dependency: $role" >&2
+              exit 1
+            fi
+            grep -F 'Requesting program interpreter' "$OUT/$role-elf.txt" > "$OUT/$role-interpreter.txt"
+            grep -F '(NEEDED)' "$OUT/$role-elf.txt" | sed 's/^[[:space:]]*//' | sort > "$OUT/$role-needed.txt"
+            ldd "$executable" > "$OUT/$role-shared-libs.txt"
+          done
+          test "$(cut -d' ' -f1 "$OUT/base-elf.sha256")" = ff47a19697dfb7d80b41a678cb88688b6ff54eead83aa0f8cc561e1ae63742ec
+          test "$(cut -d' ' -f1 "$OUT/candidate-elf.sha256")" != "$(cut -d' ' -f1 "$OUT/base-elf.sha256")"
+          cmp "$OUT/base-interpreter.txt" "$OUT/candidate-interpreter.txt"
+          comm -13 "$OUT/base-needed.txt" "$OUT/candidate-needed.txt" > "$OUT/new-needed.txt"
+          test ! -s "$OUT/new-needed.txt"
+          if cmp -s "$(readlink -f "$base")" "$(readlink -f "$candidate")"; then
+            echo "baseline and candidate ELF bytes are identical" >&2; exit 1
+          fi
+          sha256sum "$helpers"/ime-peer "$helpers/release/examples/"{vpointer,vkeyboard,gridlines_tray,live-preview-target} > "$OUT/fixture-elf.sha256"
+          lscpu > "$OUT/lscpu.txt"
+          uname -a > "$OUT/uname.txt"
+          printf 'HELPERS=%s\nBASE_ALIAS=%s\nCANDIDATE_ALIAS=%s\n' "$helpers" "$base" "$candidate" >> "$GITHUB_ENV"
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          printf 'CENTER_SWAY=github:NixOS/nixpkgs/%s\n' "$rev" >> "$GITHUB_ENV"
+          python3 - "$OUT" "$base" "$candidate" <<'PY'
+          import json, sys
+          from pathlib import Path
+          out, base, candidate = sys.argv[1:]
+          def arm(path):
+              return dict(launch=[path,"daemon","--classic-lab"],
+                          toggle=[path,"toggle","--classic-lab"],
+                          quit=[path,"quit","--classic-lab"],
+                          expected_edge_dwell_ms=0, env={"RSHELL_CLASSIC_LAB_TRACE":"1"})
+          Path(out,"arms.json").write_text(json.dumps({"native_control":arm(base),"native_candidate":arm(candidate)}))
+          Path(out,"features.json").write_text(json.dumps({"native":arm(candidate)}))
+          PY
+      - name: Verify the Nix input scope and no installation effect
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash scripts/check_classic_nix_input_scope.sh .native-release-control "$PRODUCT_COMMIT" "$OUT"
+      - name: Cold show, no-bar, reload and first input on both installed aliases
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          nix shell --max-jobs 0 "$CENTER_SWAY#sway" "$CENTER_SWAY#grim" "$CENTER_SWAY#wayland-utils" --command \
+            python3 -B - "$OUT" "$HELPERS" <<'PY'
+          import json, sys
+          from pathlib import Path
+          from types import SimpleNamespace
+          sys.path.insert(0, "scripts")
+          import bench_classic_parity as parity
+          import bench_github
+          bench_github.hosted_only()
+          out, helpers = map(Path, sys.argv[1:])
+          fixtures = helpers / "release/examples"
+          roles = json.loads((out / "arms.json").read_text())
+          for role, config in roles.items():
+              dest = out / "packaged-smoke" / role
+              dest.mkdir(parents=True)
+              parity.packaged_entry_smoke(SimpleNamespace(out=dest, pointer=fixtures/"vpointer",
+                  keyboard=fixtures/"vkeyboard", tray=fixtures/"gridlines_tray", scale=1.), config)
+          PY
+      - name: Verify title-only request reduction in both exact packages
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          nix shell --max-jobs 0 "$CENTER_SWAY#sway" "$CENTER_SWAY#grim" "$CENTER_SWAY#wayland-utils" --command \
+            python3 -B scripts/bench_classic_hypr_title.py \
+              --baseline "$BASE_ALIAS" --candidate "$CANDIDATE_ALIAS" \
+              --pointer "$HELPERS/release/examples/vpointer" --keyboard "$HELPERS/release/examples/vkeyboard" \
+              --out "$OUT/title-burst"
+      - name: Publish early identities, smoke and title measurements
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-classic-title-scope-early
+          path: |
+            .native-release-title-scope-ab/source.txt
+            .native-release-title-scope-ab/nix-build.json
+            .native-release-title-scope-ab/nix-input-scope.json
+            .native-release-title-scope-ab/*-elf.sha256
+            .native-release-title-scope-ab/*-nix-closure.txt
+            .native-release-title-scope-ab/*-help.txt
+            .native-release-title-scope-ab/*-build.log
+            .native-release-title-scope-ab/unit.log
+            .native-release-title-scope-ab/lscpu.txt
+            .native-release-title-scope-ab/uname.txt
+            .native-release-title-scope-ab/packaged-smoke/**/result.json
+            .native-release-title-scope-ab/title-burst/metadata.json
+            .native-release-title-scope-ab/title-burst/verdict.json
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Build the attested pressure service in a fixture-only source copy
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        id: pressure
+        run: |
+          set -euo pipefail
+          fixture="$RUNNER_TEMP/reviewed-pressure-fixture"
+          mkdir -p "$fixture"
+          git archive HEAD | tar -xf - -C "$fixture"
+          overlay="$GITHUB_WORKSPACE/scripts/fixtures/classic-sni-pressure-fixture.patch"
+          git -C "$fixture" apply --check "$overlay"
+          git -C "$fixture" apply "$overlay"
+          cp "$fixture/crates/rshell-tray-core/examples/gridlines_tray.rs" "$fixture/crates/start-menu/examples/gridlines_tray.rs"
+          git diff --exit-code HEAD -- crates
+          tools="$RUNNER_TEMP/reviewed-pressure-tools"
+          cargo build --jobs 2 --locked --release --example gridlines_tray \
+            --manifest-path "$fixture/scripts/fixtures/classic-rust/Cargo.toml" --target-dir "$tools" \
+            > "$OUT/pressure-helper-build.log" 2>&1 || { tail -100 "$OUT/pressure-helper-build.log"; exit 1; }
+          pressure="$tools/release/examples/gridlines_tray"
+          sha256sum "$pressure" > "$OUT/pressure-helper-elf.sha256"
+          printf 'PRESSURE_TRAY=%s\n' "$pressure" >> "$GITHUB_ENV"
+      - name: Verify first symbol during same-owner stock tray storms
+        if: ${{ !cancelled() && steps.pressure.outcome == 'success' }}
+        run: |
+          nix shell --max-jobs 0 "$CENTER_SWAY#sway" "$CENTER_SWAY#grim" "$CENTER_SWAY#wayland-utils" --command \
+            python3 -B scripts/ui_classic_sni_input_pressure.py \
+              --baseline "$BASE_ALIAS" --candidate "$CANDIDATE_ALIAS" \
+              --pointer "$HELPERS/release/examples/vpointer" --keyboard "$HELPERS/release/examples/vkeyboard" \
+              --tray "$PRESSURE_TRAY" --out "$OUT/sni-input-pressure"
+      - name: Publish first-symbol pressure results before the long comparison
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-classic-title-scope-first-input
+          path: .native-release-title-scope-ab/sni-input-pressure/verdict.json
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Confirm the exact same folder rename and IME through real Wayland
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          for scale in 1.0 1.25; do
+            nix shell --max-jobs 0 "$CENTER_SWAY#sway" "$CENTER_SWAY#grim" "$CENTER_SWAY#wayland-utils" --command \
+              python3 -B scripts/ui_classic_folder_rename.py --baseline "$BASE_ALIAS" --cli "$CANDIDATE_ALIAS" \
+                --pointer "$HELPERS/release/examples/vpointer" --keyboard "$HELPERS/release/examples/vkeyboard" \
+                --ime-peer "$HELPERS/ime-peer" --out "$OUT/folder-rename" --scale "$scale"
+          done
+      - name: Measure native crossover without treating sequential real-clock pixels as a gate
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          nix shell --max-jobs 0 "$CENTER_SWAY#sway" "$CENTER_SWAY#grim" "$CENTER_SWAY#wayland-utils" --command \
+            bash scripts/run_classic_native_release_ab.sh paired
+      - name: Strict full-bar RGB in the same actual minute and separate START cases
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          nix shell --max-jobs 0 "$CENTER_SWAY#sway" "$CENTER_SWAY#grim" "$CENTER_SWAY#wayland-utils" --command \
+            bash scripts/run_classic_native_release_ab.sh rgb
+      - name: Alternate both exact packages under real active and cached preview load
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          nix shell --max-jobs 0 "$CENTER_SWAY#sway" "$CENTER_SWAY#grim" "$CENTER_SWAY#wayland-utils" --command \
+            bash scripts/run_classic_native_release_ab.sh active-preview
+      - name: Packaged entrypoints and native feature contracts
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          nix shell --max-jobs 0 "$CENTER_SWAY#sway" "$CENTER_SWAY#grim" "$CENTER_SWAY#wayland-utils" --command \
+            bash scripts/run_classic_native_release_ab.sh features
+      - name: Verify unchanged tray path and all stock residency/CPU ceilings
+        if: ${{ !cancelled() && steps.pressure.outcome == 'success' }}
+        run: |
+          nix shell --max-jobs 0 "$CENTER_SWAY#sway" "$CENTER_SWAY#grim" "$CENTER_SWAY#wayland-utils" --command \
+            python3 -B scripts/run_classic_sni_qoi_pair.py \
+              --baseline "$BASE_ALIAS" --candidate "$CANDIDATE_ALIAS" \
+              --pointer "$HELPERS/release/examples/vpointer" --keyboard "$HELPERS/release/examples/vkeyboard" \
+              --tray "$PRESSURE_TRAY" --candidate-tray-route stock --out "$OUT/sni-paired"
+      - name: Publish all raw and strict output
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-classic-title-scope-evidence
+          path: .native-release-title-scope-ab/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30
