@@ -1,0 +1,574 @@
+{
+  "folder_ab": {
+    "workflow_run": 50575540871,
+    "artifact": 17346388165,
+    "zip_sha256": "2407513afb199d703d4c60fbfbc6cf92877c81c190b9b6b2506893bfcb282061",
+    "source": {
+      "base": "1a3df92f4e0f2164b8225fed3470d2585611c940",
+      "base_crates": "95b0bf4ed07ef54398871796d154f75c35795397",
+      "candidate": "7dc74d76b138cf703ca1dfffd71fd1031e633bbd",
+      "candidate_crates": "430b8d2382c14cc4a8a7a5aebecbe43027973b21"
+    },
+    "elf_sha256": {
+      "base": "b87afc0515c2352989ca8adaf930ab22f59d418a2e9adde05d689bbe85776be8",
+      "candidate": "ff47a19697dfb7d80b41a678cb88688b6ff54eead83aa0f8cc561e1ae63742ec"
+    },
+    "environment": {
+      "cpu": {
+        "model name": "Intel(R) Xeon(R) 6975P-C",
+        "vendor_id": "GenuineIntel",
+        "cpu family": "6",
+        "model": "173",
+        "stepping": "1",
+        "microcode": "0x1000434"
+      },
+      "logical_cpus": 4,
+      "compositor_renderer": "pixman",
+      "os_release": "Ubuntu 24.04.5 LTS",
+      "image_version": "20261129.29.1",
+      "resolution": [
+        1152,
+        800
+      ]
+    },
+    "residency_scope": "whole RSHELL process tree excluding compositor/fixtures; 10-second windows",
+    "workload": {
+      "catalog_entries": 243,
+      "sni_peers": 8
+    },
+    "measurements": {
+      "scale-1.0": {
+        "gate": {
+          "no_half_mib_median_hidden_or_visible_pss_regression": true,
+          "no_point_zero_five_hidden_cpu_percent_regression": true,
+          "paired": true,
+          "true_edge_p95_at_most_one_frame_slower": true,
+          "zero_hidden_commits": true,
+          "quiet_search": true,
+          "full_visible_idle_windows": true,
+          "unchanged_hidden_home_search_pixels": true
+        },
+        "old_edge_p95_ms": 6.603145,
+        "new_edge_p95_ms": 6.732677,
+        "residency": {
+          "native_control": {
+            "hidden_median_pss_kib": 7649.0,
+            "hidden_median_cpu_cores": 4.999702092610857e-06,
+            "visible_median_pss_kib": 7325.0
+          },
+          "native_candidate": {
+            "hidden_median_pss_kib": 7705.5,
+            "hidden_median_cpu_cores": 5.199695907906373e-06,
+            "visible_median_pss_kib": 7395.5
+          }
+        },
+        "delta_candidate_minus_control": {
+          "hidden_median_pss_kib": 56.5,
+          "hidden_median_cpu_cores": 1.9999381529551614e-07,
+          "visible_median_pss_kib": 70.5
+        },
+        "pass": true,
+        "arms": {
+          "native_control": {
+            "wayland_enter_to_present_ms": {
+              "n": 20,
+              "p50": 6.2277594999999994,
+              "p95": 6.603145
+            },
+            "warm_hidden": {
+              "pss_kib_median_sampled": {
+                "n": 4,
+                "p50": 7649.0,
+                "p95": 7721.0
+              },
+              "rss_kib_median_sampled": {
+                "n": 4,
+                "p50": 9516.0,
+                "p95": 9592.0
+              },
+              "cpu_tree_cores": {
+                "n": 4,
+                "p50": 4.999702092610857e-06,
+                "p95": 5.399683248640983e-06
+              }
+            },
+            "hidden_pss": {
+              "worst_kib": 7721.0,
+              "limit_kib": 20480,
+              "pass": true
+            },
+            "actual_start_to_key_request_ms": {
+              "n": 20,
+              "p50": 50.08376,
+              "p95": 50.110146
+            },
+            "interactive_lane_passes": {
+              "START": 20,
+              "F10": 20,
+              "toggle": 20
+            },
+            "quiescence": [
+              true,
+              true,
+              true,
+              true
+            ],
+            "pass": true
+          },
+          "native_candidate": {
+            "wayland_enter_to_present_ms": {
+              "n": 20,
+              "p50": 6.1704039999999996,
+              "p95": 6.732677
+            },
+            "warm_hidden": {
+              "pss_kib_median_sampled": {
+                "n": 4,
+                "p50": 7705.5,
+                "p95": 7754.0
+              },
+              "rss_kib_median_sampled": {
+                "n": 4,
+                "p50": 9572.0,
+                "p95": 9632.0
+              },
+              "cpu_tree_cores": {
+                "n": 4,
+                "p50": 5.199695907906373e-06,
+                "p95": 6.299618303607137e-06
+              }
+            },
+            "hidden_pss": {
+              "worst_kib": 7754.0,
+              "limit_kib": 20480,
+              "pass": true
+            },
+            "actual_start_to_key_request_ms": {
+              "n": 20,
+              "p50": 50.0894965,
+              "p95": 50.134609
+            },
+            "interactive_lane_passes": {
+              "START": 20,
+              "F10": 20,
+              "toggle": 20
+            },
+            "quiescence": [
+              true,
+              true,
+              true,
+              true
+            ],
+            "pass": true
+          }
+        },
+        "edge_runs_per_arm": 20,
+        "latency_basis": "actual Wayland enter and same-cycle monotonic presentation; no readback substitution"
+      },
+      "scale-1.25": {
+        "gate": {
+          "no_half_mib_median_hidden_or_visible_pss_regression": true,
+          "no_point_zero_five_hidden_cpu_percent_regression": true,
+          "paired": true,
+          "true_edge_p95_at_most_one_frame_slower": true,
+          "zero_hidden_commits": true,
+          "quiet_search": true,
+          "full_visible_idle_windows": true,
+          "unchanged_hidden_home_search_pixels": true
+        },
+        "old_edge_p95_ms": 18.056827,
+        "new_edge_p95_ms": 18.177841,
+        "residency": {
+          "native_control": {
+            "hidden_median_pss_kib": 7699.5,
+            "hidden_median_cpu_cores": 4.749718117191698e-06,
+            "visible_median_pss_kib": 7412.0
+          },
+          "native_candidate": {
+            "hidden_median_pss_kib": 7720.5,
+            "hidden_median_cpu_cores": 4.599743249872975e-06,
+            "visible_median_pss_kib": 7423.5
+          }
+        },
+        "delta_candidate_minus_control": {
+          "hidden_median_pss_kib": 21.0,
+          "hidden_median_cpu_cores": -1.4997486731872308e-07,
+          "visible_median_pss_kib": 11.5
+        },
+        "pass": true,
+        "arms": {
+          "native_control": {
+            "wayland_enter_to_present_ms": {
+              "n": 20,
+              "p50": 17.766153,
+              "p95": 18.056827
+            },
+            "warm_hidden": {
+              "pss_kib_median_sampled": {
+                "n": 4,
+                "p50": 7699.5,
+                "p95": 7798.0
+              },
+              "rss_kib_median_sampled": {
+                "n": 4,
+                "p50": 9564.0,
+                "p95": 9624.0
+              },
+              "cpu_tree_cores": {
+                "n": 4,
+                "p50": 4.749718117191698e-06,
+                "p95": 4.799717708442752e-06
+              }
+            },
+            "hidden_pss": {
+              "worst_kib": 7798.0,
+              "limit_kib": 20480,
+              "pass": true
+            },
+            "actual_start_to_key_request_ms": {
+              "n": 20,
+              "p50": 50.08708,
+              "p95": 50.126304
+            },
+            "interactive_lane_passes": {
+              "START": 20,
+              "F10": 20,
+              "toggle": 20
+            },
+            "quiescence": [
+              true,
+              true,
+              true,
+              true
+            ],
+            "pass": true
+          },
+          "native_candidate": {
+            "wayland_enter_to_present_ms": {
+              "n": 20,
+              "p50": 17.817953000000003,
+              "p95": 18.177841
+            },
+            "warm_hidden": {
+              "pss_kib_median_sampled": {
+                "n": 4,
+                "p50": 7720.5,
+                "p95": 7760.0
+              },
+              "rss_kib_median_sampled": {
+                "n": 4,
+                "p50": 9580.0,
+                "p95": 9628.0
+              },
+              "cpu_tree_cores": {
+                "n": 4,
+                "p50": 4.599743249872975e-06,
+                "p95": 5.19970198116083e-06
+              }
+            },
+            "hidden_pss": {
+              "worst_kib": 7760.0,
+              "limit_kib": 20480,
+              "pass": true
+            },
+            "actual_start_to_key_request_ms": {
+              "n": 20,
+              "p50": 50.083226999999994,
+              "p95": 50.131105
+            },
+            "interactive_lane_passes": {
+              "START": 20,
+              "F10": 20,
+              "toggle": 20
+            },
+            "quiescence": [
+              true,
+              true,
+              true,
+              true
+            ],
+            "pass": true
+          }
+        },
+        "edge_runs_per_arm": 20,
+        "latency_basis": "actual Wayland enter and same-cycle monotonic presentation; no readback substitution"
+      },
+      "secondary-125": {
+        "gate": {
+          "no_half_mib_median_hidden_or_visible_pss_regression": true,
+          "no_point_zero_five_hidden_cpu_percent_regression": true,
+          "paired": true,
+          "true_edge_p95_at_most_one_frame_slower": true,
+          "zero_hidden_commits": true,
+          "quiet_search": true,
+          "full_visible_idle_windows": true,
+          "unchanged_hidden_home_search_pixels": true
+        },
+        "old_edge_p95_ms": 18.321851,
+        "new_edge_p95_ms": 17.913512,
+        "residency": {
+          "native_control": {
+            "hidden_median_pss_kib": 7807.0,
+            "hidden_median_cpu_cores": 5.349659483562302e-06,
+            "visible_median_pss_kib": 7591.0
+          },
+          "native_candidate": {
+            "hidden_median_pss_kib": 7701.5,
+            "hidden_median_cpu_cores": 5.4996695605540355e-06,
+            "visible_median_pss_kib": 7506.5
+          }
+        },
+        "delta_candidate_minus_control": {
+          "hidden_median_pss_kib": -105.5,
+          "hidden_median_cpu_cores": 1.5001007699173324e-07,
+          "visible_median_pss_kib": -84.5
+        },
+        "pass": true,
+        "arms": {
+          "native_control": {
+            "wayland_enter_to_present_ms": {
+              "n": 4,
+              "p50": 17.9567035,
+              "p95": 18.321851
+            },
+            "warm_hidden": {
+              "pss_kib_median_sampled": {
+                "n": 2,
+                "p50": 7807.0,
+                "p95": 7815.0
+              },
+              "rss_kib_median_sampled": {
+                "n": 2,
+                "p50": 9666.0,
+                "p95": 9668.0
+              },
+              "cpu_tree_cores": {
+                "n": 2,
+                "p50": 5.349659483562302e-06,
+                "p95": 5.3996441170157495e-06
+              }
+            },
+            "hidden_pss": {
+              "worst_kib": 7815.0,
+              "limit_kib": 20480,
+              "pass": true
+            },
+            "actual_start_to_key_request_ms": {
+              "n": 4,
+              "p50": 50.0850655,
+              "p95": 50.08519
+            },
+            "interactive_lane_passes": {
+              "START": 4,
+              "F10": 4,
+              "toggle": 4
+            },
+            "quiescence": [
+              true,
+              true
+            ],
+            "pass": true
+          },
+          "native_candidate": {
+            "wayland_enter_to_present_ms": {
+              "n": 4,
+              "p50": 17.769345,
+              "p95": 17.913512
+            },
+            "warm_hidden": {
+              "pss_kib_median_sampled": {
+                "n": 2,
+                "p50": 7701.5,
+                "p95": 7738.0
+              },
+              "rss_kib_median_sampled": {
+                "n": 2,
+                "p50": 9566.0,
+                "p95": 9616.0
+              },
+              "cpu_tree_cores": {
+                "n": 2,
+                "p50": 5.4996695605540355e-06,
+                "p95": 5.899650796719517e-06
+              }
+            },
+            "hidden_pss": {
+              "worst_kib": 7738.0,
+              "limit_kib": 20480,
+              "pass": true
+            },
+            "actual_start_to_key_request_ms": {
+              "n": 4,
+              "p50": 50.082769,
+              "p95": 50.099602
+            },
+            "interactive_lane_passes": {
+              "START": 4,
+              "F10": 4,
+              "toggle": 4
+            },
+            "quiescence": [
+              true,
+              true
+            ],
+            "pass": true
+          }
+        },
+        "edge_runs_per_arm": 4,
+        "latency_basis": "actual Wayland enter and same-cycle monotonic presentation; no readback substitution"
+      }
+    },
+    "folder_scenarios": {
+      "1.0": {
+        "scale": 1.0,
+        "entrypoints": [
+          "show",
+          "F10"
+        ],
+        "escape_kept_original": true,
+        "empty_fallback": "Папка",
+        "ime_saved": "т",
+        "state_and_extra_fields_survived_restart": true,
+        "stale_save_rejected": true,
+        "launches": 0,
+        "accidental_query": false,
+        "limitations": [
+          "managed file policy not separately exercised",
+          "no stale IME-serial injection",
+          "BackSpace used: existing virtual keyboard has no modifier chords"
+        ]
+      },
+      "1.25": {
+        "scale": 1.25,
+        "entrypoints": [
+          "START",
+          "F10"
+        ],
+        "escape_kept_original": true,
+        "empty_fallback": "Папка",
+        "ime_saved": "т",
+        "state_and_extra_fields_survived_restart": true,
+        "stale_save_rejected": true,
+        "launches": 0,
+        "accidental_query": false,
+        "limitations": [
+          "managed file policy not separately exercised",
+          "no stale IME-serial injection",
+          "BackSpace used: existing virtual keyboard has no modifier chords"
+        ]
+      }
+    },
+    "exact_same_minute_full_bar_rgb": {
+      "1.0": true,
+      "1.25": true
+    },
+    "active_preview": {
+      "1.0": {
+        "pass": true,
+        "static_rules_pass": true,
+        "reasons": [],
+        "paired_delta_candidate_minus_baseline_one_core_percent_points": -0.024830125633589287
+      },
+      "1.25": {
+        "pass": true,
+        "static_rules_pass": true,
+        "reasons": [],
+        "paired_delta_candidate_minus_baseline_one_core_percent_points": 0.06933795646005651
+      }
+    },
+    "entry_modes": {
+      "cold-show": {
+        "mode": "cold-show",
+        "pass": true
+      },
+      "no-bar": {
+        "mode": "no-bar",
+        "pass": true
+      },
+      "reload": {
+        "mode": "reload",
+        "pass": true
+      }
+    },
+    "locked_unit_passed": 167,
+    "locked_unit_ignored": 2,
+    "additional_stale_ime": {
+      "workflow_run": 50577229138,
+      "artifact": 17346068021,
+      "same_app_tree": true
+    }
+  },
+  "noctalia_provider": {
+    "workflow_run": 50577660424,
+    "artifact": 17346471333,
+    "zip_sha256": "c26d184e709eea6afc5a38cc037daa0453b6bf81bf2ad48744e47996e9198fc2",
+    "source": {
+      "rshell": "60ab15c7c2eb875c98ff1b8424c7b20a3460f4cc",
+      "rshell_crates": "95b0bf4ed07ef54398871796d154f75c35795397",
+      "noctalia_source": "102ad37c506cfa11607b041bb1f32e9c1cac1b36",
+      "noctalia_nixpkgs": "github:NixOS/nixpkgs/23bf3288d87fd6d46b0f2ef6e7050b770839f5d6"
+    },
+    "version": "noctalia v5.8.0",
+    "scenes": {
+      "1.0": {
+        "scale": 1.0,
+        "backend": "real pinned Noctalia v5.8.0",
+        "transport": "real Wayland/D-Bus/Noctalia IPC; Hyprland layer event bridge is synthetic",
+        "passed": true,
+        "provider_pid_matches_private_owner": true,
+        "overlap": {
+          "true_notification_ids": [
+            1,
+            2
+          ],
+          "first_new_layers": 1,
+          "second_new_layers": 0,
+          "rshell_observed_count": 1,
+          "authoritative_unread_verified": false,
+          "under_count_observed": true
+        },
+        "bell_opened_real_panel": true,
+        "provider_layer_names": [
+          "bar-default",
+          "notification",
+          "panel-click-shield",
+          "attached-panel"
+        ],
+        "visible_dnd_confirmation_ms_observer_bound": 154.645346,
+        "third_accepted_without_new_toast_layer": true,
+        "third_no_toast_samples": 3,
+        "provider_absence_is_unknown": true
+      },
+      "1.25": {
+        "scale": 1.25,
+        "backend": "real pinned Noctalia v5.8.0",
+        "transport": "real Wayland/D-Bus/Noctalia IPC; Hyprland layer event bridge is synthetic",
+        "passed": true,
+        "provider_pid_matches_private_owner": true,
+        "overlap": {
+          "true_notification_ids": [
+            1,
+            2
+          ],
+          "first_new_layers": 1,
+          "second_new_layers": 0,
+          "rshell_observed_count": 1,
+          "authoritative_unread_verified": false,
+          "under_count_observed": true
+        },
+        "bell_opened_real_panel": true,
+        "provider_layer_names": [
+          "bar-default",
+          "notification",
+          "panel-click-shield",
+          "attached-panel"
+        ],
+        "visible_dnd_confirmation_ms_observer_bound": 154.100134,
+        "third_accepted_without_new_toast_layer": true,
+        "third_no_toast_samples": 3,
+        "provider_absence_is_unknown": true
+      }
+    },
+    "backend_boundary": "private Sway authentic Wayland/D-Bus/Noctalia IPC; only Hyprland event is bridged"
+  }
+}
