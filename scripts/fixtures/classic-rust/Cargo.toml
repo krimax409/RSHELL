@@ -36,3 +36,7 @@ path = "../../../crates/start-menu/examples/gridlines_tray.rs"
 [[example]]
 name = "live-preview-target"
 path = "../../../crates/start-menu/examples/live-preview-target.rs"
+
+[[example]]
+name = "classic-center-mpris-peer"
+path = "../../../crates/rshell-tray-core/examples/classic-center-mpris-peer.rs"

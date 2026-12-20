@@ -56,6 +56,7 @@ delegate_noop!(State: ignore zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1);
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Input {
+    Hold { hold: String, hold_ms: u16 },
     Text { text: String },
     Keys { keys: Vec<String> },
 }
@@ -63,6 +64,12 @@ enum Input {
 impl Input {
     fn symbols(self) -> Result<Vec<xkb::Keysym>, Box<dyn Error>> {
         let keys: Vec<_> = match self {
+            Self::Hold { hold, .. } => {
+                if hold != "Return" && hold != "space" {
+                    return Err("only confirmation keys can be held by the lab".into());
+                }
+                vec![xkb::keysym_from_name(&hold, 0)]
+            }
             Self::Text { text } => {
                 if text.chars().any(char::is_control) {
                     return Err("use named keys for control characters".into());
@@ -163,13 +170,23 @@ fn private_display() -> Result<PathBuf, Box<dyn Error>> {
     Ok(display)
 }
 
-fn read_request(stream: &UnixStream) -> Result<Vec<xkb::Keysym>, Box<dyn Error>> {
+fn read_request(
+    stream: &UnixStream,
+) -> Result<(Vec<xkb::Keysym>, Option<Duration>), Box<dyn Error>> {
     let mut line = String::new();
     BufReader::new(stream.take(8192)).read_line(&mut line)?;
     if !line.ends_with('\n') {
         return Err("expected one newline-terminated keyboard request (maximum 8192 bytes)".into());
     }
-    serde_json::from_str::<Input>(&line)?.symbols()
+    let input = serde_json::from_str::<Input>(&line)?;
+    let held = match &input {
+        Input::Hold { hold_ms, .. } if (180..=1100).contains(hold_ms) => {
+            Some(Duration::from_millis(u64::from(*hold_ms)))
+        }
+        Input::Hold { .. } => return Err("lab hold must be 180–1100 ms".into()),
+        _ => None,
+    };
+    Ok((input.symbols()?, held))
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -196,8 +213,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         let mut stream = stream?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
         stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-        let keys = match read_request(&stream) {
-            Ok(keys) => keys,
+        let (keys, held) = match read_request(&stream) {
+            Ok(request) => request,
             Err(err) => {
                 let _ = writeln!(stream, "invalid keyboard request: {err}");
                 continue;
@@ -209,7 +226,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             for i in 0..keys.len() as u32 {
                 let elapsed = start.elapsed().as_millis() as u32;
                 keyboard.key(elapsed, i, wl_keyboard::KeyState::Pressed as u32);
-                keyboard.key(elapsed, i, wl_keyboard::KeyState::Released as u32);
+                if let Some(duration) = held {
+                    conn.flush()?;
+                    std::thread::sleep(duration);
+                }
+                keyboard.key(
+                    start.elapsed().as_millis() as u32,
+                    i,
+                    wl_keyboard::KeyState::Released as u32,
+                );
             }
             queue.roundtrip(&mut State)?;
         }

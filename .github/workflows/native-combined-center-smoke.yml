@@ -1,0 +1,57 @@
+name: Exact combined Native Classic Center smoke
+on:
+  push:
+    branches:
+      - ci-lab/combined-center-smoke-v1
+permissions:
+  contents: read
+concurrency:
+  group: native-combined-center-smoke-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  smoke:
+    name: 100% and 125% private Sway (smoke only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - name: Pin whole original product and keep QA sources separate
+        run: bash .github/qa/combined-center/stages.sh prepare
+      - name: Install only ephemeral runner dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev dbus-daemon fonts-dejavu-core
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build exact installed Native alias and private peers
+        id: build
+        run: bash .github/qa/combined-center/stages.sh build
+      - name: Real clipped five-tab gallery at both scales
+        id: gallery
+        run: bash .github/qa/combined-center/stages.sh gallery
+      - name: Publish only validated synthetic gallery PNGs
+        if: steps.gallery.outcome == 'success'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: exact-combined-center-gallery
+          path: .center-smoke-public/gallery/
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 14
+      - name: START F10 CLI first symbol, quiet close and mock-only actions
+        id: controls
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        run: bash .github/qa/combined-center/stages.sh controls
+      - name: Publish only verified input, idle and mock receipts
+        if: always() && !cancelled() && steps.controls.outcome == 'success'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: exact-combined-center-controls
+          path: .center-smoke-public/controls/
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 14
