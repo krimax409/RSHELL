@@ -79,6 +79,7 @@ jobs:
               --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" \
               --preview-target "$helpers/live-preview-target" --out "$out/partial"
       - name: Ordinary full-source crossover on the same VM, retaining all prior functionality checks
+        id: full-source
         if: always() && steps.build-preview-packages.outcome == 'success'
         shell: bash
         run: |
@@ -92,6 +93,26 @@ jobs:
               --candidate "$RUNNER_TEMP/preview-candidate/bin/start-menu" \
               --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" \
               --preview-target "$helpers/live-preview-target" --out "$out/proof" --blocks 4 --profile-threads
+      - name: Require that the unchanged fallback does not cost more CPU during a full-source update
+        if: always() && steps.build-preview-packages.outcome == 'success'
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PYCODE'
+          import json, math
+          from pathlib import Path
+          root = Path(".classic-preview-buffers/proof")
+          data = json.loads((root / "summary.json").read_text())
+          results = {}
+          for scale in ("1.0","1.25"):
+              delta = data[scale]["paired_delta_candidate_minus_baseline_one_core_percent_points"]
+              passed = math.isfinite(delta) and delta <= .5
+              results[scale] = {"paired_candidate_minus_base_one_core_percentage_points":delta,
+                                "require_at_most":.5,"pass":passed}
+          (root / "full-cpu-no-regression.json").write_text(json.dumps(results,indent=2))
+          print(json.dumps(results,indent=2))
+          if not all(report["pass"] for report in results.values()):
+              raise SystemExit("Full-damage fallback has a measured CPU regression")
+          PYCODE
       - name: Publish raw frames, exact entry points and PSS/RSS/CPU timing receipts
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f

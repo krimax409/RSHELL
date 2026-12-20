@@ -845,7 +845,9 @@ fn stream_frames(
             // publish_if_changed suppressed an identical result: those bytes match.
             let continuous = wait_for_damage && fps != 0 && !refresh_all;
             let maybe_partial = if continuous && preceding_normal && normal
+                && ctx.state.damage_count != 0
                 && ctx.state.damage_count == ctx.state.damages.len()
+                && !ctx.state.damages.iter().any(|r| *r == [0, 0, session.width as i32, session.height as i32])
             {
                 latest.snapshot().and_then(|previous| partial_thumbnail(
                     previous, session.width, session.height, buffer.bytes(),
@@ -1002,6 +1004,7 @@ fn thumb_size(width: u32, height: u32, max: (u32, u32)) -> Option<(u32, u32)> {
     ))
 }
 
+#[inline(never)]
 fn partial_thumbnail(
     mut frame: Thumbnail, width: u32, height: u32, bytes: &[u8], format: u32,
     max: (u32, u32), damage: &[[i32; 4]],
@@ -1042,8 +1045,15 @@ fn thumbnail_with_filter(
     filter: Filter,
 ) -> Option<Thumbnail> {
     let (_, expected) = checked_buffer_size(width, height).ok()?;
+    if max.0 == 0 || max.1 == 0 {
+        return None;
+    }
     let source = bytes.get(..expected)?;
-    let (out_width, out_height) = thumb_size(width, height, max)?;
+    let scale = (max.0 as f64 / width as f64)
+        .min(max.1 as f64 / height as f64)
+        .min(1.0);
+    let out_width = ((width as f64 * scale).round() as u32).clamp(1, max.0);
+    let out_height = ((height as f64 * scale).round() as u32).clamp(1, max.1);
     let mut bgra = if (out_width, out_height) == (width, height) {
         source.to_vec()
     } else {

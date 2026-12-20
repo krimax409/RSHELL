@@ -68,13 +68,15 @@ impl Axis {
     }
 
     fn weights(&self, out: usize, weights: &mut Vec<f32>) -> usize {
-        let bounds = self.bounds(out);
-        let first = bounds.start;
         let center = (out as f32 + 0.5) * self.ratio;
+        // The casts saturate negative bounds at zero, then clamp to a
+        // nonempty interval of source samples.
+        let first = ((center - self.support).floor() as usize).min(self.input - 1);
+        let last = ((center + self.support).ceil() as usize).clamp(first + 1, self.input);
         let center = center - 0.5;
         let mut total = 0.;
         weights.clear();
-        for sample in bounds {
+        for sample in first..last {
             let weight = self.filter.sample((sample as f32 - center) / self.scale);
             weights.push(weight);
             total += weight;
@@ -167,6 +169,7 @@ struct TapSpan {
 
 /// Downsample without changing channel order or undoing premultiplication.
 /// Scratch is O(source width + target width + source height), not a 4×f32 image.
+#[inline(always)]
 pub(super) fn resize(
     source: &[u8],
     width: u32,
