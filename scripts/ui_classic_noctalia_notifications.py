@@ -50,7 +50,23 @@ FREEDESKTOP = "org.freedesktop.Notifications"
 BELL = re.compile(r"classic-notifications dnd=(\w+) unread=(\d+) bell_x=([\d.]+)"
                   r" bell_y=([\d.]+) bell_w=([\d.]+) bell_h=([\d.]+) output=(\S+)")
 NOC_SURFACE = re.compile(r"\.get_layer_surface\([^\n]*[\x22]noctalia-([^\x22]+)[\x22]")
+# New libwayland inserts ANSI escapes between the method and its arguments
+# even when redirected (as it did on the hosted runner).
+ANSI_CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
 ARD = "RSHELL managed fixture"  # No host user, history or records are read.
+
+
+def layer_names(trace):
+    return NOC_SURFACE.findall(ANSI_CSI.sub("", trace))
+
+
+def check_trace_decoder():
+    actual_style=(r'zwlr_layer_shell_v1' + "\x1b[35m#11\x1b[36m.get_layer_surface\x1b[0m"
+                  + '(new id zwlr_layer_surface_v1#53, wl_surface#50, wl_output#33, 3, "noctalia-notification")')
+    unrelated='other_surface.attach(0, "noctalia-notification")'
+    if layer_names(actual_style + "\n" + unrelated) != ["notification"]:
+        raise RuntimeError("actual colored Wayland trace regression")
 
 
 def changed_pixels(before, after):
@@ -139,7 +155,7 @@ def run(args, scale, out):
                                      else None))
 
         def surface_count(name):
-            return NOC_SURFACE.findall(noclog.read_text()).count(name)
+            return layer_names(noclog.read_text()).count(name)
 
         def notify(label):
             row = dbus(FREEDESKTOP, "/org/freedesktop/Notifications", FREEDESKTOP, "Notify",
@@ -178,7 +194,9 @@ def run(args, scale, out):
         initial = surface_count("notification")
         first = notify("RSHELL notification proof 01")
         lab.wait("actual Noctalia toast layer", lambda:surface_count("notification") > initial)
-        toast1 = observed(lab,toast_zone,lambda px:changed_pixels(original,px)>100)
+        observed(lab,toast_zone,lambda px:changed_pixels(original,px)>100)
+        time.sleep(.40)  # Do not mistake the first toast's reveal for the second.
+        toast1 = observed(lab,toast_zone,lambda px:changed_pixels(original,px)>800)
         commit_png(lab,"noctalia-toast-real",toast1)
         layer_delta_first = surface_count("notification")-initial
         for _ in range(layer_delta_first):
@@ -192,7 +210,7 @@ def run(args, scale, out):
         second = notify("RSHELL notification proof 02")
         if second == first:
             raise RuntimeError("two different synthetic messages were folded into one notification id")
-        toast2 = observed(lab,toast_zone,lambda px:changed_pixels(before2,px)>180)
+        toast2 = observed(lab,toast_zone,lambda px:changed_pixels(before2,px)>1200)
         commit_png(lab,"noctalia-toast-overlap",toast2)
         time.sleep(.20)
         overlap_layers = surface_count("notification")-count_before
@@ -257,6 +275,7 @@ def main():
     for name in ("native","noctalia","pointer","keyboard","egl","egl-dri","out"):
         parser.add_argument("--"+name,type=Path,required=True)
     args = parser.parse_args()
+    check_trace_decoder()
     bench.hosted_only()
     args.out.mkdir(parents=True, exist_ok=True)
     failures=[]
