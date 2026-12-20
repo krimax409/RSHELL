@@ -34,6 +34,15 @@
         cargo = toolchain;
         rustc = toolchain;
       };
+      # In the native package, a path retained by a Rust panic location
+      # brought the complete developer toolchain into the install closure.
+      # Keep the same pinned compiler/std, but do not include dev extensions.
+      rustVersion = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain.channel;
+      nativeToolchain = pkgs.rust-bin.stable.${rustVersion}.minimal;
+      nativeRustPlatform = pkgs.makeRustPlatform {
+        cargo = nativeToolchain;
+        rustc = nativeToolchain;
+      };
 
       # Both packages need the workspace definitions; docs stay outside their store inputs.
       src = pkgs.lib.fileset.toSource {
@@ -66,7 +75,7 @@
         meta.mainProgram = "start-menu";
       };
       # Separate Cargo lock: the native build never vendors GPUI.
-      native-test = rustPlatform.buildRustPackage {
+      native-test = nativeRustPlatform.buildRustPackage {
         pname = "rshell-native-test";
         version = "0.1.0";
         inherit src;
@@ -75,6 +84,8 @@
         cargoLock.lockFile = ./crates/rshell-native-shm-spike/Cargo.lock;
         cargoBuildFlags = [ "--bin" "rshell-native-shm-spike" ];
         cargoTestFlags = [ "--bin" "rshell-native-shm-spike" ];
+        # Matched Nix builds use fat LTO to reduce the live native ELF footprint.
+        env.CARGO_PROFILE_RELEASE_LTO = "fat";
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [ pkgs.wayland pkgs.libxkbcommon ];
         meta.mainProgram = "rshell-native-shm-spike";
