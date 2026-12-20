@@ -10,7 +10,11 @@ echo 'c683bfbcc7e087f5d37a54ef628f10387c451a83ddc459b151403a164ac46c90  /recipe/
 # and package hashes are still verified against the image's Debian keyring.
 rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list
 printf '%s\n' 'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/20261219T000000Z/ trixie main' > /etc/apt/sources.list
-apt-get update -o Acquire::Retries=2
+test -r /rshell-ci-ca.pem
+cat > /etc/apt/apt.conf.d/10rshell-ci-ca <<'APT'
+Acquire::https::CaInfo "/rshell-ci-ca.pem";
+APT
+apt-get update -o Acquire::Retries=2 -o APT::Update::Error-Mode=any
 apt_get() { apt-get install -y --no-install-recommends "$@"; }
 case "$1" in
 build)

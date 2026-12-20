@@ -34,10 +34,17 @@ jobs:
           git -C application archive HEAD | tar -xf - -C "$RUNNER_TEMP/rshell-deb-source"
           printf 'app=%s\ncrates=%s\nworkflow=%s\nepoch=%s\nbuilder=%s\nruntime=%s\n' \
             "$APP_SHA" "$CRATES_TREE" "$GITHUB_SHA" "$SOURCE_DATE_EPOCH" "$BUILDER" "$RUNTIME" > debian-evidence/SOURCE
+          # A slim runtime does not necessarily load the host's default TLS store.
+          # Reuse the public trust roots from the pinned official build image,
+          # without writing to the fresh runtime's /etc or turning TLS checks off.
+          ca="$RUNNER_TEMP/rshell-debian-ca.pem"
+          docker run --rm --platform linux/amd64 "$BUILDER" cat /etc/ssl/certs/ca-certificates.crt > "$ca"
+          grep -q '^-----BEGIN CERTIFICATE-----$' "$ca"
+          sha256sum "$ca" | sed 's@  .*@  pinned-builder-public-ca.pem@' > debian-evidence/tls-ca.sha256
           args=(--rm --platform linux/amd64 --env GITHUB_ACTIONS --env RUNNER_ENVIRONMENT
                 --env SOURCE_DATE_EPOCH -v "$RUNNER_TEMP/rshell-deb-source:/source:ro"
                 -v "$PWD/packaging/debian:/recipe:ro" -v "$PWD/debian-evidence:/evidence:rw"
-                -v /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro)
+                -v "$RUNNER_TEMP/rshell-debian-ca.pem:/rshell-ci-ca.pem:ro")
           docker run "${args[@]}" "$BUILDER" /recipe/ci build
           docker run "${args[@]}" "$RUNTIME" /recipe/ci test
           (cd debian-evidence && sha256sum ./*.deb > SHA256SUMS)
@@ -49,7 +56,7 @@ jobs:
           docker run --rm --platform linux/amd64 --env GITHUB_ACTIONS --env RUNNER_ENVIRONMENT \
             --env SOURCE_DATE_EPOCH -v "$RUNNER_TEMP/rshell-deb-source:/source:ro" \
             -v "$PWD/packaging/debian:/recipe:ro" -v "$RUNNER_TEMP/rshell-deb-repeat:/evidence:rw" \
-            -v /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro \
+            -v "$RUNNER_TEMP/rshell-debian-ca.pem:/rshell-ci-ca.pem:ro" \
             "$BUILDER" /recipe/ci build
           cmp debian-evidence/build-packages.tsv "$RUNNER_TEMP/rshell-deb-repeat/build-packages.tsv"
           (cd "$RUNNER_TEMP/rshell-deb-repeat" && sha256sum ./*.deb) > debian-evidence/REBUILT-SHA256SUMS
