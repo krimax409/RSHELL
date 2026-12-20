@@ -1,0 +1,97 @@
+name: Native Classic single-shape rendered text A/B
+on:
+  push:
+    branches:
+      - ci-lab/native-label-shape-once-v1
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 42
+    env:
+      CARGO_INCREMENTAL: "0"
+      BASE_SHA: 4bc9eecedd48cc093a9b8a0d49194d5d505547fd
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          git worktree add --detach "$RUNNER_TEMP/shape-base-src" FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/shape-base-src" rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git rev-parse "$BASE_SHA:crates")" = a4d60d18aeed8f4d8cfcb3a3bd708c67778ec27d
+          git diff --exit-code "$BASE_SHA" HEAD -- flake.nix flake.lock rust-toolchain.toml \
+            Cargo.toml Cargo.lock crates/rshell-native-shm-spike/Cargo.toml crates/rshell-native-shm-spike/Cargo.lock
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev dbus-daemon fonts-dejavu-core mesa-vulkan-drivers
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build exact installed Native packages and standalone input/SNI fixtures
+        run: |
+          set -euo pipefail
+          dir=.native-label-shape-ab
+          mkdir -p "$dir"
+          lscpu > "$dir/lscpu.txt"
+          git rev-parse "$BASE_SHA" HEAD HEAD:crates > "$dir/source.txt"
+          target="$RUNNER_TEMP/shape-fixtures"
+          (
+            cargo build --jobs 2 --locked --release --example vpointer --example vkeyboard --example gridlines_tray \
+              --manifest-path scripts/fixtures/classic-rust/Cargo.toml --target-dir "$target"
+          ) > "$dir/fixture-build.log" 2>&1 &
+          fixtures=$!
+          (
+            nix build --no-write-lock-file --out-link "$RUNNER_TEMP/shape-baseline" "path:$RUNNER_TEMP/shape-base-src#default"
+            nix build --no-write-lock-file --out-link "$RUNNER_TEMP/shape-candidate" .#default
+          ) > "$dir/packages.log" 2>&1 &
+          packages=$!
+          ok=0
+          wait "$fixtures" || ok=1
+          wait "$packages" || ok=1
+          if [[ "$ok" != 0 ]]; then
+            tail -80 "$dir/fixture-build.log" "$dir/packages.log"
+            exit 1
+          fi
+          base="$(readlink -f "$RUNNER_TEMP/shape-baseline/bin/start-menu")"
+          candidate="$(readlink -f "$RUNNER_TEMP/shape-candidate/bin/start-menu")"
+          sha256sum "$base" "$candidate" > "$dir/aliases.sha256"
+          test "$(sha256sum "$base" | cut -d' ' -f1)" != "$(sha256sum "$candidate" | cut -d' ' -f1)"
+          python3 - "$dir/arms.json" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          t = Path(os.environ["RUNNER_TEMP"])
+          def arm(role):
+              path = str(t / f"shape-{role}/bin/start-menu")
+              return dict(launch=[path,"daemon","--classic-lab"],toggle=[path,"toggle","--classic-lab"],
+                          quit=[path,"quit","--classic-lab"],expected_edge_dwell_ms=0,
+                          env={"RSHELL_CLASSIC_LAB_TRACE":"1"})
+          Path(sys.argv[1]).write_text(json.dumps({"native_control":arm("baseline"),"native_candidate":arm("candidate")}))
+          PY
+      - name: Paired real dense-catalog rendering, first input and idle at actual 100 and 125 percent
+        run: |
+          set -euo pipefail
+          out=.native-label-shape-ab
+          helpers="$RUNNER_TEMP/shape-fixtures/release/examples"
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          p="github:NixOS/nixpkgs/$rev"
+          fail=0
+          for scale in 1.0 1.25; do
+            nix shell --max-jobs 0 "$p#sway" "$p#grim" "$p#wayland-utils" --command \
+              python3 -B scripts/bench_classic_parity.py --native-ab --packaged-native-ab --idle-s 10 \
+                --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --tray "$helpers/gridlines_tray" \
+                --config "$out/arms.json" --enforce-visual --sni-action --sni-menu --extra-apps 240 \
+                --blocks 4 --repeats 4 --key-at-ms 50 --scale "$scale" --out "$out/scale-$scale" || fail=1
+          done
+          python3 -B scripts/summarize_classic_text_action_costs.py "$out"
+          exit "$fail"
+      - name: Publish stable pixels, real inputs, package fingerprints and whole-tree metrics
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-classic-label-shape-ab
+          path: .native-label-shape-ab/
+          include-hidden-files: true
+          retention-days: 30
