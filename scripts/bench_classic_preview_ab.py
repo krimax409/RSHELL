@@ -9,6 +9,7 @@ import math
 
 import bench_github as bench
 from ui_classic_feature_parity import run as feature_run
+from ui_live_preview import OUTPUT_4K, SOURCE_4K
 
 ROLES=("baseline","candidate")
 
@@ -40,6 +41,7 @@ def compact(item):
         "rss_kib_peak_sampled")} for k in ("before","static_live","active","after","hidden_after")})
     if "thread_cpu_profile" in item["active"]:
         result["active"]["thread_cpu_profile"] = item["active"]["thread_cpu_profile"]
+    result["hidden_after"]["new_render_receipts"]=item["hidden_after"]["new_render_receipts"]
     return result
 
 
@@ -107,6 +109,8 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     for n in ("baseline","candidate","pointer","keyboard","preview-target","out"):
         parser.add_argument("--"+n,type=Path,required=True)
+    parser.add_argument("--source-4k",action="store_true",
+                        help="run the separate 3840x2160 unscaled source lane")
     parser.add_argument("--blocks",type=int,choices=(2,4,6),default=4)
     parser.add_argument("--profile-threads", action="store_true",
                         help="also save stable cgroup thread CPU and scheduling counters around stress")
@@ -120,12 +124,39 @@ def main():
     if pins["baseline"]["sha256"]==pins["candidate"]["sha256"]:
         parser.error("a baseline and candidate with distinct binaries are required")
     bench.write_json(args.out/"binaries.json",pins)
+    bench.write_json(args.out/"fixture.json", {
+        "source_logical":list(SOURCE_4K) if args.source_4k else [960,360],
+        "output_logical":list(OUTPUT_4K) if args.source_4k else [1152,800],
+        "compositor":bench.command_text("sway", "--version"),
+        "renderer":"Sway headless/Pixman",
+        "cpu_scope":"RSHELL cgroup, excluding compositor, fixture and readback",
+        "capture_attestation":"separate per-arm/scale one-shot Wayland trace" if args.source_4k else None,
+    })
     status={}
     rc=0
     for scale in (1.,1.25):
         dir=args.out/("scale-"+str(scale))
         dir.mkdir()
         rows=[]
+        static=[]
+        for role in ROLES:
+            alias=str(aliases[role])
+            cfg={"launch":[alias,"daemon","--classic-lab"],"quit":[alias,"quit","--classic-lab"]}
+            destination=dir/"static"/role
+            cli=argparse.Namespace(out=destination,pointer=args.pointer,keyboard=args.keyboard,
+                                   preview_target=args.preview_target, source_4k=args.source_4k,
+                                   attest_preview_size=args.source_4k)
+            try:
+                feature_run(cli,cfg,"preview-static",scale)
+                evidence=destination/str(scale)/"preview-static"
+                row=data(evidence/"result.json")
+                row["stable_preview_pixels"]=stable_preview_pixels(evidence, one_shot=True)
+                if args.source_4k:
+                    assert row["capture_protocol_sizes"] == [list(SOURCE_4K)]
+                assert row["snapshot"] and row["no_recapture"] and row["short_hover_no_capture"]
+            except Exception as exc:
+                row={"error":f"{type(exc).__name__}: {exc}"}
+            static.append(dict(role=role,**row))
         for block in range(1,args.blocks+1):
             order=ROLES if block%2 else ROLES[::-1]
             for role in order:
@@ -133,31 +164,20 @@ def main():
                 cfg={"launch":[alias,"daemon","--classic-lab"],"quit":[alias,"quit","--classic-lab"]}
                 destination=dir/f"block-{block:03}"/role
                 cli=argparse.Namespace(out=destination,pointer=args.pointer,keyboard=args.keyboard,
-                                       preview_target=args.preview_target, profile_threads=args.profile_threads)
+                                       preview_target=args.preview_target, profile_threads=args.profile_threads,
+                                       source_4k=args.source_4k)
                 try:
+                    if args.source_4k and any("error" in proof for proof in static):
+                        raise RuntimeError("4K measurement refused: separate protocol attestation failed")
                     feature_run(cli,cfg,"preview",scale)
                     evidence=destination/str(scale)/"preview"
                     row=compact(data(evidence/"result.json"))
                     row["stable_preview_pixels"]=stable_preview_pixels(evidence)
-                    assert row["source_rect"]==[960,360] and row["target_loss"] and row["card_focus_and_close_request"]
+                    assert row["source_rect"]==(list(SOURCE_4K) if args.source_4k else [960,360])
+                    assert row["target_loss"] and row["card_focus_and_close_request"]
                 except Exception as exc:
                     row={"error":f"{type(exc).__name__}: {exc}"}
                 rows.append(dict(role=role,block=block,**row))
-        static=[]
-        for role in ROLES:
-            alias=str(aliases[role])
-            cfg={"launch":[alias,"daemon","--classic-lab"],"quit":[alias,"quit","--classic-lab"]}
-            destination=dir/"static"/role
-            cli=argparse.Namespace(out=destination,pointer=args.pointer,keyboard=args.keyboard,preview_target=args.preview_target)
-            try:
-                feature_run(cli,cfg,"preview-static",scale)
-                evidence=destination/str(scale)/"preview-static"
-                row=data(evidence/"result.json")
-                row["stable_preview_pixels"]=stable_preview_pixels(evidence, one_shot=True)
-                assert row["snapshot"] and row["no_recapture"] and row["short_hover_no_capture"]
-            except Exception as exc:
-                row={"error":f"{type(exc).__name__}: {exc}"}
-            static.append(dict(role=role,**row))
         result=compare(rows,args.blocks)
         result["static_rules_pass"]=all("error" not in r for r in static)
         if result["static_rules_pass"]:

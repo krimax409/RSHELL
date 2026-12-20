@@ -12,6 +12,9 @@ from gridlines import read_png
 from ui_lab import is_socket, open_lab, pointer_command
 from ui_smoke import rgb_count
 
+SOURCE_4K = (3840, 2160)
+OUTPUT_4K = (3936, 2576)
+
 TARGET = "rshell-live-preview-target"
 A = (239, 36, 181)
 B = (18, 218, 234)
@@ -32,7 +35,7 @@ def target_node(lab):
     return None
 
 
-def prepare_source(lab, mock, fixture, *fixture_args):
+def prepare_source(lab, mock, fixture, *fixture_args, exact_size=None):
     registry = lab.run("wayland-info", capture_output=True, text=True).stdout
     (lab.directory / "wayland-registry.log").write_text(registry)
     missing = [name for name in PROTOCOLS if name not in registry]
@@ -49,6 +52,12 @@ def prepare_source(lab, mock, fixture, *fixture_args):
         node = target_node(lab)
         if node:
             r = node["rect"]
+            if exact_size is not None:
+                if ((r["width"], r["height"]) == exact_size
+                        and (node["window_rect"]["width"], node["window_rect"]["height"]) == exact_size
+                        and r["x"] == 40 and r["y"] == 40):
+                    return node
+                return None
             # Keep the original colored surface entirely above the card assertion.
             if (r["width"] > 358 and r["height"] > 202 and
                     0 <= r["x"] <= 120 and 0 <= r["y"] <= 80 and
@@ -58,6 +67,8 @@ def prepare_source(lab, mock, fixture, *fixture_args):
 
     node = lab.wait("positioned source outside the preview crop", geometry)
     rect = node["rect"]
+    if exact_size is not None:
+        (lab.directory / "fixture-geometry.log").write_text(json.dumps(node) + "\n")
     contents = json.loads(mock.read_text())
     workspace = {"id": 1, "name": "1"}
     # The fixture starts from arbitrary bar/workspace snapshots. Place its

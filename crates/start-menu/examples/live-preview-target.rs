@@ -17,8 +17,6 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 
 const WIDTH: i32 = 960;
 const HEIGHT: i32 = 360;
-const STRIDE: i32 = WIDTH * 4;
-const FRAME: i32 = STRIDE * HEIGHT;
 const APP_ID: &str = "rshell-live-preview-target";
 
 #[derive(Default)]
@@ -97,14 +95,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .nth(1)
             .ok_or("usage: live-preview-target CONTROL_FILE")?,
     );
-    let change_only = match env::args_os().nth(2) {
-        None => false,
-        Some(flag) if flag == "--damage-on-change" => true,
-        Some(_) => return Err("expected --damage-on-change or no mode argument".into()),
+    let (change_only, width, height) = match env::args_os().nth(2) {
+        None => (false, WIDTH, HEIGHT),
+        Some(flag) if flag == "--damage-on-change" => (true, WIDTH, HEIGHT),
+        Some(flag) if flag == "--damage-on-change-4k" => (true, 3840, 2160),
+        Some(_) => return Err("unknown live-preview-target mode".into()),
     };
     if change_only {
         eprintln!("live-preview-target: damage-on-change");
     }
+    // The 4K fixture is a real 3840×2160 logical xdg-toplevel: the default
+    // wl_surface buffer scale is 1, including on fractional-scale outputs.
+    let stride = width * 4;
+    let frame = stride * height;
+    let variants = if width == WIDTH { 2 } else { 1 };
     let runtime = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("missing XDG_RUNTIME_DIR")?);
     let shm_path = runtime.join(format!("rshell-preview-target-{}.shm", std::process::id()));
     let mut file = OpenOptions::new()
@@ -115,10 +119,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::remove_file(shm_path)?;
     // wl_shm XRGB8888 is little-endian B/G/R/X on the CI runner. Both frames
     // are immutable; attaching an already-used buffer never races a CPU write.
-    for [red, green, blue] in [[0xef, 0x24, 0xb5], [0x12, 0xda, 0xea]] {
-        let mut pixels = [blue, green, red, 0xff].repeat((WIDTH * HEIGHT) as usize);
-        for shade in [0x12, 0xf0] {
-            for row in pixels.as_chunks_mut::<{ STRIDE as usize }>().0.iter_mut().take(16) {
+    for [red, green, blue] in [[0xef_u8, 0x24, 0xb5], [0x12, 0xda, 0xea]] {
+        let mut pixels = [blue, green, red, 0xff].repeat((width * height) as usize);
+        if width == 3840 {
+            // Fixed nonflat details exercise whole-resampler RGB equivalence;
+            // both the dominant color and the central readback spot stay solid.
+            for y in 300_usize..1850 {
+                let row = &mut pixels[y * stride as usize..(y + 1) * stride as usize];
+                for x in (216_usize..1147).chain(2693..3624) {
+                    if (x + 3 * y) % 147 < 37 {
+                        let shift = ((x / 7 + y / 11) % 63) as u8;
+                        row[x * 4..x * 4 + 4].copy_from_slice(&[
+                            blue.wrapping_add(shift),
+                            green ^ 127,
+                            red,
+                            0xff,
+                        ]);
+                    }
+                }
+            }
+        }
+        for shade in [0x12, 0xf0].into_iter().take(variants) {
+            for row in pixels.chunks_exact_mut(stride as usize).take(16) {
                 for pixel in row.as_chunks_mut::<4>().0.iter_mut().take(16) {
                     *pixel = [shade, shade, shade, 0xff];
                 }
@@ -133,25 +155,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 1..=4, ())?;
     let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ())?;
     let wm: xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=1, ())?;
-    let pool = shm.create_pool(file.as_fd(), 4 * FRAME, &qh, ());
-    let buffers = [0, FRAME, 2 * FRAME, 3 * FRAME].map(|offset| {
-        pool.create_buffer(
-            offset,
-            WIDTH,
-            HEIGHT,
-            STRIDE,
-            wl_shm::Format::Xrgb8888,
-            &qh,
-            (),
-        )
-    });
+    let pool = shm.create_pool(file.as_fd(), (2 * variants) as i32 * frame, &qh, ());
+    let buffers: Vec<_> = (0..2 * variants)
+        .map(|i| {
+            pool.create_buffer(
+                i as i32 * frame,
+                width,
+                height,
+                stride,
+                wl_shm::Format::Xrgb8888,
+                &qh,
+                (),
+            )
+        })
+        .collect();
     let surface = compositor.create_surface(&qh, ());
     let role = wm.get_xdg_surface(&surface, &qh, ());
     let toplevel = role.get_toplevel(&qh, ());
     toplevel.set_app_id(APP_ID.into());
     toplevel.set_title("RSHELL live preview fixture".into());
-    toplevel.set_min_size(WIDTH, HEIGHT);
-    toplevel.set_max_size(WIDTH, HEIGHT);
+    toplevel.set_min_size(width, height);
+    toplevel.set_max_size(width, height);
     surface.commit();
     let mut state = State::default();
     let mut last = None;
@@ -179,9 +203,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
             pulse ^= 1;
-            surface.attach(Some(&buffers[color * 2 + pulse]), 0, 0);
+            surface.attach(Some(&buffers[color * variants + pulse % variants]), 0, 0);
             let (w, h) = if last != Some(color) {
-                (WIDTH, HEIGHT)
+                (width, height)
             } else {
                 (16, 16)
             };

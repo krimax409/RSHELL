@@ -1,0 +1,110 @@
+name: Native Classic real 4K source A/B with ordinary control
+on:
+  push:
+    branches:
+      - ci-lab/native-preview-4k-ab-v1
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: "0"
+      BASE: a8c375f2a3b2cb2f304728a48bd53c6e33ac0489
+      BASE_APP: 8c96884d5f40e8b2af732dd29bf3872dbbe68508
+      CANDIDATE: 0f684d8daab11d5c6fb8da3f9d44acbe83ee7724
+      CANDIDATE_APP: 671c70bed2b8386cf2d38f09de7afd44df84e349
+      OUT: .native-preview-real-4k-ab
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: a8c375f2a3b2cb2f304728a48bd53c6e33ac0489
+          path: .preview-row-base
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 0f684d8daab11d5c6fb8da3f9d44acbe83ee7724
+          path: .preview-avx-candidate
+          persist-credentials: false
+      - name: Verify the two pinned apps and isolate test-only changes
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C .preview-row-base rev-parse HEAD)" = "$BASE"
+          test "$(git -C .preview-row-base rev-parse HEAD:crates)" = "$BASE_APP"
+          test "$(git -C .preview-avx-candidate rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git -C .preview-avx-candidate rev-parse HEAD:crates)" = "$CANDIDATE_APP"
+          git fetch --no-tags --depth=1 ./.preview-row-base "$BASE"
+          test "$(git rev-parse FETCH_HEAD)" = "$BASE"
+          git fetch --no-tags --depth=1 ./.preview-avx-candidate "$CANDIDATE"
+          test "$(git rev-parse FETCH_HEAD)" = "$CANDIDATE"
+          test "$(git diff --name-only "$BASE" "$CANDIDATE" -- crates)" = crates/start-menu/src/capture/resample.rs
+          test "$(git diff --name-only "$CANDIDATE" HEAD -- crates)" = crates/start-menu/examples/live-preview-target.rs
+          git diff --exit-code "$BASE" HEAD -- flake.nix flake.lock rust-toolchain.toml
+          mkdir -p "$OUT"
+          printf 'baseline=%s\ncandidate=%s\nbaseline_crates=%s\ncandidate_crates=%s\nharness=%s\n' "$BASE" "$CANDIDATE" "$BASE_APP" "$CANDIDATE_APP" "$GITHUB_SHA" > "$OUT/sources.txt"
+          lscpu > "$OUT/lscpu.txt"; uname -a > "$OUT/uname.txt"
+          grep -qw avx2 /proc/cpuinfo
+          python3 -B scripts/test_gridlines.py
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev dbus-daemon fonts-dejavu-core
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Realize both installed packages and the same input/source clients
+        id: build
+        run: |
+          set -euo pipefail
+          helpers="$RUNNER_TEMP/preview-row-helpers"
+          (
+            cargo build --jobs 2 --locked --release --example vpointer --example vkeyboard --example live-preview-target \
+              --manifest-path scripts/fixtures/classic-rust/Cargo.toml --target-dir "$helpers"
+          ) > "$OUT/helpers.log" 2>&1 &
+          fixture_pid=$!
+          scripts/build_native_release_pair.sh "path:$GITHUB_WORKSPACE/.preview-row-base" "path:$GITHUB_WORKSPACE/.preview-avx-candidate" "$RUNNER_TEMP/preview-row" "$OUT" \
+            > "$OUT/build.log" 2>&1 &
+          package_pid=$!
+          failed=0
+          wait "$fixture_pid" || failed=1
+          wait "$package_pid" || failed=1
+          if [[ "$failed" != 0 ]]; then
+            tail -80 "$OUT/helpers.log" "$OUT/build.log"
+            exit 1
+          fi
+          for role in base candidate; do
+            cli="$(readlink -f "$RUNNER_TEMP/preview-row-$role")/bin/start-menu"
+            test -x "$cli"
+            executable="$(readlink -f "$cli")"
+            sha256sum "$executable" > "$OUT/$role-elf.sha256"
+            readelf -W -l -d "$executable" > "$OUT/$role-elf.txt"
+            grep -E '(\(NEEDED\)|Requesting program interpreter)' "$OUT/$role-elf.txt" | sed 's/^[[:space:]]*//' | sort > "$OUT/$role-loader.txt"
+            printf '%s_ALIAS=%s\n' "${role^^}" "$cli" >> "$GITHUB_ENV"
+          done
+          test "$(cut -d' ' -f1 "$OUT/candidate-elf.sha256")" != "$(cut -d' ' -f1 "$OUT/base-elf.sha256")"
+          cmp "$OUT/base-loader.txt" "$OUT/candidate-loader.txt"
+          echo "HELPERS=$helpers/release/examples" >> "$GITHUB_ENV"
+          pin="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          printf 'PIN=github:NixOS/nixpkgs/%s\n' "$pin" >> "$GITHUB_ENV"
+      - name: Exercise the ordinary 960x360 source as a same-job control
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          nix shell --max-jobs 0 "$PIN#sway" "$PIN#grim" "$PIN#wayland-utils" --command \
+            python3 -B scripts/bench_classic_preview_ab.py --baseline "$BASE_ALIAS" --candidate "$CANDIDATE_ALIAS" \
+              --pointer "$HELPERS/vpointer" --keyboard "$HELPERS/vkeyboard" --preview-target "$HELPERS/live-preview-target" \
+              --profile-threads --blocks 2 --out "$OUT/scenes-960"
+      - name: Attest the real 4K capture size, then alternate both installed packages
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          nix shell --max-jobs 0 "$PIN#sway" "$PIN#grim" "$PIN#wayland-utils" --command             python3 -B scripts/bench_classic_preview_ab.py --baseline "$BASE_ALIAS" --candidate "$CANDIDATE_ALIAS"               --pointer "$HELPERS/vpointer" --keyboard "$HELPERS/vkeyboard" --preview-target "$HELPERS/live-preview-target"               --source-4k --profile-threads --blocks 4 --out "$OUT/scenes-4k"
+      - name: Preserve frames, telemetry, source and failures
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-classic-preview-real-4k-ab
+          path: .native-preview-real-4k-ab/
+          include-hidden-files: true
+          retention-days: 30

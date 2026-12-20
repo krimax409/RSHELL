@@ -19,7 +19,7 @@ from bench_classic_parity import (BASE_REGIONS, H, W, commit_png, expand, green,
                                   rgb_count, tray_menu_action)
 from gridlines import decode_png
 from ui_lab import is_socket, open_lab, pointer_command
-from ui_live_preview import A, B, prepare_source, target_node
+from ui_live_preview import A, B, OUTPUT_4K, SOURCE_4K, prepare_source, target_node
 
 FIXTURES = Path(__file__).with_name("fixtures")
 COORD = r"(-?\d+(?:\.\d+)?)"
@@ -149,9 +149,19 @@ def preview(lab, group, daemon, source, move, *, scale, one_shot=False, profile_
     pattern = re.compile(rf"classic-preview-target x={COORD} y={COORD} w={COORD} h={COORD}")
     coords = lab.wait("real preview target on visible bar", lambda: pattern.search(log.read_text()))
     x, y, w, h = map(float, coords.groups())
+    W, H = lab.size
     pos = (int(x + w/2), H - 40 + int(y + h/2))
-    region = rectangle((0, 455, W, H - 495))
-    bar_region = rectangle(BASE_REGIONS["bar"])
+    if (W, H) == OUTPUT_4K:
+        # At most 640×248 logical; the 360×230 card is anchored to the
+        # centered task. The source bottom is 2200 (verified ahead of use).
+        roi = (pos[0] - 320, H - 288, 640, 248)
+        if source["bottom"] > roi[1]:
+            raise RuntimeError("actual source overlaps the preview readback")
+        region = rectangle(roi)
+        bar_region = rectangle((W//2-256, H-46, 512, 46))
+    else:
+        region = rectangle((0, 455, W, H - 495))
+        bar_region = rectangle(BASE_REGIONS["bar"])
     def bar_pixels(rows):
         try:
             bench_input.paper_plate(rows, scale=scale)
@@ -321,7 +331,14 @@ def preview(lab, group, daemon, source, move, *, scale, one_shot=False, profile_
         states = re.findall(r"^classic-bar output=HEADLESS-1 visible=(true|false) ", log.read_text(), re.M)
         return bool(states) and states[-1] == "false"
     lab.wait("native bar fully hidden after its preview", hidden)
+    def frame_count():
+        return sum(line.startswith(("classic-preview-frame", "classic-motion-frame"))
+                   for line in log.read_text().splitlines())
+    hidden_receipts = frame_count()
     hidden_after = pulse_sample(group, daemon)
+    if (W, H) == OUTPUT_4K and frame_count() != hidden_receipts:
+        raise RuntimeError("new native render receipts after settled hide")
+    hidden_after["new_render_receipts"] = frame_count() - hidden_receipts
     return {"identifier": ident, "source_rect": source["rect"], "target_loss": True,
             "card_focus_and_close_request": True, "short_hover_no_capture": True, "first_color_ms": (first[0]["capture_end_ns"]-started)/1e6,
             "source_update_ns": changes, "rendered_color_observations": frame_colors,
@@ -332,10 +349,19 @@ def preview(lab, group, daemon, source, move, *, scale, one_shot=False, profile_
 def run(args, cfg, case, scale):
     output = args.out / str(scale) / case
     source = {}
+    four_k = getattr(args, "source_4k", False) and case.startswith("preview")
+    attest = getattr(args, "attest_preview_size", False)
+    if attest and (not four_k or case != "preview-static"):
+        raise ValueError("protocol tracing is only allowed in the separate 4K one-shot proof")
+    width, height = OUTPUT_4K if four_k else (W, H)
     def prepare(lab, mock):
         if case in ("preview", "preview-static"):
-            source["window"] = prepare_source(lab, mock, args.preview_target, "--damage-on-change")
-            source["rect"] = json.loads(mock.read_text())["clients"][0]["size"]
+            mode = "--damage-on-change-4k" if four_k else "--damage-on-change"
+            source["window"] = prepare_source(lab, mock, args.preview_target, mode,
+                                               exact_size=SOURCE_4K if four_k else None)
+            client = json.loads(mock.read_text())["clients"][0]
+            source["rect"] = client["size"]
+            source["bottom"] = client["at"][1] + client["size"][1]
         if case == "tray":
             lab.env["GRIDLINES_DBUS_MENU_PID"] = str(lab.services["dbus"].pid)
         if case == "notifications":
@@ -344,14 +370,19 @@ def run(args, cfg, case, scale):
             fixture.chmod(0o700)
 
     with bench.daemon_group() as (group, membership), open_lab(
-        cfg["launch"][0], size=(W, H), fixture="bar-worst", pointer=args.pointer,
+        cfg["launch"][0], size=(width, height), fixture="bar-worst", pointer=args.pointer,
         keyboard=args.keyboard, tray=args.tray if case == "tray" else None, tray_count=8,
         defer_daemon=True, artifacts=output, prepare_fixture=prepare, output_scale=scale,
         bar={"autohide": True, "live_preview": "always" if case == "preview" else "never"},
     ) as lab:
         lab.env.update(native_lab_env(lab))
         lab.env["RSHELL_CLASSIC_LAB_TRACE"] = "1"
+        if attest:
+            lab.env["WAYLAND_DEBUG"] = "client"
         daemon, _, _ = bench.gated_launch(lab, group, membership, command=expand(cfg["launch"], lab))
+        # Do not trace auxiliary processes or either measured arm.
+        if attest:
+            del lab.env["WAYLAND_DEBUG"]
         lab.wait("installed start-menu IPC", lambda: is_socket(lab.ipc))
         lab.shutdown_argv = expand(cfg["quit"], lab)
         pointer = lab.directory / "pointer.pipe"
@@ -360,7 +391,7 @@ def run(args, cfg, case, scale):
         if case == "ime":
             result = ime(lab, cfg, args.ime_peer)
         else:
-            move(W-4 if case.startswith("preview") else W//2, H-1)
+            move(width-4 if case.startswith("preview") else width//2, height-1)
             if case == "notifications":
                 result = notifications(lab, pointer, move)
             elif case == "tray":
@@ -372,6 +403,14 @@ def run(args, cfg, case, scale):
             else:
                 result = preview(lab, group, daemon, source, move, scale=scale, one_shot=case == "preview-static",
                              profile_threads=getattr(args, "profile_threads", False))
+        if attest:
+            pattern = r"ext_image_copy_capture_session_v1[@#]\d+\.buffer_size\((\d+),\s*(\d+)\)"
+            # New libwayland may put ANSI escapes even between method and arguments.
+            trace = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", (lab.directory / "daemon.log").read_text())
+            protocol_sizes = [list(map(int, pair)) for pair in re.findall(pattern, trace)]
+            if protocol_sizes != [list(SOURCE_4K)]:
+                raise RuntimeError(f"capture protocol did not attest exactly one 3840×2160 session: {protocol_sizes}")
+            result["capture_protocol_sizes"] = protocol_sizes
     # `open_lab` creates the artifact directory and copies observations
     # at exit. Only publish success after its orderly daemon shutdown.
     bench.write_json(output / "result.json", {"case": case, "scale": scale, **result})
