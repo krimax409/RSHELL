@@ -553,7 +553,7 @@ fn system(p: &mut Painter, c: &mut Canvas<'_>, body: Rect, m: &Model, v: View) {
     }
     for (i, gpu) in m.gpus.iter().take(visible_gpus).enumerate() {
         let y = 316. + i as f32 * 33.;
-        let label_w = 182_f32.min(body.w * 0.37);
+        let label_w = 182_f32.min(body.w * 0.36);
         label(
             p,
             c,
@@ -563,38 +563,83 @@ fn system(p: &mut Painter, c: &mut Canvas<'_>, body: Rect, m: &Model, v: View) {
             true,
             CENTER_INK,
         );
-        let vram = match (gpu.vram_used_bytes, gpu.vram_total_bytes) {
-            (Some(used), Some(total)) => format!("{} / {}", bytes(used), bytes(total)),
-            (Some(used), None) => format!("{} / —", bytes(used)),
-            (None, Some(total)) => format!("— / {}", bytes(total)),
-            _ => "—".into(),
-        };
+        let start = label_w + 12.;
+        let telemetry_w = (body.w - start).max(0.);
+        let unavailable = gpu.load_percent.is_none()
+            && gpu.vram_used_bytes.is_none()
+            && gpu.vram_total_bytes.is_none()
+            && gpu.temp_milli_c.is_none();
+        if unavailable {
+            label(
+                p,
+                c,
+                area(start, y, telemetry_w, 22.),
+                "Driver telemetry unavailable",
+                12.,
+                false,
+                CENTER_MUTED,
+            );
+            continue;
+        }
         let load = gpu
             .load_percent
             .map_or_else(|| "—".into(), |v| format!("{v}%"));
         let temperature = gpu
             .temp_milli_c
             .map_or_else(|| "—".into(), |v| format!("{:.1} °C", f64::from(v) / 1000.));
-        let unavailable = gpu.load_percent.is_none()
-            && gpu.vram_used_bytes.is_none()
-            && gpu.vram_total_bytes.is_none()
-            && gpu.temp_milli_c.is_none();
-        let data = if unavailable {
-            "Driver telemetry unavailable".into()
-        } else {
-            format!("Load {load} · VRAM {vram} · Temp {temperature}")
-        };
-        let start = label_w + 12.;
-        label(
-            p,
+        let vram = gpu_memory(gpu.vram_used_bytes, gpu.vram_total_bytes);
+        // Keep the temperature in its own aligned column: a longer VRAM
+        // figure must not turn a valid temperature into a clipped label.
+        for (offset, width, text) in [
+            (0., telemetry_w * 0.24, format!("Load {load}")),
+            (
+                telemetry_w * 0.24,
+                telemetry_w * 0.53,
+                format!("VRAM {vram}"),
+            ),
+        ] {
+            label(
+                p,
+                c,
+                area(start + offset, y, (width - 6.).max(0.), 22.),
+                &text,
+                12.,
+                false,
+                CENTER_MUTED,
+            );
+        }
+        p.label(
             c,
-            area(start, y, (body.w - start).max(0.), 22.),
-            &data,
+            area(start + telemetry_w * 0.77, y, telemetry_w * 0.23, 22.),
+            Align::Right,
+            &temperature,
             12.,
-            false,
+            Weight::Regular,
             CENTER_MUTED,
+            0.,
         );
     }
+}
+
+fn gpu_memory(used: Option<u64>, total: Option<u64>) -> String {
+    if used.is_none() && total.is_none() {
+        return "—".into();
+    }
+    let use_gib = used.into_iter().chain(total).any(|n| n >= 8 * (1 << 30));
+    let metric = |n: Option<u64>| {
+        n.map_or_else(
+            || "—".into(),
+            |n| {
+                if use_gib {
+                    format!("{:.1}", n as f64 / (1_u64 << 30) as f64)
+                } else {
+                    format!("{:.0}", n as f64 / (1_u64 << 20) as f64)
+                }
+            },
+        )
+    };
+    let unit = if use_gib { "GiB" } else { "MiB" };
+    format!("{} / {} {unit}", metric(used), metric(total))
 }
 
 /// Sort the model's bounded sample, with unavailable measurements always last
@@ -1578,6 +1623,17 @@ mod tests {
                 2
             );
         }
+    }
+
+    #[test]
+    fn gpu_memory_keeps_fixed_readable_units_and_marks_missing_data() {
+        let mib = 1 << 20;
+        assert_eq!(
+            gpu_memory(Some(512 * mib), Some(2048 * mib)),
+            "512 / 2048 MiB"
+        );
+        assert_eq!(gpu_memory(None, Some(16 * (1 << 30))), "— / 16.0 GiB");
+        assert_eq!(gpu_memory(None, None), "—");
     }
 
     #[test]

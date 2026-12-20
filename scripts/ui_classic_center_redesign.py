@@ -211,6 +211,14 @@ def capture(args):
                 click(*presented_hit("Audio", "audio-refresh"))
                 presented_hit("Audio", r"audio-playback-\d+-volume-29", mark)
                 snapshot("03-audio-after-actions")
+                # Refresh currently has focus. Down must focus the first
+                # Output row action; Return changes only the private fixture.
+                mark = len(view())
+                bench_input.key(lab, keys=["Down"])
+                presented_frame("Audio", mark)
+                mark = len(view())
+                bench_input.key(lab, keys=["Return"])
+                receipt(r"^classic-center-mock-audio set-sink-mute fixture-sink 1$", mark)
                 # Audio -> Power is only keyboard tab navigation, not a command.
                 mark = len(view())
                 bench_input.key(lab, keys=["Tab"])
@@ -220,10 +228,19 @@ def capture(args):
             close_and_sample()
             if args.actions:
                 badge = rectangle(BASE_REGIONS["menu-badge"])
+                fresh = len(view())
                 move(W//2,H-1)
-                # The bar may already be visible after moving; a fresh region
-                # receipt is preferred but its geometry is constant.
-                hit = receipt(rf"^classic-center-button start x={COORD} y={COORD} w={COORD} h={COORD}$")
+                receipt(r"^classic-bar output=HEADLESS-1 visible=true ", fresh)
+                def plate(rows):
+                    try:
+                        bench_input.paper_plate(rows, scale=args.scale)
+                        return True
+                    except RuntimeError:
+                        return False
+                # Do not leave the live edge to click a bar which is still
+                # only configured, or rely on the trace from a previous map.
+                observed(lab, rectangle(BASE_REGIONS["bar"]), plate)
+                hit = receipt(rf"^classic-center-button start x={COORD} y={COORD} w={COORD} h={COORD}$", fresh)
                 bx,by,bw,bh = map(float,hit.groups())
                 click(bx+bw/2,H-40+by+bh/2)
                 observed(lab,badge,paper)
