@@ -244,7 +244,7 @@ mod tests {
     const INFO: &[u8] =
         br#"{"cookie":"0001:20ab","default_sink_name":"out.1","default_source_name":"in.1"}"#;
     const OUT: &[u8] = br#"[{"index":3,"name":"out.1","description":"Speakers","mute":false,
-          "volume":{"mono":{"value_percent":"48%"}}}]"#;
+          "channel_map":"mono","volume":{"mono":{"value":31457}}}]"#;
     const EMPTY: &[u8] = b"[]";
 
     type Call = Vec<String>;

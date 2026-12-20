@@ -58,6 +58,7 @@ pub(crate) struct Row {
     pub target: Target,
     pub label: String,
     pub volume_percent: Option<u16>,
+    channels: Option<ChannelVolume>,
     pub muted: Option<bool>,
     pub is_default: bool,
     pub routed_output: Option<u32>,
@@ -72,7 +73,9 @@ impl Row {
             || [0, 2, 3].into_iter().any(|i| target.identity[i].is_some());
         stable
             && match action {
-                Action::SetVolume(_) => self.volume_percent.is_some(),
+                Action::SetVolume(value) => {
+                    self.channels.as_ref().is_some_and(|c| c.can_scale(value))
+                }
                 Action::SetMute(_) => self.muted.is_some(),
                 Action::Default => target.kind != Kind::Playback,
             }
@@ -101,7 +104,7 @@ impl Snapshot {
 pub(crate) enum Action {
     Default,
     SetMute(bool),
-    /// Absolute volume capped to 100%; reading existing amplification does not alter it.
+    /// Absolute peak channel level capped to 100%; preserve the channel ratio.
     SetVolume(u8),
 }
 
@@ -288,6 +291,117 @@ fn identity(v: &Value) -> [Option<String>; 5] {
     ]
 }
 
+// PulseAudio raw scalar units (PA_VOLUME_NORM and PA_VOLUME_MAX).
+const VOLUME_NORM: u32 = 65_536;
+const VOLUME_MAX: u32 = u32::MAX / 2;
+
+#[derive(Clone, Debug)]
+struct ChannelVolume(Vec<u32>);
+
+impl ChannelVolume {
+    fn parse(v: &Value) -> Option<Self> {
+        let map = v["channel_map"].as_str()?;
+        let levels = v["volume"].as_object()?;
+        if levels.is_empty() || levels.len() > 32 || map.len() > 32 * 64 {
+            return None;
+        }
+        let mut names = Vec::with_capacity(levels.len());
+        let mut raw = Vec::with_capacity(levels.len());
+        for name in map.split(',').map(str::trim) {
+            if name.is_empty()
+                || name.len() > 63
+                || names.contains(&name)
+                || !name
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+            {
+                return None;
+            }
+            let value = levels.get(name)?.get("value")?;
+            let n = if let Some(raw) = value.as_u64() {
+                u32::try_from(raw).ok()?
+            } else {
+                let digits = value.as_str()?;
+                if digits.is_empty()
+                    || digits.len() > 10
+                    || !digits.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                digits.parse().ok()?
+            };
+            if n > VOLUME_MAX {
+                return None;
+            }
+            names.push(name);
+            raw.push(n);
+        }
+        (raw.len() == levels.len()).then_some(Self(raw))
+    }
+
+    fn peak(&self) -> u32 {
+        self.0
+            .iter()
+            .copied()
+            .max()
+            .expect("nonempty mapped channels")
+    }
+
+    fn target_peak(value: u8) -> u32 {
+        (u32::from(value.min(100)) * VOLUME_NORM + 50) / 100
+    }
+
+    fn scaled(raw: u32, peak: u32, next: u32) -> u32 {
+        ((u64::from(raw) * u64::from(next) + u64::from(peak) / 2) / u64::from(peak)) as u32
+    }
+
+    fn can_scale(&self, value: u8) -> bool {
+        if self.0.len() == 1 {
+            return true;
+        }
+        let peak = self.peak();
+        let next = Self::target_peak(value);
+        // A genuine all-zero map has no measurable ratio to preserve:
+        // an explicit nonzero step starts balanced. An unequal nonzero
+        // map cannot be silenced numerically without forgetting its ratio.
+        if peak == 0 {
+            return true;
+        }
+        if next == 0 {
+            return self.0.iter().all(|&raw| raw == peak);
+        }
+        self.0
+            .iter()
+            .all(|&raw| raw == 0 || Self::scaled(raw, peak, next) != 0)
+    }
+
+    fn args(&self, value: u8) -> Option<Vec<String>> {
+        if !self.can_scale(value) {
+            return None;
+        }
+        if self.0.len() == 1 {
+            return Some(vec![format!("{}%", value.min(100))]);
+        }
+        let peak = self.peak();
+        let next = Self::target_peak(value);
+        if peak == 0 {
+            return Some(vec![next.to_string(); self.0.len()]);
+        }
+        Some(
+            self.0
+                .iter()
+                .map(|&raw| Self::scaled(raw, peak, next).to_string())
+                .collect(),
+        )
+    }
+
+    fn displayed_peak(&self) -> u16 {
+        let peak =
+            (u64::from(self.peak()) * 100 + u64::from(VOLUME_NORM) / 2) / u64::from(VOLUME_NORM);
+        u16::try_from(peak).unwrap_or(u16::MAX)
+    }
+}
+
 fn parse_row(v: &Value, kind: Kind, default: Option<&str>) -> Option<Row> {
     let index = u32::try_from(v["index"].as_u64()?).ok()?;
     if index == u32::MAX {
@@ -310,21 +424,8 @@ fn parse_row(v: &Value, kind: Kind, default: Option<&str>) -> Option<Row> {
     .map(display)
     .filter(|s| !s.is_empty())
     .unwrap_or_else(|| format!("Audio {index}"));
-    let volume_percent = v["volume"].as_object().and_then(|vol| {
-        let (sum, n) = vol
-            .values()
-            .take(32)
-            .filter_map(|ch| {
-                ch["value_percent"]
-                    .as_str()?
-                    .trim()
-                    .strip_suffix('%')?
-                    .parse::<u16>()
-                    .ok()
-            })
-            .fold((0u32, 0), |(sum, n), pc| (sum + u32::from(pc), n + 1));
-        (sum + n / 2).checked_div(n).map(|p| p as u16)
-    });
+    let channels = ChannelVolume::parse(v);
+    let volume_percent = channels.as_ref().map(ChannelVolume::displayed_peak);
     let target = Target {
         kind,
         index,
@@ -339,6 +440,7 @@ fn parse_row(v: &Value, kind: Kind, default: Option<&str>) -> Option<Row> {
         target,
         label,
         volume_percent,
+        channels,
         muted: v["mute"].as_bool(),
         is_default,
         routed_output: v["sink"].as_u64().and_then(|i| u32::try_from(i).ok()),
@@ -428,14 +530,15 @@ fn mutate(
         return Err(Error::Stale);
     }
     let rows = list(ex, target.kind, None, deadline, cancelled)?;
-    if !rows.iter().any(|row| row.target == *target) {
-        return Err(Error::Stale);
-    }
+    let row = rows
+        .iter()
+        .find(|row| row.target == *target)
+        .ok_or(Error::Stale)?;
     let index = target.index.to_string();
     let arg = target.name.as_deref().unwrap_or(&index);
     let (cmd, value) = match (target.kind, action) {
-        (Kind::Output, Action::Default) => ("set-default-sink", None),
-        (Kind::Input, Action::Default) => ("set-default-source", None),
+        (Kind::Output, Action::Default) => ("set-default-sink", Vec::new()),
+        (Kind::Input, Action::Default) => ("set-default-source", Vec::new()),
         (Kind::Playback, Action::Default) => return Err(Error::Stale),
         (kind, Action::SetMute(value)) => (
             match kind {
@@ -443,7 +546,7 @@ fn mutate(
                 Kind::Input => "set-source-mute",
                 Kind::Playback => "set-sink-input-mute",
             },
-            Some(if value { "1".into() } else { "0".into() }),
+            vec![if value { "1".into() } else { "0".into() }],
         ),
         (kind, Action::SetVolume(value)) => (
             match kind {
@@ -451,11 +554,14 @@ fn mutate(
                 Kind::Input => "set-source-volume",
                 Kind::Playback => "set-sink-input-volume",
             },
-            Some(format!("{}%", value.min(100))),
+            row.channels
+                .as_ref()
+                .and_then(|channels| channels.args(value))
+                .ok_or(Error::InvalidResponse)?,
         ),
     };
     let mut args = vec![cmd, arg];
-    args.extend(value.as_deref());
+    args.extend(value.iter().map(String::as_str));
     check(deadline, cancelled)?;
     ex.run(&args, deadline, cancelled)?;
     check(deadline, cancelled)
@@ -756,6 +862,67 @@ mod tests {
             (Some(37), Some(true))
         );
 
+        ex.run(
+            &["set-sink-volume", "rshell_qa_b", "0", "0"],
+            now(),
+            &cancelled,
+        )
+        .expect("seed real all-zero stereo");
+        let zero = refresh(&mut ex, now(), &cancelled).unwrap();
+        let zero = zero.outputs.iter().find(|r| r.target == b.target).unwrap();
+        assert_eq!(zero.volume_percent, Some(0));
+        assert!(zero.allows(Action::SetVolume(5)));
+        mutate(
+            &mut ex,
+            &b.target,
+            Action::SetVolume(5),
+            &current.cookie,
+            now(),
+            &cancelled,
+        )
+        .expect("explicit +5 from known all-zero stereo");
+        let step = refresh(&mut ex, now(), &cancelled).unwrap();
+        let step = step.outputs.iter().find(|r| r.target == b.target).unwrap();
+        assert_eq!(step.channels.as_ref().unwrap().0.as_slice(), [3_277, 3_277]);
+
+        // A 2:1 imbalance on the real stock Pulse sink must survive the
+        // ordinary +5 action as well as a subsequent cancelled/stale action.
+        ex.run(
+            &["set-sink-volume", "rshell_qa_b", "39322", "19661"],
+            now(),
+            &cancelled,
+        )
+        .expect("seed asymmetric volume on the owned null sink");
+        let before = refresh(&mut ex, now(), &cancelled).unwrap();
+        let before = before
+            .outputs
+            .iter()
+            .find(|r| r.target == b.target)
+            .unwrap();
+        assert_eq!(before.volume_percent, Some(60));
+        assert_eq!(
+            before.channels.as_ref().unwrap().0.as_slice(),
+            [39_322, 19_661]
+        );
+        mutate(
+            &mut ex,
+            &b.target,
+            Action::SetVolume(65),
+            &current.cookie,
+            now(),
+            &cancelled,
+        )
+        .expect("apply +5 with preserved channel balance");
+        let after = refresh(&mut ex, now(), &cancelled).unwrap();
+        let after = after.outputs.iter().find(|r| r.target == b.target).unwrap();
+        assert_eq!(after.volume_percent, Some(65));
+        assert_eq!(
+            after.channels.as_ref().unwrap().0.as_slice(),
+            [42_598, 21_299]
+        );
+        assert_eq!(after.muted, Some(true));
+        assert!(!after.allows(Action::SetVolume(0)));
+
         let mut model = Model::default();
         model.set_visible(true);
         let refresh_work = model.request_refresh().unwrap();
@@ -852,7 +1019,11 @@ mod tests {
         );
         let last = refresh(&mut ex, now(), &cancelled).unwrap();
         assert_eq!(names(&last.outputs), ["rshell_qa_b"]);
-        assert_eq!(last.outputs[0].volume_percent, Some(42));
+        assert_eq!(last.outputs[0].volume_percent, Some(65));
+        assert_eq!(
+            last.outputs[0].channels.as_ref().unwrap().0.as_slice(),
+            [42_598, 21_299]
+        );
     }
 
     use super::*;
@@ -861,11 +1032,12 @@ mod tests {
     const INFO: &str =
         r#"{"cookie":"0001:20ab","default_sink_name":"out.1","default_source_name":"in.1"}"#;
     const OUT: &str = r#"[{"index":3,"name":"out.1","description":"Speakers","mute":false,
-        "volume":{"front-left":{"value_percent":"48%"},"front-right":{"value_percent":"52%"}}}]"#;
+        "channel_map":"front-left,front-right",
+        "volume":{"front-right":{"value":34079},"front-left":{"value":31457}}}]"#;
     const IN: &str = r#"[{"index":7,"name":"in.1","description":"Microphone","mute":true,
-        "volume":{"mono":{"value_percent":"106%"}}}]"#;
+        "channel_map":"mono","volume":{"mono":{"value":69468}}}]"#;
     const PLAYBACK: &str = r#"[{"index":21,"client":"9","owner_module":"1","sink":3,"mute":true,
-       "volume":{"mono":{"value_percent":"20%"}},"properties":{
+       "channel_map":"mono","volume":{"mono":{"value":13107}},"properties":{
           "application.name":"Test player","object.serial":"40","application.process.id":"123"}},
        {"index":22,"client":null,"mute":false,"volume":{"error":"invalid"}}]"#;
 
@@ -915,11 +1087,75 @@ mod tests {
     }
 
     #[test]
+    fn balance_uses_ordered_map_raw_values_and_rejects_ambiguous_or_silent_vectors() {
+        let v = serde_json::json!({
+            "channel_map": "front-right,front-left",
+            "volume": {"front-left": {"value": 39_322}, "front-right":{"value": "19661"}},
+        });
+        let ch = ChannelVolume::parse(&v).unwrap();
+        assert_eq!(ch.displayed_peak(), 60);
+        assert_eq!(ch.args(65).unwrap(), ["21299", "42598"]);
+        assert_eq!(ch.args(145).unwrap(), ["32768", "65536"]);
+        assert!(ch.args(0).is_none());
+        assert_eq!(ChannelVolume(vec![0]).args(5).unwrap(), ["5%"]);
+        assert_eq!(ChannelVolume(vec![500]).args(0).unwrap(), ["0%"]);
+        assert_eq!(
+            ChannelVolume(vec![0, 13_107]).args(25).unwrap(),
+            ["0", "16384"]
+        );
+        assert_eq!(ChannelVolume(vec![0, 0]).args(5).unwrap(), ["3277", "3277"]);
+        assert_eq!(ChannelVolume(vec![10, 10]).args(0).unwrap(), ["0", "0"]);
+        assert!(ChannelVolume(vec![1, VOLUME_NORM]).args(10).is_none());
+        assert_eq!(ChannelVolume(vec![VOLUME_MAX]).displayed_peak(), u16::MAX);
+        for map in [
+            "front-left",
+            "front-left,front-left",
+            "front-left,wrong",
+            "",
+            "front-left,front-right,",
+        ] {
+            let mut bad = v.clone();
+            bad["channel_map"] = serde_json::json!(map);
+            assert!(ChannelVolume::parse(&bad).is_none(), "{map}");
+        }
+        let mut bad = v;
+        for value in [
+            serde_json::json!(u32::MAX),
+            serde_json::json!("5%"),
+            serde_json::json!(-1),
+            Value::Null,
+        ] {
+            bad["volume"]["front-right"]["value"] = value;
+            assert!(ChannelVolume::parse(&bad).is_none());
+        }
+    }
+
+    #[test]
+    fn invalid_fresh_channel_map_never_reaches_a_volume_write() {
+        let model = presented();
+        let target = &model.snapshot.as_ref().unwrap().outputs[0].target;
+        let malformed = OUT.replace("front-left,front-right", "front-left,front-left");
+        let mut ex = Mock::from(&[INFO, &malformed]);
+        assert_eq!(
+            mutate(
+                &mut ex,
+                target,
+                Action::SetVolume(55),
+                "0001:20ab",
+                Instant::now() + REQUEST_TIME,
+                &AtomicBool::new(false)
+            ),
+            Err(Error::InvalidResponse)
+        );
+        assert_eq!(ex.calls, [vec!["info"], vec!["list", "sinks"]]);
+    }
+
+    #[test]
     fn read_upstream_json_devices_defaults_channels_and_playback() {
         let model = presented();
         let data = model.snapshot.as_ref().unwrap();
         assert!(data.outputs[0].is_default && data.inputs[0].is_default);
-        assert_eq!(data.outputs[0].volume_percent, Some(50));
+        assert_eq!(data.outputs[0].volume_percent, Some(52));
         assert_eq!(data.inputs[0].volume_percent, Some(106));
         assert_eq!(data.playback[0].volume_percent, Some(20));
         assert_eq!(data.playback[0].muted, Some(true));
@@ -959,7 +1195,7 @@ mod tests {
                 Kind::Output,
                 Action::SetVolume(45),
                 OUT,
-                vec!["set-sink-volume", "out.1", "45%"],
+                vec!["set-sink-volume", "out.1", "27222", "29491"],
             ),
             (
                 Kind::Input,
@@ -1082,6 +1318,7 @@ pub(crate) fn scene_fixture() -> Snapshot {
         },
         label: "Fixture audio".into(),
         volume_percent: Some(20),
+        channels: Some(ChannelVolume(vec![13_107])),
         muted: Some(false),
         is_default: false,
         routed_output: None,

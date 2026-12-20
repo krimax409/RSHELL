@@ -266,10 +266,12 @@ impl audio::Executor for AudioFixture {
             return Err(audio::Error::Stale);
         }
         let item = |i: usize, index: u8, name: &str, description: &str| {
+            let percent = u32::from(self.volume[i].unwrap_or([48, 61, 24][i]));
             serde_json::json!({
                 "index": index, "name": name, "description": description, "sink": 3,
                 "mute": self.muted[i],
-                "volume": {"mono": {"value_percent":format!("{}%",self.volume[i].unwrap_or([48,61,24][i]))}},
+                "channel_map": "mono",
+                "volume": {"mono": {"value": (percent * 65_536 + 50) / 100}},
                 "properties": {"application.name": "Fixture Player", "application.process.id": "4242",
                     "application.process.binary": "fixture-player", "application.id": "rshell.fixture"}
             })
@@ -327,14 +329,25 @@ mod tests {
             .unwrap();
         f.run(&["set-source-mute", "fixture-mic", "1"], now, &token)
             .unwrap();
-        let read = std::str::from_utf8(&f.run(&["list", "sources"], now, &token).unwrap())
+        let sources: serde_json::Value =
+            serde_json::from_slice(&f.run(&["list", "sources"], now, &token).unwrap()).unwrap();
+        let mic = sources
+            .as_array()
             .unwrap()
-            .to_owned();
-        assert!(read.contains(r#""mute":true"#));
-        let read = std::str::from_utf8(&f.run(&["list", "sink-inputs"], now, &token).unwrap())
+            .iter()
+            .find(|row| row["name"] == "fixture-mic")
+            .unwrap();
+        assert_eq!(mic["mute"].as_bool(), Some(true));
+        let inputs: serde_json::Value =
+            serde_json::from_slice(&f.run(&["list", "sink-inputs"], now, &token).unwrap()).unwrap();
+        let stream = inputs
+            .as_array()
             .unwrap()
-            .to_owned();
-        assert!(read.contains("29%"));
+            .iter()
+            .find(|row| row["index"] == 21)
+            .unwrap();
+        assert_eq!(stream["channel_map"], "mono");
+        assert_eq!(stream["volume"]["mono"]["value"].as_u64(), Some(19_005));
         assert!(
             f.run(&["set-sink-mute", "not-in-fixture", "1"], now, &token)
                 .is_err()
