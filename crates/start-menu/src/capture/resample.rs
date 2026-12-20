@@ -159,6 +159,119 @@ struct TapSpan {
     weights: Range<usize>,
 }
 
+// Keep the arithmetic and accumulation order identical in the one-shot
+// and streaming paths; this helper does not retain anything between frames.
+struct Taps {
+    spans: Vec<TapSpan>,
+    weights: Vec<f32>,
+}
+
+impl Taps {
+    fn new(axis: Axis, count: usize, current: &mut Vec<f32>) -> Self {
+        let mut table = Self {
+            spans: Vec::with_capacity(count),
+            weights: Vec::new(),
+        };
+        for out in 0..count {
+            let source = axis.weights(out, current);
+            let start = table.weights.len();
+            table.weights.extend_from_slice(current);
+            table.spans.push(TapSpan {
+                source,
+                weights: start..table.weights.len(),
+            });
+        }
+        table
+    }
+}
+
+#[inline]
+fn vertical_pixel(window: &[[u8; 4]], weights: &[f32], width: usize, x: usize) -> [f32; 4] {
+    let mut value = accum::Acc::zero();
+    for (&weight, src) in weights.iter().zip(window[x..].iter().step_by(width)) {
+        value.bytes(*src, weight);
+    }
+    value.lanes()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn vertical_avx2_pairs(row: &mut [[f32; 4]], window: &[[u8; 4]], weights: &[f32]) {
+    use std::arch::x86_64::{
+        _mm_cvtsi64_si128, _mm256_add_ps, _mm256_cvtepi32_ps, _mm256_cvtepu8_epi32, _mm256_mul_ps,
+        _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps,
+    };
+    let width = row.len();
+    let (pairs, tail) = row.as_chunks_mut::<2>();
+    for (i, dst) in pairs.iter_mut().enumerate() {
+        let start = i * 2;
+        let mut sum = _mm256_setzero_ps();
+        for (src, weight) in window.chunks_exact(width).zip(weights) {
+            let [a, b] = [src[start], src[start + 1]];
+            let data = _mm_cvtsi64_si128(i64::from_le_bytes([
+                a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3],
+            ]));
+            let lanes = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(data));
+            let weighted = _mm256_mul_ps(lanes, _mm256_set1_ps(*weight));
+            sum = _mm256_add_ps(sum, weighted);
+        }
+        // SAFETY: dst is exactly two contiguous [f32; 4], owned by this
+        // mutable iterator; storeu allows any alignment.
+        unsafe { _mm256_storeu_ps(dst.as_mut_ptr().cast::<f32>(), sum) };
+    }
+    if let Some(last) = tail.first_mut() {
+        *last = vertical_pixel(window, weights, width, width - 1);
+    }
+}
+
+#[inline]
+fn sample_row(
+    output: &mut [u8],
+    filtered_row: &mut [[f32; 4]],
+    window: &[[u8; 4]],
+    vertical: &[f32],
+    horizontal: &Taps,
+    vector_pairs: bool,
+) {
+    // AVX2 is only a way to accumulate two independent pixels at a time.
+    // Keep multiply and add separate and each tap's order unchanged.
+    #[cfg(target_arch = "x86_64")]
+    if vector_pairs {
+        // SAFETY: resize enables this path only after CPU feature detection.
+        unsafe { vertical_avx2_pairs(filtered_row, window, vertical) };
+    } else {
+        let width = filtered_row.len();
+        for (x, dst) in filtered_row.iter_mut().enumerate() {
+            *dst = vertical_pixel(window, vertical, width, x);
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = vector_pairs;
+        let width = filtered_row.len();
+        for (x, dst) in filtered_row.iter_mut().enumerate() {
+            *dst = vertical_pixel(window, vertical, width, x);
+        }
+    }
+    for (dst, span) in output
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(&horizontal.spans)
+    {
+        let mut value = accum::Acc::zero();
+        for (&weight, src) in horizontal.weights[span.weights.clone()]
+            .iter()
+            .zip(&filtered_row[span.source..])
+        {
+            value.floats(*src, weight);
+        }
+        *dst = value
+            .lanes()
+            .map(|channel| channel.clamp(0., 255.).round() as u8);
+    }
+}
+
 /// Downsample without changing channel order or undoing premultiplication.
 /// Scratch is O(source width + target width + source height), not a 4×f32 image.
 pub(super) fn resize(
@@ -181,50 +294,27 @@ pub(super) fn resize(
     }
     let out_stride = out_width.checked_mul(4)?;
     let mut output = vec![0; out_stride.checked_mul(out_height)?];
-    let x_axis = Axis::new(width, out_width, filter);
-    let y_axis = Axis::new(height, out_height, filter);
     let mut weights = Vec::new();
-    let mut x_weights = Vec::new();
-    let mut spans = Vec::with_capacity(out_width);
-    for x in 0..out_width {
-        let source = x_axis.weights(x, &mut weights);
-        let offset = x_weights.len();
-        x_weights.extend_from_slice(&weights);
-        spans.push(TapSpan {
-            source,
-            weights: offset..x_weights.len(),
-        });
-    }
-
+    let horizontal = Taps::new(Axis::new(width, out_width, filter), out_width, &mut weights);
+    let y_axis = Axis::new(height, out_height, filter);
+    #[cfg(target_arch = "x86_64")]
+    let vector_pairs = width >= 256 && std::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let vector_pairs = false;
     let mut filtered_row = vec![[0.0_f32; 4]; width];
     for (y, out) in output.chunks_exact_mut(out_stride).enumerate() {
         let first = y_axis.weights(y, &mut weights);
         let window = source[first * stride..(first + weights.len()) * stride]
             .as_chunks::<4>()
             .0;
-        // Keep four channel sums local for the full vertical tap span, then
-        // write the pixel once. Repeatedly rewriting a full 4K accumulator
-        // row was noticeably slower for wide kernels such as Lanczos3.
-        for (x, dst) in filtered_row.iter_mut().enumerate() {
-            let mut value = accum::Acc::zero();
-            for (&weight, src) in weights.iter().zip(window[x..].iter().step_by(width)) {
-                value.bytes(*src, weight);
-            }
-            *dst = value.lanes();
-        }
-
-        for (dst, span) in out.as_chunks_mut::<4>().0.iter_mut().zip(&spans) {
-            let mut value = accum::Acc::zero();
-            for (&weight, src) in x_weights[span.weights.clone()]
-                .iter()
-                .zip(&filtered_row[span.source..])
-            {
-                value.floats(*src, weight);
-            }
-            *dst = value
-                .lanes()
-                .map(|channel| channel.clamp(0., 255.).round() as u8);
-        }
+        sample_row(
+            out,
+            &mut filtered_row,
+            window,
+            &weights,
+            &horizontal,
+            vector_pairs,
+        );
     }
     Some(output)
 }
@@ -271,6 +361,58 @@ mod tests {
                     "{width}×{height} → {out_width}×{out_height}, {reference:?}"
                 );
             }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_vertical_pairs_match_original_sums_including_odd_tail() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for width in [1, 2, 3, 31, 448, 513] {
+            let weights = [-0.025, 0.125, 0.8, 0.125, -0.025];
+            let window = (0..width * weights.len())
+                .map(|i| {
+                    [
+                        i.wrapping_mul(123) as u8,
+                        (i >> 2) as u8,
+                        (i % 23) as u8,
+                        (i % 5) as u8,
+                    ]
+                })
+                .collect::<Vec<_>>();
+            let scalar = (0..width)
+                .map(|x| vertical_pixel(&window, &weights, width, x))
+                .collect::<Vec<_>>();
+            let mut paired = vec![[0.0; 4]; width];
+            // SAFETY: AVX2 has been checked and input covers all five rows.
+            unsafe { vertical_avx2_pairs(&mut paired, &window, &weights) };
+            assert_eq!(paired, scalar, "width {width}");
+        }
+    }
+
+    #[test]
+    fn large_odd_fractional_resize_matches_image_oracle_after_dispatch() {
+        let (w, h, ow, oh) = (513, 93, 307, 61);
+        let mut seed = 0x791b91u32;
+        let mut source = Vec::with_capacity(w * h * 4);
+        for _ in 0..w * h * 4 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            source.push(seed as u8);
+        }
+        let image = image::RgbaImage::from_raw(w as u32, h as u32, source.clone()).unwrap();
+        for (ours, reference) in [
+            (Filter::Triangle, image::imageops::FilterType::Triangle),
+            (Filter::Lanczos3, image::imageops::FilterType::Lanczos3),
+        ] {
+            let expected = image::imageops::resize(&image, ow, oh, reference).into_raw();
+            assert_eq!(
+                resize(&source, w as u32, h as u32, ow, oh, ours).unwrap(),
+                expected
+            );
         }
     }
 
