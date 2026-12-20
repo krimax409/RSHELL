@@ -1,0 +1,122 @@
+name: Exact main SNI A/A phase maps
+
+on:
+  push:
+    branches:
+      - ci-lab/main-sni-phase-maps-v1
+    paths:
+      - .github/workflows/native-main-sni-phase-maps.yml
+      - .github/qa/sni-phase/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: main-sni-phase-maps-v1
+  cancel-in-progress: false
+
+jobs:
+  sni:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PRODUCT: 53ba1b5e78afc0a00401abe5947c3a2427e18c0b
+      WHOLE: d559a8e0a548edfe921375a21ca6f3ad66985a4a
+      APP: 7dfff61af3d46e0ac0aa87d4892dd8c97f654d03
+      EXPECTED_ELF: 31260ebc779911b1e441ade25b16d065256c1930289fcd72d9cf29726dc70872
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: qa
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ env.PRODUCT }}
+          path: product
+          persist-credentials: false
+      - name: Pin stock product and review isolated fixture overlay
+        run: |
+          set -euo pipefail
+          [[ "$(git -C product rev-parse HEAD)" == "$PRODUCT" ]]
+          [[ "$(git -C product rev-parse HEAD^{tree})" == "$WHOLE" ]]
+          [[ "$(git -C product rev-parse HEAD:crates)" == "$APP" ]]
+          [[ "$(git -C qa rev-parse HEAD)" == "$GITHUB_WORKFLOW_SHA" ]]
+          [[ "$(git -C qa rev-parse HEAD^)" == "$PRODUCT" ]]
+          actual="$(git -C qa diff-tree --no-commit-id --name-status -r HEAD |
+              LC_ALL=C sort)"
+          expected="$(cat <<'PATHS' | LC_ALL=C sort
+          A	.github/qa/sni-phase/fixture_helpers.py
+          A	.github/qa/sni-phase/helper-fixture.patch
+          A	.github/qa/sni-phase/maps_snapshot.py
+          A	.github/qa/sni-phase/probe.py
+          A	.github/qa/sni-phase/snapshot_whitelist.py
+          A	.github/workflows/native-main-sni-phase-maps.yml
+          PATHS
+          )"
+          [[ "$actual" == "$expected" ]]
+          python3 -B qa/.github/qa/sni-phase/probe.py --self-test
+          mkdir evidence "$RUNNER_TEMP/fixture-src"
+          git -C product archive HEAD | tar -xf - -C "$RUNNER_TEMP/fixture-src"
+          patch="$GITHUB_WORKSPACE/qa/.github/qa/sni-phase/helper-fixture.patch"
+          [[ "$(git apply --numstat "$patch" | cut -f3)" == crates/rshell-tray-core/examples/gridlines_tray.rs ]]
+          git -C "$RUNNER_TEMP/fixture-src" apply --check "$patch"
+          git -C "$RUNNER_TEMP/fixture-src" apply "$patch"
+          command -v busctl
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build exact installed Native ELF and locked private fixture clients
+        id: build
+        working-directory: product
+        run: |
+          set -euo pipefail
+          fixture="$RUNNER_TEMP/fixture-src/scripts/fixtures/classic-rust/Cargo.toml"
+          tools="$RUNNER_TEMP/fixture-target"
+          (
+            nix develop --no-write-lock-file .#ui -c cargo build --jobs 2 --locked --release \
+              --manifest-path "$fixture" --target-dir "$tools" \
+              --example vpointer --example vkeyboard --example gridlines_tray
+          ) &
+          pid=$!
+          ok=0
+          native="$(nix build --no-write-lock-file --no-link --print-out-paths .#default)" || ok=1
+          wait "$pid" || ok=1
+          [[ "$ok" == 0 ]]
+          native="$native/bin/start-menu"
+          test -x "$native"
+          observed="$(sha256sum "$native" | cut -d' ' -f1)"
+          evidence="$GITHUB_WORKSPACE/evidence"
+          printf 'product=%s\nwhole_tree=%s\napp_tree=%s\nworkflow=%s\nexpected_elf=%s\nactual_elf=%s\n' \
+              "$PRODUCT" "$WHOLE" "$APP" "$GITHUB_WORKFLOW_SHA" "$EXPECTED_ELF" "$observed" > "$evidence/pins.txt"
+          [[ "$observed" == "$EXPECTED_ELF" ]]
+          for t in vpointer vkeyboard gridlines_tray; do
+            test -x "$tools/release/examples/$t"
+            printf '%s_sha256=%s\n' "$t" "$(sha256sum "$tools/release/examples/$t" | cut -d' ' -f1)" >> "$evidence/pins.txt"
+          done
+          printf 'NATIVE_START_MENU=%s\n' "$native" >> "$GITHUB_ENV"
+      - name: Eight isolated stock sessions, passive 2/10/60-second phase maps
+        working-directory: product
+        run: |
+          set -euo pipefail
+          qa="$GITHUB_WORKSPACE/qa/.github/qa/sni-phase"
+          tools="$RUNNER_TEMP/fixture-target/release/examples"
+          out="$RUNNER_TEMP/main-sni-result"
+          rc=0
+          nix develop --no-write-lock-file .#ui -c env -u LD_LIBRARY_PATH python3 -B "$qa/probe.py" \
+            --repo "$PWD" --cli "$NATIVE_START_MENU" --elf-sha256 "$EXPECTED_ELF" \
+            --pointer "$tools/vpointer" --keyboard "$tools/vkeyboard" --tray "$tools/gridlines_tray" \
+            --tray-sha256 "$(sha256sum "$tools/gridlines_tray" | cut -d' ' -f1)" \
+            --legacy-sni "$qa/fixture_helpers.py" --maps-harness "$qa/maps_snapshot.py" \
+            --snapshot-schema "$qa/snapshot_whitelist.py" --out "$out" --pairs 4 || rc=$?
+          if [[ -f "$out/result.json" ]]; then
+            cp "$out/result.json" "$GITHUB_WORKSPACE/evidence/result.json"
+          fi
+          exit "$rc"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always() && !cancelled()
+        with:
+          name: exact-main-sni-phase-maps
+          path: |
+            evidence/pins.txt
+            evidence/result.json
+          if-no-files-found: warn
