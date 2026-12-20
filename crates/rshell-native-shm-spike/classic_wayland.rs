@@ -22,6 +22,7 @@ use crate::{
     classic_raster_pages::RasterPages,
     classic_task_popup::{TaskAction, TaskPopup, launcher_for_window},
     classic_tray::{ClassicTray, TrayMenuReply, TrayRequest, TrayTarget},
+    classic_window_preview_scene,
     live_native::Command,
     monotonic_ns, read_keymap,
 };
@@ -563,6 +564,8 @@ struct PreviewCard {
     frame: crate::capture::Thumbnail,
     address: String,
     title: String,
+    class_label: String,
+    workspace_label: String,
 }
 
 #[derive(Default)]
@@ -633,7 +636,7 @@ impl PopupView {
     fn size(&self) -> (u32, u32) {
         match self {
             Self::Center(_) => center::preferred_size(),
-            Self::Preview(_) => (360, 230),
+            Self::Preview(_) => classic_window_preview_scene::SIZE,
             Self::Tasks(m) => m.with_menu(classic_bar_popup_scene::preferred_size),
             Self::Settings(m) => m.with_menu(classic_bar_popup_scene::preferred_size),
             Self::Tray(m) | Self::Context { model: m, .. } => {
@@ -2969,6 +2972,8 @@ impl Classic {
                     frame,
                     address: client.address.clone(),
                     title: title.into(),
+                    class_label: classic_window_preview_scene::class_label(&client.class),
+                    workspace_label: format!("WS {:02}", client.workspace.id),
                 });
                 self.show_popup(output, anchor, view, qh);
                 if self.popup.is_none() {
@@ -3093,48 +3098,15 @@ impl Classic {
                     .collect()
             }
             PopupView::Preview(card) => {
-                use crate::{classic_painter::Align, classic_text::Weight};
-                let thumb = &card.frame;
-                let title = Rect::new(8., 0., bounds.w - 42., 26.);
-                let close = Rect::new(bounds.w - 30., 0., 30., 26.);
-                let body = Rect::new(0., 26., bounds.w, bounds.h - 26.);
-                let bg = [16, 16, 23, 255];
-                let fg = [245, 245, 245, 255];
-                canvas.fill(bounds, bg);
-                if p.hover == Some(1) {
-                    canvas.fill(close, [151, 44, 44, 255]);
-                }
-                let label =
-                    self.painter
-                        .ellipsis(&canvas, &card.title, title.w, 12., Weight::Regular, 0.);
-                self.painter.label(
+                let close = classic_window_preview_scene::paint(
                     &mut canvas,
-                    title,
-                    Align::Left,
-                    &label,
-                    12.,
-                    Weight::Regular,
-                    fg,
-                    0.,
-                );
-                self.painter.label(
-                    &mut canvas,
-                    close,
-                    Align::Center,
-                    "×",
-                    16.,
-                    Weight::Regular,
-                    fg,
-                    0.,
-                );
-                let scale =
-                    ((body.w - 8.) / thumb.width as f32).min((body.h - 8.) / thumb.height as f32);
-                let (w, h) = (thumb.width as f32 * scale, thumb.height as f32 * scale);
-                canvas.thumbnail(
-                    Rect::new((body.w - w) / 2., body.y + (body.h - h) / 2., w, h),
-                    thumb.width,
-                    thumb.height,
-                    &thumb.bgra,
+                    &mut self.painter,
+                    bounds,
+                    &card.frame,
+                    &card.title,
+                    &card.class_label,
+                    &card.workspace_label,
+                    p.hover == Some(1),
                 );
                 let mut hits = std::mem::take(&mut p.hits);
                 if let [close_hit, focus_hit] = &mut hits[..] {

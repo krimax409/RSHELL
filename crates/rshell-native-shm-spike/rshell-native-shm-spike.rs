@@ -26,6 +26,7 @@ mod capture;
 #[path = "../start-menu/src/power.rs"]
 mod preview_power;
 mod classic_preview;
+mod classic_window_preview_scene;
 mod classic_alpha;
 mod classic_audio;
 mod classic_audio_page;
