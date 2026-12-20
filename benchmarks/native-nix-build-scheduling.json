@@ -1,0 +1,81 @@
+{
+  "provenance": {
+    "run": 50568068684,
+    "artifact": 17343200798,
+    "sha256": "ac8d7d788470a34b4c332feb0784470380874aaa219ae9e9d6557450b023a1e0"
+  },
+  "machine": "Intel Xeon 6975P-C, 4 hosted vCPU",
+  "nix": "2.35.4",
+  "jobs": 2,
+  "cores_per_job": 2,
+  "context": "One VM and identical packages; compile/check replay ABBA with warm dependencies, not full CI",
+  "packages": {
+    "baseline": {
+      "sha": "a3adc77cc0cc66a6ffb15cb73ee8c6c89a0bcbfb",
+      "source_tree": "97a52d3fafc684559fa53b065f832f6788214f49",
+      "elf_sha256": "856bf63db83bbc72edc562f8a2382c4c3076f9ec4e2c332d564807e5ab66a0e7",
+      "closure_paths": 45
+    },
+    "candidate": {
+      "sha": "1a3df92f4e0f2164b8225fed3470d2585611c940",
+      "source_tree": "95b0bf4ed07ef54398871796d154f75c35795397",
+      "elf_sha256": "b87afc0515c2352989ca8adaf930ab22f59d418a2e9adde05d689bbe85776be8",
+      "closure_paths": 16
+    }
+  },
+  "bootstrap_dag_seconds": 235.898247105,
+  "bootstrap_compile_markers": 4,
+  "same_vm": [
+    {
+      "policy": "serial",
+      "order": [
+        "baseline",
+        "candidate"
+      ],
+      "wall_seconds": 314.1731561849999
+    },
+    {
+      "policy": "dag",
+      "order": [
+        "baseline",
+        "candidate"
+      ],
+      "wall_seconds": 220.83604883500004
+    },
+    {
+      "policy": "dag",
+      "order": [
+        "candidate",
+        "baseline"
+      ],
+      "wall_seconds": 218.6786398800001
+    },
+    {
+      "policy": "serial",
+      "order": [
+        "candidate",
+        "baseline"
+      ],
+      "wall_seconds": 310.66757050699994
+    }
+  ],
+  "serial_fully_warm_seconds": 0.08618223500002387,
+  "dag_fully_warm_seconds": 0.05667303499990339,
+  "dependency_warm_savings_seconds": [
+    93.33710734999988,
+    91.98893062699983
+  ],
+  "dependency_warm_median_savings_seconds": 92.66301898849986,
+  "recommend_sched_change": true,
+  "integrated_preflight": {
+    "run": 50570533317,
+    "artifact": 17342544593,
+    "workflow_sha": "8ee6ad35cdd16999cd577ae5c24c493b026f1eb7",
+    "artifact_sha256": "315499c009e2af491cda0f420799b13909416e64fe240caa52019bb3a6cf128f",
+    "realize_step_seconds": 253.0,
+    "combined_packages_fixtures_checks_seconds": 266.915,
+    "exact_elf_equal": true,
+    "interactive_gates_changed": false,
+    "scope": "separate actual cold build-step validation; no causal cross-VM comparison"
+  }
+}
