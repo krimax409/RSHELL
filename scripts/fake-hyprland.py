@@ -88,6 +88,9 @@ schedule = None
 initial = None
 state = {}
 batch = {"running": False, "sent": 0, "snapshot_after_burst": False}
+READS = ("j/clients", "j/monitors", "j/workspaces", "j/activewindow",
+         "j/devices", "j/getoption input:kb_layout")
+
 
 
 def cleanup(*_):
@@ -145,11 +148,16 @@ def reply(cmd):
                 emit("workspace>>benchmark reset")
                 return "ok"
             if cmd == "bench/start" and not batch["running"] and listeners:
-                batch.update(running=True, sent=0, snapshot_after_burst=False)
+                batch.update(running=True, sent=0, snapshot_after_burst=False,
+                             reads=dict.fromkeys(READS, 0))
                 threading.Thread(target=replay, args=(time.monotonic(),), daemon=True).start()
                 return "ok"
+        if "reads" in batch and cmd in READS:
+            batch["reads"][cmd] += 1
         if cmd == "j/clients":
-            if schedule and not batch["running"] and batch["sent"] == len(schedule):
+            # sent already includes the last event once the lock is released.
+            # The replay thread may not yet have toggled running on that turn.
+            if schedule and batch["sent"] == len(schedule):
                 batch["snapshot_after_burst"] = True
             return json.dumps(state["clients"])
         if cmd == "j/monitors":
