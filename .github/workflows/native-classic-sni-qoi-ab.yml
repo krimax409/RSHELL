@@ -1,0 +1,90 @@
+name: Native Classic bounded QOI on real private SNI
+on:
+  push:
+    branches:
+      - ci-lab/native-sni-qoi-ab-v1
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      BASE_SHA: 65fa0b36d5e94f3bc68a3b0c86228fe43f58c68d
+      BASE_TREE: 95b0bf4ed07ef54398871796d154f75c35795397
+      EXPECTED_CRATES: b7b647e7ae7e824fb27231434651094054d0e1c8
+      OUT: .native-sni-qoi-ab
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 65fa0b36d5e94f3bc68a3b0c86228fe43f58c68d
+          path: .sni-control
+          persist-credentials: false
+      - name: Pin both app trees and prepare private Wayland
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD:crates)" = "$EXPECTED_CRATES"
+          test "$(git -C .sni-control rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C .sni-control rev-parse HEAD:crates)" = "$BASE_TREE"
+          git fetch --no-tags --depth=1 ./.sni-control "$BASE_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$BASE_SHA"
+          test "$(git diff --name-only "$BASE_SHA" HEAD -- crates)" = crates/rshell-tray-core/src/pixels.rs
+          git diff --exit-code "$BASE_SHA" HEAD -- flake.nix flake.lock rust-toolchain.toml
+          mkdir -p "$OUT"
+          git rev-parse "$BASE_SHA" HEAD "$BASE_SHA:crates" HEAD:crates > "$OUT/sources.txt"
+          lscpu > "$OUT/lscpu.txt"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev dbus-daemon fonts-dejavu-core
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build exact installed packages and the same attested tray fixture
+        run: |
+          set -euo pipefail
+          fixture="$RUNNER_TEMP/sni-fixture-source"
+          mkdir -p "$fixture"
+          git archive HEAD | tar -xf - -C "$fixture"
+          overlay="$GITHUB_WORKSPACE/scripts/fixtures/classic-sni-pressure-fixture.patch"
+          git -C "$fixture" apply --check "$overlay"
+          git -C "$fixture" apply "$overlay"
+          cp "$fixture/crates/rshell-tray-core/examples/gridlines_tray.rs" "$fixture/crates/start-menu/examples/gridlines_tray.rs"
+          git diff --exit-code HEAD -- crates
+          tools="$RUNNER_TEMP/sni-qoi-fixtures"
+          (
+            cargo build --jobs 2 --locked --release --example vpointer --example vkeyboard --example gridlines_tray \
+              --manifest-path "$fixture/scripts/fixtures/classic-rust/Cargo.toml" --target-dir "$tools"
+          ) > "$OUT/helpers.log" 2>&1 &
+          helpers=$!
+          (
+            nix build --no-write-lock-file --max-jobs 2 --cores 2 \
+              --out-link "$RUNNER_TEMP/sni-qoi-base" "path:$GITHUB_WORKSPACE/.sni-control#default"
+            nix build --no-write-lock-file --max-jobs 2 --cores 2 --out-link "$RUNNER_TEMP/sni-qoi-candidate" .#default
+          ) > "$OUT/packages.log" 2>&1 &
+          packages=$!
+          rc=0
+          wait "$helpers" || rc=1
+          wait "$packages" || rc=1
+          if [[ "$rc" != 0 ]]; then
+            tail -80 "$OUT/helpers.log" "$OUT/packages.log"; exit 1
+          fi
+          sha256sum "$tools/release/examples/"{vpointer,vkeyboard,gridlines_tray} > "$OUT/fixture-elf.sha256"
+      - name: Same-runner ABBA at real 100 and 125 percent with matched tray payloads
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/sni-qoi-fixtures/release/examples"
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          p="github:NixOS/nixpkgs/$rev"
+          nix shell --max-jobs 0 "$p#sway" "$p#grim" "$p#wayland-utils" --command \
+            python3 -B scripts/run_classic_sni_qoi_pair.py \
+              --baseline "$RUNNER_TEMP/sni-qoi-base/bin/start-menu"               --candidate "$RUNNER_TEMP/sni-qoi-candidate/bin/start-menu"               --pointer "$tools/vpointer" --keyboard "$tools/vkeyboard" --tray "$tools/gridlines_tray"               --out "$OUT/paired"
+      - name: Preserve raw pressure, timers, RGB, maps and failures
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-classic-sni-qoi-ab
+          path: .native-sni-qoi-ab/
+          include-hidden-files: true
+          retention-days: 30

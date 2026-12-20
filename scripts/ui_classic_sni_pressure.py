@@ -10,7 +10,7 @@ import bench_github as bench
 import bench_input
 import bench_maps
 import bench_proc
-from bench_classic_parity import BASE_REGIONS, H, W, native_lab_env, observed, rectangle
+from bench_classic_parity import BASE_REGIONS, H, W, native_lab_env, rectangle
 from ui_lab import is_socket, open_lab, pointer_command
 
 BAR = rectangle(BASE_REGIONS["bar"])
@@ -31,15 +31,43 @@ def fingerprints(rows, scale):
             return None
         # The bounding box must really belong to one small, separate tray cell.
         h = hashlib.sha256(";".join(f"{x},{y}" for x,y in coords).encode("ascii")).hexdigest()
-        result.append(dict(rgb=color, count=len(coords), box=[min(xs),min(ys),max(xs),max(ys)], sha256=h))
+        bounds = [min(xs),min(ys),max(xs),max(ys)]
+        cx, cy = (bounds[0]+bounds[2])//2, (bounds[1]+bounds[3])//2
+        radius = round(10*scale)
+        x0, x1 = max(0,cx-radius), min(len(rows[0]),cx+radius+1)
+        y0, y1 = max(0,cy-radius), min(len(rows),cy+radius+1)
+        rgba = bytes(c for row in rows[y0:y1] for px in row[x0:x1] for c in px)
+        result.append(dict(rgb=color, count=len(coords), box=bounds, sha256=h,
+                           crop_px=[x0,y0,x1-x0,y1-y0],
+                           full_rgba_sha256=hashlib.sha256(rgba).hexdigest()))
     if len({tuple(r["box"]) for r in result}) != len(COLORS):
         return None
     return result
 
 
-def run(cli, pointer, keyboard, helper, out, scale, profile):
+
+def capture_marker(lab, out, label, predicate, *, timeout=8):
+    """Keep actual positive proof, or bounded first/last negative frames."""
+    until = time.monotonic() + timeout
+    misses = 0
+    last = None
+    while time.monotonic() < until:
+        png = lab.run("grim", "-g", BAR, "-", capture_output=True).stdout
+        if predicate(bench.decode_png(png)):
+            (out / f"{label}.png").write_bytes(png)
+            return png
+        if misses == 0:
+            (out / f"{label}-first-miss.png").write_bytes(png)
+        last = png
+        misses += 1
+    if last is not None:
+        (out / f"{label}-last-miss.png").write_bytes(last)
+    raise TimeoutError(f"region {BAR}: predicate absent after {misses} captures")
+
+def run(cli, pointer, keyboard, helper, out, scale, profile, after_exit_seconds):
     out.mkdir(parents=True, exist_ok=False)
-    result = dict(scale=scale, profile=profile, samples={}, pixels={})
+    result = dict(scale=scale, profile=profile, after_exit_seconds=after_exit_seconds,
+                  samples={}, pixels={}, post_exit={})
     with bench.daemon_group() as (group, membership), open_lab(
         cli, size=(W,H), fixture="bar-worst", pointer=pointer, keyboard=keyboard,
         extra_apps=0, output_scale=scale, defer_daemon=True, artifacts=out,
@@ -72,6 +100,7 @@ def run(cli, pointer, keyboard, helper, out, scale, profile):
             bench.write_json(out/f"maps-{label}.json", maps)
             result["samples"][label] = row
             bench.write_json(out/"partial.json", result)
+            return row
 
         def hide():
             move(10,10)
@@ -80,8 +109,14 @@ def run(cli, pointer, keyboard, helper, out, scale, profile):
 
         def four(label):
             move(W-4,H-1)
-            _,png = observed(lab, BAR, lambda rows: fingerprints(rows, scale) is not None, timeout=8)
-            (lab.directory/f"{label}.png").write_bytes(png)
+            prior = None
+            def settled(rows):
+                nonlocal prior
+                current = fingerprints(rows, scale)
+                matched = current is not None and current == prior
+                prior = current
+                return matched
+            png = capture_marker(lab, out, label, settled)
             result["pixels"][label] = fingerprints(bench.decode_png(png), scale)
 
         def call(idx, method, *args):
@@ -102,21 +137,68 @@ def run(cli, pointer, keyboard, helper, out, scale, profile):
         hide()
         snapshot("hidden-four-icons")
         before = reads()
+        cpu_start = bench_proc.sample(group, daemon.pid)
         for i in range(4,8):
             call(i, "BenchSetIcon", "b", "false")  # same bytes, real NewIcon signal
         lab.wait("each NewIcon re-reads the same source pixmap",
                  lambda: all(now > old for now, old in zip(reads(),before)))
         time.sleep(2)
-        snapshot("hidden-after-same-NewIcon")
+        cpu_end = snapshot("hidden-after-same-NewIcon")
+        elapsed = cpu_end["t_ns"] - cpu_start["t_ns"]
+        cpu_use = bench.usage_delta(cpu_start, cpu_end, "cpu_usage_usec")
+        result["same_data_refresh_cpu"] = dict(
+            scope="RSHELL tree cgroup CPU; four signals, audited reads and 2 s settle, includes idle, not frame latency",
+            begin_ns=cpu_start["t_ns"], end_ns=cpu_end["t_ns"],
+            usage_begin_usec=cpu_start["cpu_usage_usec"], usage_end_usec=cpu_end["cpu_usage_usec"],
+            usage_delta_usec=cpu_use,
+            average_percent_one_core=100_000 * cpu_use / elapsed if cpu_use is not None and elapsed > 0 else None,
+            available=cpu_use is not None and elapsed > 0,
+        )
+        bench.write_json(out/"partial.json", result)
         four("tray-after-newicon")
         if result["pixels"]["tray-before-newicon"] != result["pixels"]["tray-after-newicon"]:
             raise RuntimeError("same-version NewIcon changed tray marker pixels")
         hide()
 
+        # Once the owner exits, don't reveal/repaint the bar or open the
+        # menu between passive samples. Anchor times to observed process exit.
+        zero = re.compile(r"^sni-private emit items=0$", re.M)
+        empty_events = lambda: len(zero.findall(log.read_text()))
+        before_exit = empty_events()
         call(4,"BenchExitPressureOwner")
         if owner.wait(timeout=6) != 0:
             raise RuntimeError("fixture owner failed to exit normally")
+        left = bench.monotonic()
         lab.services.pop("tray-pressure")
+        result["normal_owner_exit"] = True
+        lab.wait("native SNI transport received removal of all owned items",
+                 lambda: empty_events() > before_exit)
+        result["owner_removal_observed_ns_after_exit"] = bench.monotonic() - left
+        bench.write_json(out/"partial.json", result)
+
+        for seconds in after_exit_seconds:
+            target = left + seconds * 1_000_000_000
+            time.sleep(max(0, target - bench.monotonic()) / 1e9)
+            if not hidden():
+                raise RuntimeError("passive post-exit bar no longer hidden")
+            begin = bench.monotonic()
+            label = f"hidden-after-owner-exit-{seconds}s"
+            snapshot(label)
+            memory_end = bench.monotonic()
+            png_at = bench.monotonic()
+            lab.capture(out/f"{label}.png", BAR)
+            result["post_exit"][str(seconds)] = dict(
+                target_seconds=seconds,
+                memory_begin_ns_after_exit=begin-left,
+                memory_end_ns_after_exit=memory_end-left,
+                png_begin_ns_after_exit=png_at-left,
+                png_end_ns_after_exit=bench.monotonic()-left,
+                png=f"{label}.png",
+            )
+            bench.write_json(out/"partial.json", result)
+
+        # Verify exact marker disappearance on a real visible frame, after
+        # sampling so that this reveal cannot perturb the retention series.
         move(W-4,H-1)
         def empty_tray(rows):
             try:
@@ -124,11 +206,8 @@ def run(cli, pointer, keyboard, helper, out, scale, profile):
             except RuntimeError:
                 return False
             return all(sum(px[:3] == c for row in rows for px in row) < 10 for c in COLORS)
-        _,png = observed(lab, BAR, empty_tray, timeout=8)
-        (lab.directory/"tray-after-exit.png").write_bytes(png)
-        hide()
-        snapshot("hidden-after-owner-exit")
-        result["normal_owner_exit"] = True
+        capture_marker(lab, out, "tray-after-exit", empty_tray)
+        result["visible_marker_exit_confirmed"] = True
         result["reads_after_refresh"] = reads()
     bench.write_json(out/"result.json",result)
 
@@ -137,17 +216,30 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("cli","pointer","keyboard","tray","out"):
         parser.add_argument("--"+name,required=True,type=Path)
+    parser.add_argument("--scale", type=float, choices=(1.0,1.25),
+                        help="run only this logical output scale")
+    parser.add_argument("--profile", choices=("small","solid","color"),
+                        help="run only this SNI workload")
+    parser.add_argument("--after-exit-seconds", nargs="+", type=int, default=[2,10,60],
+                        help="strictly increasing passive sample offsets, default 2 10 60")
     args = parser.parse_args()
+    offsets = args.after_exit_seconds
+    if len(offsets) > 6 or min(offsets) < 1 or max(offsets) > 300 or sorted(set(offsets)) != offsets:
+        parser.error("--after-exit-seconds: use up to six strictly increasing offsets in 1..300")
     bench.hosted_only()
     cli = args.cli.absolute()
     if cli.name != "start-menu" or not cli.is_file():
         parser.error("use the installed guarded start-menu alias")
     ok = True
     for scale, profiles in [(1.0, ("small","solid","color")), (1.25, ("color","solid","small"))]:
+        if args.scale is not None and scale != args.scale:
+            continue
         for profile in profiles:
+            if args.profile is not None and profile != args.profile:
+                continue
             out = args.out/str(scale)/profile
             try:
-                run(str(cli),args.pointer,args.keyboard,args.tray,out,scale,profile)
+                run(str(cli),args.pointer,args.keyboard,args.tray,out,scale,profile,offsets)
             except Exception as exc:
                 out.mkdir(parents=True,exist_ok=True)
                 bench.write_json(out/"failure.json",dict(error=f"{type(exc).__name__}: {exc}"))

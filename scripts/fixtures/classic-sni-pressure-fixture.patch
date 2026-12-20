@@ -35,12 +35,12 @@
 +            let mut rng = (self.index + 1) as u32;
 +            for y in 0..side {
 +                for x in 0..side {
-+                    // In Color retain a solid center marker for honest
-+                    // screenshot attribution, with deterministic RGB detail
-+                    // elsewhere. No payload exceeds one 512² ARGB image.
++                    // Keep a 5/8-side solid marker for exact-color proof
++                    // after 1x and fractional resampling; the remaining
++                    // 39/64 of the same 512² pixels carry deterministic RGB noise.
 +                    if matches!(pressure, Pressure::Color)
-+                        && (!(side / 4..3 * side / 4).contains(&x)
-+                            || !(side / 4..3 * side / 4).contains(&y))
++                        && (!(3 * side / 16..13 * side / 16).contains(&x)
++                            || !(3 * side / 16..13 * side / 16).contains(&y))
 +                    {
 +                        rng ^= rng << 13;
 +                        rng ^= rng >> 17;
