@@ -33,7 +33,8 @@ jobs:
           test "$(git -C .sni-control rev-parse HEAD:crates)" = "$BASE_TREE"
           git fetch --no-tags --depth=1 ./.sni-control "$BASE_SHA"
           test "$(git rev-parse FETCH_HEAD)" = "$BASE_SHA"
-          test "$(git diff --name-only "$BASE_SHA" HEAD -- crates)" = crates/rshell-tray-core/src/tray.rs
+          observe_files=$'crates/rshell-native-shm-spike/classic_tray.rs\ncrates/rshell-native-shm-spike/classic_wayland.rs\ncrates/rshell-tray-core/src/tray.rs'
+          test "$(git diff --name-only "$BASE_SHA" HEAD -- crates)" = "$observe_files"
           git diff --exit-code "$BASE_SHA" HEAD -- crates/rshell-tray-core/src/pixels.rs
           git diff --exit-code "$BASE_SHA" HEAD -- flake.nix flake.lock rust-toolchain.toml
           mkdir -p "$OUT"
