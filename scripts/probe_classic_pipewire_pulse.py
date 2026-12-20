@@ -88,6 +88,15 @@ def main():
             "DBUS_SESSION_BUS_ADDRESS": f"unix:path={root / 'no-session-bus'}",
         }
         (root / "rshell-core.conf").write_text(CORE)
+        # In 1.0.5 get_envconf_path terminates lookup if an explicit
+        # PIPEWIRE_CONFIG_DIR lacks the name. pw-metadata needs its own
+        # default client.conf, separate from both daemon -c files.
+        (root / "client.conf").write_text(
+            "context.modules = [\n"
+            " { name = libpipewire-module-protocol-native }\n"
+            " { name = libpipewire-module-metadata }\n"
+            "]\n"
+        )
         (root / "rshell-pulse.conf").write_text(
             "context.modules = [\n"
             " { name = libpipewire-module-protocol-native }\n"
@@ -136,15 +145,28 @@ def main():
             require(names <= expected, f"unexpected {kind} outside null fixture")
             return rows if names == expected else None
 
-        def private_metadata():
+        last_metadata = None
+
+        def private_metadata(*flags):
+            nonlocal last_metadata
             verify(core_sock, core)
-            return subprocess.run([tools["pw-metadata"], "-n", "default"], env=env,
-                                  capture_output=True, timeout=2, check=True, text=True).stdout
+            last_metadata = subprocess.run(
+                [tools["pw-metadata"], "--remote", "rshell-qa-core", *flags],
+                env=env, capture_output=True, timeout=2, check=False, text=True,
+            )
+            last_metadata.check_returncode()
+            return last_metadata.stdout
+
+        def default_registry():
+            out = private_metadata("--list")
+            return any(line.startswith('Found "default" metadata ') and
+                       line.rpartition(" ")[-1].isascii() and line.rpartition(" ")[-1].isdigit()
+                       for line in out.splitlines())
 
         def configured_default(output, source):
-            # PipeWire Pulse writes configured defaults. Only a session
-            # manager promotes them to effective defaults in pactl info.
-            meta = private_metadata()
+            # Configured defaults are metadata; we don't install a policy
+            # that promotes them to effective defaults in pactl info.
+            meta = private_metadata("-n", "default")
             expected = (("default.configured.audio.sink", output),
                         ("default.configured.audio.source", source))
             return all(any(f"key:'{key}'" in line and f'"{value}"' in line
@@ -157,13 +179,21 @@ def main():
             info = wait_for(lambda: run("info"))
             require("PipeWire" in info.get("server_name", ""), "not the stock PipeWire Pulse server")
             require(isinstance(info.get("cookie"), str), "Pulse info cookie not a string")
-            wait_for(lambda: 'Found "default" metadata ' in private_metadata())
             # Refuse unexpected devices before loading or writing any settings.
-            require(run("list", "sinks") == [] and run("list", "sources") == [], "nonempty graph before null sinks")
+            require(run("list", "sinks") == [] and run("list", "sources") == [] and
+                    run("list", "cards") == [], "nonempty graph before null sinks")
+            wait_for(default_registry)
+            print(json.dumps({"stage": "private-default-registry",
+                              "status": last_metadata.returncode,
+                              "stdout_tail": last_metadata.stdout[-1200:],
+                              "stderr_tail": last_metadata.stderr[-1200:]}, ensure_ascii=True), flush=True)
             for name in ("rshell_qa_a", "rshell_qa_b"):
                 run("load-module", "module-null-sink", f"sink_name={name}", "channels=2", decode=False)
             sinks = wait_for(lambda: exact_rows("sinks", {"rshell_qa_a", "rshell_qa_b"}))
-            wait_for(lambda: exact_rows("sources", {"rshell_qa_a.monitor", "rshell_qa_b.monitor"}))
+            sources = wait_for(lambda: exact_rows("sources", {"rshell_qa_a.monitor", "rshell_qa_b.monitor"}))
+            print(json.dumps({"stage": "verified-private-null-graph",
+                              "sinks": sorted(n["name"] for n in sinks),
+                              "sources": sorted(n["name"] for n in sources)}, ensure_ascii=True), flush=True)
             for suffix in ("a", "b"):
                 run("set-default-sink", f"rshell_qa_{suffix}", decode=False)
                 run("set-default-source", f"rshell_qa_{suffix}.monitor", decode=False)
@@ -222,6 +252,11 @@ def main():
                               "object_serial_reported": "object.serial" in found.get("properties", {}),
                               "scope": "raw-pactl-only; no physical audio or Rust/UI proof"}))
         except (RuntimeError, subprocess.SubprocessError) as error:
+            if last_metadata is not None:
+                print(json.dumps({"stage": "last-private-metadata-probe",
+                                  "status": last_metadata.returncode,
+                                  "stdout_tail": last_metadata.stdout[-1200:],
+                                  "stderr_tail": last_metadata.stderr[-1200:]}, ensure_ascii=True), flush=True)
             stderr = getattr(error, "stderr", None)
             if isinstance(stderr, bytes):
                 stderr = stderr[-1500:].decode(errors="replace")
