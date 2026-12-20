@@ -1,0 +1,40 @@
+name: Native Classic raw PipeWire-Pulse on verified private null devices
+on:
+  push:
+    branches:
+      - ci-lab/native-center-real-pipewire-v1
+permissions:
+  contents: read
+jobs:
+  private_wire:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Install only ephemeral test tooling
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pipewire pipewire-bin pipewire-pulse pulseaudio-utils
+          mkdir -p .classic-private-pipewire
+          git rev-parse HEAD HEAD:crates > .classic-private-pipewire/source.txt
+          dpkg-query -W pipewire pipewire-bin pipewire-pulse pulseaudio-utils > .classic-private-pipewire/versions.txt
+      - name: Check stock protocol, configured defaults and two null devices without any session manager
+        run: |
+          set -euo pipefail
+          python3 -B scripts/probe_classic_pipewire_pulse.py 2>&1 | tee .classic-private-pipewire/private-devices.jsonl
+      - name: Also require a real private playback stream and verified isolated routing
+        run: |
+          set -euo pipefail
+          python3 -B scripts/probe_classic_pipewire_pulse.py --require-playback 2>&1 | tee .classic-private-pipewire/private-playback.jsonl
+      - name: Publish actual raw Pulse protocol and private graph receipts
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-classic-real-private-pipewire-wire
+          path: .classic-private-pipewire/
+          include-hidden-files: true
+          retention-days: 30
