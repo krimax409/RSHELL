@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 use wayland_client::{
-    Connection, Dispatch, QueueHandle, delegate_noop,
+    Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
     globals::{GlobalListContents, registry_queue_init},
     protocol::{wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface},
 };
@@ -19,6 +19,14 @@ const WIDTH: i32 = 960;
 const HEIGHT: i32 = 360;
 const STRIDE: i32 = WIDTH * 4;
 const FRAME: i32 = STRIDE * HEIGHT;
+// Fixed client-local physical coordinates; wl_surface buffer scale stays 1.
+const DAMAGE: [&[[i32; 4]]; 4] = [
+    &[[472, 172, 16, 16]],
+    &[[448, 148, 64, 64]],
+    &[[416, 116, 128, 128]],
+    &[[256, 172, 16, 16], [688, 172, 16, 16]],
+];
+const DAMAGE_COLORS: [[u8; 3]; 4] = [[255, 215, 0], [59, 255, 45], [96, 95, 255], [255, 120, 0]];
 const APP_ID: &str = "rshell-live-preview-target";
 
 #[derive(Default)]
@@ -97,10 +105,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .nth(1)
             .ok_or("usage: live-preview-target CONTROL_FILE")?,
     );
-    let change_only = match env::args_os().nth(2) {
-        None => false,
-        Some(flag) if flag == "--damage-on-change" => true,
-        Some(_) => return Err("expected --damage-on-change or no mode argument".into()),
+    let (change_only, partial) = match env::args_os().nth(2) {
+        None => (false, false),
+        Some(flag) if flag == "--damage-on-change" => (true, false),
+        Some(flag) if flag == "--partial-damage" => (true, true),
+        Some(_) => {
+            return Err("expected --damage-on-change, --partial-damage or no mode argument".into());
+        }
     };
     if change_only {
         eprintln!("live-preview-target: damage-on-change");
@@ -115,15 +126,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::remove_file(shm_path)?;
     // wl_shm XRGB8888 is little-endian B/G/R/X on the CI runner. Both frames
     // are immutable; attaching an already-used buffer never races a CPU write.
-    for [red, green, blue] in [[0xef, 0x24, 0xb5], [0x12, 0xda, 0xea]] {
-        let mut pixels = [blue, green, red, 0xff].repeat((WIDTH * HEIGHT) as usize);
-        for shade in [0x12, 0xf0] {
-            for row in pixels.as_chunks_mut::<{ STRIDE as usize }>().0.iter_mut().take(16) {
-                for pixel in row.as_chunks_mut::<4>().0.iter_mut().take(16) {
-                    *pixel = [shade, shade, shade, 0xff];
+    if partial {
+        let mut pixels = [0xb5, 0x24, 0xef, 0xff].repeat((WIDTH * HEIGHT) as usize);
+        file.write_all(&pixels)?;
+        for (rects, [red, green, blue]) in DAMAGE.into_iter().zip(DAMAGE_COLORS) {
+            for &[x, y, w, h] in rects {
+                for iy in y..y + h {
+                    for ix in x..x + w {
+                        let start = (iy * STRIDE + ix * 4) as usize;
+                        pixels[start..start + 4].copy_from_slice(&[blue, green, red, 0xff]);
+                    }
                 }
             }
             file.write_all(&pixels)?;
+        }
+    } else {
+        for [red, green, blue] in [[0xef, 0x24, 0xb5], [0x12, 0xda, 0xea]] {
+            let mut pixels = [blue, green, red, 0xff].repeat((WIDTH * HEIGHT) as usize);
+            for shade in [0x12, 0xf0] {
+                for row in pixels
+                    .as_chunks_mut::<{ STRIDE as usize }>()
+                    .0
+                    .iter_mut()
+                    .take(16)
+                {
+                    for pixel in row.as_chunks_mut::<4>().0.iter_mut().take(16) {
+                        *pixel = [shade, shade, shade, 0xff];
+                    }
+                }
+                file.write_all(&pixels)?;
+            }
         }
     }
 
@@ -133,19 +165,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 1..=4, ())?;
     let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ())?;
     let wm: xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=1, ())?;
-    let pool = shm.create_pool(file.as_fd(), 4 * FRAME, &qh, ());
-    let buffers = [0, FRAME, 2 * FRAME, 3 * FRAME].map(|offset| {
-        pool.create_buffer(
-            offset,
-            WIDTH,
-            HEIGHT,
-            STRIDE,
-            wl_shm::Format::Xrgb8888,
-            &qh,
-            (),
-        )
-    });
+    let frames = if partial { 5 } else { 4 };
+    let pool = shm.create_pool(file.as_fd(), frames * FRAME, &qh, ());
+    let buffers: Vec<_> = (0..frames)
+        .map(|i| {
+            pool.create_buffer(
+                i * FRAME,
+                WIDTH,
+                HEIGHT,
+                STRIDE,
+                wl_shm::Format::Xrgb8888,
+                &qh,
+                (),
+            )
+        })
+        .collect();
     let surface = compositor.create_surface(&qh, ());
+    if partial && surface.version() < 4 {
+        return Err("wl_surface.damage_buffer requires version 4".into());
+    }
     let role = wm.get_xdg_surface(&surface, &qh, ());
     let toplevel = role.get_toplevel(&qh, ());
     toplevel.set_app_id(APP_ID.into());
@@ -162,6 +200,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let command = fs::read_to_string(&path).unwrap_or_default();
             if command.trim() == "quit" {
                 break;
+            }
+            if partial {
+                let next = match (last, command.trim()) {
+                    (None, _) => Some(0),
+                    (Some(0), "16") => Some(1),
+                    (Some(1), "64") => Some(2),
+                    (Some(2), "128") => Some(3),
+                    (Some(3), "split") => Some(4),
+                    _ => None,
+                };
+                if let Some(next) = next {
+                    surface.attach(Some(&buffers[next]), 0, 0);
+                    let rects: &[[i32; 4]] = if next == 0 {
+                        &[[0, 0, WIDTH, HEIGHT]]
+                    } else {
+                        DAMAGE[next - 1]
+                    };
+                    for &[x, y, w, h] in rects {
+                        surface.damage_buffer(x, y, w, h);
+                    }
+                    surface.commit();
+                    conn.flush()?;
+                    eprintln!("live-preview-target: partial commit {next} rects={rects:?}");
+                    last = Some(next);
+                }
+                thread::sleep(Duration::from_millis(30));
+                continue;
             }
             let color = match command.trim() {
                 "B" => 1,

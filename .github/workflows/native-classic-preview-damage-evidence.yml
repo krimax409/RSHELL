@@ -1,0 +1,73 @@
+name: Native Classic true Wayland preview damage survey
+on:
+  push:
+    branches:
+      - ci-lab/native-preview-damage-evidence-v1
+permissions:
+  contents: read
+jobs:
+  compositor_evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev dbus-daemon fonts-dejavu-core
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+      - name: Build exact installed Native, plus standalone Wayland fixture clients
+        run: |
+          set -euo pipefail
+          out=.preview-damage-evidence
+          mkdir -p "$out"
+          git rev-parse HEAD HEAD:crates > "$out/source.txt"
+          lscpu > "$out/lscpu.txt"
+          target="$RUNNER_TEMP/preview-damage-fixtures"
+          (
+            cargo build --jobs 2 --locked --release --example vpointer --example vkeyboard --example live-preview-target \
+              --manifest-path scripts/fixtures/classic-rust/Cargo.toml --target-dir "$target"
+          ) > "$out/fixtures.log" 2>&1 &
+          fixtures=$!
+          nix build --no-write-lock-file .#default --out-link "$RUNNER_TEMP/preview-damage-package" > "$out/package.log" 2>&1 &
+          package=$!
+          ok=0
+          wait "$fixtures" || ok=1
+          wait "$package" || ok=1
+          if [[ "$ok" != 0 ]]; then
+            tail -80 "$out/fixtures.log" "$out/package.log"
+            exit 1
+          fi
+          alias="$RUNNER_TEMP/preview-damage-package/bin/start-menu"
+          sha256sum "$(readlink -f "$alias")" > "$out/alias.sha256"
+          python3 - "$alias" "$out/config.json" <<'PY'
+          from pathlib import Path
+          import json, sys
+          alias,out = sys.argv[1:]
+          rec = {"native":{"launch":[alias,"daemon","--classic-lab"],"quit":[alias,"quit","--classic-lab"]}}
+          Path(out).write_text(json.dumps(rec))
+          PY
+      - name: Compare fixture-written and compositor reported damage at true 100 and 125 percent
+        run: |
+          set -euo pipefail
+          out=.preview-damage-evidence
+          helpers="$RUNNER_TEMP/preview-damage-fixtures/release/examples"
+          rev="$(python3 -c 'import json; print(json.load(open("flake.lock"))["nodes"]["nixpkgs"]["locked"]["rev"])')"
+          p="github:NixOS/nixpkgs/$rev"
+          nix shell --max-jobs 0 "$p#sway" "$p#grim" "$p#wayland-utils" --command \
+            python3 -B scripts/ui_classic_feature_parity.py --config "$out/config.json" --out "$out/proof" \
+              --pointer "$helpers/vpointer" --keyboard "$helpers/vkeyboard" --preview-target "$helpers/live-preview-target" \
+              --tray /dev/null --ime-peer /dev/null --cases preview-damage
+      - name: Publish cropped true thumbnail pixels and raw compositor survey evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-preview-compositor-damage-evidence
+          path: .preview-damage-evidence/
+          include-hidden-files: true
+          retention-days: 30

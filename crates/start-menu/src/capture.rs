@@ -285,6 +285,10 @@ fn worker(rx: std::sync::mpsc::Receiver<Request>) {
 
 #[derive(Default)]
 struct State {
+    trace_damage: bool,
+    transform: Option<u32>,
+    damages: Vec<[i32; 4]>,
+    damage_count: usize,
     by_id: HashMap<String, ExtForeignToplevelHandleV1>,
     width: u32,
     height: u32,
@@ -396,6 +400,15 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for State {
     ) {
         use ext_image_copy_capture_frame_v1::Event;
         match event {
+            Event::Transform { transform } if state.trace_damage => {
+                state.transform = Some(u32::from(transform));
+            }
+            Event::Damage { x, y, width, height } if state.trace_damage => {
+                state.damage_count = state.damage_count.saturating_add(1);
+                if state.damages.len() < 32 {
+                    state.damages.push([x, y, width, height]);
+                }
+            }
             Event::Ready => state.ready = true,
             Event::Failed { reason } => state.failed = Some(u32::from(reason)),
             _ => {}
@@ -608,6 +621,11 @@ impl Ctx {
             .map_err(|_| format!("capture height {} does not fit i32", session.height))?;
         self.state.ready = false;
         self.state.failed = None;
+        if self.state.trace_damage {
+            self.state.transform = None;
+            self.state.damages.clear();
+            self.state.damage_count = 0;
+        }
         let qh = self.queue.handle();
         let frame = session.session.create_frame(&qh, ());
         frame.attach_buffer(&buffer.buffer);
@@ -647,6 +665,12 @@ impl Ctx {
         let stopped = self.state.stopped;
         frame.destroy();
         if ready {
+            if self.state.trace_damage {
+                let t = self.state.transform.map_or(-1, i64::from);
+                let full_rect = self.state.damages.contains(&[0, 0, width_i32, height_i32]);
+                eprintln!("classic-preview-damage width={width_i32} height={height_i32} transform={t} requested_full={refresh_all} full_rect={full_rect} count={} rects={:?}",
+                    self.state.damage_count, self.state.damages);
+            }
             Ok(())
         } else {
             Err(match failed {
@@ -739,18 +763,20 @@ fn live_worker(
 /// Runs capture on an already authenticated connection. The caller retains a
 /// duplicate of the fd to cancel either initial roundtrips or an indefinite
 /// wait for source damage. A zero frame rate requests a single frame.
-#[allow(dead_code)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn stream_verified(
     socket: std::os::unix::net::UnixStream,
     stable_id: &str,
     max: (u32, u32),
     fps: u32,
+    trace_damage: bool,
     latest: &Latest,
     stop: &AtomicBool,
     mut wake: impl FnMut(),
 ) -> Result<(), String> {
     let conn = Connection::from_socket(socket).map_err(|err| err.to_string())?;
     let mut ctx = Ctx::from_connection(conn)?;
+    ctx.state.trace_damage = trace_damage;
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }

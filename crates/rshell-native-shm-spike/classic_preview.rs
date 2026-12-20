@@ -92,6 +92,8 @@ impl Preview {
                             &stable_id,
                             (448, 250),
                             fps,
+                            lab && std::env::var_os("RSHELL_CLASSIC_LAB_TRACE_DAMAGE")
+                                .is_some_and(|v| v == "1"),
                             &output,
                             &control.stop,
                             || {

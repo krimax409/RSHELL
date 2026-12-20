@@ -329,12 +329,90 @@ def preview(lab, group, daemon, source, move, *, scale, one_shot=False, profile_
             "before": before, "static_live": static_live, "active": active, "after": after, "hidden_after": hidden_after}
 
 
+def damage_union(rects, width, height, count):
+    """Report successfully covered pixels, not sum of overlapping rectangles."""
+    if len(rects) != count or not rects:
+        return None
+    if any(w <= 0 or h <= 0 or x < 0 or y < 0 or x+w > width or y+h > height
+           for x,y,w,h in rects):
+        return None
+    xs = sorted({v for x,_,w,_ in rects for v in (x,x+w)})
+    area = 0
+    for a,b in zip(xs,xs[1:]):
+        ys = sorted((y,y+h) for x,y,w,h in rects if x <= a and x+w >= b)
+        bottom = 0
+        for start,end in ys:
+            area += (b-a)*max(0,end-max(bottom,start))
+            bottom = max(bottom,end)
+    return area
+
+
+def preview_damage(lab, source, move):
+    """Observe actual preview pixels and retain raw compositor damage receipts."""
+    log = lab.directory / "daemon.log"
+    source_log = lab.directory / "preview-target.log"
+    target = re.compile(rf"classic-preview-target x={COORD} y={COORD} w={COORD} h={COORD}")
+    damage = re.compile(r"classic-preview-damage width=(\d+) height=(\d+) transform=(-?\d+)"
+                        r" requested_full=(true|false) full_rect=(true|false) count=(\d+) rects=(\[.*\])")
+    hits = lab.wait("preview target", lambda: target.search(log.read_text()))
+    x, y, w, h = map(float, hits.groups())
+    move(int(x + w/2), H - 40 + int(y + h/2))
+    layout = re.compile(r"^classic-preview-placement x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)$", re.M)
+    placed = lab.wait("authenticated preview card Wayland placement", lambda: layout.search(log.read_text()))
+    px, py, pw, ph = map(int, placed.groups())
+    assert source["rect"] == [960,360] and pw >= 200 and ph >= 100
+    # Crop only the image-bearing card body, not the compositor desktop or source.
+    crop = rectangle((px+8, H-40+py+32, pw-16, ph-40))
+    first = observed(lab, crop, lambda rows: rgb_count(rows, A) >= 500)
+    commit_png(lab, "damage-initial", first)
+    _, control = source["window"]
+    events = []
+    for n, (command, color) in enumerate(
+        [("16", (255, 215, 0)), ("64", (59, 255, 45)), ("128", (96, 95, 255)),
+         ("split", (255, 120, 0))], 1
+    ):
+        before = len(damage.findall(log.read_text()))
+        control.write_text(command + "\n")
+        lab.wait("real fixture surface commit",
+                 lambda: f"partial commit {n} rects=" in source_log.read_text())
+        def observed_change(rows):
+            old, new = rgb_count(rows, A), rgb_count(rows, color)
+            if old < 500 or new < 8:
+                return False
+            if command != "split":
+                return True
+            mid = len(rows[0]) // 2
+            return rgb_count([r[:mid] for r in rows], color) >= 8 and rgb_count([r[mid:] for r in rows], color) >= 8
+        image = observed(lab, crop, observed_change)
+        commit_png(lab, f"damage-{command}", image)
+        fresh = damage.findall(log.read_text())[before:]
+        if not fresh:
+            raise RuntimeError(f"no compositor damage receipt for {command}")
+        for w, h, transform, requested_full, full_rect, count, rects in fresh:
+            w,h,count,rects = int(w),int(h),int(count),json.loads(rects)
+            area = damage_union(rects,w,h,count)
+            events.append(dict(step=command, width=w, height=h, transform=int(transform),
+                               requested_full=requested_full == "true", full_rect=full_rect == "true",
+                               count=count, rects=rects, union_area_pixels=area,
+                               coverage_fraction=(area/(w*h) if area is not None and w*h else None)))
+    initial = damage.findall(log.read_text())
+    if not initial:
+        raise RuntimeError("initial full-frame damage receipt missing")
+    w,h,transform,requested_full,_,count,rects = initial[0]
+    w,h = int(w),int(h)
+    assert requested_full == "true" and damage_union(json.loads(rects),w,h,int(count)) == w*h
+    return dict(observed=[16, 64, 128, "split"], compositor_damage=events, initial_transform=int(transform),
+                source_rect=source["rect"], preview_readback_region=crop,
+                initial_full=True, fixture_damage_buffer=True)
+
+
 def run(args, cfg, case, scale):
     output = args.out / str(scale) / case
     source = {}
     def prepare(lab, mock):
-        if case in ("preview", "preview-static"):
-            source["window"] = prepare_source(lab, mock, args.preview_target, "--damage-on-change")
+        if case in ("preview", "preview-static", "preview-damage"):
+            fixture_mode = "--partial-damage" if case == "preview-damage" else "--damage-on-change"
+            source["window"] = prepare_source(lab, mock, args.preview_target, fixture_mode)
             source["rect"] = json.loads(mock.read_text())["clients"][0]["size"]
         if case == "tray":
             lab.env["GRIDLINES_DBUS_MENU_PID"] = str(lab.services["dbus"].pid)
@@ -347,10 +425,12 @@ def run(args, cfg, case, scale):
         cfg["launch"][0], size=(W, H), fixture="bar-worst", pointer=args.pointer,
         keyboard=args.keyboard, tray=args.tray if case == "tray" else None, tray_count=8,
         defer_daemon=True, artifacts=output, prepare_fixture=prepare, output_scale=scale,
-        bar={"autohide": True, "live_preview": "always" if case == "preview" else "never"},
+        bar={"autohide": True, "live_preview": "always" if case in ("preview", "preview-damage") else "never"},
     ) as lab:
         lab.env.update(native_lab_env(lab))
         lab.env["RSHELL_CLASSIC_LAB_TRACE"] = "1"
+        if case == "preview-damage":
+            lab.env["RSHELL_CLASSIC_LAB_TRACE_DAMAGE"] = "1"
         daemon, _, _ = bench.gated_launch(lab, group, membership, command=expand(cfg["launch"], lab))
         lab.wait("installed start-menu IPC", lambda: is_socket(lab.ipc))
         lab.shutdown_argv = expand(cfg["quit"], lab)
@@ -369,6 +449,8 @@ def run(args, cfg, case, scale):
                 # painted frame or the asynchronous DBus icon registration.
                 observed(lab, region, lambda rows: rgb_count(rows, (117, 194, 181)) >= 24)
                 result = tray_menu_action(lab, pointer, move, 0, 0, scale, region, keyboard=True)
+            elif case == "preview-damage":
+                result = preview_damage(lab, source, move)
             else:
                 result = preview(lab, group, daemon, source, move, scale=scale, one_shot=case == "preview-static",
                              profile_threads=getattr(args, "profile_threads", False))
@@ -381,7 +463,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("config", "out", "pointer", "keyboard", "tray", "ime-peer", "preview-target"):
         p.add_argument("--"+name, type=Path, required=True)
-    p.add_argument("--cases", nargs="+", choices=("ime", "notifications", "tray", "preview", "preview-static"), required=True)
+    p.add_argument("--cases", nargs="+", choices=("ime", "notifications", "tray", "preview", "preview-static", "preview-damage"), required=True)
     args = p.parse_args()
     bench.hosted_only()
     cfg = json.loads(args.config.read_text())["native"]
