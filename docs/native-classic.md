@@ -41,8 +41,10 @@ Wayland text-input-v3 IME (with XKB Compose fallback), SNI left/middle activatio
 and nested DBusMenu through keyboard or pointer. The context menu scopes keyboard
 focus to its own bar and never reuses a stale Wayland grab serial. Native previews
 wait for a 400 ms task hover, track a real compositor window, and stop on departure
-or source loss. Unread and DND are tied to the Noctalia notification provider;
-they are not system-wide history.
+or source loss. Noctalia supplies the notification panel and confirmed DND status.
+The orange dot marks an observed toast since the last successful panel action,
+not an unread count or notification history. Several Noctalia toasts can reuse
+one Wayland layer. RSHELL does not read the user's notification contents.
 
 Classic reads existing state conservatively. It preserves compatible
 pinned data and updates compatible writable recent history without rewriting
@@ -55,8 +57,9 @@ The tested scope is not complete GPUI parity. Persistent pin drag/reorder/rename
 the bar music strip, pixel-for-pixel rendering, off-screen previews, display
 hotplug/lifecycle and broader IME compatibility remain separate. No live
 Hyprland/RTX, physical GPU/VRAM or laptop battery test is inferred from Sway.
-The IME uses a real protocol peer, while the verified notification-command fixture
-does not claim compatibility with other notification daemons.
+The IME uses a real protocol peer. The Noctalia 5.8.0 provider probe uses real
+Wayland, D-Bus and IPC inside a private Sway session; only the incoming Hyprland
+layer event is bridged. It does not claim support for other notification services.
 
 The paired workflow pins both source SHAs, captures the actual stock
 GPUI Classic and candidate at 100% and 125% on one runner, uses deterministic

@@ -95,7 +95,7 @@ controls use Hyprland 0.57's Lua API.
 
 ## Performance and known gaps
 
-See the Russian README's [paired measurements](../README.md#память-и-отклик) for process-tree PSS/RSS, 10-second CPU windows and actual presentation latency. The tested native build supports hover previews, Wayland IME/Compose, keyboard navigation in nested SNI menus, and the unread/DND integration provided by Noctalia. It is not pixel-identical to GPUI, whose music strip and persistent pin drag editing remain separate. Off-screen capture, display hotplug and arbitrary third-party IMEs were not part of this test. The [manual GPUI rollback and return](https://github.com/krimax409/RSHELL/actions/runs/50548161648/artifacts/17334615295) passed in the same private Wayland session.
+See the Russian README's [paired measurements](../README.md#память-и-отклик) for process-tree PSS/RSS, 10-second CPU windows and actual presentation latency. The tested native build supports hover previews, Wayland IME/Compose, keyboard navigation in nested SNI menus, and the toast indicator and DND integration provided by Noctalia. It is not pixel-identical to GPUI, whose music strip and persistent pin drag editing remain separate. Off-screen capture, display hotplug and arbitrary third-party IMEs were not part of this test. The [manual GPUI rollback and return](https://github.com/krimax409/RSHELL/actions/runs/50548161648/artifacts/17334615295) passed in the same private Wayland session.
 
 ## Development
 

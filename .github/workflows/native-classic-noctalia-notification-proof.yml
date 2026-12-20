@@ -1,8 +1,8 @@
-name: Native Classic with the real Noctalia notification provider
+name: Native Classic notification dot with the real Noctalia provider
 on:
   push:
     branches:
-      - research/native-noctalia-notification-proof
+      - research/native-notification-dot-v1
 permissions:
   contents: read
 jobs:
@@ -11,8 +11,7 @@ jobs:
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: "0"
-      NATIVE_TREE: 95b0bf4ed07ef54398871796d154f75c35795397
-      NATIVE_ELF: b87afc0515c2352989ca8adaf930ab22f59d418a2e9adde05d689bbe85776be8
+      NATIVE_TREE: 4d3d6d260e357e6c8b2043a8830886692823955d
       NOCTALIA_NIXPKGS: github:NixOS/nixpkgs/23bf3288d87fd6d46b0f2ef6e7050b770839f5d6
       NOCTALIA_SOURCE: 102ad37c506cfa11607b041bb1f32e9c1cac1b36
       OUT: .native-noctalia-notifications
@@ -20,7 +19,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
-      - name: Pin unchanged app and install private test prerequisites
+      - name: Pin dot candidate and install private test prerequisites
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -32,6 +31,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev dbus-daemon             fonts-dejavu-core mesa-vulkan-drivers
       - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
       - name: Verify the exact Native package and the cache-only provider
+        id: build
         run: |
           set -euo pipefail
           helpers="$RUNNER_TEMP/real-noctalia-helpers"
@@ -45,7 +45,7 @@ jobs:
             native="$(nix build --no-link --no-write-lock-file --cores 2 --max-jobs 2 --print-out-paths .#default)/bin/start-menu"
             test -x "$native"
             actual="$(sha256sum "$(readlink -f "$native")" | cut -d' ' -f1)"
-            test "$actual" = "$NATIVE_ELF"
+            test "$actual" != b87afc0515c2352989ca8adaf930ab22f59d418a2e9adde05d689bbe85776be8
             printf 'NATIVE_ALIAS=%s\n' "$native" > "$OUT/rshell.env"
             printf '%s\n' "$actual" > "$OUT/rshell-elf.sha256"
           ) > "$OUT/native-build.log" 2>&1 &
@@ -77,6 +77,27 @@ jobs:
           nix shell --max-jobs 0 "$LAB_PKGS#sway" "$LAB_PKGS#grim" "$LAB_PKGS#wayland-utils" --command bash -euc '
             sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT unshare --net --               setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups --               env PATH="$PATH" python3 -B scripts/ui_classic_noctalia_notifications.py                 --native "$NATIVE_ALIAS" --noctalia "$NOCTALIA" --pointer "$HELPERS/vpointer"                 --keyboard "$HELPERS/vkeyboard" --egl "$PROVIDER_EGL" --egl-dri "$PROVIDER_DRI"                 --out "$OUT/scenes"
           '
+      - name: Check rejected actions and repeated events against the private provider fixture
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          python3 - "$OUT/mock-entry.json" <<'PYCFG'
+          import json, os, sys
+          alias=os.environ['NATIVE_ALIAS']
+          spec={'native': {k:[alias, command, '--classic-lab'] for k,command in
+                           (('launch','daemon'),('toggle','toggle'),('quit','quit'))}}
+          with open(sys.argv[1],'w') as stream:
+              json.dump(spec,stream)
+          PYCFG
+          nix shell --max-jobs 0 "$LAB_PKGS#sway" "$LAB_PKGS#grim" "$LAB_PKGS#wayland-utils" --command bash -euc '
+            sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT unshare --net --               setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups --               env PATH="$PATH" python3 -B scripts/ui_classic_feature_parity.py               --config "$OUT/mock-entry.json" --out "$OUT/mock" --cases notifications               --pointer "$HELPERS/vpointer" --keyboard "$HELPERS/vkeyboard"               --tray "$HELPERS/vpointer" --ime-peer "$HELPERS/vkeyboard" --preview-target "$HELPERS/vpointer"
+          '
+      - name: Native notification state and publishing unit tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          manifest=crates/rshell-native-shm-spike/Cargo.toml
+          cargo test --locked --manifest-path "$manifest" --target-dir "$RUNNER_TEMP/notification-unit" notification             2>&1 | tee "$OUT/unit.log"
       - name: Save actual frames, state receipts and any blockers
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f

@@ -552,24 +552,9 @@ fn paint_right(
                 (BELL_GLYPH, g::INK2)
             };
             painter.glyph(canvas, centered(cell, 16.), icon, color);
-            if n.unread > 0 && n.dnd != Some(true) {
-                let badge = Rect::new(cell.right() - 19., 4., 17., 11.);
-                let score = if n.unread == 100 {
-                    "99+".into()
-                } else {
-                    n.unread.to_string()
-                };
-                canvas.fill(badge, g::ACCENT);
-                painter.label(
-                    canvas,
-                    badge,
-                    Align::Center,
-                    &score,
-                    8.,
-                    Weight::Medium,
-                    [20, 20, 20, 255],
-                    0.,
-                );
+            if n.observed_toast && n.dnd != Some(true) {
+                // Same transient dot as Classic, deliberately no number.
+                canvas.fill(Rect::new(cell.right() - 14., 11., 5., 5.), g::ACCENT);
             }
             if f.external_actions {
                 target(hits, cell, clip, BarHit::Notifications);

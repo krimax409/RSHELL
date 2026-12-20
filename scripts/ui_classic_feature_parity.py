@@ -89,12 +89,12 @@ def ime(lab, cfg, helper):
 def notifications(lab, pointer, move):
     log = lab.directory / "daemon.log"
     state_path = lab.directory / "notification-noctalia-state.json"
-    pattern = re.compile(rf"classic-notifications dnd=(\w+) unread=(\d+) bell_x={COORD} bell_y={COORD} bell_w={COORD} bell_h={COORD} output=(\S+)")
-    def row(dnd, unread):
+    pattern = re.compile(rf"classic-notifications dnd=(\w+) observed_toast=(true|false) bell_x={COORD} bell_y={COORD} bell_w={COORD} bell_h={COORD} output=(\S+)")
+    def row(dnd, has_toast):
         def match():
             rows = pattern.findall(log.read_text())
-            return rows[-1] if rows and rows[-1][:2] == (dnd, str(unread)) else None
-        return lab.wait(f"visible bell {dnd=} {unread=}", match)
+            return rows[-1] if rows and rows[-1][:2] == (dnd, str(has_toast).lower()) else None
+        return lab.wait(f"visible bell {dnd=} {has_toast=}", match)
     def event(operation):
         peer = Path(lab.env["XDG_RUNTIME_DIR"]) / "hypr" / lab.env["HYPRLAND_INSTANCE_SIGNATURE"] / ".socket.sock"
         with socket.socket(socket.AF_UNIX) as conn:
@@ -104,44 +104,56 @@ def notifications(lab, pointer, move):
             conn.shutdown(socket.SHUT_WR)
             if conn.recv(32).strip() != b"ok":
                 raise RuntimeError("private Hypr fixture did not acknowledge notification event")
-    dnd, count, x, y, w, h, output = row("off", 0)
+    dnd, has_toast, x, y, w, h, output = row("off", False)
     if output != "HEADLESS-1":
         raise RuntimeError(f"unexpected bell output: {output}")
     pos = (int(float(x) + float(w)/2), H - 40 + int(float(y) + float(h)/2))
     bell = rectangle((int(float(x)), H-40, int(float(w)), 40))
     provider = lab.directory / "notification-noctalia.log"
     calls = lambda op: provider.read_text().count(op) if provider.exists() else 0
-    badge = lambda pixels: rgb_count(pixels, (255, 107, 26)) >= 40
-    observed(lab, bell, lambda pixels: not badge(pixels))
-    for count in (1, 2):
-        event("open")
-        row("off", count)
-    commit_png(lab, "notifications-unread-two", observed(lab, bell, badge))
+    accent = lambda pixels: rgb_count(pixels, (255, 107, 26))
+    dot = lambda pixels: 12 <= accent(pixels) <= 50
+    empty = lambda pixels: accent(pixels) < 5
+    observed(lab, bell, empty)
+    event("open")
+    row("off", True)
+    first = observed(lab, bell, dot)
+    commit_png(lab, "notifications-toast-dot", first)
+    queries = calls("notification-dnd-status")
+    event("open")
+    lab.wait("second layer reached the notification worker",
+             lambda: calls("notification-dnd-status") > queries)
+    row("off", True)
+    if decode_png(observed(lab, bell, dot)[1]) != decode_png(first[1]):
+        raise RuntimeError("second toast layer altered the Boolean indicator")
     move(*pos)
     state_path.write_text(json.dumps({"dnd": False, "open_error": True}))
     opens = calls("panel-toggle control-center notifications")
     pointer_command(pointer, ("click", "left"))
     lab.wait("failing notification open reached actual provider process",
              lambda: calls("panel-toggle control-center notifications") == opens + 1)
-    row("off", 2)
+    row("off", True)
+    observed(lab, bell, dot)
     state_path.write_text(json.dumps({"dnd": False}))
     pointer_command(pointer, ("click", "left"))
-    row("off", 0)
-    commit_png(lab, "notifications-marked-read", observed(lab, bell, lambda pixels: not badge(pixels)))
+    row("off", False)
+    commit_png(lab, "notifications-dot-cleared", observed(lab, bell, empty))
     pointer_command(pointer, ("click", "right"))
-    row("on", 0)
+    row("on", False)
     queries = calls("notification-dnd-status")
     # The fixture reads DND before recording the query. Wait for this
     # single notification to be processed under confirmed DND, rather
     # than racing a second layer event with the provider error below.
     event("open")
     lab.wait("visible DND resynchronized from the provider", lambda: calls("notification-dnd-status") > queries)
-    row("on", 0)
+    row("on", False)
+    observed(lab, bell, empty)
     state_path.write_text(json.dumps({"dnd": True, "query_error": True, "toggle_error": True}))
     pointer_command(pointer, ("click", "right"))
-    row("unknown", 0)
-    return {"unread_increment": True, "failed_open_preserves_count": True,
-            "successful_open_clears": True, "dnd_toggle_and_suppression": True, "backend_error": True}
+    row("unknown", False)
+    return {"toast_dot": True, "repeat_keeps_single_identical_dot": True,
+            "failed_open_preserves_dot": True, "successful_open_clears": True,
+            "dnd_toggle_and_suppression": True, "backend_error": True}
 
 
 def preview(lab, group, daemon, source, move, *, scale, one_shot=False, profile_threads=False):

@@ -3011,8 +3011,8 @@ impl Classic {
                         None => "unknown",
                     };
                     println!(
-                        "classic-notifications dnd={dnd} unread={} bell_x={} bell_y={} bell_w={} bell_h={} output={}",
-                        n.unread, bell.x, bell.y, bell.w, bell.h, o.name
+                        "classic-notifications dnd={dnd} observed_toast={} bell_x={} bell_y={} bell_w={} bell_h={} output={}",
+                        n.observed_toast, bell.x, bell.y, bell.w, bell.h, o.name
                     );
                 }
                 trace_frame("bar", &o.name, seq, phase, reason, size, damage);

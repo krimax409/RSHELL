@@ -48,7 +48,7 @@ enabled = false
 enabled = false
 """
 FREEDESKTOP = "org.freedesktop.Notifications"
-BELL = re.compile(r"classic-notifications dnd=(\w+) unread=(\d+) bell_x=([\d.]+)"
+BELL = re.compile(r"classic-notifications dnd=(\w+) observed_toast=(true|false) bell_x=([\d.]+)"
                   r" bell_y=([\d.]+) bell_w=([\d.]+) bell_h=([\d.]+) output=(\S+)")
 NOC_SURFACE = re.compile(r"\.get_layer_surface\([^\n]*[\x22]noctalia-([^\x22]+)[\x22]")
 # New libwayland inserts ANSI escapes between the method and its arguments
@@ -150,9 +150,9 @@ def run(args, scale, out):
             rows = BELL.findall(log.read_text())
             return rows[-1] if rows else None
 
-        def bell(expect, unread):
-            return lab.wait(f"real RSHELL update: {expect}, {unread}",
-                            lambda: (row if (row := current()) and row[:2] == (expect,str(unread))
+        def bell(expect, has_toast):
+            return lab.wait(f"real RSHELL update: {expect}, {has_toast}",
+                            lambda: (row if (row := current()) and row[:2] == (expect,str(has_toast).lower())
                                      else None))
 
         def surface_count(name):
@@ -178,14 +178,16 @@ def run(args, scale, out):
                 if conn.recv(32).strip() != b"ok":
                     raise RuntimeError("isolated Hyprland event fixture rejected the receipt")
 
-        row = bell("off",0)
+        row = bell("off",False)
         if row[-1] != "HEADLESS-1":
             raise RuntimeError(f"unexpected output: {row[-1]}")
         x,y,w,h = map(float,row[2:6])
         p = (round(x+w/2), H-40+round(y+h/2))
         zone = rectangle((round(x),H-40,round(w),40))
-        badge = lambda pixels: rgb_count(pixels, (255,107,26)) >= 40
-        commit_png(lab,"native-bell-before",observed(lab,zone,lambda px:not badge(px)))
+        accent = lambda pixels: rgb_count(pixels, (255,107,26))
+        dot = lambda pixels: 12 <= accent(pixels) <= 50
+        empty = lambda pixels: accent(pixels) < 5
+        commit_png(lab,"native-bell-before",observed(lab,zone,empty))
         # Cover the full horizontal to fit the application's actual default
         # toast anchor, but not the Noctalia bar or RSHELL/HUD at the bottom.
         toast_zone = rectangle((0,60,W,360))
@@ -202,9 +204,9 @@ def run(args, scale, out):
         layer_delta_first = surface_count("notification")-initial
         for _ in range(layer_delta_first):
             layer_receipt()
-        first_badge = bell("off",layer_delta_first)
-        assert int(first_badge[1]) >= 1
-        commit_png(lab,"native-bell-observed",observed(lab,zone,badge))
+        bell("off",True)
+        first_dot = observed(lab,zone,dot)
+        commit_png(lab,"native-bell-observed",first_dot)
 
         count_before = surface_count("notification")
         before2 = decode_png(toast1[1])
@@ -217,12 +219,15 @@ def run(args, scale, out):
         overlap_layers = surface_count("notification")-count_before
         for _ in range(overlap_layers):
             layer_receipt()
-        row2 = bell("off",layer_delta_first+overlap_layers)
+        bell("off",True)
+        same_dot = observed(lab,zone,dot)
+        commit_png(lab,"native-bell-overlap",same_dot)
+        if decode_png(first_dot[1]) != decode_png(same_dot[1]):
+            raise RuntimeError("overlapping Noctalia toasts changed the single dot")
         result["overlap"] = {"true_notification_ids":[first,second],
                              "first_new_layers":layer_delta_first,"second_new_layers":overlap_layers,
-                             "rshell_observed_count":int(row2[1]),
-                             "authoritative_unread_verified":False,
-                             "under_count_observed":int(row2[1]) < 2}
+                             "rshell_observed_toast_dot":True,"rshell_numeric_badge":False,
+                             "dot_rgb_exact":True,"authoritative_unread_verified":False}
         bench.write_json(out/"partial.json",result)
 
         def control_layers():
@@ -237,7 +242,8 @@ def run(args, scale, out):
         pointer_command(fifo,("click","left"))
         # RSHELL outgoing command and actual compositor panel from the real
         # provider; the incoming Hyprland route isn't claimed as real here.
-        bell("off",0)
+        bell("off",False)
+        commit_png(lab,"native-bell-cleared",observed(lab,zone,empty))
         lab.wait("real provider control-center status and Wayland role",
                  lambda: control_layers()>n and panel_status().get("activePanelId")=="control-center")
         panel=observed(lab,panel_area,lambda pixels:changed_pixels(before_panel,pixels)>6000)
@@ -252,7 +258,8 @@ def run(args, scale, out):
         pointer_command(fifo,("abs",*map(str,p)))
         t = bench.monotonic()
         pointer_command(fifo,("click","right"))
-        bell("on",0)
+        bell("on",False)
+        observed(lab,zone,empty)
         if noc("notification-dnd-status")!="on":
             raise RuntimeError("RSHELL right click did not change actual Noctalia DND state")
         result["visible_dnd_confirmation_ms_observer_bound"]=(bench.monotonic()-t)/1e6
@@ -269,7 +276,8 @@ def run(args, scale, out):
             negatives+=1
         if third in (first,second) or surface_count("notification")!=before_dnd:
             raise RuntimeError("a DND-suppressed notification opened a real toast layer")
-        bell("on",0)
+        bell("on",False)
+        observed(lab,zone,empty)
         result["third_accepted_without_new_toast_layer"]=True
         result["third_no_toast_samples"]=negatives
 
@@ -277,7 +285,7 @@ def run(args, scale, out):
         # provider without installing, reading, or touching a live desktop.
         stop_group(lab.services.pop("noctalia"))
         pointer_command(fifo,("click","right"))
-        bell("unknown",0)
+        bell("unknown",False)
         result["provider_absence_is_unknown"] = True
         result["passed"]=True
         bench.write_json(out/"result.json",result)

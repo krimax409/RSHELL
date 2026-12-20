@@ -10,18 +10,17 @@ use std::{
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct NotificationState {
     pub dnd: Option<bool>,
-    pub unread: u8,
+    // Noctalia has no count-only unread API. One toast layer can contain many toasts.
+    pub observed_toast: bool,
 }
 
 impl NotificationState {
-    pub fn toasts(&mut self, count: u8) {
-        if self.dnd != Some(true) {
-            self.unread = self.unread.saturating_add(count).min(100);
-        }
+    pub fn observe_toast(&mut self) {
+        self.observed_toast |= self.dnd != Some(true);
     }
 
     pub fn opened(&mut self) {
-        self.unread = 0;
+        self.observed_toast = false;
     }
 }
 
@@ -123,17 +122,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn counts_toasts_only_outside_dnd_and_resets_explicitly() {
-        let mut state = NotificationState::default();
-        state.toasts(2);
-        state.dnd = Some(true);
-        state.toasts(99);
-        assert_eq!(state.unread, 2);
+    fn only_observes_new_layers_outside_confirmed_dnd() {
+        let mut state = NotificationState {
+            dnd: Some(true),
+            ..Default::default()
+        };
+        state.observe_toast();
+        assert!(!state.observed_toast);
         state.dnd = Some(false);
-        state.toasts(255);
-        assert_eq!(state.unread, 100);
+        state.observe_toast();
+        let same = state;
+        state.observe_toast();
+        assert_eq!(state, same);
+        state.dnd = Some(true);
+        state.observe_toast();
+        assert!(state.observed_toast);
         state.opened();
-        assert_eq!(state.unread, 0);
+        assert!(!state.observed_toast);
+        state.dnd = None;
+        state.observe_toast();
+        assert!(state.observed_toast);
+        assert_eq!(state.dnd, None);
     }
 
     #[test]

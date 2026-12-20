@@ -564,7 +564,7 @@ fn refresh(endpoint: &Endpoint, snap: &mut BarSnapshot) {
 #[derive(Debug, Default)]
 struct ToastBurst {
     refresh_dnd: bool,
-    opened: u8,
+    opened: bool,
 }
 
 fn event_line(line: &[u8], snap: &mut BarSnapshot, toasts: &mut ToastBurst) -> bool {
@@ -576,7 +576,7 @@ fn event_line(line: &[u8], snap: &mut BarSnapshot, toasts: &mut ToastBurst) -> b
         Some(hypr::Event::Layer { namespace, open }) if namespace.starts_with("noctalia") => {
             toasts.refresh_dnd = true;
             if open && namespace == "noctalia-notification" {
-                toasts.opened = toasts.opened.saturating_add(1);
+                toasts.opened = true;
             }
             false
         }
@@ -679,7 +679,9 @@ fn worker(
                     if toasts.refresh_dnd {
                         snap.notifications.dnd = noctalia.query();
                     }
-                    snap.notifications.toasts(toasts.opened);
+                    if toasts.opened {
+                        snap.notifications.observe_toast();
+                    }
                 }
                 Err(_) => break,
             }
@@ -742,11 +744,14 @@ mod tests {
         assert_eq!(data.task_revision(), 0);
 
         next.notifications.dnd = Some(false);
-        next.notifications.toasts(2);
+        next.notifications.observe_toast();
         publish(&current, &notify, &next);
         assert!(data.drain());
         assert_eq!(data.snapshot().notifications, next.notifications);
         assert_eq!(data.task_revision(), 0);
+        next.notifications.observe_toast();
+        publish(&current, &notify, &next);
+        assert!(!data.drain()); // Additional toast layers change no display state.
 
         next.connected = true;
         publish(&current, &notify, &next);
