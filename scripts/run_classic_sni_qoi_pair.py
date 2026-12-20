@@ -26,7 +26,10 @@ def cpu_refresh(row):
 
 
 def equivalent(pair):
-    for phase in ("tray-before-newicon", "tray-after-newicon"):
+    phases = ["tray-before-newicon", "tray-after-newicon"]
+    if pair["profile"] == "color":
+        phases.extend(("tray-new-owner","tray-genuine-newicon"))
+    for phase in phases:
         left = pair["base"]["pixels"][phase]
         right = pair["candidate"]["pixels"][phase]
         if len(left) != 4 or len(right) != 4:
@@ -82,10 +85,13 @@ def main():
                         errors.append({"role": role, "exit": outcome.returncode, "result_count": len(found)})
                         continue
                     data = json.loads(found[0].read_text())
+                    typed = data.get("typed_bodies",-1)
                     if not (data.get("normal_owner_exit") and data.get("visible_marker_exit_confirmed")
+                            and (typed >= 4 if role == "candidate" else typed == 0)
+                            and (profile != "color" or data.get("genuine_color_change"))
                             and all(phase in data["samples"] for phase in EARLY)
                             and (60 not in ages or "hidden-after-owner-exit-60s" in data["samples"])):
-                        errors.append({"role": role, "reason": "missing real owner/refresh proofs"})
+                        errors.append({"role": role, "reason": "missing real owner/refresh/borrow/changed-icon proof"})
                         continue
                     cohort[role] = data
                 if not errors:
@@ -96,6 +102,9 @@ def main():
                         for phase in phases}
                     base, candidate = [cpu_refresh(cohort[k]) for k in ("base","candidate")]
                     cohort["cpu_refresh_window_ms"] = {"base": base, "candidate": candidate}
+                    cohort["refresh_sampled_peak_pss_kib"] = {
+                        k: cohort[k]["same_refresh_residency"]["pss_kib_peak_sampled"]
+                        for k in ("base","candidate")}
                     cohort["cpu_refresh_delta_ms"] = None if base is None or candidate is None else candidate-base
                 cohort["errors"] = errors
                 rows.append(cohort)
@@ -112,13 +121,13 @@ def main():
             summary[str(scale)][profile] = verdict
             bench.write_json(args.out/str(scale)/profile/"paired.json", {"pairs": rows, "verdict": verdict})
     positive = {
-        scale: any(summary[scale][p]["refresh_pss_median_delta_mib"] is not None and
-                   summary[scale][p]["refresh_pss_median_delta_mib"] <= -.5
-                   for p in ("color", "solid"))
+        scale: all(summary[scale][profile]["refresh_cpu_median_delta_ms"] is not None
+                   and summary[scale][profile]["refresh_cpu_median_delta_ms"] <= -5
+                   for profile in ("solid","color"))
         for scale in summary}
     passed = all(all(v[k] for k in ("complete","rgb_equal","no_hidden_pss_regression_mib","no_refresh_cpu_regression_ms"))
                  for profiles in summary.values() for v in profiles.values()) and all(positive.values())
-    bench.write_json(args.out/"summary.json", {"profiles": summary, "material_large_icon_win_by_scale": positive,
+    bench.write_json(args.out/"summary.json", {"profiles": summary, "material_large_typed_cpu_win_by_scale": positive,
         "pass": passed, "scope": "exact private SNI geometry, sampled whole tree; CPU time across a controlled refresh window "
                                  "is not visible latency; allocator ownership is not inferred"})
     return int(not passed)
