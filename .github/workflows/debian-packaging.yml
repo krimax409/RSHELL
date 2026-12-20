@@ -1,0 +1,62 @@
+name: Native Classic Debian amd64 proof
+on:
+  push:
+    branches: ['packaging/debian-ci-*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  debian:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      APP_SHA: a3adc77cc0cc66a6ffb15cb73ee8c6c89a0bcbfb
+      CRATES_TREE: 97a52d3fafc684559fa53b065f832f6788214f49
+      BUILDER: docker.io/library/rust@sha256:6014030547c3168bb80e700b7aaf653fbb92e5ac1e2712c49a1c9ec1beea49d8
+      RUNTIME: docker.io/library/debian@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ env.APP_SHA }}
+          path: application
+          persist-credentials: false
+      - name: Pin sources and build, install and test in separate Debian containers
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C application rev-parse HEAD)" = "$APP_SHA"
+          test "$(git -C application rev-parse HEAD:crates)" = "$CRATES_TREE"
+          export SOURCE_DATE_EPOCH="$(git -C application show -s --format=%ct HEAD)"
+          mkdir -p "$RUNNER_TEMP/rshell-deb-source" debian-evidence
+          git -C application archive HEAD | tar -xf - -C "$RUNNER_TEMP/rshell-deb-source"
+          printf 'app=%s\ncrates=%s\nworkflow=%s\nepoch=%s\nbuilder=%s\nruntime=%s\n' \
+            "$APP_SHA" "$CRATES_TREE" "$GITHUB_SHA" "$SOURCE_DATE_EPOCH" "$BUILDER" "$RUNTIME" > debian-evidence/SOURCE
+          args=(--rm --platform linux/amd64 --env GITHUB_ACTIONS --env RUNNER_ENVIRONMENT
+                --env SOURCE_DATE_EPOCH -v "$RUNNER_TEMP/rshell-deb-source:/source:ro"
+                -v "$PWD/packaging/debian:/recipe:ro" -v "$PWD/debian-evidence:/evidence:rw"
+                -v /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro)
+          docker run "${args[@]}" "$BUILDER" /recipe/ci build
+          docker run "${args[@]}" "$RUNTIME" /recipe/ci test
+          (cd debian-evidence && sha256sum ./*.deb > SHA256SUMS)
+      - name: Require byte-identical Debian packages from two clean builders
+        run: |
+          set -euo pipefail
+          export SOURCE_DATE_EPOCH="$(git -C application show -s --format=%ct HEAD)"
+          mkdir -p "$RUNNER_TEMP/rshell-deb-repeat"
+          docker run --rm --platform linux/amd64 --env GITHUB_ACTIONS --env RUNNER_ENVIRONMENT \
+            --env SOURCE_DATE_EPOCH -v "$RUNNER_TEMP/rshell-deb-source:/source:ro" \
+            -v "$PWD/packaging/debian:/recipe:ro" -v "$RUNNER_TEMP/rshell-deb-repeat:/evidence:rw" \
+            -v /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro \
+            "$BUILDER" /recipe/ci build
+          cmp debian-evidence/build-packages.tsv "$RUNNER_TEMP/rshell-deb-repeat/build-packages.tsv"
+          (cd "$RUNNER_TEMP/rshell-deb-repeat" && sha256sum ./*.deb) > debian-evidence/REBUILT-SHA256SUMS
+          cmp debian-evidence/SHA256SUMS debian-evidence/REBUILT-SHA256SUMS
+          echo 'Byte-identical .deb from independent builders' > debian-evidence/reproducibility.txt
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: native-classic-debian-evidence
+          path: debian-evidence/

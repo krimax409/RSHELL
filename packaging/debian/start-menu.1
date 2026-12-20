@@ -1,0 +1,20 @@
+.TH START-MENU 1
+.SH NAME
+start-menu \- RSHELL Classic panel and application launcher for Hyprland
+.SH SYNOPSIS
+.B start-menu
+.RI [ toggle | show | hide | peek | reload | quit | help ]
+.br
+.B start-menu daemon
+.RI [ --no-bar ]
+.SH DESCRIPTION
+An authenticated Hyprland session and owned user D-Bus socket are required.
+No argument toggles the launcher. Running daemon with --no-bar enables the
+launcher without a panel. Only one daemon owns the session socket.
+.SH FILES
+Menu and bar configuration: ~/.config/rshell/start-menu.json and
+~/.config/rshell/bar.json (or under XDG_CONFIG_HOME).
+Pins and history: ~/.local/state/rshell/start-menu.json (or under XDG_STATE_HOME).
+.SH NOTES
+The Debian package contains the native renderer only. GPUI remains a separate
+opt-in on Nix. Noctalia provides optional notification integration.

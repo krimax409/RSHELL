@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ -f /.dockerenv && "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted && $EUID -eq 0 ]]
+[[ "$(dpkg --print-architecture)" == amd64 ]]
+export LC_ALL=C TZ=UTC DEBIAN_FRONTEND=noninteractive
+[[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]]
+echo 'c683bfbcc7e087f5d37a54ef628f10387c451a83ddc459b151403a164ac46c90  /recipe/Geist-OFL.txt' | sha256sum --check
+# Pin signed package indices independently of the two OCI image digests.
+# A stale immutable snapshot has an expired freshness timestamp; signatures
+# and package hashes are still verified against the image's Debian keyring.
+rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list
+printf '%s\n' 'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/20261219T000000Z/ trixie main' > /etc/apt/sources.list
+apt-get update -o Acquire::Retries=2
+apt_get() { apt-get install -y --no-install-recommends "$@"; }
+case "$1" in
+build)
+    apt_get build-essential dpkg-dev pkg-config libxkbcommon-dev libwayland-dev
+    rustc --version | grep -E '^rustc 1\.100\.0 '
+    mkdir -p /build/src /build/debian /build/pkg/DEBIAN
+    cp -a /source/. /build/src/
+    cd /build/src/crates/rshell-native-shm-spike
+    export CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/build/target
+    export RUSTFLAGS='--remap-path-prefix=/build/src=/usr/src/rshell --remap-path-prefix=/usr/local/cargo=/usr/src/cargo'
+    cargo fetch --locked --target x86_64-unknown-linux-gnu
+    cargo build --frozen --release --bin rshell-native-shm-spike --target x86_64-unknown-linux-gnu
+    cd /build
+    ver="$(sed -n 's/^version = "\([0-9][0-9.]*\)"/\1/p' src/crates/rshell-native-shm-spike/Cargo.toml | head -1)"
+    [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+    install -Dm755 target/x86_64-unknown-linux-gnu/release/rshell-native-shm-spike pkg/usr/bin/start-menu
+    # Keep the default CLI basename: do not expose the internal prototype entry.
+    install -Dm644 /recipe/rshell-start-menu.desktop pkg/usr/share/applications/rshell-start-menu.desktop
+    install -Dm644 /recipe/Geist-OFL.txt pkg/usr/share/doc/rshell/Geist-OFL.txt
+    install -d pkg/usr/share/man/man1
+    gzip -n -9 < /recipe/start-menu.1 > pkg/usr/share/man/man1/start-menu.1.gz
+    printf 'Source: rshell\n\nPackage: rshell\nArchitecture: amd64\nDescription: Native Classic for Hyprland\n' > debian/control
+    deps="$(dpkg-shlibdeps -O -e pkg/usr/bin/start-menu | sed -n 's/^shlibs:Depends=//p')"
+    [[ -n "$deps" ]]
+    printf 'Package: rshell\nVersion: %s-1\nArchitecture: amd64\nMaintainer: RSHELL contributors <maintainers@users.noreply.github.com>\nDepends: %s\nSection: x11\nPriority: optional\nDescription: Native Classic panel and launcher for Hyprland\n' "$ver" "$deps" > pkg/DEBIAN/control
+    find pkg -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
+    dpkg-deb --root-owner-group -Zxz -z6 --build pkg "/evidence/rshell_${ver}-1_amd64.deb"
+    dpkg-query -W > /evidence/build-packages.tsv
+    readelf -W -l -d -V pkg/usr/bin/start-menu > /evidence/elf.txt
+    grep -F 'Requesting program interpreter: /lib64/ld-linux-x86-64.so.2' /evidence/elf.txt
+    sha256sum /recipe/Geist-OFL.txt > /evidence/font-notice.sha256
+    ;;
+test)
+    apt_get binutils
+    useradd --create-home builder
+    apt-get install -y --no-install-recommends /evidence/rshell_*_amd64.deb
+    dpkg-query -L rshell > /evidence/installed-files.txt
+    runuser -u builder -- /recipe/check-installed /usr/bin/start-menu /tmp/rshell-cli
+    cp -r /tmp/rshell-cli /evidence/cli
+    grep -Fx 'Exec=start-menu show' /usr/share/applications/rshell-start-menu.desktop
+    test -f /usr/share/man/man1/start-menu.1.gz
+    cmp /usr/share/doc/rshell/Geist-OFL.txt /recipe/Geist-OFL.txt
+    # Compositor installs only AFTER checking that package dependencies suffice.
+    apt_get sway grim dbus python3
+    install -d -o builder -g builder /tmp/rshell-wayland
+    trap 'cp -r /tmp/rshell-wayland /evidence/wayland' EXIT
+    # Same private lab implementation, with keyboard omitted for this
+    # IPC-only smoke. Do not modify the source checkout or its guards.
+    mkdir /tmp/rshell-fixture
+    cp -a /source/scripts /tmp/rshell-fixture/
+    python3 - <<'PYTHON'
+from pathlib import Path
+p = Path("/tmp/rshell-fixture/scripts/ui_lab.py")
+s = p.read_text()
+a = s.index('                keyboard_socket = directory / "keyboard.sock"')
+b = s.index('                if tray is not None:', a)
+s = s[:a] + '                if keyboard is not None:\n' + ''.join(
+    '    ' + line if line.strip() else line for line in s[a:b].splitlines(keepends=True)
+) + s[b:]
+p.write_text(s)
+PYTHON
+    runuser -u builder -- python3 -B /recipe/smoke.py --cli /usr/bin/start-menu --out /tmp/rshell-wayland
+    runuser -u builder -- sh -c 'mkdir -p "$HOME/.config/rshell" "$HOME/.local/state/rshell"; echo config > "$HOME/.config/rshell/bar.json"; echo pins > "$HOME/.local/state/rshell/start-menu.json"'
+    apt-get purge -y rshell
+    test ! -e /usr/bin/start-menu
+    grep -Fx config /home/builder/.config/rshell/bar.json
+    grep -Fx pins /home/builder/.local/state/rshell/start-menu.json
+    printf 'package, hosted private Wayland, purge and user file retention: pass\n' > /evidence/result.txt
+    ;;
+*) exit 2 ;;
+esac

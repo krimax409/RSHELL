@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Verify packaged CLI invocation/ELF and that private commands fail closed.
+set -euo pipefail
+cli=$1
+out=$2
+mkdir -p "$out"
+test -x "$cli"
+[[ "${cli##*/}" == start-menu ]]
+"$cli" --help > "$out/help.txt"
+grep -q 'Native Classic' "$out/help.txt"
+sha256sum "$cli" > "$out/executable.sha256"
+readelf -d "$(readlink -f "$cli")" > "$out/elf.txt"
+if grep -Ei 'NEEDED.*(gpui|wgpu|lib(GL|EGL|GLES|vulkan|LLVM|gallium|gbm))' "$out/elf.txt"; then
+    echo "Unexpected GPUI/GPU library in native package" >&2
+    exit 1
+fi
+root="$(mktemp -d)"
+trap 'rm -rf -- "$root"' EXIT
+for args in 'daemon --classic-lab' daemon; do
+    # Intentionally empty environment, no access to a real session or runtime.
+    if env -i PATH="$PATH" HOME="$root" XDG_RUNTIME_DIR="$root" \
+        timeout 4 "$cli" $args >> "$out/rejected-unbound-launch.txt" 2>&1; then
+        echo "start-menu unexpectedly accepted unbound launch: $args" >&2
+        exit 1
+    else
+        rc=$?
+        if [[ "$rc" -ge 124 ]]; then
+            echo "start-menu did not fail cleanly for $args: EXIT $rc" >&2
+            exit 1
+        fi
+    fi
+done

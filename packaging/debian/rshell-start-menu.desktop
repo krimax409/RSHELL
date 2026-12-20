@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=RSHELL Classic
+Comment=Open the RSHELL launcher
+Exec=start-menu show
+TryExec=start-menu
+Icon=system-search
+Terminal=false
+Categories=Utility;
